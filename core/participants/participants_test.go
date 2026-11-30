@@ -112,6 +112,35 @@ func TestModifyDetails(t *testing.T) {
 		assert.Equal(t, testSpaceId, boundSpaceId)
 	})
 
+	t.Run("existing record gets the base keys it lacks and keeps its own values", func(t *testing.T) {
+		// given: a record written before a key was added to the base details
+		store := objectstore.NewStoreFixture(t)
+		id := domain.NewParticipantId(testSpaceId, "identity1")
+		addParticipantRecord(t, store, id)
+		base := domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+			bundle.RelationKeyId:                     domain.String(id),
+			bundle.RelationKeySpaceId:                domain.String("otherSpace"),
+			bundle.RelationKeyLayout:                 domain.Int64(model.ObjectType_participant),
+			bundle.RelationKeyResolvedLayout:         domain.Int64(model.ObjectType_participant),
+			bundle.RelationKeyParticipantPermissions: domain.Int64(model.ParticipantPermissions_Reader),
+		})
+		want := domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+			bundle.RelationKeyId:                     domain.String(id),
+			bundle.RelationKeySpaceId:                domain.String(testSpaceId),
+			bundle.RelationKeyLayout:                 domain.Int64(model.ObjectType_participant),
+			bundle.RelationKeyResolvedLayout:         domain.Int64(model.ObjectType_participant),
+			bundle.RelationKeyParticipantPermissions: domain.Int64(model.ParticipantPermissions_Writer),
+		})
+
+		// when
+		err := ModifyDetails(context.Background(), store, testSpaceId, id, base, domain.NewDetails())
+
+		// then: only the missing layout is added; name and description are unchanged, so no fulltext
+		require.NoError(t, err)
+		assert.Equal(t, want, participantDetails(t, store, id))
+		assert.Empty(t, fulltextQueueIds(t, store))
+	})
+
 	t.Run("global name only change does not enqueue fulltext", func(t *testing.T) {
 		// given
 		store := objectstore.NewStoreFixture(t)

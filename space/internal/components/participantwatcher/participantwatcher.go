@@ -219,7 +219,8 @@ func (p *participantWatcher) modifyParticipant(ctx context.Context, space client
 }
 
 // buildBaseDetails returns the details every participant record must carry; they are
-// written once on record creation (parity with the former smartblock Init + template).
+// written on record creation (parity with the former smartblock Init + template), and fill
+// the keys an existing record lacks.
 func (p *participantWatcher) buildBaseDetails(ctx context.Context, space clientspace.Space, id string) (*domain.Details, error) {
 	// Read the id the space already derived at load time instead of deriving it here. Deriving
 	// takes the ACL read lock in the personal space (DeriveTreePayload picks CreateTree there, and
@@ -235,6 +236,8 @@ func (p *participantWatcher) buildBaseDetails(ctx context.Context, space clients
 	details.SetString(bundle.RelationKeySpaceId, space.Id())
 	details.SetString(bundle.RelationKeyType, typeId)
 	details.SetString(bundle.RelationKeyCreator, addr.AnytypeProfileId)
+	// both: clients query participants by either key
+	details.SetInt64(bundle.RelationKeyLayout, int64(model.ObjectType_participant))
 	details.SetInt64(bundle.RelationKeyResolvedLayout, int64(model.ObjectType_participant))
 	details.SetInt64(bundle.RelationKeyLayoutAlign, int64(model.Block_AlignCenter))
 	details.SetBool(bundle.RelationKeyIsReadonly, true)
@@ -278,6 +281,14 @@ func (p *participantWatcher) WatchPersistedParticipants(ctx context.Context, spa
 	p.mx.Lock()
 	defer p.mx.Unlock()
 	for _, record := range records {
+		// records written by versions that set resolvedLayout only: the ACL marker skips the full
+		// pass, which would fill the base keys a record lacks
+		if !record.Details.Has(bundle.RelationKeyLayout) {
+			id := record.Details.GetString(bundle.RelationKeyId)
+			if err = p.modifyParticipant(ctx, space, id, domain.NewDetails()); err != nil {
+				return fmt.Errorf("add the base details participant %s lacks: %w", id, err)
+			}
+		}
 		identity := record.Details.GetString(bundle.RelationKeyIdentity)
 		if identity == "" {
 			continue

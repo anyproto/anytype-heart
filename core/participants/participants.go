@@ -25,7 +25,9 @@ const AclHeadMarkerId = "_participants_acl_head"
 
 // ModifyDetails merges newDetails into the participant record in the per-space
 // object index. A missing record is created from baseDetails; when baseDetails is
-// nil the call is update-only and a missing record is left absent.
+// nil the call is update-only and a missing record is left absent. An existing
+// record gets the baseDetails keys it lacks and keeps its own values for the rest,
+// so a key added to baseDetails reaches the records written before.
 //
 // The space-id binding and the fulltext enqueue are committed BEFORE the merge:
 // if they fail, the record stays unchanged and the caller's replay (ACL-head
@@ -40,15 +42,8 @@ func ModifyDetails(ctx context.Context, store objectstore.ObjectStore, spaceId, 
 		return fmt.Errorf("get current participant details: %w", err)
 	}
 	missing := current.Len() <= 1
-	if missing && baseDetails == nil {
-		return nil
-	}
-	base := current
-	if missing {
-		base = baseDetails
-	}
-	merged := base.Merge(newDetails)
-	if merged.Equal(current) {
+	merged, ok := mergeDetails(current, baseDetails, newDetails)
+	if !ok || merged.Equal(current) {
 		return nil
 	}
 	if missing {
@@ -70,17 +65,8 @@ func ModifyDetails(ctx context.Context, store objectstore.ObjectStore, spaceId, 
 	// the merge is recomputed inside the store write to stay atomic against
 	// concurrent participant writers (ACL vs identity paths)
 	err = spaceIndex.ModifyObjectDetails(id, func(current *domain.Details) (*domain.Details, bool, error) {
-		// a missing record arrives as an id-only document
-		nowMissing := current.Len() <= 1
-		if nowMissing && baseDetails == nil {
-			return nil, false, nil
-		}
-		base := current
-		if nowMissing {
-			base = baseDetails
-		}
-		merged := base.Merge(newDetails)
-		if merged.Equal(current) {
+		merged, ok := mergeDetails(current, baseDetails, newDetails)
+		if !ok || merged.Equal(current) {
 			return nil, false, nil
 		}
 		return merged, true, nil
@@ -99,4 +85,18 @@ func BuildIdentityDetails(profile *model.IdentityProfile) *domain.Details {
 	details.SetString(bundle.RelationKeyIconImage, profile.IconCid)
 	details.SetString(bundle.RelationKeyGlobalName, profile.GlobalName)
 	return details
+}
+
+// mergeDetails returns the participant record with newDetails applied, or false when there is
+// nothing to write: the record is missing and the call is update-only (no baseDetails). A missing
+// record arrives as an id-only document. baseDetails fill the keys the record lacks; the record
+// keeps its own values for the rest
+func mergeDetails(current, baseDetails, newDetails *domain.Details) (*domain.Details, bool) {
+	if baseDetails == nil {
+		if current.Len() <= 1 {
+			return nil, false
+		}
+		return current.Merge(newDetails), true
+	}
+	return baseDetails.Merge(current).Merge(newDetails), true
 }
