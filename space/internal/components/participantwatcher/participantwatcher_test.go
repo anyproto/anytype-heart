@@ -113,6 +113,7 @@ func TestUpdateParticipantFromAclState(t *testing.T) {
 			bundle.RelationKeyIsHiddenDiscovery:      domain.Bool(false),
 			bundle.RelationKeyType:                   domain.String("participantTypeId"),
 			bundle.RelationKeyCreator:                domain.String(addr.AnytypeProfileId),
+			bundle.RelationKeyLayout:                 domain.Int64(model.ObjectType_participant),
 			bundle.RelationKeyResolvedLayout:         domain.Int64(model.ObjectType_participant),
 			bundle.RelationKeyLayoutAlign:            domain.Int64(model.Block_AlignCenter),
 			bundle.RelationKeyIsReadonly:             domain.Bool(true),
@@ -211,6 +212,60 @@ func TestUpdateParticipantFromAclState(t *testing.T) {
 		// then
 		require.NoError(t, err)
 		require.NoError(t, errAgain)
+	})
+
+	t.Run("watch persisted participants adds layout to records that lack it", func(t *testing.T) {
+		// given: a record written by a version that set resolvedLayout only, and one with both
+		fx := newWatcherFixture(t)
+		withoutLayout := domain.NewParticipantId(testSpaceId, "identity1")
+		withLayout := domain.NewParticipantId(testSpaceId, "identity2")
+		fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+			{
+				bundle.RelationKeyId:                     domain.String(withoutLayout),
+				bundle.RelationKeyIdentity:               domain.String("identity1"),
+				bundle.RelationKeySpaceId:                domain.String(testSpaceId),
+				bundle.RelationKeyResolvedLayout:         domain.Int64(model.ObjectType_participant),
+				bundle.RelationKeyParticipantPermissions: domain.Int64(model.ParticipantPermissions_Reader),
+				bundle.RelationKeyIsHidden:               domain.Bool(true),
+			},
+			{
+				bundle.RelationKeyId:             domain.String(withLayout),
+				bundle.RelationKeyIdentity:       domain.String("identity2"),
+				bundle.RelationKeyLayout:         domain.Int64(model.ObjectType_participant),
+				bundle.RelationKeyResolvedLayout: domain.Int64(model.ObjectType_participant),
+			},
+		})
+		fx.identityService.EXPECT().RegisterIdentity(testSpaceId, "identity1", nil).Return(nil).Once()
+		fx.identityService.EXPECT().RegisterIdentity(testSpaceId, "identity2", nil).Return(nil).Once()
+		want := domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+			bundle.RelationKeyId:                     domain.String(withoutLayout),
+			bundle.RelationKeyIdentity:               domain.String("identity1"),
+			bundle.RelationKeySpaceId:                domain.String(testSpaceId),
+			bundle.RelationKeyParticipantPermissions: domain.Int64(model.ParticipantPermissions_Reader),
+			bundle.RelationKeyType:                   domain.String("participantTypeId"),
+			bundle.RelationKeyCreator:                domain.String(addr.AnytypeProfileId),
+			bundle.RelationKeyLayout:                 domain.Int64(model.ObjectType_participant),
+			bundle.RelationKeyResolvedLayout:         domain.Int64(model.ObjectType_participant),
+			bundle.RelationKeyLayoutAlign:            domain.Int64(model.Block_AlignCenter),
+			bundle.RelationKeyIsReadonly:             domain.Bool(true),
+			bundle.RelationKeyIsArchived:             domain.Bool(false),
+			// the record keeps its own values
+			bundle.RelationKeyIsHidden: domain.Bool(true),
+		})
+
+		// when
+		err := fx.WatchPersistedParticipants(context.Background(), fx.space)
+
+		// then: the base keys the record lacked are added, and the other record is left alone
+		require.NoError(t, err)
+		assert.Equal(t, want, fx.participantDetails(t, withoutLayout))
+		assert.Equal(t, domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+			bundle.RelationKeyId:             domain.String(withLayout),
+			bundle.RelationKeyIdentity:       domain.String("identity2"),
+			bundle.RelationKeyLayout:         domain.Int64(model.ObjectType_participant),
+			bundle.RelationKeyResolvedLayout: domain.Int64(model.ObjectType_participant),
+		}), fx.participantDetails(t, withLayout))
+		assert.Empty(t, fx.fulltextQueueIds(t))
 	})
 
 	t.Run("watch persisted participants fails when a key is missing", func(t *testing.T) {
