@@ -88,6 +88,9 @@ var (
 	ErrSpaceDeleted       = errors.New("space is deleted")
 	ErrSpaceIsClosing     = errors.New("space is closing")
 	ErrFailedToLoad       = errors.New("failed to load space")
+	// ErrSpaceOffloaded is what Get gets for a space whose local data is being removed, or is gone: it
+	// was deleted, left, or the member was removed
+	ErrSpaceOffloaded = errors.New("space is offloaded")
 )
 
 func New() Service {

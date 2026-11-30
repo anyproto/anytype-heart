@@ -245,6 +245,11 @@ func shouldIndexBacklinks(ids threads.DerivedSmartblockIds, id string) bool {
 func (w *watcher) updateBackLinksInObject(id domain.FullID, backlinksUpdate *backLinksUpdate) (err error) {
 	spc, err := w.spaceService.Get(w.ctx, id.SpaceID)
 	if err != nil {
+		if space.IsRemoved(err) {
+			// the space was deleted or left after the links changed
+			log.Debug("skip backlinks of an object of a removed space", zap.String("objectId", id.ObjectID), zap.String("spaceId", id.SpaceID), zap.Error(err))
+			return nil
+		}
 		return fmt.Errorf("failed to get space: %w", err)
 	}
 	spaceDerivedIds := spc.DerivedIDs()
