@@ -1,6 +1,7 @@
 package backlinks
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore/spaceindex"
 	"github.com/anyproto/anytype-heart/pkg/lib/threads"
+	"github.com/anyproto/anytype-heart/space"
 	"github.com/anyproto/anytype-heart/space/clientspace/mock_clientspace"
 	"github.com/anyproto/anytype-heart/space/mock_space"
 )
@@ -119,6 +121,41 @@ func TestWatcher_Run(t *testing.T) {
 		// then
 		assert.NoError(t, err)
 	})
+}
+
+func TestWatcher_updateBackLinksInObject(t *testing.T) {
+	joinErr := fmt.Errorf("failed to load space, mode is 4: %w", space.ErrFailedToLoad)
+	for _, tc := range []struct {
+		name    string
+		loadErr error
+		wantErr error
+	}{
+		{
+			name:    "an object of a space deleted or left after its links changed",
+			loadErr: fmt.Errorf("%w: failed to load space, mode is 3: %w", space.ErrSpaceOffloaded, space.ErrFailedToLoad),
+		},
+		{
+			name:    "an object of a space being joined",
+			loadErr: joinErr,
+			wantErr: joinErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			f := newFixture(t, time.Second)
+			f.spaceService.EXPECT().Get(mock.Anything, spaceId).Return(nil, tc.loadErr)
+
+			// when
+			err := f.watcher.updateBackLinksInObject(domain.FullID{ObjectID: "objB", SpaceID: spaceId}, &backLinksUpdate{added: []string{"objA"}})
+
+			// then: a removed space has nothing to update, and nothing to report
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestWatcher_updateAccumulatedBacklinks(t *testing.T) {

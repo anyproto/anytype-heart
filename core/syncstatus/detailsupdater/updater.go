@@ -20,13 +20,15 @@ Update flow:
 1. objectsyncstatus calls UpdateDetails with new status
 2. Status queued in batcher (deduped by objectId, latest status wins)
 3. processEvents drains queue every 500ms
-4. For each object: tries direct store update, falls back to smartblock.Apply if object is in cache
+4. For each object: tries direct store update, falls back to smartblock.Apply if object is in cache;
+   a status of a space removed from the device (deleted, left) is dropped
 5. After each update: triggers SpaceStatusUpdater.Refresh to recalculate space-level status
 */
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -88,13 +90,13 @@ type syncStatusUpdater struct {
 	entries map[string]*syncStatusDetails
 	lock    sync.Mutex
 
+	// finish is made by Run and closed when processEvents is over
 	finish chan struct{}
 }
 
 func New() Updater {
 	return &syncStatusUpdater{
 		batcher: mb.New[string](0),
-		finish:  make(chan struct{}),
 		entries: make(map[string]*syncStatusDetails, 0),
 	}
 }
@@ -102,6 +104,7 @@ func New() Updater {
 func (u *syncStatusUpdater) Run(ctx context.Context) (err error) {
 	u.ctx, u.ctxCancel = context.WithCancel(context.Background())
 	u.myIdentity = u.accountService.AccountID()
+	u.finish = make(chan struct{})
 	go u.processEvents()
 	return nil
 }
@@ -110,7 +113,10 @@ func (u *syncStatusUpdater) Close(ctx context.Context) (err error) {
 	if u.ctxCancel != nil {
 		u.ctxCancel()
 	}
-	<-u.finish
+	// nil when Run did not run: the app closes a component whose Init ran when a later Init fails
+	if u.finish != nil {
+		<-u.finish
+	}
 	return u.batcher.Close()
 }
 
@@ -235,7 +241,12 @@ func (u *syncStatusUpdater) updateObjectDetails(syncStatusDetails *syncStatusDet
 	syncError := domain.SyncErrorNull
 	spc, err := u.spaceService.Get(u.ctx, syncStatusDetails.spaceId)
 	if err != nil {
-		return err
+		if space.IsRemoved(err) {
+			// the space was deleted or left after the status was queued
+			log.Debugw("skip sync status of an object of a removed space", "objectId", objectId, "spaceId", syncStatusDetails.spaceId, "error", err)
+			return nil
+		}
+		return fmt.Errorf("get space: %w", err)
 	}
 	defer u.spaceSyncStatus.Refresh(syncStatusDetails.spaceId)
 	err = spc.DoLockedIfNotExists(objectId, func() error {

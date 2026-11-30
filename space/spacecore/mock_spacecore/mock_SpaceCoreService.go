@@ -29,6 +29,39 @@ func (_m *MockSpaceCoreService) EXPECT() *MockSpaceCoreService_Expecter {
 	return &MockSpaceCoreService_Expecter{mock: &_m.Mock}
 }
 
+// AllowLoad provides a mock function with given fields: id
+func (_m *MockSpaceCoreService) AllowLoad(id string) {
+	_m.Called(id)
+}
+
+// MockSpaceCoreService_AllowLoad_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AllowLoad'
+type MockSpaceCoreService_AllowLoad_Call struct {
+	*mock.Call
+}
+
+// AllowLoad is a helper method to define mock.On call
+//   - id string
+func (_e *MockSpaceCoreService_Expecter) AllowLoad(id interface{}) *MockSpaceCoreService_AllowLoad_Call {
+	return &MockSpaceCoreService_AllowLoad_Call{Call: _e.mock.On("AllowLoad", id)}
+}
+
+func (_c *MockSpaceCoreService_AllowLoad_Call) Run(run func(id string)) *MockSpaceCoreService_AllowLoad_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockSpaceCoreService_AllowLoad_Call) Return() *MockSpaceCoreService_AllowLoad_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockSpaceCoreService_AllowLoad_Call) RunAndReturn(run func(string)) *MockSpaceCoreService_AllowLoad_Call {
+	_c.Run(run)
+	return _c
+}
+
 // Close provides a mock function with given fields: ctx
 func (_m *MockSpaceCoreService) Close(ctx context.Context) error {
 	ret := _m.Called(ctx)
@@ -405,6 +438,39 @@ func (_c *MockSpaceCoreService_DeriveID_Call) RunAndReturn(run func(context.Cont
 	return _c
 }
 
+// ForbidLoad provides a mock function with given fields: id
+func (_m *MockSpaceCoreService) ForbidLoad(id string) {
+	_m.Called(id)
+}
+
+// MockSpaceCoreService_ForbidLoad_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ForbidLoad'
+type MockSpaceCoreService_ForbidLoad_Call struct {
+	*mock.Call
+}
+
+// ForbidLoad is a helper method to define mock.On call
+//   - id string
+func (_e *MockSpaceCoreService_Expecter) ForbidLoad(id interface{}) *MockSpaceCoreService_ForbidLoad_Call {
+	return &MockSpaceCoreService_ForbidLoad_Call{Call: _e.mock.On("ForbidLoad", id)}
+}
+
+func (_c *MockSpaceCoreService_ForbidLoad_Call) Run(run func(id string)) *MockSpaceCoreService_ForbidLoad_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockSpaceCoreService_ForbidLoad_Call) Return() *MockSpaceCoreService_ForbidLoad_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockSpaceCoreService_ForbidLoad_Call) RunAndReturn(run func(string)) *MockSpaceCoreService_ForbidLoad_Call {
+	_c.Run(run)
+	return _c
+}
+
 // Get provides a mock function with given fields: ctx, id
 func (_m *MockSpaceCoreService) Get(ctx context.Context, id string) (*spacecore.AnySpace, error) {
 	ret := _m.Called(ctx, id)
@@ -506,6 +572,52 @@ func (_c *MockSpaceCoreService_Init_Call) Return(err error) *MockSpaceCoreServic
 }
 
 func (_c *MockSpaceCoreService_Init_Call) RunAndReturn(run func(*app.App) error) *MockSpaceCoreService_Init_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// IsLoadForbidden provides a mock function with given fields: id
+func (_m *MockSpaceCoreService) IsLoadForbidden(id string) bool {
+	ret := _m.Called(id)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsLoadForbidden")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(string) bool); ok {
+		r0 = rf(id)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockSpaceCoreService_IsLoadForbidden_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsLoadForbidden'
+type MockSpaceCoreService_IsLoadForbidden_Call struct {
+	*mock.Call
+}
+
+// IsLoadForbidden is a helper method to define mock.On call
+//   - id string
+func (_e *MockSpaceCoreService_Expecter) IsLoadForbidden(id interface{}) *MockSpaceCoreService_IsLoadForbidden_Call {
+	return &MockSpaceCoreService_IsLoadForbidden_Call{Call: _e.mock.On("IsLoadForbidden", id)}
+}
+
+func (_c *MockSpaceCoreService_IsLoadForbidden_Call) Run(run func(id string)) *MockSpaceCoreService_IsLoadForbidden_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockSpaceCoreService_IsLoadForbidden_Call) Return(_a0 bool) *MockSpaceCoreService_IsLoadForbidden_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockSpaceCoreService_IsLoadForbidden_Call) RunAndReturn(run func(string) bool) *MockSpaceCoreService_IsLoadForbidden_Call {
 	_c.Call.Return(run)
 	return _c
 }

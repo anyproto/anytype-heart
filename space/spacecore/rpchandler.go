@@ -2,6 +2,7 @@ package spacecore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -158,7 +159,9 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 	}
 	sp, err := r.s.Get(ctx, request.Id)
 	if err != nil {
-		if err != spacesyncproto.ErrSpaceMissing {
+		if errors.Is(err, spacesyncproto.ErrSpaceMissing) {
+			err = spacesyncproto.ErrSpaceMissing
+		} else {
 			err = spacesyncproto.ErrUnexpected
 		}
 		return
@@ -225,10 +228,11 @@ func (r *rpcHandler) StoreElements(stream spacesyncproto.DRPCSpaceSync_StoreElem
 		return fmt.Errorf("recv first message: %w", err)
 	}
 
-	ctx := context.Background()
-	space, err := r.s.Get(ctx, msg.SpaceId)
+	// the stream's context for the load (a pull, if the space is not on disk), which must not outlive
+	// the request; not for the handler: it stores the elements it received even when the peer is gone
+	space, err := r.s.Get(stream.Context(), msg.SpaceId)
 	if err != nil {
 		return fmt.Errorf("get space: %w", err)
 	}
-	return space.KeyValue().HandleStoreElementsRequest(ctx, stream)
+	return space.KeyValue().HandleStoreElementsRequest(context.Background(), stream)
 }

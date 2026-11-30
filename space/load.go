@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/anytype-heart/space/clientspace"
 	"github.com/anyproto/anytype-heart/space/internal/spacecontroller"
 	"github.com/anyproto/anytype-heart/space/internal/spaceprocess/loader"
+	"github.com/anyproto/anytype-heart/space/internal/spaceprocess/mode"
 	"github.com/anyproto/anytype-heart/space/spaceinfo"
 )
 
@@ -107,7 +108,18 @@ func (s *service) waitLoad(ctx context.Context, ctrl spacecontroller.SpaceContro
 		}
 		return
 	}
-	return nil, fmt.Errorf("failed to load space, mode is %d: %w", ctrl.Mode(), ErrFailedToLoad)
+	md := ctrl.Mode()
+	err = fmt.Errorf("failed to load space, mode is %d: %w", md, ErrFailedToLoad)
+	if md == mode.ModeOffloading {
+		err = fmt.Errorf("%w: %w", ErrSpaceOffloaded, err)
+	}
+	return nil, err
+}
+
+// IsRemoved reports whether err from Get means the space is gone from this device: it was deleted,
+// left, or the member was removed. Work queued for the space before that has nothing to apply to.
+func IsRemoved(err error) bool {
+	return errors.Is(err, ErrSpaceOffloaded) || errors.Is(err, ErrSpaceDeleted)
 }
 
 func convertSpaceError(err error) error {

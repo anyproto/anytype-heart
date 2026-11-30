@@ -99,6 +99,8 @@ func (b *spaceBuilder) BuildSpace(ctx context.Context, disableRemoteLoad bool) (
 	if b.customAccountKey != nil {
 		ctx = context.WithValue(ctx, spacecore.OptsKey, spacecore.Opts{SignKey: b.customAccountKey})
 	}
+	// the space may have been offloaded earlier in this run, and is joined or loaded again now
+	b.spaceCore.AllowLoad(b.status.SpaceId())
 	coreSpace, err := b.spaceCore.Get(ctx, b.status.SpaceId())
 	if err != nil {
 		return nil, err

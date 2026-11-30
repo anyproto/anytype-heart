@@ -51,6 +51,10 @@ const (
 
 var log = logger.NewNamed(CName)
 
+// ErrSpaceOffloaded is what a load of a space whose local data is being removed, or is gone, gets.
+// To a peer it reads as a missing space.
+var ErrSpaceOffloaded = fmt.Errorf("space is offloaded: %w", spacesyncproto.ErrSpaceMissing)
+
 type ctxKey int
 
 const OptsKey ctxKey = iota
@@ -77,6 +81,13 @@ type SpaceCoreService interface {
 	Get(ctx context.Context, id string) (*AnySpace, error)
 	Pick(ctx context.Context, id string) (*AnySpace, error)
 	CloseSpace(ctx context.Context, id string) error
+	// ForbidLoad keeps the space from loading until AllowLoad: its local data is being removed, or is
+	// gone. A peer's request loads a space too, and the cache never closes a space by itself, so a
+	// sync node's request that comes while the space is removed would bring it back for good.
+	ForbidLoad(id string)
+	// AllowLoad lets the space load again: the space is loaded to be used, or created again
+	AllowLoad(id string)
+	IsLoadForbidden(id string) bool
 	StorageExistsLocally(ctx context.Context, spaceId string) (exists bool, err error)
 	app.ComponentRunnable
 }
@@ -125,6 +136,10 @@ type service struct {
 	// candidate for every space we know of but do not hold yet
 	accountPeers *accountPeers
 	knownSpaces  knownSpaceIdsProvider
+
+	// forbiddenLoads is the spaces ForbidLoad keeps from loading
+	forbiddenLoadsMu sync.Mutex
+	forbiddenLoads   map[string]struct{}
 
 	dbsAreFlushing     atomic.Bool
 	componentCtx       context.Context
@@ -238,6 +253,8 @@ func (s *service) CreateOneToOneSpace(ctx context.Context, bPk crypto.PubKey) (s
 		return
 	}
 
+	// the one-to-one space with this identity may have been deleted earlier in this run
+	s.AllowLoad(id)
 	obj, err := s.spaceCache.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -331,7 +348,33 @@ func (s *service) Delete(ctx context.Context, spaceId string) (err error) {
 	return
 }
 
+func (s *service) ForbidLoad(id string) {
+	s.forbiddenLoadsMu.Lock()
+	defer s.forbiddenLoadsMu.Unlock()
+	if s.forbiddenLoads == nil {
+		s.forbiddenLoads = make(map[string]struct{})
+	}
+	s.forbiddenLoads[id] = struct{}{}
+}
+
+func (s *service) AllowLoad(id string) {
+	s.forbiddenLoadsMu.Lock()
+	defer s.forbiddenLoadsMu.Unlock()
+	delete(s.forbiddenLoads, id)
+}
+
+func (s *service) IsLoadForbidden(id string) bool {
+	s.forbiddenLoadsMu.Lock()
+	defer s.forbiddenLoadsMu.Unlock()
+	_, ok := s.forbiddenLoads[id]
+	return ok
+}
+
 func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object, err error) {
+	// before anything else: a load pulls a space that is not on disk
+	if s.IsLoadForbidden(id) {
+		return nil, ErrSpaceOffloaded
+	}
 	// about to pull: every proven account peer is a candidate for this space
 	if s.accountPeers != nil {
 		s.refreshProvenPeers(id)

@@ -2,6 +2,7 @@ package detailsupdater
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	coresb "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+	"github.com/anyproto/anytype-heart/space"
 	"github.com/anyproto/anytype-heart/space/clientspace/mock_clientspace"
 	"github.com/anyproto/anytype-heart/space/mock_space"
 	"github.com/anyproto/anytype-heart/tests/testutil"
@@ -284,6 +286,69 @@ func TestSyncStatusUpdater_UpdateDetails(t *testing.T) {
 	})
 
 	// TODO Test DoLockedIfNotExists
+}
+
+func TestSyncStatusUpdater_updateObjectDetails(t *testing.T) {
+	joinErr := fmt.Errorf("failed to load space, mode is 4: %w", space.ErrFailedToLoad)
+	for _, tc := range []struct {
+		name    string
+		loadErr error
+		wantErr error
+	}{
+		{
+			name:    "space deleted or left after the status was queued",
+			loadErr: fmt.Errorf("%w: failed to load space, mode is 3: %w", space.ErrSpaceOffloaded, space.ErrFailedToLoad),
+		},
+		{
+			name:    "space deleted on the node",
+			loadErr: space.ErrSpaceDeleted,
+		},
+		{
+			name:    "space being joined",
+			loadErr: joinErr,
+			wantErr: joinErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			fx := newUpdateDetailsFixture(t)
+			fx.subscriptionService.StoreFixture.AddObjects(t, testSpaceId, []objectstore.TestObject{
+				{
+					bundle.RelationKeyId:             domain.String("id1"),
+					bundle.RelationKeySpaceId:        domain.String(testSpaceId),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_basic)),
+				},
+			})
+			fx.spaceService.EXPECT().Get(mock.Anything, testSpaceId).Return(nil, tc.loadErr)
+			status := &syncStatusDetails{objectId: "id1", status: domain.ObjectSyncStatusSynced, spaceId: testSpaceId}
+
+			// when
+			err := fx.updateObjectDetails(status, "id1")
+
+			// then: a removed space has nothing to update, and nothing to report
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			details, err := fx.objectStore.SpaceIndex(testSpaceId).GetDetails("id1")
+			require.NoError(t, err)
+			assert.False(t, details.Has(bundle.RelationKeySyncStatus))
+		})
+	}
+}
+
+func TestSyncStatusUpdater_Close(t *testing.T) {
+	t.Run("close without run", func(t *testing.T) {
+		// given: the app closes a component whose Init ran when a later Init fails
+		updater := New()
+
+		// when
+		err := updater.Close(context.Background())
+
+		// then: it does not wait for a worker that never started
+		require.NoError(t, err)
+	})
 }
 
 func TestSyncStatusUpdater_UpdateSpaceDetails(t *testing.T) {

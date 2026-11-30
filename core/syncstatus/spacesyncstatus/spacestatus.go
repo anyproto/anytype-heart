@@ -12,6 +12,8 @@ Scope: global
 - Deduplicates identical events before broadcasting
 
 ## Background Tasks
+- start goroutine (Run): after startDelay, broadcasts the status of every loaded space, then starts
+  periodicCall; Close waits for it, as it reads the object store
 - periodicCall: processes queued Refresh requests every 1s (update)
 
 ## Documentation
@@ -112,13 +114,23 @@ type spaceSyncStatus struct {
 	startDelay     time.Duration // delay before starting sync, can be overridden in tests
 	isLocal        bool
 	closeCh        chan struct{}
+	// ctx is canceled by Close: a node usage lookup, which may wait for the file node, does not hold
+	// up the app's stop
+	ctx       context.Context
+	ctxCancel context.CancelFunc
+	// startDone is made by Run and closed when its goroutine is over: it sent the start events and
+	// ran periodicCall, or Close came first
+	startDone chan struct{}
 }
 
 func NewSpaceSyncStatus() Updater {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &spaceSyncStatus{
 		loopInterval: time.Second * 1,
 		startDelay:   time.Second * 3,
 		closeCh:      make(chan struct{}),
+		ctx:          ctx,
+		ctxCancel:    cancel,
 	}
 }
 
@@ -161,16 +173,30 @@ func (s *spaceSyncStatus) UpdateMissingIds(spaceId string, ids []string) {
 }
 
 func (s *spaceSyncStatus) Run(ctx context.Context) (err error) {
+	s.startDone = make(chan struct{})
 	go func() {
+		defer close(s.startDone)
 		select {
 		case <-time.After(s.startDelay):
 		case <-s.closeCh:
 			return
 		}
 		s.sendStartEvent(s.spaceIdGetter.AllLoadedSpaceIds())
+		if s.isClosing() {
+			return
+		}
 		s.periodicCall.Run()
 	}()
 	return
+}
+
+func (s *spaceSyncStatus) isClosing() bool {
+	select {
+	case <-s.closeCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *spaceSyncStatus) getMissingIds(spaceId string) []string {
@@ -270,6 +296,9 @@ func localOnlyEvent(spaceId string) *pb.EventSpaceSyncStatusUpdate {
 
 func (s *spaceSyncStatus) sendStartEvent(spaceIds []string) {
 	for _, id := range spaceIds {
+		if s.isClosing() {
+			return
+		}
 		s.updateSpaceSyncStatus(id)
 	}
 }
@@ -330,22 +359,35 @@ func (s *spaceSyncStatus) getUploadingFilesCount(spaceId string) int {
 }
 
 func (s *spaceSyncStatus) getBytesLeftPercentage(spaceId string) float64 {
-	nodeUsage, err := s.nodeUsage.GetNodeUsage(context.Background())
+	nodeUsage, err := s.nodeUsage.GetNodeUsage(s.ctx)
 	if err != nil {
-		log.Errorf("failed to get node usage: %s", err)
+		if s.ctx.Err() == nil {
+			log.Errorf("failed to get node usage: %s", err)
+		}
 		return 0
 	}
 	return float64(nodeUsage.Usage.BytesLeft) / float64(nodeUsage.Usage.AccountBytesLimit)
 }
 
 func (s *spaceSyncStatus) updateSpaceSyncStatus(spaceId string) {
+	status := s.appStatus(spaceId)
+	// Close canceled the node usage lookup: the status may be wrong, and it is not needed any more
+	if s.isClosing() {
+		return
+	}
 	s.broadcast(event.NewEventSingleMessage(spaceId, &pb.EventMessageValueOfSpaceSyncStatusUpdate{
-		SpaceSyncStatusUpdate: s.appStatus(spaceId),
+		SpaceSyncStatusUpdate: status,
 	}))
 }
 
 func (s *spaceSyncStatus) Close(ctx context.Context) (err error) {
 	close(s.closeCh)
+	s.ctxCancel()
+	// the start goroutine reads the object store, which closes after this component, and it runs
+	// periodicCall, which must not start after the Close below; nil when Run did not run
+	if s.startDone != nil {
+		<-s.startDone
+	}
 	s.periodicCall.Close()
 	return
 }
