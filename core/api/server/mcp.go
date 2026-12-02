@@ -98,6 +98,9 @@ type mcpSessions struct {
 	// fields so a test can shorten the wait
 	admitWait  time.Duration
 	maxWaiting int
+	// granted, when set, runs as a call is granted a slot and before admit
+	// rechecks that the call is still live: a test seam, nil in production
+	granted func()
 }
 
 // mcpKeyGate is one key's call slots and the count of calls waiting for one.
@@ -114,12 +117,24 @@ func newMCPSessions() *mcpSessions {
 
 var errMCPSessionCap = errors.New("too many MCP sessions")
 
+// mcpRefusal is why admit turned a call away, and the HTTP status that says it.
+type mcpRefusal struct {
+	status  int
+	message string
+}
+
 // admit takes one of the key's call slots before anything about the request
 // is read; the returned release gives it back. A key at its limit queues:
 // the call waits for a slot up to admitWait, and gives up early when its
-// request ends. It is refused when the wait runs out, or at once when
-// maxWaiting calls of the key are already waiting; the refusal says which.
-func (m *mcpSessions) admit(ctx context.Context, key string) (func(), string) {
+// request ends (ctx) or the server closes (closing, nil for never). It is
+// refused when the wait runs out, or at once when maxWaiting calls of the
+// key are already waiting; the refusal says which.
+//
+// A slot granted to a call that ended, or on a server that closed, while it
+// waited goes straight back: select picks among ready cases at random, so a
+// slot and the end of the request can arrive together, and a call nobody
+// will answer must not hold a slot the next waiter could use.
+func (m *mcpSessions) admit(ctx context.Context, closing <-chan struct{}, key string) (func(), *mcpRefusal) {
 	m.mu.Lock()
 	gate, ok := m.gates[key]
 	if !ok {
@@ -128,16 +143,27 @@ func (m *mcpSessions) admit(ctx context.Context, key string) (func(), string) {
 	}
 	m.mu.Unlock()
 	release := func() { <-gate.slots }
+	busy := fmt.Sprintf("too many MCP calls in flight for this key: at most %d run at once", m.callsPer)
+	granted := func() (func(), *mcpRefusal) {
+		if m.granted != nil {
+			m.granted()
+		}
+		if refusal := mcpCallEnded(ctx, closing, busy); refusal != nil {
+			release()
+			return nil, refusal
+		}
+		return release, nil
+	}
 	select {
 	case gate.slots <- struct{}{}:
-		return release, ""
+		return granted()
 	default:
 	}
-	busy := fmt.Sprintf("too many MCP calls in flight for this key: at most %d run at once", m.callsPer)
 	m.mu.Lock()
 	if gate.waiting >= m.maxWaiting {
 		m.mu.Unlock()
-		return nil, fmt.Sprintf("%s and %d more may wait — retry once fewer calls are running", busy, m.maxWaiting)
+		return nil, &mcpRefusal{http.StatusTooManyRequests,
+			fmt.Sprintf("%s, and %d more are already waiting; retry once fewer calls are running", busy, m.maxWaiting)}
 	}
 	gate.waiting++
 	m.mu.Unlock()
@@ -150,12 +176,39 @@ func (m *mcpSessions) admit(ctx context.Context, key string) (func(), string) {
 	defer timer.Stop()
 	select {
 	case gate.slots <- struct{}{}:
-		return release, ""
+		return granted()
 	case <-timer.C:
-		return nil, fmt.Sprintf("%s, and none finished within %s — retry once fewer calls are running", busy, m.admitWait)
+		return nil, &mcpRefusal{http.StatusTooManyRequests,
+			fmt.Sprintf("%s, and this call waited %s for one without getting it; retry once fewer calls are running", busy, m.admitWait)}
 	case <-ctx.Done():
-		return nil, busy + ", and the request ended while it waited"
+		return nil, mcpCallEnded(ctx, closing, busy)
+	case <-closing:
+		return nil, mcpCallEnded(ctx, closing, busy)
 	}
+}
+
+// mcpCallEnded is the refusal for a call that can no longer be served: the
+// server is closing, or the request ended. Nil while the call is live.
+func mcpCallEnded(ctx context.Context, closing <-chan struct{}, busy string) *mcpRefusal {
+	select {
+	case <-closing:
+		return &mcpRefusal{http.StatusServiceUnavailable, "the API server is shutting down; retry once it is back"}
+	default:
+	}
+	if ctx.Err() != nil {
+		return &mcpRefusal{http.StatusTooManyRequests, busy + ", and the request ended while it waited"}
+	}
+	return nil
+}
+
+// mcpClosing is the signal that this server is closing: every shutdown and
+// rebind of the API calls CloseStreams on the server it replaces, before
+// the HTTP server's own Shutdown, which neither cancels a request still
+// waiting for a slot nor answers it.
+func (srv *Server) mcpClosing() <-chan struct{} {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return srv.streamsClosingLocked()
 }
 
 // reserve admits a new session for key on tier, or refuses at a cap,
@@ -361,6 +414,13 @@ func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error
 // mcpBodyTimeout bounds how long one message may take to arrive.
 var mcpBodyTimeout = 10 * time.Second
 
+// mcpCallBudget is what is left of mcpCallTimeout once the call has waited
+// for a slot: admitWait is shorter than mcpCallTimeout, so a call that got a
+// slot always has some left.
+func mcpCallBudget(waited time.Duration) time.Duration {
+	return max(mcpCallTimeout-waited, 0)
+}
+
 // handleMCPPost serves one message. The order is the admission contract:
 // the key's call slot is taken before the body is read (a key at its limit
 // waits for one, boundedly); the message is classified before anything is
@@ -373,11 +433,16 @@ func (srv *Server) handleMCPPost(c *gin.Context) {
 		return
 	}
 	bearer := bearerOf(c)
-	releaseKey, refused := srv.mcp.admit(c.Request.Context(), bearer)
-	if refused != "" {
-		mcpRefuse(c, http.StatusTooManyRequests, refused)
+	admitting := time.Now()
+	releaseKey, refusal := srv.mcp.admit(c.Request.Context(), srv.mcpClosing(), bearer)
+	if refusal != nil {
+		mcpRefuse(c, refusal.status, refusal.message)
 		return
 	}
+	// the wait for a slot is part of the call's time, so a call that queued
+	// is answered within mcpCallTimeout of its turn at the door, as one that
+	// never queued is
+	callTimeout := mcpCallBudget(time.Since(admitting))
 	var releases []func()
 	releases = append(releases, releaseKey)
 	lease := NewCallLease(func() {
@@ -471,7 +536,7 @@ func (srv *Server) handleMCPPost(c *gin.Context) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(WithCallLease(c.Request.Context(), lease), mcpCallTimeout)
+	ctx, cancel := context.WithTimeout(WithCallLease(c.Request.Context(), lease), callTimeout)
 	defer cancel()
 	handled := server.HandleMessage(ctx, body)
 	if session != nil && handled.Kind == wrapper.MessageRequest && handled.Method == "initialize" {
