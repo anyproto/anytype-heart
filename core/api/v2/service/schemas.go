@@ -51,8 +51,35 @@ const v2IconColorProp = `"type":"string","enum":["grey","yellow","orange","red",
 // kind has it added to the narrowed document schema (apiV2KindNarrowings).
 // One text, because two would drift the moment one of them learned the word
 // none.
+//
+// A create that sends a body (markdown or blocks) starts from that body: the
+// type's default is for an object the caller left empty (createFromDocument).
 const apiV2TemplateMember = `{"type":"string","maxLength":256,` +
-	`"description":"id of the template this object starts from. Leave it out: the type's default_template applies when it has one, and nothing is applied when it does not. Reading the type first is not needed. The result names the template that was applied, how many blocks it added, and whether the body is those blocks followed by yours. Send \"none\" to start from nothing"}`
+	`"description":"id of the template this object starts from, or \"none\". Left out, the type's default_template applies only when the create sends no non-empty markdown or blocks; otherwise the object starts from your body alone. Reading the type first is not needed. The result names the template applied, whether your body follows it, and once created how many blocks it added"}`
+
+// apiV2IconMember is the icon both the create shortcut and the flat type
+// body take: the document's own icon slot, narrowed to the three shapes an
+// author writes, closed per variant as the format closes it. One text,
+// because the two bodies take the same member and two spellings would drift.
+//
+// The variant members are evaluated only by their own oneOf branch, and the
+// root admits nothing that is not evaluated, so a name or a file beside the
+// wrong format is refused here as the format refuses it. The one shared
+// member besides format and color is emoji, because a read serves a named
+// icon with the legacy emoji it superseded beside it, and a type body is
+// sent back after a read: emoji is allowed with format emoji and, as that
+// read-back, with format icon, and the file branch refuses it.
+//
+// The bounds are the format's: a named icon is an opaque name of at most 64
+// characters with no slash, a file an object id of at most 255 (the pattern
+// also rules out the empty string).
+const apiV2IconMember = `{"type":"object","unevaluatedProperties":false,"description":"give format plus its own member: emoji, name or file","properties":{` +
+	`"format":{"type":"string","enum":["emoji","icon","file"]},` +
+	`"emoji":{"type":"string","minLength":1,"maxLength":32},` +
+	`"color":{` + v2IconColorProp + `}},` +
+	`"oneOf":[{"required":["format","emoji"],"properties":{"format":{"const":"emoji"}}},` +
+	`{"required":["format","name"],"properties":{"format":{"const":"icon"},"name":{"type":"string","maxLength":64,"pattern":"^[^/]+$","description":"a built-in icon name, with format icon"}}},` +
+	`{"required":["format","file"],"properties":{"format":{"const":"file"},"file":{"type":"string","maxLength":255,"pattern":"^[^/]+$","description":"id of an image object in this space, with format file"},"emoji":false}}]}`
 
 var v2SchemaKinds = map[string]v2SchemaKind{
 	"object": {
@@ -71,6 +98,7 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 		schema: `{"type":"object","additionalProperties":false,"required":["type"],"properties":{` +
 			`"type":{"type":"string","maxLength":256,"description":"type key, e.g. page or task"},` +
 			`"name":{"type":"string","maxLength":4096,"description":"display name. The object displays it above its body, so a markdown body that repeats it as a heading shows it twice"},` +
+			`"icon":` + apiV2IconMember + `,` +
 			`"properties":{"type":"object","maxProperties":128,"additionalProperties":{"type":["string","number","boolean","array","null"]},"description":"property key → value. ` + apiV2PropertyValues + `"},` +
 			`"layout_width_percent":{"type":"number","description":"Page width from 100 to 200 percent. Omit for the template or type default. Out-of-range values clamp with a warning."},` +
 			`"markdown":{"type":"string","maxLength":1048576,"description":"markdown body parsed into blocks server-side, part of the same single create (dry runs validate it too); at most 2048 parsed blocks. Start it at the first section: a leading heading that repeats the name is dropped, and with no name a leading # heading becomes the name"},` +
@@ -95,19 +123,11 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 			`"name":{"type":"string","minLength":1,"maxLength":4096,"description":"display name, singular. Required on POST; on PATCH send it only to rename"},` +
 			`"plural_name":{"type":"string","maxLength":4096},` +
 			`"layout_width_percent":{"type":["number","null"],"description":"Default width of pages of this type, from 100 (standard) to 200 (widest), including decimals. Out-of-range inputs clamp with a warning. On PATCH send null to clear the default."},` +
-			`"icon":{"type":"object","additionalProperties":false,"description":"give format plus its own member: emoji, name or file","properties":{` +
-			`"format":{"type":"string","enum":["emoji","icon","file"]},` +
-			`"emoji":{"type":"string","minLength":1,"maxLength":32},` +
-			`"name":{"type":"string","minLength":1,"maxLength":256,"description":"a built-in icon name, with format icon"},` +
-			`"file":{"type":"string","minLength":1,"maxLength":4096,"description":"id of an image object in this space, with format file"},` +
-			`"color":{` + v2IconColorProp + `}},` +
-			`"oneOf":[{"required":["format","emoji"],"properties":{"format":{"const":"emoji"}}},` +
-			`{"required":["format","name"],"properties":{"format":{"const":"icon"}}},` +
-			`{"required":["format","file"],"properties":{"format":{"const":"file"}}}]},` +
+			`"icon":` + apiV2IconMember + `,` +
 			`"layout":{"type":"string","enum":["basic","note","todo","profile","bookmark","set","collection"],"description":"the layout instances of this type get; basic unless you need another"},` +
 			`"api_key":{"type":"string","maxLength":256,"pattern":"^[a-zA-Z0-9_]+$","description":"the key object bodies name this type by; derived from the name when omitted"},` +
 			`"default_view":{"type":"string","enum":["table","list","gallery","kanban","calendar","graph"],"description":"how a set or collection of this type opens; applies to ones created after the change"},` +
-			`"default_template":{"type":"string","maxLength":256,"description":"id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it"},` +
+			`"default_template":{"type":"string","maxLength":256,"description":"id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it"},` +
 			`"property_definitions":{"type":"array","maxItems":128,"description":"the type's whole field list; an unknown name mints a property. On PATCH it replaces the list, so to change one field send an ops envelope with add_property to update_type instead, and to rename a property send {name} to update_property","items":{` +
 			`"type":"object","additionalProperties":false,"description":"names its property by name or by property, one of the two","properties":{` +
 			`"name":{"type":"string","minLength":1,"maxLength":128,"description":"the property's display name, e.g. Due date; an unknown one is created"},` +

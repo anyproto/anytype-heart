@@ -181,7 +181,7 @@ func ListPropertiesHandler(s *v2service.Service) gin.HandlerFunc {
 // ListTemplatesHandler lists a space's templates
 //
 //	@Summary		List templates
-//	@Description	`type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type starts from on its own.
+//	@Description	`type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type without a body or template starts from.
 //	@Id				list_templates
 //	@Tags			Templates
 //	@Produce		json

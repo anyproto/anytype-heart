@@ -577,7 +577,7 @@ GET /v2/spaces/{space_id}/properties/{key}/options    # option names (+color), p
 
 ```
 POST /v2/spaces/{space_id}/objects       # body: AnyBlock document (ids optional — id-less input, SPEC §9)
-                                        # or shortcut {type, name, properties, markdown}
+                                        # or shortcut {type, name, icon, properties, markdown, layout_width_percent}
 POST /v2/spaces/{space_id}/types         # kind:"objectType" doc — typeProperties creates missing properties
 POST /v2/spaces/{space_id}/properties    # {key?, name, format, options?:[{name,color?}]}
 POST /v2/spaces/{space_id}/queries       # {name, type, filters|filter, sorts?, views?}
@@ -589,8 +589,39 @@ PATCH/DELETE /v2/spaces/{space_id}/types/{type}        # update (type doc semant
 PATCH/DELETE /v2/spaces/{space_id}/properties/{key}    # update / archive
 ```
 
-- `POST /objects` body discriminator (R7): presence of `version` or
-  `blocks` ⇒ full AnyBlock document; otherwise the shortcut shape.
+- `POST /objects` body discriminator (R7): a member only the document
+  form takes (`blocks`, `kind`, `cover`, `collection_items`, `query_source`,
+  `template_for`, `formatVersion`/`version`, …) ⇒ full AnyBlock document;
+  otherwise the shortcut shape. The shortcut takes `type` (required),
+  `name`, `icon`, `properties`, `markdown` and `layout_width_percent`.
+  `template` is a create directive both forms take, lifted off the body
+  before the discriminator runs. Two bodies with no document-only member
+  still take the document path, because the shortcut cannot read them as
+  they always were: one with `icon` and neither `name` nor `markdown` (a
+  typed body of properties and an icon keeps the document's normalization
+  and duplicate-member checks), and one with `layout_width_percent` and no
+  `type`, `name` or `markdown` (the document defaults its type to page). A
+  body of `properties` alone stays with the shortcut and is refused at
+  `/type`. A body carrying `name` or `markdown` beside a document-only
+  member is refused at each such member. Every issue carries the same
+  shortcut repair, which drops every member the shortcut does not take (at
+  most eight names within a small byte budget, a long name cut, the rest
+  counted, so a pasted key is never copied into the refusal) and adds
+  `type` when absent, and
+  says where the document form takes the name (`properties.name`) and the
+  markdown (`blocks`). A read's `etag` and `warnings`, which neither form
+  declares, are dropped before the form is chosen, so both forms take them
+  alike; `discussion` is the document's member and picks that form, whose
+  normalization drops it. A declared version marker the reader cannot read
+  is the verdict before any other refusal on this endpoint, judged on its
+  own so that no other fault in the body hides it (`formatVersion` when the
+  body has one, the legacy `version` otherwise; a marker the body repeats
+  is refused as a duplicate): `version_unsupported`
+  for a newer `formatVersion`, the format's refusal at `/formatVersion` for
+  an older one, with a re-export rather than a relabel as the repair, and
+  its re-export refusal at `/version` for the legacy draft marker
+  `version: 1` (`core/api/v2/service/create.go`, `picksDocumentForm`,
+  `mixedCreateFormError`, `formatVersionVerdict`).
 - **`POST /files` is load-bearing**, not an extra: file/image/video/pdf
   blocks and `iconImage` carry file object ids an agent cannot otherwise
   obtain (R11).
@@ -795,6 +826,20 @@ is §1.6.
   **absent**, not as `none`, so a schema-generated body carrying every member
   it can see cannot quietly switch a type's default template off
   (`core/api/v2/service/create.go:152`).
+- **A body is a choice of content.** With no `template` member, the type's
+  `default_template` applies only to a create that sends no body: a create
+  that sends non-empty `markdown` (a title-only body that becomes the name
+  included) or a non-empty `blocks` array starts from that body alone,
+  because the default is where an object the caller left empty starts, and
+  stacked under a written body it added sections the body then repeated. An
+  empty `blocks` array is no body, so the default applies; send `none` to
+  start from nothing. A template the request names still applies under the
+  body: a caller that wants the type's default with a body (its blocks, or
+  the property values it sets, such as a starting stage) names it, by the id
+  `GET /templates?type=` marks `default`. This deliberately differs from the
+  desktop's convert-to-object, which stacks the type's default under the
+  moved blocks (`core/api/v2/service/create.go`, `createFromDocument`
+  step 2a).
 - **Who chose the template decides what a failure means.** A template the
   CALLER named that cannot be applied — unknown, deleted, not a template, or
   a template of another type — is a refusal addressed at `/template`. A TYPE
@@ -810,8 +855,9 @@ is §1.6.
   template's own block contribution counted before layout conversion and
   excluding the header every object carries; it is **absent** (not zero) on a
   dry run, which never builds the template. `combined` says this request sent
-  blocks of its own, which follow the template's, and rides dry runs because
-  it is knowable from the request alone (`core/api/v2/model/model.go:427`).
+  blocks of its own, which follow the template's (only a template the
+  request named can combine with a body now), and rides dry runs because it
+  is knowable from the request alone (`core/api/v2/model/model.go:427`).
 - **Templates apply to `POST /objects` only.** `POST /queries` and
   `POST /collections` compose their document server-side around a generated
   dataview, so a template's blocks would blend two structures nobody asked to
@@ -820,7 +866,12 @@ is §1.6.
   and the caller's document is merged on top — its blocks after, its relation
   links, its collection items, its root attributes winning — and any caller
   block whose id the template state already holds is reminted, references and
-  table cells included (`core/api/objectcreateadapter.go:111`).
+  table cells included. An icon the request sends replaces the template's
+  whole: the icon details are one choice, so the template's are set or
+  cleared to the request's rather than merged key by key, where a template's
+  named icon would outrank the request's emoji
+  (`core/api/objectcreateadapter.go`, `mergeDocumentIntoTemplate`,
+  `replaceTemplateIcon`).
 - **`GET /templates` is the read half of the collection `POST /templates`
   writes to**, since search excludes templates from every result by design.
   `?type=` narrows to one type's templates — including a built-in type the
@@ -2317,7 +2368,7 @@ lives.
 | `find` | `space, query?, type?, filter?, limit?` | Phase 4 search | filter = string form; results are enumerated handles + minimal fields. With none of `query`/`type`/`filter` the call would match nothing, so it LISTS the space instead — unnumbered, assigning no handles, because handle 1 of a listing is not the object anyone asked for |
 | `read` | `object, mode=full\|outline` | Phase 1 read | both modes use server-issued short block labels; `full` returns complete block text, `outline` caps each block's text at 80 runes |
 | `describe` | `space, type, options?, starting_with?` | `types/{type}/schema?flavor=table` **[build — 501 stub today]** | the accuracy lever, **called before create/set**; interim degraded form assembled wrapper-side; every backing GET is space-scoped, so the tool takes `space` too. It reports what is SETTABLE. Its `options` argument lists ONE select property's options in full — the only route to the options of a select the type does not name; `starting_with` narrows through the route's own prefix search |
-| `create` | `space, type, name, properties?, markdown?` | Phase 2 create | type and property keys validated with did-you-mean; **an unmatched select option name is refused, not created** — the tool pre-validates names wrapper-side and sends the consent flag only where the caller asked for creation; markdown is parsed and folded into the single create snapshot |
+| `create` | `space, type, name, properties?, markdown?` | Phase 2 create | type and property keys validated with did-you-mean; **an unmatched select option name is refused, not created** — the tool pre-validates names wrapper-side and sends the consent flag only where the caller asked for creation; markdown is parsed and folded into the single create snapshot. It takes no `template`, so a create with markdown skips the type's default template (a body is a choice of content); a caller that wants the default with content creates without markdown, which starts from the default, then appends with `add_blocks` |
 | `set_properties` | `object, set?{key: value}, add?{key: […]}, remove?{key: […]}` | `set_properties` op incl. per-key `add`/`remove` | mirrors the op so a one-tag append never rewrites the whole array (reintroducing the read→rewrite→write trap at the wrapper layer would defeat it); `add` on a non-empty select errors, steering to `set`; scalar→array coercion is server-side |
 | `check_item` | `object, block, checked` | `update_block` op | the one block-field tool: checkbox **blocks** are a common note shape; other block-field updates (color/align/language/retype) stay excluded — SKILL.md steers task completion to properties |
 | `add_blocks` | `object, after?\|under?, markdown` | `insert_blocks` op, `markdown` payload | **markdown channel**; server parses → flat blocks (§7.1) |

@@ -23,6 +23,10 @@ import (
 // legal value, spelled once, or no member at all.
 var formatVersionRequired = fmt.Sprintf(`omit formatVersion (the current version is assumed) or send %q`, anyblockjson.FormatVersion)
 
+// formatVersionUnreadable is the repair for a well-formed format version this
+// reader does not read: a conversion, never a new label.
+var formatVersionUnreadable = fmt.Sprintf(`re-export the document from a current Anytype, which writes formatVersion %q; changing the marker alone would read it under a grammar it was not written in`, anyblockjson.FormatVersion)
+
 // missingMemberIssue matches the validator's "missing property 'x'" verdict.
 var missingMemberIssue = regexp.MustCompile(`^missing property '([^']+)'$`)
 
@@ -51,6 +55,14 @@ func documentIssues(kind string, issues []anyblockjson.Issue) []v2model.Issue {
 		switch {
 		case issue.Path == "/formatVersion" && strings.HasPrefix(issue.Message, "formatVersion "):
 			if strings.Contains(issue.Message, "newer than") {
+				break
+			}
+			if strings.Contains(issue.Message, "not supported by this reader") {
+				// a well-formed version the reader cannot read: the body was
+				// written in another grammar, so omitting or relabeling the
+				// marker would read its members under one they were not
+				// written for
+				v = v.WithHint(v2model.Plain(formatVersionUnreadable))
 				break
 			}
 			if kind == "" {
@@ -105,6 +117,13 @@ func rebaseIssuePaths(err error, fn func(string) string) error {
 		v2Err.Issues[i].Path = fn(v2Err.Issues[i].Path)
 	}
 	return v2Err
+}
+
+// rebaseWarningPaths is rebaseIssuePaths for a result's warnings.
+func rebaseWarningPaths(warnings []v2model.Issue, fn func(string) string) {
+	for i := range warnings {
+		warnings[i].Path = fn(warnings[i].Path)
+	}
 }
 
 // typeDefinitionMemberIssues catches the two guesses a type definition

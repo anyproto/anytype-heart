@@ -174,7 +174,43 @@ func (a *objectCreateAdapter) applyTemplate(
 	// and not the whole document
 	contributed := countContentBlocks(base)
 	mergeDocumentIntoTemplate(base, doc)
+	replaceTemplateIcon(base, doc)
 	return base, contributed, nil
+}
+
+// iconDetailKeys are the stored details one typed icon stands for (§2b).
+var iconDetailKeys = []domain.RelationKey{
+	bundle.RelationKeyIconEmoji,
+	bundle.RelationKeyIconImage,
+	bundle.RelationKeyIconName,
+	bundle.RelationKeyIconOption,
+}
+
+// replaceTemplateIcon makes the request's icon the object's whole icon. The
+// template service merges details key by key, so a template's named icon
+// stayed beside the request's emoji and, on read-back, won: the named icon
+// reads first. An icon is one choice spread over several details, so when
+// the request makes it every icon detail is the request's, set or cleared;
+// a request that sends no icon keeps the template's.
+func replaceTemplateIcon(base, doc *state.State) {
+	sent := doc.Details()
+	chosen := false
+	for _, key := range iconDetailKeys {
+		if sent.Has(key) {
+			chosen = true
+			break
+		}
+	}
+	if !chosen {
+		return
+	}
+	for _, key := range iconDetailKeys {
+		if value, ok := sent.TryGet(key); ok {
+			base.SetDetail(key, value)
+		} else {
+			base.RemoveDetail(key)
+		}
+	}
 }
 
 // countContentBlocks counts the blocks a template state contributes to the

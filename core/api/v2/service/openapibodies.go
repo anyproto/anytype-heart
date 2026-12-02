@@ -114,7 +114,17 @@ var openAPIBodyRecipes = map[string]func(c *openAPIBodyComposer) (json.RawMessag
 	},
 	v2model.OpCreateObject: func(c *openAPIBodyComposer) (json.RawMessage, error) {
 		return c.anyOf("the shortcut body, or a full AnyBlock document; a member only the document has, such as blocks, picks the document form",
-			func() (json.RawMessage, error) { return c.kind("shortcut") },
+			func() (json.RawMessage, error) {
+				// the icon is the document's member, which the document
+				// branch's skeleton declares by JSON kind alone; spelled the
+				// same way here it is one root entry and a marker in the tool
+				// listing rather than the shape twice. get_schema with kind
+				// shortcut serves the whole shape
+				return c.kindWith("shortcut", func(root map[string]any) error {
+					root["properties"].(map[string]any)["icon"] = map[string]any{"type": "object"}
+					return nil
+				})
+			},
 			func() (json.RawMessage, error) {
 				return c.pointer("object", "a full AnyBlock document: properties, and blocks in preorder. It takes the shortcut's template member too")
 			})

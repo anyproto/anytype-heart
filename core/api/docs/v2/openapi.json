@@ -1476,7 +1476,7 @@
       "TemplateRow": {
         "properties": {
           "default": {
-            "description": "True when this is the type's default_template, the one a create with no template of its own starts from.",
+            "description": "True when this is the type's default_template, the one a create without a body or template starts from.",
             "type": "boolean"
           },
           "id": {
@@ -5570,7 +5570,7 @@
         ]
       },
       "post": {
-        "description": "Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists.",
+        "description": "Send an AnyBlock document or the shortcut {type, name, icon, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies unless you send a body. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists.",
         "operationId": "create_object",
         "parameters": [
           {
@@ -5607,6 +5607,9 @@
                   {
                     "additionalProperties": false,
                     "properties": {
+                      "icon": {
+                        "type": "object"
+                      },
                       "layout_width_percent": {
                         "description": "Page width from 100 to 200 percent. Omit for the template or type default. Out-of-range values clamp with a warning.",
                         "type": "number"
@@ -5641,7 +5644,7 @@
                         "type": "object"
                       },
                       "template": {
-                        "description": "id of the template this object starts from. Leave it out: the type's default_template applies when it has one, and nothing is applied when it does not. Reading the type first is not needed. The result names the template that was applied, how many blocks it added, and whether the body is those blocks followed by yours. Send \"none\" to start from nothing",
+                        "description": "id of the template this object starts from, or \"none\". Left out, the type's default_template applies only when the create sends no non-empty markdown or blocks; otherwise the object starts from your body alone. Reading the type first is not needed. The result names the template applied, whether your body follows it, and once created how many blocks it added",
                         "maxLength": 256,
                         "type": "string"
                       },
@@ -8284,7 +8287,7 @@
     },
     "/v2/spaces/{space_id}/templates": {
       "get": {
-        "description": "`type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type starts from on its own.",
+        "description": "`type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type without a body or template starts from.",
         "operationId": "list_templates",
         "parameters": [
           {
@@ -8634,7 +8637,7 @@
                         "type": "string"
                       },
                       "default_template": {
-                        "description": "id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it",
+                        "description": "id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it",
                         "maxLength": 256,
                         "type": "string"
                       },
@@ -8651,7 +8654,6 @@
                         "type": "string"
                       },
                       "icon": {
-                        "additionalProperties": false,
                         "description": "give format plus its own member: emoji, name or file",
                         "oneOf": [
                           {
@@ -8669,6 +8671,12 @@
                             "properties": {
                               "format": {
                                 "const": "icon"
+                              },
+                              "name": {
+                                "description": "a built-in icon name, with format icon",
+                                "maxLength": 64,
+                                "pattern": "^[^/]+$",
+                                "type": "string"
                               }
                             },
                             "required": [
@@ -8678,6 +8686,13 @@
                           },
                           {
                             "properties": {
+                              "emoji": false,
+                              "file": {
+                                "description": "id of an image object in this space, with format file",
+                                "maxLength": 255,
+                                "pattern": "^[^/]+$",
+                                "type": "string"
+                              },
                               "format": {
                                 "const": "file"
                               }
@@ -8709,12 +8724,6 @@
                             "minLength": 1,
                             "type": "string"
                           },
-                          "file": {
-                            "description": "id of an image object in this space, with format file",
-                            "maxLength": 4096,
-                            "minLength": 1,
-                            "type": "string"
-                          },
                           "format": {
                             "enum": [
                               "emoji",
@@ -8722,15 +8731,10 @@
                               "file"
                             ],
                             "type": "string"
-                          },
-                          "name": {
-                            "description": "a built-in icon name, with format icon",
-                            "maxLength": 256,
-                            "minLength": 1,
-                            "type": "string"
                           }
                         },
-                        "type": "object"
+                        "type": "object",
+                        "unevaluatedProperties": false
                       },
                       "layout": {
                         "description": "the layout instances of this type get; basic unless you need another",
@@ -9155,7 +9159,7 @@
                     "description": "the flat body, every member optional; at least one",
                     "properties": {
                       "default_template": {
-                        "description": "id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it",
+                        "description": "id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it",
                         "maxLength": 256,
                         "type": "string"
                       },
@@ -9172,7 +9176,6 @@
                         "type": "string"
                       },
                       "icon": {
-                        "additionalProperties": false,
                         "description": "give format plus its own member: emoji, name or file",
                         "oneOf": [
                           {
@@ -9190,6 +9193,12 @@
                             "properties": {
                               "format": {
                                 "const": "icon"
+                              },
+                              "name": {
+                                "description": "a built-in icon name, with format icon",
+                                "maxLength": 64,
+                                "pattern": "^[^/]+$",
+                                "type": "string"
                               }
                             },
                             "required": [
@@ -9199,6 +9208,13 @@
                           },
                           {
                             "properties": {
+                              "emoji": false,
+                              "file": {
+                                "description": "id of an image object in this space, with format file",
+                                "maxLength": 255,
+                                "pattern": "^[^/]+$",
+                                "type": "string"
+                              },
                               "format": {
                                 "const": "file"
                               }
@@ -9230,12 +9246,6 @@
                             "minLength": 1,
                             "type": "string"
                           },
-                          "file": {
-                            "description": "id of an image object in this space, with format file",
-                            "maxLength": 4096,
-                            "minLength": 1,
-                            "type": "string"
-                          },
                           "format": {
                             "enum": [
                               "emoji",
@@ -9243,15 +9253,10 @@
                               "file"
                             ],
                             "type": "string"
-                          },
-                          "name": {
-                            "description": "a built-in icon name, with format icon",
-                            "maxLength": 256,
-                            "minLength": 1,
-                            "type": "string"
                           }
                         },
-                        "type": "object"
+                        "type": "object",
+                        "unevaluatedProperties": false
                       },
                       "layout": {
                         "description": "the layout instances of this type get; basic unless you need another",
@@ -9363,7 +9368,6 @@
                     "description": "a partial type document: properties carries the type's own details, type_settings the settings to change",
                     "properties": {
                       "icon": {
-                        "additionalProperties": false,
                         "description": "give format plus its own member: emoji, name or file",
                         "oneOf": [
                           {
@@ -9381,6 +9385,12 @@
                             "properties": {
                               "format": {
                                 "const": "icon"
+                              },
+                              "name": {
+                                "description": "a built-in icon name, with format icon",
+                                "maxLength": 64,
+                                "pattern": "^[^/]+$",
+                                "type": "string"
                               }
                             },
                             "required": [
@@ -9390,6 +9400,13 @@
                           },
                           {
                             "properties": {
+                              "emoji": false,
+                              "file": {
+                                "description": "id of an image object in this space, with format file",
+                                "maxLength": 255,
+                                "pattern": "^[^/]+$",
+                                "type": "string"
+                              },
                               "format": {
                                 "const": "file"
                               }
@@ -9421,12 +9438,6 @@
                             "minLength": 1,
                             "type": "string"
                           },
-                          "file": {
-                            "description": "id of an image object in this space, with format file",
-                            "maxLength": 4096,
-                            "minLength": 1,
-                            "type": "string"
-                          },
                           "format": {
                             "enum": [
                               "emoji",
@@ -9434,15 +9445,10 @@
                               "file"
                             ],
                             "type": "string"
-                          },
-                          "name": {
-                            "description": "a built-in icon name, with format icon",
-                            "maxLength": 256,
-                            "minLength": 1,
-                            "type": "string"
                           }
                         },
-                        "type": "object"
+                        "type": "object",
+                        "unevaluatedProperties": false
                       },
                       "properties": {
                         "additionalProperties": false,
@@ -9469,7 +9475,7 @@
                         "additionalProperties": false,
                         "properties": {
                           "default_template": {
-                            "description": "id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it",
+                            "description": "id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it",
                             "maxLength": 256,
                             "type": "string"
                           },

@@ -533,7 +533,7 @@ type TemplateRow struct {
 	Name string `json:"name"`
 	// Key of the type this template starts an object of.
 	TemplateFor string `json:"template_for,omitempty"`
-	// True when this is the type's default_template, the one a create with no template of its own starts from.
+	// True when this is the type's default_template, the one a create without a body or template starts from.
 	Default bool `json:"default,omitempty"`
 }
 

@@ -493,6 +493,30 @@ func TestV2TypeOpsAddPutsTheColumnInEveryView(t *testing.T) {
 		assert.Equal(t, []string{"name"}, viewColumnKeys(t, *committed, "v-a"))
 	})
 
+	t.Run("the flat body's replacement is reported at the member it sent", func(t *testing.T) {
+		// given: the same type and view; the flat body has property_definitions
+		// at its root, and a warning addressed to /type_settings/… points at
+		// a member this caller never wrote
+		fx := newTypeOpsFixture(t)
+		fx.captureTypeDetails()
+		fx.expectTypeViewEdit(typeReadWithViews(
+			viewWithColumns("v-a", "All", "name", "location"),
+		))
+		body := []byte(`{"property_definitions":[{"property":"sun_needs"},{"property":"water_needs"}]}`)
+
+		for _, dryRun := range []bool{true, false} {
+			// when
+			result, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "", body, dryRun, false)
+
+			// then: the replace warning and the column report alike
+			require.NoError(t, err, "dryRun=%v", dryRun)
+			require.Len(t, result.Warnings, 2, "dryRun=%v", dryRun)
+			for _, warning := range result.Warnings {
+				assert.Equal(t, "/property_definitions", warning.Path, "dryRun=%v: %s", dryRun, warning.Message)
+			}
+		}
+	})
+
 	// The half-consistent type a client's own three-call add leaves behind:
 	// the property is listed, but no view shows it. Naming it again heals it,
 	// which is what makes this op safe to retry.

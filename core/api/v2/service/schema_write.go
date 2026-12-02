@@ -126,9 +126,19 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 		}
 		flat = true
 	}
+	// a flat body's refusals AND warnings are addressed to the body as sent:
+	// a dropped definition's warning built below speaks the document's
+	// /type_settings/property_definitions, a member a flat body never had
 	defer func() {
-		if err != nil && flat {
+		if !flat {
+			return
+		}
+		if err != nil {
 			err = rebaseIssuePaths(err, flatTypeBodyPath)
+			return
+		}
+		if result != nil {
+			rebaseWarningPaths(result.Warnings, flatTypeBodyPath)
 		}
 	}()
 	kind := typeBodyKind(flat)
@@ -842,9 +852,20 @@ func (s *Service) UpdateType(ctx context.Context, spaceId, typeKey, ifMatch stri
 			}
 		}
 	}
+	// a flat body's refusals AND warnings are addressed to the body as sent:
+	// the replace warning and the column prune report built here speak the
+	// document's /type_settings/property_definitions, a member a flat body
+	// never had
 	defer func() {
-		if err != nil && flat {
+		if !flat {
+			return
+		}
+		if err != nil {
 			err = rebaseIssuePaths(err, flatTypeBodyPath)
+			return
+		}
+		if result != nil {
+			rebaseWarningPaths(result.Warnings, flatTypeBodyPath)
 		}
 	}()
 	// the definition member guesses (F10): the patch decoder below would

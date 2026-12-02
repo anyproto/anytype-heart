@@ -378,6 +378,25 @@ func TestV2UpdateTypeReportsDetachedProperties(t *testing.T) {
 		assert.Equal(t, "/type_settings/property_definitions", result.Warnings[0].Path)
 	})
 
+	t.Run("the flat body's warning names the member the flat body sent", func(t *testing.T) {
+		// given
+		fx := newTypeFixture(t)
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "type-plant").
+			Return(apicore.ObjectRead{Heads: []string{"headX"}}, nil).Maybe()
+
+		// when: the same call in the flat body the create verb takes
+		result, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", []byte(`{"property_definitions":[{"property":"harvest_season","format":"select"}]}`),
+			true, true)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, result.Removed)
+		require.NotEmpty(t, result.Warnings)
+		assert.Contains(t, result.Warnings[0].Message, "replaces the type's whole field list")
+		assert.Equal(t, "/property_definitions", result.Warnings[0].Path, "a flat body has no type_settings member to point at")
+	})
+
 	t.Run("re-sending the complete list detaches nothing", func(t *testing.T) {
 		// given
 		fx := newTypeFixture(t)

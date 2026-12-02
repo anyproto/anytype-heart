@@ -88,7 +88,7 @@ func respondV2Create(c *gin.Context, result *v2model.CreateResult, createdStatus
 // CreateObjectHandler creates an object from an AnyBlock document or the shortcut
 //
 //	@Summary		Create an object
-//	@Description	Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists.
+//	@Description	Send an AnyBlock document or the shortcut {type, name, icon, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies unless you send a body. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists.
 //	@Id				create_object
 //	@Tags			Objects
 //	@Accept			json
