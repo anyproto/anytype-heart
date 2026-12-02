@@ -3136,7 +3136,7 @@
       "type": "object"
      },
      "create_missing_options": {
-      "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+      "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
       "type": "boolean"
      },
      "default_template": {
@@ -3377,7 +3377,7 @@
     "description": "the flat type body with the fields to change, a partial type document, or an ops envelope that edits the property list and the views one op at a time",
     "properties": {
      "create_missing_options": {
-      "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+      "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
       "type": "boolean"
      },
      "default_template": {

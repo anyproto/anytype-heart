@@ -707,13 +707,21 @@ listing route (`core/api/v2/service/refs.go:424`).
 consent**, and never as a side effect of a name that matches nothing: without
 `?create_missing_options=true` an unmatched option name is **refused, not
 created** (the gate defaults off and is group-wide,
-`core/api/v2/middleware.go:358`). Options can be created in three places —
+`core/api/v2/middleware.go:358`). Options can be created in three places:
 with the property through `POST /properties`, implicitly while writing a
 value, and by declaring them on a property definition in a type write
-(`POST`/`PATCH /types` and the type op channel), which reaches only a
-property that already exists and refuses one the same request is minting
-(`core/api/v2/service/typeoptions.go:76`). `PATCH /properties/{key}` takes
-only `name`, and there is no options route on a property.
+(`POST`/`PATCH /types` and the type op channel). Options declared with a
+property the same request creates are part of its definition and need no
+consent; that property needs `format` `select` or `multi_select`, since
+without one it would be text. A name is an option's address, so a property
+holds each name once: a request that declares one name twice for a property
+is refused, naming where it was declared first, and a value naming an
+existing option resolves to it (`core/api/v2/service/typeoptions.go`). An
+option the API creates gets its `orderId` at creation, after the property's
+greatest one, in the order the request listed the options; no existing
+option is reordered (`core/api/v2/service/optionorder.go`).
+`PATCH /properties/{key}` takes only `name`, and there is no options route
+on a property.
 
 #### Key acceptance on the write channels
 

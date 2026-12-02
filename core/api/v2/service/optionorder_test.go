@@ -3,6 +3,7 @@ package v2service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -45,17 +46,46 @@ func (fx *v2Fixture) mintIntoStore(t *testing.T) {
 		}).Maybe()
 	fx.mwMock.EXPECT().ObjectCreateRelationOption(mock.Anything, mock.Anything).
 		RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationOptionRequest) *pb.RpcObjectCreateRelationOptionResponse {
+			fx.optionCreates = append(fx.optionCreates, req)
 			name := pbtypes.GetString(req.Details, bundle.RelationKeyName.String())
 			id := "opt-" + strings.ToLower(name)
-			fx.objectStore.AddObjects(t, req.SpaceId, []objectstore.TestObject{{
+			row := objectstore.TestObject{
 				bundle.RelationKeyId:             domain.String(id),
 				bundle.RelationKeyRelationKey:    domain.String(pbtypes.GetString(req.Details, bundle.RelationKeyRelationKey.String())),
 				bundle.RelationKeyName:           domain.String(name),
 				bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
-			}})
+			}
+			// the creator keeps an orderId the request carries
+			// (objectcreator.createRelationOption); the API sends none only
+			// where no option of the property has one, and the creator then
+			// sets none either
+			if orderId := pbtypes.GetString(req.Details, bundle.RelationKeyOrderId.String()); orderId != "" {
+				row[bundle.RelationKeyOrderId] = domain.String(orderId)
+			}
+			fx.objectStore.AddObjects(t, req.SpaceId, []objectstore.TestObject{row})
 			return &pb.RpcObjectCreateRelationOptionResponse{ObjectId: id,
 				Error: &pb.RpcObjectCreateRelationOptionResponseError{Code: pb.RpcObjectCreateRelationOptionResponseError_NULL}}
 		}).Maybe()
+}
+
+// createdInOrderIdOrder lists the names of the created options by the
+// orderId each was created with, requiring every one to carry one.
+func createdInOrderIdOrder(t *testing.T, reqs []*pb.RpcObjectCreateRelationOptionRequest) []string {
+	t.Helper()
+	sorted := slices.Clone(reqs)
+	for _, req := range sorted {
+		require.NotEmpty(t, pbtypes.GetString(req.Details, bundle.RelationKeyOrderId.String()),
+			"option %q was created without an orderId", pbtypes.GetString(req.Details, bundle.RelationKeyName.String()))
+	}
+	slices.SortStableFunc(sorted, func(a, b *pb.RpcObjectCreateRelationOptionRequest) int {
+		return strings.Compare(pbtypes.GetString(a.Details, bundle.RelationKeyOrderId.String()),
+			pbtypes.GetString(b.Details, bundle.RelationKeyOrderId.String()))
+	})
+	names := make([]string, 0, len(sorted))
+	for _, req := range sorted {
+		names = append(names, pbtypes.GetString(req.Details, bundle.RelationKeyName.String()))
+	}
+	return names
 }
 
 func optionNames(rows []v2model.OptionRow) []string {
@@ -111,10 +141,8 @@ func TestV2CreatedOptionsTakeTheListedOrder(t *testing.T) {
 		rows, _, _, err := fx.ListPropertyOptions(ctx, testSpaceId, result.Key, "", 0, 25)
 		require.NoError(t, err)
 		assert.Equal(t, stages, optionNames(rows), "listed order, not alphabetical")
-		require.NotEmpty(t, fx.optionOrders)
-		last := fx.optionOrders[len(fx.optionOrders)-1]
-		assert.Equal(t, []string{"opt-suggested", "opt-upcoming", "opt-watched", "opt-abandoned"}, last.RelationOptionOrder,
-			"a new property has no option to follow")
+		assert.Equal(t, []string{"Suggested", "Upcoming", "Watched", "Abandoned"}, createdInOrderIdOrder(t, fx.optionCreates),
+			"each option is created with its place: sequential orderIds in the listed order")
 	})
 
 	t.Run("create_type declares them with a new property, no flag needed", func(t *testing.T) {
@@ -151,7 +179,6 @@ func TestV2CreatedOptionsTakeTheListedOrder(t *testing.T) {
 			names = append(names, option.Name)
 		}
 		assert.Equal(t, []string{"Suggested", "Upcoming"}, names)
-		assert.Empty(t, fx.optionOrders, "a dry run orders nothing")
 	})
 
 	t.Run("update_type add_property declares them with a new property", func(t *testing.T) {
@@ -259,6 +286,5 @@ func TestV2DeclaredOptionsConsent(t *testing.T) {
 			`{"property":"stage","format":"select","options":[{"name":"Suggested"},{"name":"Watched"}]}]}`), false, false)
 
 		require.NoError(t, err)
-		assert.Empty(t, fx.optionOrders, "nothing was created, so nothing was ordered")
 	})
 }

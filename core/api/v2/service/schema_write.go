@@ -177,6 +177,9 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 	if issues := typeDefinitionMemberIssues(rawTypeDefinitions(fields), "/type_settings/property_definitions", kind); len(issues) > 0 {
 		return nil, v2model.ValidationFailed("the document failed AnyBlock validation", issues...)
 	}
+	if err := s.guardFormatlessOptions(spaceId, rawTypeDefinitions(fields), "/type_settings/property_definitions"); err != nil {
+		return nil, err
+	}
 	if docErr != nil {
 		return nil, docErr
 	}
@@ -377,9 +380,9 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 	// the first view the type editor built shows the type's default
 	// bookkeeping properties; the API's view default hides them
 	// (typeviews.go), and the etag is read after that settles
-	read, warning, err := s.settleCreatedTypeViews(ctx, spaceId, resp.ObjectId, result.Key)
+	heads, warning, err := s.settleCreatedTypeViews(ctx, spaceId, resp.ObjectId, result.Key)
 	if err == nil {
-		result.Etag = ComputeEtag(read.Heads)
+		result.Etag = ComputeEtag(heads)
 	}
 	if warning != nil {
 		result.Warnings = append(result.Warnings, *warning)
@@ -1451,12 +1454,22 @@ func (s *Service) CreateProperty(ctx context.Context, spaceId string, req v2mode
 			v2model.Issue{Path: "/options",
 				Message: fmt.Sprintf("%d options — the cap is %d (the advertised maxItems)", len(req.Options), maxV2PropertyOptions)})
 	}
+	declaredAt := make(map[string]string, len(req.Options))
 	for i, opt := range req.Options {
 		optPath := fmt.Sprintf("/options/%d", i)
 		if opt.Name == "" {
 			return nil, v2model.ValidationFailed("an option needs a name",
 				v2model.Issue{Path: optPath + "/name", Message: "name is required on every option"})
 		}
+		// an option's name is its address (values, filters and board columns
+		// resolve by it), so a property holds each name once
+		if first, twice := declaredAt[opt.Name]; twice {
+			return nil, v2model.ValidationFailed("an option name is declared twice",
+				v2model.Issue{Path: optPath + "/name",
+					Message: fmt.Sprintf("option %q is already declared at %s; a property holds each option name once", opt.Name, first),
+					Hint:    "declare it once, or give the second option another name"})
+		}
+		declaredAt[opt.Name] = optPath + "/name"
 		if err := validateV2FieldLength(optPath+"/name", opt.Name, maxV2NameLength); err != nil {
 			return nil, err
 		}
@@ -1607,18 +1620,14 @@ func (s *Service) CreateProperty(ctx context.Context, spaceId string, req v2mode
 	publicKey := result.Key
 
 	// the options read back in the order the request listed them (a status
-	// in life-cycle order is the order of a kanban grouped by it)
-	var run *optionOrderRun
+	// in life-cycle order is the order of a kanban grouped by it): a new
+	// property has none, so its options start the ordered range
+	run := &optionOrderRun{ranked: true}
 	for _, opt := range req.Options {
 		// options bind to the STORED relation key (the minted BSON)
-		optionId, err := s.createRelationOption(ctx, spaceId, resp.Key, opt.Name, opt.Color)
-		if err != nil {
+		if _, err := s.createRelationOption(ctx, spaceId, resp.Key, opt.Name, opt.Color, run.next()); err != nil {
 			return nil, fmt.Errorf("create option %q of property %s: %w", opt.Name, publicKey, err)
 		}
-		if run == nil {
-			run = s.newOptionOrderRun(spaceId, resp.Key)
-		}
-		s.addToOptionOrderRun(ctx, spaceId, resp.Key, run, optionId)
 		if result.Created == nil {
 			result.Created = &v2model.SideEffects{}
 		}

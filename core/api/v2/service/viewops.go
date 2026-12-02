@@ -302,7 +302,7 @@ func (a *v2StateApplier) restoreUnauthoredViews(dv *model.BlockContentDataview, 
 // view the op did not author exactly as it is: the JSON round-trip keeps the
 // order but renumbers the indexes, which would read as an edit of a board
 // nobody touched. An authored view keeps what the import built from its
-// edited JSON — its own groups, a copy's, or none.
+// edited JSON: its own groups, a copy's, or an empty order where it had one.
 func restoreUnauthoredGroupOrders(dv, liveDv *model.BlockContentDataview, plan viewCommitPlan) {
 	live := make(map[string]*model.BlockContentDataviewGroupOrder, len(liveDv.GroupOrders))
 	for _, order := range liveDv.GroupOrders {
@@ -322,8 +322,16 @@ func restoreUnauthoredGroupOrders(dv, liveDv *model.BlockContentDataview, plan v
 			continue
 		}
 		if _, authored := plan.authored[view.Id]; authored {
-			if order := imported[view.Id]; order != nil {
+			switch order := imported[view.Id]; {
+			case order != nil:
 				orders = append(orders, order)
+			case live[view.Id] != nil:
+				// the op cleared the view's order (groups:null, or a new
+				// group_by): kept as an explicit empty order, because the
+				// dataview diff and its replay carry a changed order, and a
+				// removed one would leave every other device on the old
+				// columns
+				orders = append(orders, &model.BlockContentDataviewGroupOrder{ViewId: view.Id})
 			}
 			continue
 		}

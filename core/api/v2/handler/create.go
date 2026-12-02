@@ -157,7 +157,7 @@ func CreateTemplateHandler(s *v2service.Service) gin.HandlerFunc {
 //	@Produce		json
 //	@Param			space_id				path		string					true	"Space id, from GET /v2/spaces"
 //	@Param			dry_run					query		bool					false	"Validate and report without committing"
-//	@Param			create_missing_options	query		bool					false	"Create select options for names the property does not hold yet (default false: an unmatched name is refused)"
+//	@Param			create_missing_options	query		bool					false	"Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)"
 //	@Param			body					body		object					true	"The flat type body, or the type as an AnyBlock document"
 //	@Success		201						{object}	v2model.CreateResult	"Created type id + key"
 //	@Failure		400						{object}	v2model.Error			"Validation failure"
@@ -190,7 +190,7 @@ func CreateTypeHandler(s *v2service.Service) gin.HandlerFunc {
 //	@Param			space_id				path		string					true	"Space id, from GET /v2/spaces"
 //	@Param			type					path		string					true	"Type key, from GET /v2/spaces/{space_id}/types"
 //	@Param			dry_run					query		bool					false	"Validate and report without committing"
-//	@Param			create_missing_options	query		bool					false	"Create select options for names the property does not hold yet (default false: an unmatched name is refused)"
+//	@Param			create_missing_options	query		bool					false	"Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)"
 //	@Param			body					body		object					true	"The fields of the type to change, or an ops envelope"
 //	@Success		200						{object}	v2model.CreateResult	"Updated type"
 //	@Failure		404						{object}	v2model.Error			"Type not found"
