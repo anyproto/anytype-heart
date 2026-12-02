@@ -118,6 +118,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/syncstatus/syncsubscriptions"
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/metrics"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/net/peerobservermux"
 	"github.com/anyproto/anytype-heart/net/transportpenalty"
 	"github.com/anyproto/anytype-heart/pkg/lib/core"
@@ -245,6 +246,7 @@ func Bootstrap(a *app.App, components ...app.Component) {
 	// the pubsub engine takes its client-side deps (crypto, membership, peers)
 	// from the heart-side component, resolved lazily after Init
 	pubsubService := pubsub.New()
+	deviceTransport, devicePeers := accountp2p.New()
 
 	a.
 		// profiler is registered early so its Init wires the event sender
@@ -313,6 +315,8 @@ func Bootstrap(a *app.App, components ...app.Component) {
 		Register(rpcstore.New()).
 		Register(fileservice.New()).
 		Register(filestorage.New()).
+		Register(deviceTransport).
+		Register(devicePeers).
 		Register(files.New()).
 		Register(filespaceusage.New()).
 		Register(fileoffloader.New()).

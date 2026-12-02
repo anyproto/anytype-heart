@@ -104,6 +104,7 @@ type service struct {
 	streamPool           streampool.StreamPool
 	peerStore            peerstore.PeerStore
 	peerService          peerservice.PeerService
+	deviceAddrs          interface{ SetLANAddrs(string, []string) }
 	poolManager          PoolManager
 	discoveryKeys        *discoveryKeySource
 	// peerDiscoveryObserver is the recovery status tracker, when registered
@@ -172,6 +173,7 @@ func (s *service) Init(a *app.App) (err error) {
 	s.discoveryKeys = newDiscoveryKeySource(s.spaceStorageProvider, s.accountKeys)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	s.peerService = a.MustComponent(peerservice.CName).(peerservice.PeerService)
+	s.deviceAddrs, _ = app.GetComponent[interface{ SetLANAddrs(string, []string) }](a)
 	localDiscovery := a.MustComponent(localdiscovery.CName).(localdiscovery.LocalDiscovery)
 	localDiscovery.SetNotifier(s)
 	s.peerDiscoveryObserver = lookupPeerDiscoveryObserver(a)

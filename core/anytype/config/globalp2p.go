@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/nodeconf"
 	"gopkg.in/yaml.v3"
 
@@ -71,6 +72,7 @@ func (c *Config) readNetwork() (networkConfig, error) {
 	if id := c.NetworkId(); !c.DisableNetworkIdCheck && id != "" && id != n.NetworkId {
 		return n, fmt.Errorf("%w: %s != %s", ErrNetworkIdMismatch, id, n.NetworkId)
 	}
+	n.P2P.Global.allowLoopbackHTTP = c.loopbackTestRelays
 	if err := n.P2P.Global.validate(); err != nil {
 		return n, errors.Join(ErrNetworkFileFailedToRead, err)
 	}
@@ -153,7 +155,18 @@ func (c *Config) ValidateNetworkChange(mode pb.RpcAccountNetworkMode, path strin
 		return err
 	}
 	next := Config{NetworkMode: mode, NetworkCustomConfigFilePath: path, DisableNetworkIdCheck: c.DisableNetworkIdCheck}
+	next.loopbackTestRelays = c.loopbackTestRelays
 	next.persisted.NetworkId = c.NetworkId()
 	_, err := next.readNetwork()
 	return err
+}
+
+func (c *Config) GetIroh() iroh.Config {
+	return iroh.Config{RelayURLs: slices.Clone(c.globalP2P.RelayURLs), InsecureRelay: c.globalP2P.allowLoopbackHTTP}
+}
+
+// WithLoopbackTestRelays permits plaintext relay endpoints on loopback for
+// isolated integration tests. Network files and RPC requests cannot set it.
+func WithLoopbackTestRelays() func(*Config) {
+	return func(c *Config) { c.loopbackTestRelays = true }
 }

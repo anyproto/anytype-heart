@@ -208,6 +208,10 @@ func (s *service) setLocalPeerAddrs(peerId string, hostPorts []string) {
 	s.peerIPs[peerId] = ips
 	s.ownMu.Unlock()
 	// addSchema pins the transport for local peers (yamux); see its comment
+	if s.deviceAddrs != nil {
+		s.deviceAddrs.SetLANAddrs(peerId, s.addSchema(hostPorts))
+		return
+	}
 	s.peerService.SetPeerAddrs(peerId, s.addSchema(hostPorts))
 }
 

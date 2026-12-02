@@ -86,6 +86,7 @@ type Config struct {
 	DisableFileConfig bool `ignored:"true"` // set in order to skip reading/writing config from/to file
 
 	RequestedGlobalP2P pb.RpcAccountGlobalP2PPreference `ignored:"true"`
+	loopbackTestRelays bool
 	globalP2P          GlobalP2P
 	nodeConf           nodeconf.Configuration
 }
