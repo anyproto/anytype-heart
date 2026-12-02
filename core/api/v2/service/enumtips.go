@@ -27,7 +27,7 @@ import (
 // maxValueSuggestions caps how many close values one tip names.
 const maxValueSuggestions = 3
 
-// v2ValueTipTable is the one place a suggestion is not computed: colour names
+// v2ValueTipTable is the one place a suggestion is not computed: color names
 // models reach for that the option palette spells otherwise, and that are
 // too far from it for any distance rule. It feeds the tip ONLY — a value it
 // names is still refused — and a row applies only when its target is one of
@@ -56,7 +56,7 @@ func normalizeEnumValue(s string) string {
 //  3. the smallest edit distance within a cutoff: none under three
 //     characters, one up to five, two beyond ("kanbn" → "kanban").
 //
-// A colour from v2ValueTipTable comes first when its target is allowed.
+// A color from v2ValueTipTable comes first when its target is allowed.
 // Nothing close returns nil.
 func closestValues(sent string, allowed []string) []string {
 	in := normalizeEnumValue(sent)
@@ -90,12 +90,12 @@ func closestValues(sent string, allowed []string) []string {
 		cutoff = 1
 	}
 	best := cutoff + 1
-	var out []string
+	out := make([]string, 0, 2)
 	for _, value := range allowed {
 		d := optimalStringAlignment(in, normalizeEnumValue(value))
 		switch {
 		case d < best:
-			best, out = d, []string{value}
+			best, out = d, append(out[:0], value)
 		case d == best:
 			out = append(out, value)
 		}

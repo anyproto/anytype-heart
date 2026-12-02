@@ -70,7 +70,7 @@ const Instructions = "Anytype tools over the local API, one per operation. " +
 	"ask two or three short questions first, then build. " +
 	"Model richly: a type per kind of thing with typed fields, people and recurring things as linked objects, " +
 	"a status select in life-cycle order with a kanban, and a table of the useful fields. " +
-	"Use what the person told you; add labelled examples only when they gave nothing real. " +
+	"Use what the person told you; add labeled examples only when they gave nothing real. " +
 	"Pin what you made for everyone (create_widget scope space). Links you give the user need full ids (ids: full)."
 
 // Run executes one tool call.

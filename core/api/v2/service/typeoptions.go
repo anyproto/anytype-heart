@@ -141,14 +141,11 @@ func (s *Service) applyDeclaredOptionsAt(defs []anyblockjson.TypeProperty, resol
 				continue
 			}
 			resolvers.DeclareOptionColor(domain.RelationKey(storedKey), opt.Name, opt.Color)
+			// a create that fails is recorded on the resolver (no consent,
+			// ambiguity, an RPC failure), and resolvers.err() surfaces it
 			resolvers.freshOptionConsent = fresh
-			_, created := resolvers.OptionId(domain.RelationKey(storedKey), opt.Name)
+			resolvers.OptionId(domain.RelationKey(storedKey), opt.Name)
 			resolvers.freshOptionConsent = false
-			if !created {
-				// the resolver has recorded the reason (no consent, ambiguity,
-				// an RPC failure) and resolvers.err() surfaces it to the caller
-				continue
-			}
 		}
 	}
 	return resolvers.err()

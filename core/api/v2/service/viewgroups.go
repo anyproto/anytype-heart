@@ -4,7 +4,7 @@ package v2service
 // channel of insert_view and update_view.
 //
 // The app orders a board's columns by the dataview's group order for that
-// view (groupOrders: group id, index, hidden, background colour), which the
+// view (groupOrders: group id, index, hidden, background color), which the
 // AnyBlock form carries as the view's `groups` array in display order. For a
 // board grouped by a select property a group id is the option's object id,
 // and the column of objects with no value is the group "empty". Without a
@@ -445,7 +445,9 @@ func (s *Service) nameViewGroups(spaceId string, dv *model.BlockContentDataview,
 			continue
 		}
 		var id string
-		_ = json.Unmarshal(fields["id"], &id)
+		if err := json.Unmarshal(fields["id"], &id); err != nil {
+			continue
+		}
 		key := groupKeys[id]
 		if key == "" {
 			continue
