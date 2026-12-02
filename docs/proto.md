@@ -1588,6 +1588,7 @@
     - [Rpc.Account.Create.Response.Error.Code](#anytype-Rpc-Account-Create-Response-Error-Code)
     - [Rpc.Account.Delete.Response.Error.Code](#anytype-Rpc-Account-Delete-Response-Error-Code)
     - [Rpc.Account.EnableLocalNetworkSync.Response.Error.Code](#anytype-Rpc-Account-EnableLocalNetworkSync-Response-Error-Code)
+    - [Rpc.Account.GlobalP2PPreference](#anytype-Rpc-Account-GlobalP2PPreference)
     - [Rpc.Account.LocalLink.ApproveChallenge.Response.Error.Code](#anytype-Rpc-Account-LocalLink-ApproveChallenge-Response-Error-Code)
     - [Rpc.Account.LocalLink.CreateApp.Response.Error.Code](#anytype-Rpc-Account-LocalLink-CreateApp-Response-Error-Code)
     - [Rpc.Account.LocalLink.ListApps.Response.Error.Code](#anytype-Rpc-Account-LocalLink-ListApps-Response-Error-Code)
@@ -3962,6 +3963,7 @@ FilterChatModels&#39; doc comment for the evidence).
 | ----- | ---- | ----- | ----------- |
 | networkMode | [Rpc.Account.NetworkMode](#anytype-Rpc-Account-NetworkMode) |  |  |
 | networkCustomConfigFilePath | [string](#string) |  |  |
+| globalP2P | [Rpc.Account.GlobalP2PPreference](#anytype-Rpc-Account-GlobalP2PPreference) |  |  |
 
 
 
@@ -4105,6 +4107,7 @@ Front end to middleware request-to-create-an account
 | enableMembershipV2 | [bool](#bool) |  | if true - will run membership v2 polling loop, v2 methods will be available if false - will run membership v1 polling loop, v2 methods will return error
 
 optional, default is false |
+| globalP2P | [Rpc.Account.GlobalP2PPreference](#anytype-Rpc-Account-GlobalP2PPreference) |  |  |
 
 
 
@@ -5177,6 +5180,7 @@ User can select an account from those, that came with an AccountAdd events
 
 optional, default is false |
 | preferredSpaceId | [string](#string) |  | optional. If set and resolvable, only this space &#43; tech space load eagerly at start; the rest are deferred until AccountPreloadRemainingSpaces, a 10s timer, or this space fails. Empty = today&#39;s eager behavior. |
+| globalP2P | [Rpc.Account.GlobalP2PPreference](#anytype-Rpc-Account-GlobalP2PPreference) |  |  |
 
 
 
@@ -26018,6 +26022,19 @@ Middleware-to-front-end response, that can contain a NULL error or a non-NULL er
 | UNKNOWN_ERROR | 1 |  |
 | BAD_INPUT | 2 |  |
 | ACCOUNT_IS_NOT_RUNNING | 4 |  |
+
+
+
+<a name="anytype-Rpc-Account-GlobalP2PPreference"></a>
+
+### Rpc.Account.GlobalP2PPreference
+Per-device preference for discovery and sync with this account&#39;s other devices.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| GlobalP2PUseSaved | 0 |  |
+| GlobalP2PEnabled | 1 |  |
+| GlobalP2PDisabled | 2 |  |
 
 
 

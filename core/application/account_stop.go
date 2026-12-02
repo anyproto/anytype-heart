@@ -7,13 +7,11 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/anyproto/any-sync/nodeconf"
-	"gopkg.in/yaml.v3"
-
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/core/pushnotification"
 	walletComp "github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/pb"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/anyerror"
 )
 
@@ -85,39 +83,23 @@ func (s *Service) AccountChangeNetworkConfigAndRestart(ctx context.Context, req 
 	ctx, end := s.beginStart(ctx)
 	defer end()
 
-	rootPath := s.app.MustComponent(walletComp.CName).(walletComp.Wallet).RootPath()
-	lang := s.app.MustComponent(walletComp.CName).(walletComp.Wallet).FtsPrimaryLang()
-	accountId := s.app.MustComponent(walletComp.CName).(walletComp.Wallet).GetAccountPrivkey().GetPublic().Account()
 	conf := s.app.MustComponent(config.CName).(*config.Config)
-
-	if req.NetworkMode == pb.RpcAccount_CustomConfig {
-		// check if file exists at path
-		b, err := os.ReadFile(req.NetworkCustomConfigFilePath)
-		if os.IsNotExist(err) {
-			return config.ErrNetworkFileNotFound
-		}
-		if err != nil {
-			return errors.Join(config.ErrNetworkFileFailedToRead, err)
-		}
-		var cfg nodeconf.Configuration
-		err = yaml.Unmarshal(b, &cfg)
-		if err != nil {
-			// wrap errors into each other
-			return errors.Join(config.ErrNetworkFileFailedToRead, err)
-		}
-		if conf.NetworkId() != "" && conf.NetworkId() != cfg.NetworkId {
-			return config.ErrNetworkIdMismatch
-		}
-	}
-
-	err := s.closeApp()
-	if err != nil {
-		return errors.Join(ErrFailedToStopApplication, s.releaseAccountLease())
-	}
-
-	_, err = s.start(ctx, accountId, rootPath, conf.DontStartLocalNetworkSyncAutomatically, conf.JsonApiListenAddr,
-		conf.PeferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, lang, "", conf.EnableMembershipV2, conf.PreferredSpaceId)
+	_, err := s.restartWithNetwork(ctx, conf, req.NetworkMode, req.NetworkCustomConfigFilePath, req.GlobalP2P)
 	return err
+}
+
+func (s *Service) restartWithNetwork(ctx context.Context, conf *config.Config, mode pb.RpcAccountNetworkMode, path string, pref pb.RpcAccountGlobalP2PPreference) (*model.Account, error) {
+	if err := conf.ValidateNetworkChange(mode, path, pref); err != nil {
+		return nil, err
+	}
+	wallet := s.app.MustComponent(walletComp.CName).(walletComp.Wallet)
+	rootPath, lang := wallet.RootPath(), wallet.FtsPrimaryLang()
+	accountID := wallet.GetAccountPrivkey().GetPublic().Account()
+	if err := s.closeApp(); err != nil {
+		return nil, errors.Join(ErrFailedToStopApplication, err, s.releaseAccountLease())
+	}
+	return s.start(ctx, accountID, rootPath, conf.DontStartLocalNetworkSyncAutomatically, conf.JsonApiListenAddr,
+		conf.PeferYamuxTransport, mode, path, lang, "", conf.EnableMembershipV2, conf.PreferredSpaceId, pref)
 }
 
 func (s *Service) accountRemoveLocalData() (err error) {

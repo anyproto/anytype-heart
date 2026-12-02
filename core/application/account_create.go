@@ -59,6 +59,7 @@ func (s *Service) AccountCreate(ctx context.Context, req *pb.RpcAccountCreateReq
 	}
 
 	cfg := anytype.BootstrapConfig(true, req.JoinStreamUrl)
+	cfg.RequestedGlobalP2P = req.GlobalP2P
 	if req.DisableLocalNetworkSync {
 		cfg.DontStartLocalNetworkSyncAutomatically = true
 	}

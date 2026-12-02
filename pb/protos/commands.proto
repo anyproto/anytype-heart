@@ -865,6 +865,7 @@ message Rpc {
                 // if true - will run membership v2 polling loop, v2 methods will be available
                 // if false - will run membership v1 polling loop, v2 methods will return error
                 bool enableMembershipV2 = 11; // optional, default is false
+                GlobalP2PPreference globalP2P = 12;
             }
             /**
             * Middleware-to-front-end response for an account creation request, that can contain a NULL error and created account or a non-NULL error and an empty account
@@ -1091,6 +1092,7 @@ message Rpc {
                 // if false - will run membership v1 polling loop, v2 methods will return error
                 bool enableMembershipV2 = 10; // optional, default is false
                 string preferredSpaceId = 11; // optional. If set and resolvable, only this space + tech space load eagerly at start; the rest are deferred until AccountPreloadRemainingSpaces, a 10s timer, or this space fails. Empty = today's eager behavior.
+                GlobalP2PPreference globalP2P = 12;
             }
 
             /**
@@ -1333,6 +1335,7 @@ message Rpc {
             message Request {
                 NetworkMode networkMode = 1;
                 string networkCustomConfigFilePath = 2;
+                GlobalP2PPreference globalP2P = 3;
             }
             message Response {
                 Error error = 2;
@@ -1356,6 +1359,13 @@ message Rpc {
                 }
             }
 
+        }
+
+        // Per-device preference for discovery and sync with this account's other devices.
+        enum GlobalP2PPreference {
+            GlobalP2PUseSaved = 0;
+            GlobalP2PEnabled = 1;
+            GlobalP2PDisabled = 2;
         }
 
         enum NetworkMode {

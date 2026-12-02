@@ -14,6 +14,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype"
 	"github.com/anyproto/anytype-heart/core/anytype/account"
+	"github.com/anyproto/anytype-heart/core/anytype/config"
 	walletComp "github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/pb"
@@ -74,9 +75,12 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		s.accountLease != nil &&
 		s.accountLease.Matches(rootPath, req.Id) &&
 		s.accountLease.Usable() {
-		// TODO What should we do?
-		// objectCache := app.MustComponent[objectcache.Cache](s.app)
-		// objectCache.CloseBlocks()
+		if req.GlobalP2P != pb.RpcAccount_GlobalP2PUseSaved {
+			conf := app.MustComponent[*config.Config](s.app)
+			if conf.ChangesGlobalP2PPreference(req.GlobalP2P) {
+				return s.restartWithNetwork(ctx, conf, conf.NetworkMode, conf.NetworkCustomConfigFilePath, req.GlobalP2P)
+			}
+		}
 
 		acc := &model.Account{Id: req.Id}
 		var err error
@@ -96,7 +100,7 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 	metrics.Service.SetWorkingDir(rootPath, req.Id)
 
 	return s.start(ctx, req.Id, rootPath, req.DisableLocalNetworkSync, req.JsonApiListenAddr,
-		req.PreferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, req.FulltextPrimaryLanguage, req.JoinStreamURL, req.EnableMembershipV2, req.PreferredSpaceId)
+		req.PreferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, req.FulltextPrimaryLanguage, req.JoinStreamURL, req.EnableMembershipV2, req.PreferredSpaceId, req.GlobalP2P)
 }
 
 func (s *Service) start(
@@ -112,6 +116,7 @@ func (s *Service) start(
 	joinStreamUrl string,
 	enableMembershipV2 bool,
 	preferredSpaceId string,
+	globalP2P pb.RpcAccountGlobalP2PPreference,
 ) (acc *model.Account, err error) {
 	ctx, task := trace2.NewTask(ctx, "application.start")
 	defer task.End()
@@ -166,6 +171,7 @@ func (s *Service) start(
 		cfg.EnableMembershipV2 = true
 	}
 	cfg.PreferredSpaceId = preferredSpaceId
+	cfg.RequestedGlobalP2P = globalP2P
 	if networkMode > 0 {
 		cfg.NetworkMode = networkMode
 		cfg.NetworkCustomConfigFilePath = networkConfigFilePath
