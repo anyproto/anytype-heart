@@ -1,0 +1,379 @@
+package accountp2p
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anyproto/any-sync/net/transport/iroh"
+	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/tmc/go-iroh/endpointticket"
+	"github.com/tmc/go-iroh/pkarr"
+
+	"github.com/anyproto/anytype-heart/core/anytype/config"
+	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
+)
+
+const (
+	accountInterval     = 10 * time.Minute
+	accountRefreshAfter = 30 * time.Minute
+	accountRetry        = time.Minute
+)
+
+type relayClient interface {
+	ResolveAll(context.Context, account.PublicKey) []account.RelayResult
+	PublishAll(context.Context, *account.SignedPacket, []bool) []error
+}
+
+type accountLayer struct {
+	keys      *account.Keys
+	client    relayClient
+	cfg       config.GlobalP2P
+	cachePath string
+	self      string
+	ticket    func() string
+	onChange  func(map[string]string)
+	now       func() time.Time
+
+	// cycle and cache are owned by the account worker.
+	last                *account.SignedPacket
+	readAt              time.Time
+	mu                  sync.RWMutex
+	resolved, published time.Time
+	known               int
+}
+
+func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, networkID, repo string, ticket func() string, onChange func(map[string]string)) (*accountLayer, error) {
+	sign, enc, err := crypto.DeriveDiscoveryKeys(signKey)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := account.NewKeys(sign, enc)
+	if err != nil {
+		return nil, err
+	}
+	client, err := account.NewClient(cfg.PkarrRelayURLs)
+	if err != nil {
+		return nil, err
+	}
+	a := &accountLayer{keys: keys, client: client, cfg: cfg, self: self, ticket: ticket, onChange: onChange, now: time.Now}
+	if repo != "" {
+		lists := [][]string{slices.Clone(cfg.RelayURLs), slices.Clone(cfg.PkarrRelayURLs)}
+		for _, l := range lists {
+			slices.Sort(l)
+		}
+		b, _ := json.Marshal([]any{networkID, lists, keys.Z32()})
+		scope := sha256.Sum256(b)
+		a.cachePath = filepath.Join(repo, "account-devices-"+hex.EncodeToString(scope[:])+".json")
+	}
+	return a, nil
+}
+
+// homeRelay extracts only the transport's home relay from its current ticket.
+func homeRelay(ticket string) string {
+	addr, err := endpointticket.Decode(ticket)
+	if err != nil {
+		return ""
+	}
+	if urls := addr.RelayURLs(); len(urls) > 0 {
+		return urls[0].String()
+	}
+	return ""
+}
+
+func (a *accountLayer) run(ctx context.Context, wake <-chan struct{}) {
+	a.loadCache()
+	if a.last != nil {
+		if rec, err := account.Open(a.keys, a.last); err == nil {
+			a.expose(rec, a.now())
+		}
+	}
+	delay := accountRetry
+	for ctx.Err() == nil {
+		err := a.cycle(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		next := accountInterval
+		if err != nil {
+			next = delay
+			delay = min(delay*2, accountInterval)
+		} else {
+			delay = accountRetry
+		}
+		timer := time.NewTimer(next)
+		select {
+		case <-timer.C:
+		case <-wake:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+	}
+}
+
+func (a *accountLayer) cycle(ctx context.Context) error {
+	// Retry a split PUT after refetching from all relays. Further churn waits
+	// for backoff, so concurrent devices cannot keep a cycle busy indefinitely.
+	for range 2 {
+		err := a.resolveAndPublish(ctx)
+		if !errors.Is(err, account.ErrStale) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return account.ErrStale
+}
+
+func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
+	now := a.now().UTC().Truncate(time.Second)
+	results := a.client.ResolveAll(ctx, a.keys.Public())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	records := make([]account.Record, len(results))
+	writable := make([]bool, len(results))
+	var devices []account.Device
+	var future *account.SignedPacket
+	var latest account.Timestamp
+	var failures []error
+	var reachable, withRecords int
+
+	collect := func(packet *account.SignedPacket) (account.Record, error) {
+		rec, err := account.Open(a.keys, packet)
+		if err != nil {
+			return rec, err
+		}
+		latest = max(latest, packet.Timestamp())
+		devices = append(devices, rec.Devices...)
+		if rec.Version > account.RecordVersion && (future == nil || packet.MoreRecentThan(future)) {
+			future = packet
+		}
+		return rec, nil
+	}
+	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
+		_, _ = collect(a.last)
+	}
+	for i, result := range results {
+		if result.Err != nil {
+			failures = append(failures, result.Err)
+			continue
+		}
+		if result.Packet != nil {
+			rec, err := collect(result.Packet)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			records[i] = rec
+			withRecords++
+		}
+		reachable++
+		writable[i] = true
+	}
+	if reachable == 0 {
+		return errors.Join(failures...)
+	}
+	a.mu.Lock()
+	a.resolved = now
+	a.mu.Unlock()
+	merged := a.merge(devices, now)
+	a.expose(merged, now)
+	if future != nil {
+		// Never downgrade even when a stale-write retry or cached packet
+		// reveals a version none of the other responding relays knows.
+		if a.last != future || withRecords > 0 {
+			return a.remember(future, now)
+		}
+		return errors.Join(failures...)
+	}
+	relay := homeRelay(a.ticket())
+	if !a.cfg.AllowsRelay(relay) {
+		if withRecords > 0 {
+			if err := a.rememberMerged(merged, latest, now); err != nil {
+				return err
+			}
+		}
+		return errors.Join(failures...)
+	}
+	ownIndex := slices.IndexFunc(merged.Devices, func(d account.Device) bool { return d.PeerId == a.self })
+	refresh := ownIndex < 0 || merged.Devices[ownIndex].Relay != relay || now.Sub(merged.Devices[ownIndex].LastSeen) >= accountRefreshAfter
+	if refresh {
+		merged = account.Merge(merged, account.Device{PeerId: a.self, Relay: relay, LastSeen: now}, now, account.MaxAge)
+	}
+	// The codec may further trim to the packet-size limit. Compare each
+	// relay against the record that can actually be published.
+	packet, err := account.SealAt(a.keys, merged, latest+1)
+	if err != nil {
+		return err
+	}
+	target, err := account.Open(a.keys, packet)
+	if err != nil {
+		return err
+	}
+	repair := false
+	for i, rec := range records {
+		if writable[i] && (rec.Version == 0 || !slices.Equal(a.merge(rec.Devices, now).Devices, target.Devices)) {
+			repair = true
+			break
+		}
+	}
+	if !repair {
+		if withRecords > 0 {
+			for _, r := range results {
+				if r.Packet != nil && r.Packet.Timestamp() == latest {
+					if err = a.remember(r.Packet, now); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+		return errors.Join(failures...)
+	}
+	success := false
+	for i, e := range a.client.PublishAll(ctx, packet, writable) {
+		if e != nil {
+			failures = append(failures, e)
+		} else if writable[i] {
+			success = true
+		}
+	}
+	if success {
+		a.mu.Lock()
+		a.published = now
+		a.mu.Unlock()
+		if err = a.remember(packet, now); err != nil {
+			failures = append(failures, err)
+		}
+	} else if withRecords > 0 {
+		if err = a.rememberMerged(merged, latest, now); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// merge resolves disjoint stores and equal-second publications deterministically.
+func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Record {
+	fresh := make(map[string]account.Device)
+	for _, d := range devices {
+		if now.Sub(d.LastSeen) > account.MaxAge || !a.cfg.AllowsRelay(d.Relay) {
+			continue
+		}
+		if d.LastSeen.After(now) {
+			d.LastSeen = now
+		}
+		prev, ok := fresh[d.PeerId]
+		if !ok || d.LastSeen.After(prev.LastSeen) || (d.LastSeen.Equal(prev.LastSeen) && d.Relay < prev.Relay) {
+			fresh[d.PeerId] = d
+		}
+	}
+	var out []account.Device
+	for _, d := range fresh {
+		out = append(out, d)
+	}
+	slices.SortFunc(out, func(a, b account.Device) int {
+		if c := b.LastSeen.Compare(a.LastSeen); c != 0 {
+			return c
+		}
+		return strings.Compare(a.PeerId, b.PeerId)
+	})
+	if len(out) > account.MaxDevices {
+		out = out[:account.MaxDevices]
+	}
+	return account.Record{Version: account.RecordVersion, Devices: out}
+}
+
+func (a *accountLayer) expose(rec account.Record, now time.Time) {
+	tickets := make(map[string]string)
+	for _, d := range a.merge(rec.Devices, now).Devices {
+		if d.PeerId == a.self {
+			continue
+		}
+		// HTTP has already been restricted to the test configuration.
+		ticket, err := iroh.TicketForPeer(d.PeerId, d.Relay, strings.HasPrefix(d.Relay, "http://"))
+		if err == nil {
+			tickets[d.PeerId] = ticket
+		}
+	}
+	a.mu.Lock()
+	a.known = len(tickets)
+	a.mu.Unlock()
+	a.onChange(tickets)
+}
+
+type recordCache struct {
+	ReadAt time.Time
+	Packet []byte
+}
+
+func (a *accountLayer) rememberMerged(rec account.Record, ts account.Timestamp, now time.Time) error {
+	p, err := account.SealAt(a.keys, rec, ts)
+	if err != nil {
+		return err
+	}
+	return a.remember(p, now)
+}
+
+func (a *accountLayer) remember(p *account.SignedPacket, at time.Time) error {
+	a.last, a.readAt = p, at
+	if a.cachePath == "" {
+		return nil
+	}
+	b, err := json.Marshal(recordCache{at, p.RelayPayload()})
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(a.cachePath), ".account-devices-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = os.Rename(f.Name(), a.cachePath)
+	}
+	return err
+}
+
+func (a *accountLayer) loadCache() {
+	if a.cachePath == "" {
+		return
+	}
+	f, err := os.Open(a.cachePath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 || info.Mode().Perm()&0077 != 0 {
+		return
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 8193))
+	if err != nil {
+		return
+	}
+	var c recordCache
+	if err = json.Unmarshal(b, &c); err != nil || c.ReadAt.After(a.now().Add(5*time.Minute)) || a.now().Sub(c.ReadAt) > account.MaxAge {
+		return
+	}
+	p, err := pkarr.FromRelayPayload(a.keys.Public(), c.Packet)
+	if err != nil {
+		return
+	}
+	if _, err = account.Open(a.keys, p); err != nil {
+		return
+	}
+	a.last, a.readAt = p, c.ReadAt
+}
