@@ -1701,6 +1701,39 @@ Secondary example — programmatic composition (the structured array):
   default for small models; the array serves round-trip and programmatic
   composition (both ship — B2 only tunes steering, §4).
 - Sort by any property key. **[B3]** `resultFormat=rows` stays gated.
+- **A text search serves the types its query names** (space and global
+  search). With a non-blank `query` and neither `type` nor
+  `filter`/`filters`, the types whose name or plural name the query matches
+  lead the rows. The lookup's work follows the hits, not the number of
+  types: one full-text query runs over the index's name and plural-name
+  docs only (`ftsearch.SearchNames`, through
+  `ObjectStore.FulltextNameHits`), with the detailed query object names
+  get; every hit counts (no other text of a type, such as a description,
+  competes or decides) once it passes the store's near-zero score gate (a
+  hit under the floor needs highlight ranges). The doc budget starts at 500
+  and doubles while the index has more name hits, up to 10,000 name docs,
+  the bound: past it a type can be missed, and `list_types` lists every type
+  of a space. The hit objects are read by id, and those that are visible
+  types of the searched spaces kept. With no name hit at all, the store's
+  own fallback applies, a case-insensitive substring of the name or plural
+  name, as one store query over type objects. Visible means live (bundled
+  types included; uninstalled, archived and deleted types never match) and
+  not hidden. A type row is `{id, name, kind:"type", key, plural_name}`
+  (`plural_name` is `""` when the type has none), plus `space_id` on global
+  search; `key` is the spelling `list_types` serves, decided against the
+  live types that could claim it, and `search_space` with `type: <key>`
+  lists the type's objects, `create_object` with it adds one. Object rows
+  are unchanged and carry no `kind`; `ObjectRow.MarshalJSON` writes the two
+  shapes. The result is one list, the matching types (by score, then space
+  and id) then the objects as before: `total` counts both, `offset` and
+  `limit` slice the combined list, and `has_more` follows from it, so the
+  objects are served from `max(0, offset - types)` with what the page has
+  left. Global search reads the types through the store's cross-space read,
+  which never reopens a store offloaded meanwhile; a space it could not
+  read adds the incomplete-results warning, and a space whose collision
+  read was skipped serves none of its types, since a key decided from a
+  partial set could name another type. A cancelled search starts no further
+  store read after the name search (`core/api/v2/service/searchtypes.go`).
 - **Search rows carry `discussion`** (space search, global search and the
   search stream): the object's discussion chat id from its `discussionId`
   detail, as the object read serves it, absent when there is none.

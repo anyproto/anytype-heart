@@ -54,7 +54,7 @@
   },
   {
    "name": "search_global",
-   "description": "Search objects across spaces. Type keys and option names resolve per space; unresolved spaces produce warnings. Searches loaded spaces using query as full text over names and indexed content. total is a lower bound when clipped; use has_more to request further pages. Warnings report loading or unavailable stores. Each row carries space_id.",
+   "description": "Search objects across spaces. Searches loaded spaces; type keys and option names resolve per space. Warnings report skipped or unavailable spaces. total is a lower bound when clipped; page while has_more. Rows carry space_id. Without type, filter or filters, types whose name matches query lead as rows with kind type; search_space with type set to a row's key lists its objects, create_object with it adds one.",
    "inputSchema": {
     "additionalProperties": false,
     "not": {
@@ -2651,7 +2651,7 @@
   },
   {
    "name": "search_space",
-   "description": "Search objects in a space. `filter` and `filters` are two spellings of the same thing, the compact string and the structured array; sending both is refused. This is a read carried by POST because the query needs a body, so pagination stays in the query string and a `limit` or `offset` in the body is refused.",
+   "description": "Search objects in a space. `filter` (compact string) and `filters` (structured array) spell one filter; send one. Pagination is a query parameter, refused in the body. Without type, filter or filters, types whose name matches query lead as rows with kind type; search_space with type set to a row's key lists its objects, create_object with it adds one.",
    "inputSchema": {
     "additionalProperties": false,
     "not": {

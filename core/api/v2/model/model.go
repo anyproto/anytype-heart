@@ -269,13 +269,58 @@ func NewListResponse[T any](data []T, total, offset, limit int, hasMore bool, na
 // the addressing info a follow-up space-scoped read needs. Discussion is set
 // only on search rows (space, global and the search stream), for an object
 // that has one, the way the object read serves it.
+//
+// A search with a text query and neither a type nor filters also serves the
+// types whose name or plural name matches, ahead of its objects. Such a TYPE
+// ROW is marked with Kind "type" and carries the type's Key and PluralName
+// instead of Type, properties and discussion. An object row has no Kind, so
+// every row the surfaces served before keeps its shape. MarshalJSON writes
+// the two shapes.
 type ObjectRow struct {
+	Id         string         `json:"id"`
+	Name       string         `json:"name"`
+	Kind       string         `json:"kind,omitempty" enums:"type"` // Search rows only: type on a row that is a type the query matched by name or plural name, not an object. Absent on an object row.
+	Type       string         `json:"type"`                        // The object's type key, empty when its type is gone. Absent on a type row.
+	Key        string         `json:"key,omitempty"`               // Type rows only: the type key. search_space with it as type lists the type's objects; create_object with it as type adds one.
+	PluralName string         `json:"plural_name,omitempty"`       // Type rows only: the type's plural name, empty when it has none.
+	SpaceId    string         `json:"space_id,omitempty"`
+	Discussion string         `json:"discussion,omitempty"` // Search rows only: the object's discussion (comment thread) chat id, when it has one. Read and post through the chat routes with it as chat_id.
+	Properties map[string]any `json:"properties,omitempty"`
+}
+
+// RowKindType is the Kind of a row that is a type, not an object.
+const RowKindType = "type"
+
+// objectRowWire is an object row on the wire: the row every list served
+// before type rows existed, byte for byte (type is present even when empty).
+type objectRowWire struct {
 	Id         string         `json:"id"`
 	Name       string         `json:"name"`
 	Type       string         `json:"type"`
 	SpaceId    string         `json:"space_id,omitempty"`
-	Discussion string         `json:"discussion,omitempty"` // Search rows only: the object's discussion (comment thread) chat id, when it has one. Read and post through the chat routes with it as chat_id.
+	Discussion string         `json:"discussion,omitempty"`
 	Properties map[string]any `json:"properties,omitempty"`
+}
+
+// typeRowWire is a type row on the wire: kind, key and plural_name always
+// (plural_name empty when the type has none), no type, properties or
+// discussion.
+type typeRowWire struct {
+	Id         string `json:"id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Key        string `json:"key"`
+	PluralName string `json:"plural_name"`
+	SpaceId    string `json:"space_id,omitempty"`
+}
+
+// MarshalJSON writes a type row (Kind set) in the type row's shape and any
+// other row in the object row's.
+func (r ObjectRow) MarshalJSON() ([]byte, error) {
+	if r.Kind != "" {
+		return json.Marshal(typeRowWire{Id: r.Id, Name: r.Name, Kind: r.Kind, Key: r.Key, PluralName: r.PluralName, SpaceId: r.SpaceId})
+	}
+	return json.Marshal(objectRowWire{Id: r.Id, Name: r.Name, Type: r.Type, SpaceId: r.SpaceId, Discussion: r.Discussion, Properties: r.Properties})
 }
 
 // SpaceRow is a minimal space list row. Description rides the row because

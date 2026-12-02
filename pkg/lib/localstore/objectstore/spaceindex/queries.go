@@ -937,6 +937,12 @@ func GroupFulltextResults(ftsResults []*ftsearch.DocumentMatch, enforceMinScore 
 	return results, nil
 }
 
+// PassesScoreGate is passesScoreGate for a caller outside the store: the
+// gate a space query applies to its candidates' best docs.
+func PassesScoreGate(doc *ftsearch.DocumentMatch) bool {
+	return passesScoreGate(doc)
+}
+
 // passesScoreGate reports whether a doc match is kept by the near-zero-score
 // gate: a match scoring under minFulltextScore needs highlight ranges.
 func passesScoreGate(doc *ftsearch.DocumentMatch) bool {

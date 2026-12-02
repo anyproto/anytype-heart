@@ -1151,7 +1151,21 @@ components:
           type: string
         id:
           type: string
+        key:
+          description: 'Type rows only: the type key. search_space with it as type
+            lists the type''s objects; create_object with it as type adds one.'
+          type: string
+        kind:
+          description: 'Search rows only: type on a row that is a type the query matched
+            by name or plural name, not an object. Absent on an object row.'
+          enum:
+          - type
+          type: string
         name:
+          type: string
+        plural_name:
+          description: 'Type rows only: the type''s plural name, empty when it has
+            none.'
           type: string
         properties:
           additionalProperties: {}
@@ -1159,6 +1173,8 @@ components:
         space_id:
           type: string
         type:
+          description: The object's type key, empty when its type is gone. Absent
+            on a type row.
           type: string
       type: object
     OptionRow:
@@ -1854,6 +1870,14 @@ info:
     instead of reading every object separately. A search row also carries
     `discussion`, the chat id of the object's comment thread, when it has one.
 
+    A search with a `query` and neither `type` nor filters also returns the types
+    whose name or plural name matches, first, as rows with `kind: "type"`, the
+    type `key` and its `plural_name` (empty when the type has none). Search the
+    space with that key as `type` to list the type's objects, or create an object
+    with it. These rows count toward `total`, `offset` and `limit` like any other
+    row. Matching is full-text search over type names, not a listing: list a
+    space's types to see them all.
+
     Lists use `offset` and `limit`, with 25 rows by default. Responses include
     `total` and `has_more`, plus a narrowing hint when truncated. Chat messages
     use an order-id cursor instead.
@@ -2496,11 +2520,12 @@ paths:
       - Schemas
   /v2/search:
     post:
-      description: Type keys and option names resolve per space; unresolved spaces
-        produce warnings. Searches loaded spaces using query as full text over names
-        and indexed content. total is a lower bound when clipped; use has_more to
-        request further pages. Warnings report loading or unavailable stores. Each
-        row carries space_id.
+      description: Searches loaded spaces; type keys and option names resolve per
+        space. Warnings report skipped or unavailable spaces. total is a lower bound
+        when clipped; page while has_more. Rows carry space_id. Without type, filter
+        or filters, types whose name matches query lead as rows with kind type; search_space
+        with type set to a row's key lists its objects, create_object with it adds
+        one.
       operationId: search_global
       parameters:
       - description: Items to skip
@@ -2588,7 +2613,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListResponse-ObjectRow'
-          description: Minimal object rows with space_id
+          description: Minimal object rows with space_id, led by the types a text
+            query matches by name (kind type)
         "400":
           content:
             application/json:
@@ -5886,10 +5912,11 @@ paths:
       - Lists
   /v2/spaces/{space_id}/search:
     post:
-      description: '`filter` and `filters` are two spellings of the same thing, the
-        compact string and the structured array; sending both is refused. This is
-        a read carried by POST because the query needs a body, so pagination stays
-        in the query string and a `limit` or `offset` in the body is refused.'
+      description: '`filter` (compact string) and `filters` (structured array) spell
+        one filter; send one. Pagination is a query parameter, refused in the body.
+        Without type, filter or filters, types whose name matches query lead as rows
+        with kind type; search_space with type set to a row''s key lists its objects,
+        create_object with it adds one.'
       operationId: search_space
       parameters:
       - description: 'Space id, from GET /v2/spaces (every space: POST /v2/search)'
@@ -5976,7 +6003,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListResponse-ObjectRow'
-          description: Minimal object rows
+          description: Minimal object rows, led by the types a text query matches
+            by name (kind type)
         "400":
           content:
             application/json:

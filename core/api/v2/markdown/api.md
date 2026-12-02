@@ -150,6 +150,14 @@ you request. They do not embed a type object. Request the fields you need
 instead of reading every object separately. A search row also carries
 `discussion`, the chat id of the object's comment thread, when it has one.
 
+A search with a `query` and neither `type` nor filters also returns the types
+whose name or plural name matches, first, as rows with `kind: "type"`, the
+type `key` and its `plural_name` (empty when the type has none). Search the
+space with that key as `type` to list the type's objects, or create an object
+with it. These rows count toward `total`, `offset` and `limit` like any other
+row. Matching is full-text search over type names, not a listing: list a
+space's types to see them all.
+
 Lists use `offset` and `limit`, with 25 rows by default. Responses include
 `total` and `has_more`, plus a narrowing hint when truncated. Chat messages
 use an order-id cursor instead.

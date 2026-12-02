@@ -112,6 +112,16 @@ type ObjectStore interface {
 	IterateSpaceIndex(ctx context.Context, f func(store spaceindex.Store) error) error
 	SpaceIndex(spaceId string) spaceindex.Store
 
+	// FulltextNameHits runs a full-text query once over the name and
+	// plural-name docs of the index (ftsearch.SearchNames) and returns every
+	// hit, not one per object, that passes the near-zero score gate a space
+	// query applies to its candidates (a hit scoring under the floor counts
+	// only with highlight ranges, read for those hits alone). The doc budget
+	// doubles from NameHitsFirstBudget until the index has no more name hits
+	// or NameHitsHardLimit docs were read. spaceId "" searches every space;
+	// each hit carries its own. ctx stops it between index reads.
+	FulltextNameHits(ctx context.Context, spaceId, query string) ([]*ftsearch.DocumentMatch, error)
+
 	// DeleteSpaceIndex closes and forgets the in-memory space index and removes
 	// the space's objectstore data (index + CRDT databases and directory) from disk.
 	DeleteSpaceIndex(spaceId string) error
@@ -398,6 +408,61 @@ func (s *dsObjectStore) Close(_ context.Context) (err error) {
 		s.componentCtxCancel()
 	}
 	return err
+}
+
+// NameHitsFirstBudget and NameHitsHardLimit bound FulltextNameHits: the
+// docs its first index read asks for, and the most it reads.
+const (
+	NameHitsFirstBudget = 500
+	NameHitsHardLimit   = 10000
+)
+
+func (s *dsObjectStore) FulltextNameHits(ctx context.Context, spaceId, query string) ([]*ftsearch.DocumentMatch, error) {
+	var hits []*ftsearch.DocumentMatch
+	for budget := NameHitsFirstBudget; ; budget = min(2*budget, NameHitsHardLimit) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		docs, err := s.fts.SearchNames(spaceId, query, budget)
+		if err != nil {
+			return nil, fmt.Errorf("search names: %w", err)
+		}
+		hits = docs
+		if len(docs) < budget || budget >= NameHitsHardLimit {
+			break
+		}
+	}
+	// the near-zero score gate: a weak hit needs highlight ranges, which the
+	// search above did not read, so they are read for the weak hits alone
+	var weak []string
+	for _, hit := range hits {
+		if !spaceindex.PassesScoreGate(hit) {
+			weak = append(weak, hit.ID)
+		}
+	}
+	if len(weak) == 0 {
+		return hits, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	highlighted, err := s.fts.SearchDocs(spaceId, query, weak)
+	if err != nil {
+		return nil, fmt.Errorf("read highlights of weak name hits: %w", err)
+	}
+	passed := make(map[string]bool, len(highlighted))
+	for _, match := range highlighted {
+		if spaceindex.PassesScoreGate(match) {
+			passed[match.ID] = true
+		}
+	}
+	kept := make([]*ftsearch.DocumentMatch, 0, len(hits))
+	for _, hit := range hits {
+		if spaceindex.PassesScoreGate(hit) || passed[hit.ID] {
+			kept = append(kept, hit)
+		}
+	}
+	return kept, nil
 }
 
 func (s *dsObjectStore) SpaceIndex(spaceId string) spaceindex.Store {
