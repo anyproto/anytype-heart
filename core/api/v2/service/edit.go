@@ -268,11 +268,14 @@ func (s *Service) PatchObject(ctx context.Context, spaceId, objectId string, bod
 	}
 	result.Etag = ComputeEtag(heads)
 	if len(lockedHeads) > 0 && slices.Equal(heads, lockedHeads) {
-		// the commit recorded no change: the document diff can still differ
-		// when the editor normalizes what the ops wrote back to what was
-		// there (a duplicate view column), and a receipt saying
-		// blocks_changed beside an unchanged etag reads as an accepted edit
-		result.DiffStats = v2model.DiffStats{}
+		// the commit recorded no change to the document: its diff can still
+		// count block changes when the editor normalizes what the ops wrote
+		// back to what was there (a duplicate view column), and a receipt
+		// saying blocks_changed beside an unchanged etag reads as an
+		// accepted edit. Only the block counts: a property change made
+		// outside the object (is_favorite) is real with the same heads.
+		result.DiffStats.BlocksAdded, result.DiffStats.BlocksRemoved = 0, 0
+		result.DiffStats.BlocksChanged, result.DiffStats.BlocksMoved = 0, 0
 	}
 	// the favorite flag is made real outside the object (stateops.go
 	// favorite): once the edit has committed, so a refused batch never

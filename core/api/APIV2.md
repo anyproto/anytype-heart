@@ -88,6 +88,15 @@ citation is one nothing in the tree pins yet.
   requests with the same key block on the in-flight reservation and then
   replay rather than double-executing. The store is an in-process bounded
   LRU with no persistence across restart.
+- **A lost reply on the MCP full tier.** The full tier mints a fresh key for
+  every tool call; only its own transport retries reuse it. A tool call
+  repeated after a lost reply is therefore a new request, and repeating a
+  create makes a second object or space. Its instructions say to check
+  (list or get) before repeating a write whose reply was lost, and
+  `create_space` states the rules: a retry with the same key and body
+  replays, the same key with another body is `409 idempotency_conflict`, and
+  a tool caller checks `list_spaces` before repeating a call whose outcome is
+  unknown.
 - **Multipart carve-out.** For a streamed multipart body the identity is a
   bounded **64 KiB prefix plus the declared `Content-Length`**, with the
   remainder streaming straight through to the handler, so a keyed upload
@@ -731,13 +740,21 @@ listing route (`core/api/v2/service/refs.go:424`).
 consent**, and never as a side effect of a name that matches nothing: without
 `?create_missing_options=true` an unmatched option name is **refused, not
 created** (the gate defaults off and is group-wide,
-`core/api/v2/middleware.go:358`). Options can be created in three places —
+`core/api/v2/middleware.go:358`). Options can be created in three places:
 with the property through `POST /properties`, implicitly while writing a
 value, and by declaring them on a property definition in a type write
-(`POST`/`PATCH /types` and the type op channel), which reaches only a
-property that already exists and refuses one the same request is minting
-(`core/api/v2/service/typeoptions.go:76`). `PATCH /properties/{key}` takes
-only `name`, and there is no options route on a property.
+(`POST`/`PATCH /types` and the type op channel). Options declared with a
+property the same request creates are part of its definition and need no
+consent; that property needs `format` `select` or `multi_select`, since
+without one it would be text. A name is an option's address, so a property
+holds each name once: a request that declares one name twice for a property
+is refused, naming where it was declared first, and a value naming an
+existing option resolves to it (`core/api/v2/service/typeoptions.go`). An
+option the API creates gets its `orderId` at creation, after the property's
+greatest one, in the order the request listed the options; no existing
+option is reordered (`core/api/v2/service/optionorder.go`).
+`PATCH /properties/{key}` takes only `name`, and there is no options route
+on a property.
 
 #### Key acceptance on the write channels
 
@@ -2245,6 +2262,11 @@ Per-op fetch keeps the smallest consumers at the smallest schema surface
 secondary "multiple ops in one request" illustration. All generation-facing
 schemas follow C13.
 
+- **Guides ride the same lookup.** `GET /v2/schemas/guide` (the `get_schema`
+  tool, kind `guide`) serves a markdown building guide in `guide`, and the
+  index lists guides under `guides`. A guide response has no `endpoint`,
+  `schema` or `example`: those members are absent, never `null` or `""`,
+  so the published response schema holds for both shapes.
 - **The compact filter-string grammar is served on the `filters` kind** (one
   concept, one slot, C2): that kind's response carries the structured-array
   schema AND the string grammar (EBNF + examples), the same artifact the §7

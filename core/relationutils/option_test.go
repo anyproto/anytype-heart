@@ -5,28 +5,28 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-
-	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
 func TestCompareOptionOrder(t *testing.T) {
-	// given: orderIds out of name order, two options without one, a name tie
-	options := []*model.RelationOption{
-		{Id: "4", Text: "Zeta"},
-		{Id: "1", Text: "Watched", OrderId: "c"},
-		{Id: "5", Text: "Alpha"},
-		{Id: "2", Text: "Suggested", OrderId: "a"},
-		{Id: "3", Text: "Upcoming", OrderId: "b"},
-		{Id: "0", Text: "Alpha"},
+	// given: orderIds out of name order, two unranked options, an orderId tie
+	options := []OptionOrder{
+		{Id: "4", CreatedDate: 10},
+		{Id: "1", OrderId: "c"},
+		{Id: "5", CreatedDate: 20},
+		{Id: "2", OrderId: "a"},
+		{Id: "6", OrderId: "b", CreatedDate: 5},
+		{Id: "3", OrderId: "b", CreatedDate: 7},
+		{Id: "0", CreatedDate: 20},
 	}
 
 	// when
 	slices.SortFunc(options, CompareOptionOrder)
 
-	// then: by orderId, those without one last, ties by name, then by id
+	// then: by orderId, the unranked last; ties newest first (the app's
+	// option picker), then by id
 	ids := make([]string, 0, len(options))
 	for _, option := range options {
 		ids = append(ids, option.Id)
 	}
-	assert.Equal(t, []string{"2", "3", "1", "0", "5", "4"}, ids)
+	assert.Equal(t, []string{"2", "3", "6", "1", "0", "5", "4"}, ids)
 }

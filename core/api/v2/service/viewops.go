@@ -302,7 +302,7 @@ func (a *v2StateApplier) restoreUnauthoredViews(dv *model.BlockContentDataview, 
 // view the op did not author exactly as it is: the JSON round-trip keeps the
 // order but renumbers the indexes, which would read as an edit of a board
 // nobody touched. An authored view keeps what the import built from its
-// edited JSON — its own groups, a copy's, or none.
+// edited JSON: its own groups, a copy's, or an empty order where it had one.
 func restoreUnauthoredGroupOrders(dv, liveDv *model.BlockContentDataview, plan viewCommitPlan) {
 	live := make(map[string]*model.BlockContentDataviewGroupOrder, len(liveDv.GroupOrders))
 	for _, order := range liveDv.GroupOrders {
@@ -322,8 +322,16 @@ func restoreUnauthoredGroupOrders(dv, liveDv *model.BlockContentDataview, plan v
 			continue
 		}
 		if _, authored := plan.authored[view.Id]; authored {
-			if order := imported[view.Id]; order != nil {
+			switch order := imported[view.Id]; {
+			case order != nil:
 				orders = append(orders, order)
+			case live[view.Id] != nil:
+				// the op cleared the view's order (groups:null, or a new
+				// group_by): kept as an explicit empty order, because the
+				// dataview diff and its replay carry a changed order, and a
+				// removed one would leave every other device on the old
+				// columns
+				orders = append(orders, &model.BlockContentDataviewGroupOrder{ViewId: view.Id})
 			}
 			continue
 		}
@@ -552,6 +560,13 @@ func dataviewSpellingsInOrder(edited map[string]any) []string {
 func (a *v2StateApplier) viewFormatName() func(string) (string, bool) {
 	base := a.s.formatNameResolver(a.spaceId)
 	return func(key string) (string, bool) {
+		// a property the batch would create has its planned format, which no
+		// store holds yet
+		if a.resolvers != nil && a.resolvers.dryRun {
+			if def, planned := a.resolvers.plannedProps[key]; planned {
+				return anyblockjson.FormatName(def.Format), true
+			}
+		}
 		// a built-in's key the space's own property answers to (a dormant
 		// built-in yields it) takes that property's format, not the
 		// built-in's
@@ -839,6 +854,12 @@ func (a *v2StateApplier) applyViewFilterString(raw json.RawMessage, edited, view
 	for key := range dataviewMembership(edited) {
 		refKeys = appendMissing(refKeys, key)
 	}
+	if a.resolvers != nil && a.resolvers.dryRun {
+		// a property the batch would create, as the real run will know it
+		for _, entry := range a.resolvers.plannedEntries() {
+			refKeys = appendMissing(refKeys, entry.Key)
+		}
+	}
 	sort.Strings(refKeys)
 	acceptKeys := appendMissing(append([]string(nil), refKeys...), a.s.knownPropertyKeys(a.spaceId, a.v)...)
 	acceptKeys = appendMissing(acceptKeys, v2SystemQueryKeys...)
@@ -1119,8 +1140,8 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 			columns := sortedKeys(preKnown)
 			if tip := valueTip(use.key, columns); tip != "" {
 				*issues = append(*issues, v2model.Issue{Path: use.path,
-					Message: fmt.Sprintf("%q is neither a column of this dataview nor a property of the space — %s", use.key, tip),
-					Hint:    "this dataview's columns: " + strings.Join(columns, ", ")})
+					Message: fmt.Sprintf("%q is neither a column of this dataview nor a property of the space: %s", use.key, tip),
+					Hint:    "this dataview's columns: " + joinCapped(columns)})
 				continue
 			}
 		}
