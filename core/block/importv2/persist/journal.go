@@ -144,11 +144,20 @@ func (j *Journal) UpdatedObject(sourceKey, id string) error {
 }
 
 // record runs one ledger write on its own bounded context, detached from
-// any run cancellation.
+// any run cancellation. Transient DeadlineExceeded errors (e.g., slow external
+// drive WAL checkpoints) are retried before surfacing a fatal store error.
 func (j *Journal) record(write func(ctx context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), ledgerWriteTimeout)
-	defer cancel()
-	return ledgerIssue(write(ctx))
+	const maxAttempts = 3
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), ledgerWriteTimeout)
+		err = write(ctx)
+		cancel()
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			break
+		}
+	}
+	return ledgerIssue(err)
 }
 
 func (j *Journal) Updated() []string {
