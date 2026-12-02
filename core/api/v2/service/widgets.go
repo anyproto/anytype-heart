@@ -420,7 +420,9 @@ func normalizeWidgetLayout(target widgetTarget, requested string, warnings *[]v2
 	layout, ok := parseWidgetLayout(requested)
 	if !ok {
 		return 0, v2model.ValidationFailed(fmt.Sprintf("unknown layout %q", requested),
-			v2model.Issue{Path: "/layout", Message: "layout is one of link, tree, list, compact_list, view"})
+			enumIssue("/layout", requested, "a widget layout",
+				[]string{v2model.WidgetLayoutLink, v2model.WidgetLayoutTree, v2model.WidgetLayoutList, v2model.WidgetLayoutCompactList, v2model.WidgetLayoutView},
+				v2model.Issue{Path: "/layout", Message: "layout is one of link, tree, list, compact_list, view"}))
 	}
 	names := make([]string, len(allowed))
 	for i, l := range allowed {

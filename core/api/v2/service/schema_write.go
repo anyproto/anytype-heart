@@ -242,9 +242,7 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 			// normalizes to (meeting_note) is what the update route takes
 			submitted := orDefault(apiKey, slug)
 			if holder.Kind == "bundled type" {
-				return nil, v2model.ValidationFailed("type key is reserved",
-					v2model.Issue{Path: keyPath,
-						Message: fmt.Sprintf("key %q is taken by bundled type %q — it already exists", submitted, holder.Name)})
+				return nil, s.builtInTypeKeyError(ctx, spaceId, submitted, holder, keyPath)
 			}
 			if holder.Kind == "types" {
 				// several types answer to this slug already: an update by
@@ -376,8 +374,15 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 			}
 		}
 	}
-	if read, err := s.reader.ReadObject(ctx, spaceId, resp.ObjectId); err == nil {
+	// the first view the type editor built shows the type's default
+	// bookkeeping properties; the API's view default hides them
+	// (typeviews.go), and the etag is read after that settles
+	read, warning, err := s.settleCreatedTypeViews(ctx, spaceId, resp.ObjectId, result.Key)
+	if err == nil {
 		result.Etag = ComputeEtag(read.Heads)
+	}
+	if warning != nil {
+		result.Warnings = append(result.Warnings, *warning)
 	}
 	return result, nil
 }
@@ -488,7 +493,8 @@ func typeDetailsFromSnapshot(snapshot *model.SmartBlockSnapshotBase, slug string
 			layout, ok := model.ObjectTypeLayout_value[name]
 			if !ok {
 				return nil, v2model.ValidationFailed("unknown layout name",
-					v2model.Issue{Path: "/properties/recommendedLayout", Message: fmt.Sprintf("unknown layout %q", name), Hint: "common layouts: basic, todo, note, profile"})
+					enumIssue("/properties/recommendedLayout", name, "a layout", typeLayoutNames(),
+						v2model.Issue{Path: "/properties/recommendedLayout", Message: fmt.Sprintf("unknown layout %q", name), Hint: "common layouts: basic, todo, note, profile"}))
 			}
 			details.Fields[bundle.RelationKeyRecommendedLayout.String()] = pbtypes.Int64(int64(layout))
 		}
@@ -1168,11 +1174,11 @@ func iconPatchDetails(icon json.RawMessage) ([]*model.Detail, error) {
 		return nil, err
 	}
 	if err := anyblockjson.Validate(doc); err != nil {
-		return nil, iconPatchError(err)
+		return nil, iconPatchError(err, docLookup(doc))
 	}
 	_, snapshot, err := anyblockjson.Unmarshal(doc, anyblockjson.Options{})
 	if err != nil {
-		return nil, iconPatchError(err)
+		return nil, iconPatchError(err, docLookup(doc))
 	}
 	var out []*model.Detail
 	for _, key := range sortedKeys(snapshot.GetDetails().GetFields()) {
@@ -1190,8 +1196,9 @@ func iconPatchDetails(icon json.RawMessage) ([]*model.Detail, error) {
 }
 
 // iconPatchError re-addresses the probe document's issues onto /icon — the
-// caller sent an icon, not a document.
-func iconPatchError(err error) error {
+// caller sent an icon, not a document. doc is the probe, which an enum
+// verdict's did-you-mean reads the refused value back from.
+func iconPatchError(err error, doc validatedDoc) error {
 	var ve *anyblockjson.ValidationError
 	if !errors.As(err, &ve) {
 		return v2model.ValidationFailed("invalid icon", v2model.Issue{Path: "/icon", Message: err.Error()})
@@ -1202,7 +1209,9 @@ func iconPatchError(err error) error {
 		if trimmed := strings.TrimPrefix(iss.Path, "/icon"); trimmed != iss.Path && trimmed != "" {
 			path += trimmed
 		}
-		issues = append(issues, v2model.Issue{Path: path, Message: iss.Message})
+		tipped := enumTipIssue(v2model.Issue{Path: iss.Path, Message: iss.Message}, doc)
+		tipped.Path = path
+		issues = append(issues, tipped)
 	}
 	return v2model.ValidationFailed("invalid icon", issues...)
 }
@@ -1219,7 +1228,8 @@ func typeDetailValue(key, path string, raw json.RawMessage) (*types.Value, error
 			layout, ok := model.ObjectTypeLayout_value[name]
 			if !ok {
 				return nil, v2model.ValidationFailed("unknown layout name",
-					v2model.Issue{Path: path, Message: fmt.Sprintf("unknown layout %q", name), Hint: "common layouts: basic, todo, note, profile"})
+					enumIssue(path, name, "a layout", typeLayoutNames(),
+						v2model.Issue{Path: path, Message: fmt.Sprintf("unknown layout %q", name), Hint: "common layouts: basic, todo, note, profile"}))
 			}
 			return pbtypes.Int64(int64(layout)), nil
 		}
@@ -1247,8 +1257,9 @@ func typeDetailValue(key, path string, raw json.RawMessage) (*types.Value, error
 			}
 		}
 		return nil, v2model.ValidationFailed("unknown view type",
-			v2model.Issue{Path: path, Message: fmt.Sprintf("unknown view type %q", name),
-				Hint: "one of: " + strings.Join(anyblockjson.ViewTypeNames(), ", ")})
+			enumIssue(path, name, "a view type", anyblockjson.ViewTypeNames(),
+				v2model.Issue{Path: path, Message: fmt.Sprintf("unknown view type %q", name),
+					Hint: "one of: " + strings.Join(anyblockjson.ViewTypeNames(), ", ")}))
 	}
 	if key == "defaultTemplateId" {
 		var id string
@@ -1425,7 +1436,8 @@ func (s *Service) CreateProperty(ctx context.Context, spaceId string, req v2mode
 	format, ok := anyblockjson.FormatByName(req.Format)
 	if !ok {
 		return nil, v2model.ValidationFailed("unknown property format",
-			v2model.Issue{Path: "/format", Message: fmt.Sprintf("unknown format %q", req.Format), Hint: "allowed: text, number, select, multi_select, date, files, checkbox, url, email, phone, objects"})
+			enumIssue("/format", req.Format, "a property format", v2PropertyFormatNames(),
+				v2model.Issue{Path: "/format", Message: fmt.Sprintf("unknown format %q", req.Format), Hint: "allowed: text, number, select, multi_select, date, files, checkbox, url, email, phone, objects"}))
 	}
 	isSelect := format == model.RelationFormat_status || format == model.RelationFormat_tag
 	if len(req.Options) > 0 && !isSelect {
@@ -1594,20 +1606,19 @@ func (s *Service) CreateProperty(ctx context.Context, spaceId string, req v2mode
 	}
 	publicKey := result.Key
 
+	// the options read back in the order the request listed them (a status
+	// in life-cycle order is the order of a kanban grouped by it)
+	var run *optionOrderRun
 	for _, opt := range req.Options {
-		optDetails := &types.Struct{Fields: map[string]*types.Value{
-			// options bind to the STORED relation key (the minted BSON)
-			bundle.RelationKeyRelationKey.String(): pbtypes.String(resp.Key),
-			bundle.RelationKeyName.String():        pbtypes.String(opt.Name),
-			bundle.RelationKeyOrigin.String():      pbtypes.Int64(int64(model.ObjectOrigin_api)),
-		}}
-		if opt.Color != "" {
-			optDetails.Fields[bundle.RelationKeyRelationOptionColor.String()] = pbtypes.String(opt.Color)
+		// options bind to the STORED relation key (the minted BSON)
+		optionId, err := s.createRelationOption(ctx, spaceId, resp.Key, opt.Name, opt.Color)
+		if err != nil {
+			return nil, fmt.Errorf("create option %q of property %s: %w", opt.Name, publicKey, err)
 		}
-		optResp := s.mw.ObjectCreateRelationOption(ctx, &pb.RpcObjectCreateRelationOptionRequest{SpaceId: spaceId, Details: optDetails})
-		if optResp.Error != nil && optResp.Error.Code != pb.RpcObjectCreateRelationOptionResponseError_NULL {
-			return nil, fmt.Errorf("create option %q of property %s: %s", opt.Name, publicKey, optResp.Error.Description)
+		if run == nil {
+			run = s.newOptionOrderRun(spaceId, resp.Key)
 		}
+		s.addToOptionOrderRun(ctx, spaceId, resp.Key, run, optionId)
 		if result.Created == nil {
 			result.Created = &v2model.SideEffects{}
 		}

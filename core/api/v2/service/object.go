@@ -122,7 +122,8 @@ func (q ObjectQuery) validate() (objectReadPlan, error) {
 		plan.markdown = true
 	default:
 		return plan, v2model.ValidationFailed("invalid format value",
-			v2model.Issue{Path: "format", Message: fmt.Sprintf("unknown value %q", q.Format), Hint: "allowed: anyblock, md"})
+			enumIssue("format", q.Format, "a read format", []string{V2FormatAnyblock, V2FormatMd},
+				v2model.Issue{Path: "format", Message: fmt.Sprintf("unknown value %q", q.Format), Hint: "allowed: anyblock, md"}))
 	}
 
 	if q.Include != "" {
@@ -136,7 +137,8 @@ func (q ObjectQuery) validate() (objectReadPlan, error) {
 			case "":
 			default:
 				return plan, v2model.ValidationFailed("invalid include value",
-					v2model.Issue{Path: "include", Message: fmt.Sprintf("unknown value %q", strings.TrimSpace(part)), Hint: "allowed: properties, blocks"})
+					enumIssue("include", strings.TrimSpace(part), "an include value", []string{V2IncludeProperties, V2IncludeBlocks},
+						v2model.Issue{Path: "include", Message: fmt.Sprintf("unknown value %q", strings.TrimSpace(part)), Hint: "allowed: properties, blocks"}))
 			}
 		}
 	}

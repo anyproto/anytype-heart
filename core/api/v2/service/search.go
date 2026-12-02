@@ -775,8 +775,10 @@ func mapFilterCodecError(err error, fromString bool) error {
 		if fromString {
 			path = "/filter"
 		}
-		issues = append(issues, v2model.Issue{Path: path, Message: iss.Message}.
-			Hintf("the filter node shape is on %s", v2model.RefGetSchema("filters")))
+		// the codec's unknown-condition verdict names the value refused, so
+		// it gets its did-you-mean without the filters at hand
+		issues = append(issues, enumTipIssue(v2model.Issue{Path: path, Message: iss.Message}.
+			Hintf("the filter node shape is on %s", v2model.RefGetSchema("filters")), nil))
 	}
 	return v2model.ValidationFailed("invalid filters", issues...)
 }

@@ -25,5 +25,6 @@ func TestForwarderContract(t *testing.T) {
 	assert.LessOrEqual(t, contract.Workers, mcpMaxCallsPerKey, "the forwarder must not run more calls than heart admits per key")
 	assert.LessOrEqual(t, contract.Workers, mcpMaxQueue, "nor more than one session queues")
 	assert.Greater(t, contract.ExchangeTimeout, mcpCallTimeout, "the forwarder must outwait heart's own call timeout")
+	assert.Greater(t, contract.ExchangeTimeout, mcpAdmitWait+mcpCallTimeout, "and a call that first queued for a slot")
 	assert.Equal(t, []string{string(wrapper.TierSmall), string(wrapper.TierLarge), string(wrapper.TierFull)}, contract.Tiers)
 }

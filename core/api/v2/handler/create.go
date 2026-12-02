@@ -88,7 +88,7 @@ func respondV2Create(c *gin.Context, result *v2model.CreateResult, createdStatus
 // CreateObjectHandler creates an object from an AnyBlock document or the shortcut
 //
 //	@Summary		Create an object
-//	@Description	Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. Use `template` to choose a template or omit it to use the type's `default_template`. Unknown type and property keys are rejected. New select options require `create_missing_options=true`.
+//	@Description	Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists.
 //	@Id				create_object
 //	@Tags			Objects
 //	@Accept			json
@@ -150,7 +150,7 @@ func CreateTemplateHandler(s *v2service.Service) gin.HandlerFunc {
 // CreateTypeHandler creates a type from a kind:"object_type" document
 //
 //	@Summary		Create a type
-//	@Description	A `property_definitions` entry naming a property that does not exist creates it alongside the type. The body is either the flat type body or an AnyBlock document with kind "object_type"; `kind` or `type_settings` picks the document form.
+//	@Description	A `property_definitions` entry naming an unknown property creates it, with the options it lists. The body is the flat type body or an AnyBlock document with kind "object_type" (`kind` or `type_settings` picks it). A type's own views are where its objects are browsed: add a kanban grouped by its status and a table of its useful fields with update_type insert_view.
 //	@Id				create_type
 //	@Tags			Types
 //	@Accept			json
@@ -530,14 +530,15 @@ func SchemaIndexHandler(s *v2service.Service) gin.HandlerFunc {
 	}
 }
 
-// SchemaKindHandler serves one kind's schema + worked example
+// SchemaKindHandler serves one kind's schema + worked example, or a guide's
+// markdown (kind guide)
 //
 //	@Summary	Get a schema
 //	@Id			get_schema
 //	@Tags		Schemas
 //	@Produce	json
-//	@Param		kind	path		string				true	"Schema kind, as listed by GET /v2/schemas"
-//	@Success	200		{object}	v2model.SchemaEntry	"Schema + example"
+//	@Param		kind	path		string				true	"Schema kind, as listed by GET /v2/schemas; guide: how to build for someone"
+//	@Success	200		{object}	v2model.SchemaEntry	"Schema + example, or a guide's markdown"
 //	@Failure	404		{object}	v2model.Error		"Unknown kind"
 //	@Security	bearerauth
 //	@Router		/v2/schemas/{kind} [get]

@@ -39,7 +39,7 @@
     "additionalProperties": false,
     "properties": {
      "kind": {
-      "description": "Schema kind, as listed by `list_schemas`",
+      "description": "Schema kind, as listed by `list_schemas`; guide: how to build for someone",
       "type": "string"
      }
     },
@@ -244,7 +244,7 @@
   },
   {
    "name": "list_spaces",
-   "description": "List spaces. Returns the live spaces this API key can access, including one still loading on this device. A deleted, left, or still-joining space does not appear. has_not_granted_spaces is true when the key's grant excludes other live user spaces; if a requested space is missing, ask the user to grant access. The flag is independent of pagination: total and has_more describe only accessible spaces.",
+   "description": "List spaces. The Anytype app calls a space a channel: a channel the user names is a space here, not a chat. Returns the live spaces this API key can access, including one still loading; deleted, left or still-joining ones do not appear. has_not_granted_spaces is true when the key's grant excludes other live spaces: if one is missing, ask the user to grant access. total counts accessible spaces only.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -271,7 +271,7 @@
   },
   {
    "name": "create_space",
-   "description": "Create a space. A retry the server already handled makes a second space unless it carries the same idempotency key. A dry run validates the body and stops there; creating a space cannot be simulated.",
+   "description": "Create a space. The Anytype app calls a space a channel: create one when the user asks for a new channel. Every call creates a new space, so after a lost reply check list_spaces before calling again. A dry run validates the body and stops there; creating a space cannot be simulated.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -298,7 +298,7 @@
   },
   {
    "name": "get_space",
-   "description": "Get a space. Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
+   "description": "Get a space. The Anytype app calls a space a channel. Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -322,7 +322,7 @@
   },
   {
    "name": "update_space",
-   "description": "Update a space. At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.",
+   "description": "Update a space. The Anytype app calls a space a channel. At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -883,7 +883,7 @@
   },
   {
    "name": "create_object",
-   "description": "Create an object. Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. Use `template` to choose a template or omit it to use the type's `default_template`. Unknown type and property keys are rejected. New select options require `create_missing_options=true`. The document form's schema and a worked example come from `get_schema` with kind: object; the other forms need no lookup.",
+   "description": "Create an object. Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists. The document form's schema and a worked example come from `get_schema` with kind: object; the other forms need no lookup.",
    "inputSchema": {
     "anyOf": [
      {
@@ -892,7 +892,6 @@
        "create_missing_options": {},
        "dry_run": {},
        "layout_width_percent": {
-        "description": "Page width from 100 to 200 percent. Omit for the template or type default. Out-of-range values clamp with a warning.",
         "type": "number"
        },
        "markdown": {},
@@ -912,7 +911,6 @@
           "null"
          ]
         },
-        "description": "property key → value. A list-shaped key takes an array of option names or object ids; a date takes a date string such as 2026-08-01 or 2026-08-01T09:30:00Z rather than unix seconds",
         "maxProperties": 128,
         "type": "object"
        },
@@ -979,6 +977,7 @@
       "type": "object"
      },
      "kind": {
+      "description": "document kind: omit it for an ordinary object; template makes a template",
       "enum": [
        "page",
        "template"
@@ -1962,7 +1961,7 @@
       "type": "string"
      },
      "views": {
-      "description": "the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All",
+      "description": "the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here; and except groups: a kanban here takes its columns in option order, and update_view can set them), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All",
       "items": {
        "properties": {
         "alternate_rows": {
@@ -2732,7 +2731,7 @@
       "type": "array"
      },
      "space_id": {
-      "description": "Space id, from `list_spaces`",
+      "description": "Space id, from `list_spaces` (every space: `search_global`)",
       "type": "string"
      },
      "type": {
@@ -2999,7 +2998,7 @@
   },
   {
    "name": "create_type",
-   "description": "Create a type. A `property_definitions` entry naming a property that does not exist creates it alongside the type. The body is either the flat type body or an AnyBlock document with kind \"object_type\"; `kind` or `type_settings` picks the document form. The document form's schema and a worked example come from `get_schema` with kind: type_document; the other forms need no lookup.",
+   "description": "Create a type. A `property_definitions` entry naming an unknown property creates it, with the options it lists. The body is the flat type body or an AnyBlock document with kind \"object_type\" (`kind` or `type_settings` picks it). A type's own views are where its objects are browsed: add a kanban grouped by its status and a table of its useful fields with update_type insert_view. The document form's schema and a worked example come from `get_schema` with kind: type_document; the other forms need no lookup.",
    "inputSchema": {
     "anyOf": [
      {
@@ -3013,7 +3012,6 @@
        "dry_run": {},
        "icon": {
         "additionalProperties": false,
-        "description": "give format plus its own member: emoji, name or file",
         "oneOf": [
          {
           "properties": {
@@ -3205,7 +3203,7 @@
        "description": "names its property by name or by property, one of the two",
        "properties": {
         "format": {
-         "description": "the new property's format; omit it and an unknown name is created as text",
+         "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
          "enum": [
           "text",
           "number",
@@ -3228,7 +3226,7 @@
          "type": "string"
         },
         "options": {
-         "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+         "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
          "items": {
           "additionalProperties": false,
           "properties": {
@@ -3574,7 +3572,7 @@
        "description": "names its property by name or by property, one of the two",
        "properties": {
         "format": {
-         "description": "the new property's format; omit it and an unknown name is created as text",
+         "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
          "enum": [
           "text",
           "number",
@@ -3597,7 +3595,7 @@
          "type": "string"
         },
         "options": {
-         "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+         "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
          "items": {
           "additionalProperties": false,
           "properties": {
@@ -3698,7 +3696,7 @@
          "description": "names its property by name or by property, one of the two",
          "properties": {
           "format": {
-           "description": "the new property's format; omit it and an unknown name is created as text",
+           "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
            "enum": [
             "text",
             "number",
@@ -3721,7 +3719,7 @@
            "type": "string"
           },
           "options": {
-           "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+           "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
            "items": {
             "additionalProperties": false,
             "properties": {

@@ -408,11 +408,11 @@ func kindSkeleton(kind string) (map[string]any, []string, error) {
 			continue
 		}
 		if v, ok := member["const"]; ok {
-			skeleton[name] = map[string]any{"const": v}
+			skeleton[name] = kindDescribed(name, map[string]any{"const": v}, member)
 			continue
 		}
 		if v, ok := member["enum"].([]any); ok && len(v) <= maxSkeletonEnum {
-			skeleton[name] = map[string]any{"enum": v}
+			skeleton[name] = kindDescribed(name, map[string]any{"enum": v}, member)
 			continue
 		}
 		if name == "layout_width_percent" {
@@ -459,6 +459,17 @@ func kindSkeleton(kind string) (map[string]any, []string, error) {
 		skeleton[name] = listed
 	}
 	return skeleton, required, nil
+}
+
+// kindDescribed carries the `kind` member's description onto its skeleton:
+// its name invites a wrong value (create_object's kind, which an ordinary
+// object omits, drew kind "object"). Other members' descriptions stay with
+// the lookup, as the skeleton's budget asks.
+func kindDescribed(name string, skeleton, member map[string]any) map[string]any {
+	if d, ok := member["description"].(string); ok && d != "" && name == "kind" {
+		skeleton["description"] = d
+	}
+	return skeleton
 }
 
 // envelope is `{"ops":[…]}` with the op vocabulary closed and each op's

@@ -44,7 +44,8 @@ func ParseIdsShape(raw string) (full bool, err error) {
 		return true, nil
 	default:
 		return false, v2model.ValidationFailed("invalid ids value",
-			v2model.Issue{Path: "ids", Message: fmt.Sprintf("unknown value %q", raw), Hint: "allowed: compact, full"})
+			enumIssue("ids", raw, "an ids value", []string{V2IdsCompact, V2IdsFull},
+				v2model.Issue{Path: "ids", Message: fmt.Sprintf("unknown value %q", raw), Hint: "allowed: compact, full"}))
 	}
 }
 

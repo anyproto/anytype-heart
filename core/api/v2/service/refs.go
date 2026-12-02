@@ -177,10 +177,76 @@ func (s *Service) typeNotFoundError(spaceId, typeKey string, v errKeys) error {
 		return v2model.NewError(http.StatusNotFound, v2model.CodeNotFound,
 			fmt.Sprintf("type %q not found in space %q — it was removed; %s", typeKey, spaceId, listKnown(v.typesWord(), known)), issue)
 	}
+	// a built-in type the space has not installed: the key is right, the
+	// type is just not here yet (the eval's get_type recipe after create_type
+	// recipe was refused as reserved)
+	if builtIn, found, removed, err := s.builtInTypeState(context.Background(), spaceId, typeKey); found && !removed && err == nil {
+		return v2model.NotFound(fmt.Sprintf("type %q is the built-in type %q, not installed in space %q: creating an object with type %q installs it",
+			typeKey, builtIn.Name, spaceId, builtIn.Slug))
+	}
 	return notFoundWithKeys(
 		fmt.Sprintf("type %q not found in space %q", typeKey, spaceId),
 		"type", typeKey, v.typesWord(), s.knownTypeKeys(spaceId, v),
 		v2model.Hintf("list all with %s", v2model.RefListTypes(spaceId)))
+}
+
+// builtInType names a built-in (bundled) type: its stored key, the slug the
+// API addresses it by, and its display name.
+type builtInType struct {
+	Key, Slug, Name string
+}
+
+// builtInTypeState is what this space has of the built-in type a term names:
+// found says the term names a built-in the space has NOT installed live, and
+// removed that the space removed it. A create_object naming an uninstalled
+// built-in installs it (the create adapter's bundled install); a removed one
+// it refuses.
+func (s *Service) builtInTypeState(ctx context.Context, spaceId, term string) (builtIn builtInType, found, removed bool, err error) {
+	entries, err := s.liveTypes(spaceId)
+	if err != nil {
+		return builtInType{}, false, false, err
+	}
+	entry, ok, ambiguous, err := s.resolveTypeInput(spaceId, term, entries)
+	if err != nil {
+		return builtInType{}, false, false, err
+	}
+	if !ok || len(ambiguous) > 0 || entry.Id != "" || !bundle.HasObjectTypeByKey(domain.TypeKey(entry.Key)) {
+		return builtInType{}, false, false, nil
+	}
+	builtIn = builtInType{Key: entry.Key, Slug: bundle.TypeApiSlug(entry.Key), Name: entry.Name}
+	removedSet, err := s.bundledTypeRemovalSet(spaceId)
+	if err != nil {
+		return builtIn, true, false, err
+	}
+	removed, err = s.bundledTypeRemoved(ctx, spaceId, entries, removedSet, entry.Key)
+	return builtIn, true, removed, err
+}
+
+// builtInTypeKeyError refuses a create_type whose key (or the key its name
+// derives) is a built-in type's. It used to say the key "is taken by bundled
+// type 'Recipe' — it already exists", while the type was not installed:
+// list_types did not show it and get_type answered not found, so the caller
+// minted kitchen_recipe and a second type named "Contact" instead. The
+// refusal now says whether the space has the built-in, and how to use it.
+func (s *Service) builtInTypeKeyError(ctx context.Context, spaceId, submitted string, holder slugHolder, path string) error {
+	builtIn, found, removed, err := s.builtInTypeState(ctx, spaceId, holder.Key)
+	switch {
+	case found && err == nil && !removed:
+		return v2model.ValidationFailed("type key belongs to a built-in type",
+			v2model.Issue{Path: path,
+				Message: fmt.Sprintf("%q is the key of the built-in type %q, which this space has not installed yet", submitted, builtIn.Name),
+			}.Hintf("to use it, create an object with type %q (%s) — that installs it — then add fields with %s; or choose another key and a name of its own",
+				builtIn.Slug, v2model.NewRef(v2model.OpCreateObject, "space_id", spaceId), v2model.RefUpdateType(spaceId, builtIn.Slug)))
+	case found && err == nil && removed:
+		return v2model.ValidationFailed("type key belongs to a built-in type",
+			v2model.Issue{Path: path,
+				Message: fmt.Sprintf("%q is the key of the built-in type %q, which this space removed", submitted, builtIn.Name),
+			}.WithHint(v2model.Plain("choose another key and a name of its own")))
+	}
+	return v2model.ValidationFailed("type key belongs to a built-in type",
+		v2model.Issue{Path: path,
+			Message: fmt.Sprintf("%q is the key of the built-in type %q", submitted, holder.Name),
+		}.WithHint(v2model.Plain("choose another key and a name of its own")))
 }
 
 // propertyNotFoundError is typeNotFoundError's sibling for property-KEY

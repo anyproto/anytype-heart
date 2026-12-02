@@ -263,6 +263,8 @@ func trimAPIDocumentEnvelope(fields map[string]json.RawMessage) {
 type apiV2KindNarrowing struct {
 	// kinds is the closed `kind` vocabulary; one value becomes a const
 	kinds []string
+	// kindDescription describes `kind` where its name invites a wrong value
+	kindDescription string
 	// drop are root members the operation refuses or ignores
 	drop []string
 	// require are root members the operation demands
@@ -285,8 +287,11 @@ var apiV2KindNarrowings = map[string]apiV2KindNarrowing{
 	// format on every kind here
 	"object": {
 		kinds: documentCreateKindNames(),
-		drop:  []string{"type_settings", "uninstalled"},
-		add:   map[string]string{"template": apiV2TemplateMember},
+		// the lookup that serves this schema is kind object, and callers
+		// sent kind "object" (endpointKindIssues)
+		kindDescription: apiV2ObjectKindDescription,
+		drop:            []string{"type_settings", "uninstalled"},
+		add:             map[string]string{"template": apiV2TemplateMember},
 	},
 	// POST templates: kind and type default to template, the target type
 	// is required (createFromDocument with requireTemplate); a template of
@@ -303,6 +308,10 @@ var apiV2KindNarrowings = map[string]apiV2KindNarrowing{
 		drop:  []string{typeDocumentRefusedOnCreate, "template_for", "collection_items", "query_source", "layout_width_percent"},
 	},
 }
+
+// apiV2ObjectKindDescription describes create_object's `kind`: the
+// document's kind, which an ordinary object leaves out.
+const apiV2ObjectKindDescription = "document kind: omit it for an ordinary object; template makes a template"
 
 // documentCreateKindNames is documentCreateKinds without the omitted
 // spelling, sorted: the closed vocabulary a schema can state.
@@ -380,6 +389,9 @@ func narrowDocumentSchema(raw []byte, n apiV2KindNarrowing) ([]byte, error) {
 		props["kind"] = map[string]any{"const": n.kinds[0]}
 	default:
 		props["kind"] = map[string]any{"enum": n.kinds}
+	}
+	if kind, ok := props["kind"].(map[string]any); ok && n.kindDescription != "" {
+		kind["description"] = n.kindDescription
 	}
 	for member, schema := range n.add {
 		var node any

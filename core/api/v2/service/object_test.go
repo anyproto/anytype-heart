@@ -47,6 +47,10 @@ type v2Fixture struct {
 	// by adding its id; probeErr, when set, is the error every probe fails with
 	deleted  map[string]bool
 	probeErr error
+	// optionOrders records every RelationOptionSetOrder call, in order; the
+	// fixture's stand-in for the order service also writes the orderIds it
+	// assigns onto the option rows the store holds (fakeOptionOrder)
+	optionOrders []*pb.RpcRelationOptionSetOrderRequest
 }
 
 // newV2FixtureBare builds the service with an empty tech space (no space
@@ -110,7 +114,46 @@ func newV2FixtureBare(t *testing.T) *v2Fixture {
 		func(_ context.Context, _ string, objectId string) (bool, error) {
 			return fx.deleted[objectId], fx.probeErr
 		}).Maybe()
+	mwMock.EXPECT().RelationOptionSetOrder(mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, req *pb.RpcRelationOptionSetOrderRequest) *pb.RpcRelationOptionSetOrderResponse {
+			return fx.fakeOptionOrder(ctx, req)
+		}).Maybe()
 	return fx
+}
+
+// fakeOptionOrder stands in for the order service behind
+// RelationOptionSetOrder (core/order): walking the requested order, an option
+// whose orderId already sorts after the previous one keeps it, any other gets
+// a fresh one after the previous. Fresh ids only ever append ("n" < "nn"),
+// which is all an API request asks of it. Options the store does not hold are
+// skipped.
+func (fx *v2Fixture) fakeOptionOrder(ctx context.Context, req *pb.RpcRelationOptionSetOrderRequest) *pb.RpcRelationOptionSetOrderResponse {
+	fx.optionOrders = append(fx.optionOrders, req)
+	index := fx.objectStore.SpaceIndex(req.SpaceId)
+	prev := ""
+	assigned := make([]string, 0, len(req.RelationOptionOrder))
+	for _, id := range req.RelationOptionOrder {
+		details, err := index.GetDetails(id)
+		if err != nil || details == nil || details.GetString(bundle.RelationKeyId) == "" {
+			assigned = append(assigned, "")
+			continue
+		}
+		current := details.GetString(bundle.RelationKeyOrderId)
+		if current == "" || current <= prev {
+			current = prev + "n"
+			details.SetString(bundle.RelationKeyOrderId, current)
+			if err := index.UpdateObjectDetails(ctx, id, details); err != nil {
+				return &pb.RpcRelationOptionSetOrderResponse{Error: &pb.RpcRelationOptionSetOrderResponseError{
+					Code: pb.RpcRelationOptionSetOrderResponseError_UNKNOWN_ERROR, Description: err.Error()}}
+			}
+		}
+		prev = current
+		assigned = append(assigned, current)
+	}
+	return &pb.RpcRelationOptionSetOrderResponse{
+		Error:               &pb.RpcRelationOptionSetOrderResponseError{Code: pb.RpcRelationOptionSetOrderResponseError_NULL},
+		RelationOptionOrder: assigned,
+	}
 }
 
 // newV2Fixture builds the service with the default test space registered, so

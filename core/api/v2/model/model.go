@@ -723,13 +723,17 @@ type SchemaEntry struct {
 	ExampleBody     json.RawMessage `json:"example_body,omitempty" swaggertype:"object"`
 	Grammar         string          `json:"grammar,omitempty"`
 	GrammarExamples []string        `json:"grammar_examples,omitempty"`
+	// A guide kind's markdown text; schema, example and endpoint are then empty
+	Guide string `json:"guide,omitempty"`
 }
 
 // SchemaIndex is the GET /v2/schemas payload. Ops lists the PATCH
-// ops (per-op schemas at /v2/schemas/ops/{op}).
+// ops (per-op schemas at /v2/schemas/ops/{op}); Guides lists the markdown
+// guides served under the same route, which have no schema.
 type SchemaIndex struct {
-	Kinds []SchemaIndexEntry `json:"kinds"`
-	Ops   []SchemaIndexEntry `json:"ops,omitempty"`
+	Kinds  []SchemaIndexEntry `json:"kinds"`
+	Ops    []SchemaIndexEntry `json:"ops,omitempty"`
+	Guides []SchemaGuideEntry `json:"guides,omitempty"`
 }
 
 // SchemaIndexEntry is one row of the schema index.
@@ -737,6 +741,14 @@ type SchemaIndexEntry struct {
 	Kind     string `json:"kind"`
 	Endpoint string `json:"endpoint"`
 	Url      string `json:"url"`
+}
+
+// SchemaGuideEntry is one guide of the schema index: read it with the
+// schema lookup under its kind.
+type SchemaGuideEntry struct {
+	Kind        string `json:"kind"`
+	Description string `json:"description"`
+	Url         string `json:"url"`
 }
 
 //

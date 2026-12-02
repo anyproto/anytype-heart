@@ -331,8 +331,9 @@ func TestMCPAdmissionBeforeTheBody(t *testing.T) {
 	t.Run("a key at its call limit is refused before its body is read, full tier included", func(t *testing.T) {
 		fx := mcpFixture(t)
 		fx.Server.mcp.callsPer = 1
-		release, ok := fx.Server.mcp.admit("keyB")
-		require.True(t, ok)
+		fx.Server.mcp.admitWait = 20 * time.Millisecond
+		release, refused := fx.Server.mcp.admit(context.Background(), "keyB")
+		require.Empty(t, refused)
 		w := fx.mcpDo(t, mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)})
 		assert.Equal(t, http.StatusTooManyRequests, w.Code)
 		release()
@@ -353,11 +354,139 @@ func TestMCPAdmissionBeforeTheBody(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer keyA")
 		fx.Engine().ServeHTTP(w, req)
 		assert.Equal(t, http.StatusRequestTimeout, w.Code)
-		release, ok := fx.Server.mcp.admit("keyA")
-		assert.True(t, ok, "the timed-out request gave its slot back")
-		if ok {
+		fx.Server.mcp.admitWait = 20 * time.Millisecond
+		release, refused := fx.Server.mcp.admit(context.Background(), "keyA")
+		assert.Empty(t, refused, "the timed-out request gave its slot back")
+		if refused == "" {
 			release()
 		}
+	})
+}
+
+// TestMCPCallsOverTheKeyLimitQueue: a call past the key's in-flight limit
+// waits for a slot instead of being refused at once — a client's parallel
+// read burst is served in turn — and is refused only when the bounded wait
+// runs out, when its request ends first, or when too many calls already
+// wait. The limit itself holds throughout.
+func TestMCPCallsOverTheKeyLimitQueue(t *testing.T) {
+	t.Run("a call over the limit runs once a slot frees", func(t *testing.T) {
+		fx := mcpFixture(t)
+		fx.Server.mcp.callsPer = 1
+		fx.Server.mcp.admitWait = 5 * time.Second
+		release, refused := fx.Server.mcp.admit(context.Background(), "keyB")
+		require.Empty(t, refused)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- fx.mcpDo(t, mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)})
+		}()
+		select {
+		case <-done:
+			t.Fatal("the call ran while the only slot was held")
+		case <-time.After(50 * time.Millisecond):
+		}
+		release()
+		select {
+		case w := <-done:
+			assert.Equal(t, http.StatusOK, w.Code, "the queued call was served")
+		case <-time.After(5 * time.Second):
+			t.Fatal("the queued call never ran after the slot freed")
+		}
+	})
+	t.Run("the limit holds while calls queue", func(t *testing.T) {
+		m := newMCPSessions()
+		m.callsPer = 2
+		m.admitWait = 5 * time.Second
+		var running, peak atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				release, refused := m.admit(context.Background(), "keyA")
+				if refused != "" {
+					t.Errorf("refused: %s", refused)
+					return
+				}
+				n := running.Add(1)
+				for {
+					p := peak.Load()
+					if n <= p || peak.CompareAndSwap(p, n) {
+						break
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+				running.Add(-1)
+				release()
+			}()
+		}
+		wg.Wait()
+		assert.LessOrEqual(t, peak.Load(), int32(2), "never more than the key's limit at once")
+	})
+	t.Run("a wait that runs out is refused with 429 naming the limit", func(t *testing.T) {
+		fx := mcpFixture(t)
+		fx.Server.mcp.callsPer = 1
+		fx.Server.mcp.admitWait = 30 * time.Millisecond
+		release, refused := fx.Server.mcp.admit(context.Background(), "keyB")
+		require.Empty(t, refused)
+		defer release()
+		w := fx.mcpDo(t, mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)})
+		assert.Equal(t, http.StatusTooManyRequests, w.Code)
+		assert.Contains(t, w.Body.String(), "at most 1 run at once")
+		assert.Contains(t, w.Body.String(), "none finished within 30ms")
+	})
+	t.Run("a waiting call gives up when its request ends", func(t *testing.T) {
+		m := newMCPSessions()
+		m.callsPer = 1
+		release, refused := m.admit(context.Background(), "keyA")
+		require.Empty(t, refused)
+		defer release()
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		_, refused = m.admit(ctx, "keyA")
+		assert.Contains(t, refused, "the request ended while it waited")
+		assert.Less(t, time.Since(start), 5*time.Second, "it did not wait out the whole admission window")
+	})
+	t.Run("past the waiting bound a call is refused at once", func(t *testing.T) {
+		m := newMCPSessions()
+		m.callsPer = 1
+		m.maxWaiting = 1
+		release, refused := m.admit(context.Background(), "keyA")
+		require.Empty(t, refused)
+		defer release()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		waiting := make(chan string, 1)
+		go func() {
+			_, r := m.admit(ctx, "keyA")
+			waiting <- r
+		}()
+		require.Eventually(t, func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.gates["keyA"].waiting == 1
+		}, time.Second, 5*time.Millisecond)
+		start := time.Now()
+		_, refused = m.admit(context.Background(), "keyA")
+		assert.Contains(t, refused, "1 more may wait")
+		assert.Less(t, time.Since(start), time.Second)
+		cancel()
+		<-waiting
+	})
+	t.Run("another key is not held up by a busy one", func(t *testing.T) {
+		m := newMCPSessions()
+		m.callsPer = 1
+		release, refused := m.admit(context.Background(), "keyA")
+		require.Empty(t, refused)
+		defer release()
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		other, refused := m.admit(ctx, "keyB")
+		require.Empty(t, refused)
+		other()
 	})
 }
 

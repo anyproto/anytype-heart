@@ -117,3 +117,73 @@ func Test_GrouperTags(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, groups, 5)
 }
+
+// Test_GrouperStatusOrder: a select board with no stored group order shows its
+// columns in option order — by orderId, options without one after, then by
+// name — with the no-value column first. The store lists options in no
+// defined order, so without the sort the columns came in whatever order the
+// index returned them.
+func Test_GrouperStatusOrder(t *testing.T) {
+	const spaceId = "space1"
+	a := new(app.App)
+	tp := mock_typeprovider.NewMockSmartBlockTypeProvider(t)
+	tp.EXPECT().Name().Return("typeprovider")
+	tp.EXPECT().Init(a).Return(nil)
+	objectStore := objectstore.NewStoreFixture(t)
+	kanbanSrv := New()
+	require.NoError(t, a.Register(objectStore).Register(kanbanSrv).Register(tp).Start(context.Background()))
+
+	// given: a status declared Suggested, Upcoming, Watched (orderIds a, b,
+	// c, added to the store out of that order), an option the app created
+	// without an orderId, and a later twin of "Upcoming"
+	store := objectStore.SpaceIndex(spaceId)
+	require.NoError(t, store.UpdateObjectDetails(context.Background(), "rel-stage", domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+		bundle.RelationKeyId:             domain.String("rel-stage"),
+		bundle.RelationKeyUniqueKey:      domain.String("rel-stage"),
+		bundle.RelationKeyRelationKey:    domain.String("stage"),
+		bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+		bundle.RelationKeyType:           domain.String(bundle.TypeKeyRelation.URL()),
+		bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relation)),
+	})))
+	for _, option := range []struct{ id, name, orderId string }{
+		{"opt-watched", "Watched", "c"},
+		{"opt-dropped", "Dropped", ""},
+		{"opt-upcoming-twin", "Upcoming", "d"},
+		{"opt-suggested", "Suggested", "a"},
+		{"opt-upcoming", "Upcoming", "b"},
+	} {
+		details := map[domain.RelationKey]domain.Value{
+			bundle.RelationKeyId:             domain.String(option.id),
+			bundle.RelationKeyName:           domain.String(option.name),
+			bundle.RelationKeyRelationKey:    domain.String("stage"),
+			bundle.RelationKeyType:           domain.String(bundle.TypeKeyRelationOption.URL()),
+			bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
+		}
+		if option.orderId != "" {
+			details[bundle.RelationKeyOrderId] = domain.String(option.orderId)
+		}
+		require.NoError(t, store.UpdateObjectDetails(context.Background(), option.id, domain.NewDetailsFromMap(details)))
+	}
+
+	// when
+	grouper, err := kanbanSrv.Grouper(spaceId, "stage")
+	require.NoError(t, err)
+	require.NoError(t, grouper.InitGroups(spaceId, nil))
+	groups, err := grouper.MakeDataViewGroups()
+	require.NoError(t, err)
+
+	// then: the twin's name is one column, carried by the first in option order
+	require.Equal(t, []string{"empty", "opt-suggested", "opt-upcoming", "opt-watched", "opt-dropped"}, GroupsToStrSlice(groups))
+
+	t.Run("a reorder in the app moves the column", func(t *testing.T) {
+		details, err := store.GetDetails("opt-watched")
+		require.NoError(t, err)
+		details.SetString(bundle.RelationKeyOrderId, "0")
+		require.NoError(t, store.UpdateObjectDetails(context.Background(), "opt-watched", details))
+
+		require.NoError(t, grouper.InitGroups(spaceId, nil))
+		groups, err := grouper.MakeDataViewGroups()
+		require.NoError(t, err)
+		require.Equal(t, []string{"empty", "opt-watched", "opt-suggested", "opt-upcoming", "opt-dropped"}, GroupsToStrSlice(groups))
+	})
+}

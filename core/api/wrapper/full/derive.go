@@ -658,7 +658,6 @@ func (h hoister) hoist(body map[string]any) (bool, error) {
 		var branchRequired []string
 		for _, m := range perBranch[i] {
 			if len(spellings[m.name]) > 1 {
-				markers[m.name] = m.schema
 				if _, ok := h.props[m.name]; !ok {
 					unconstrained := map[string]any{}
 					if sm, ok := m.schema.(map[string]any); ok {
@@ -668,6 +667,7 @@ func (h hoister) hoist(body map[string]any) (bool, error) {
 					}
 					h.props[m.name] = unconstrained
 				}
+				markers[m.name] = withoutRootDescription(m.schema, h.props[m.name])
 			} else {
 				markers[m.name] = map[string]any{}
 				if _, ok := h.props[m.name]; !ok {
@@ -704,6 +704,29 @@ func (h hoister) hoist(body map[string]any) (bool, error) {
 		h.root["description"] = desc
 	}
 	return open, nil
+}
+
+// withoutRootDescription is a branch's schema for a member without the
+// description the root entry already carries word for word: the root took
+// it from this branch, and tools/list paid for the text twice. A branch
+// whose description differs keeps its own.
+func withoutRootDescription(schema, root any) any {
+	sm, ok := schema.(map[string]any)
+	if !ok {
+		return schema
+	}
+	rm, _ := root.(map[string]any)
+	d, isText := sm["description"].(string)
+	if rd, _ := rm["description"].(string); !isText || rd != d {
+		return schema
+	}
+	out := make(map[string]any, len(sm)-1)
+	for k, v := range sm {
+		if k != "description" {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // bodyProperties returns a body schema's properties map, or nil.

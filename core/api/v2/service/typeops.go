@@ -27,6 +27,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -348,10 +349,14 @@ func (s *Service) planTypeOps(spaceId, typeId string, ops []json.RawMessage, ent
 				v2model.Issue{Path: opPath + "/op", Message: "missing op",
 					Hint: "allowed ops: " + strings.Join(v2TypeOpNames, ", ")})
 		default:
-			err = v2model.ValidationFailed(fmt.Sprintf("unknown op %q on a type", probe.Op),
-				v2model.Issue{Path: opPath + "/op",
-					Message: fmt.Sprintf("a type takes %s", strings.Join(v2TypeOpNames, ", ")),
-				}.Hintf("blocks, views and property values are edited on the object surface through %s", v2model.NewRef(v2model.OpPatchObject, "space_id", spaceId)))
+			issue := v2model.Issue{Path: opPath + "/op",
+				Message: fmt.Sprintf("a type takes %s", strings.Join(v2TypeOpNames, ", ")),
+			}.Hintf("blocks, views and property values are edited on the object surface through %s", v2model.NewRef(v2model.OpPatchObject, "space_id", spaceId))
+			if !slices.Contains(v2OpNames, probe.Op) {
+				// an object op is refused for its surface, not as a typo
+				issue = enumIssue(opPath+"/op", probe.Op, "a type op", v2TypeOpNames, issue)
+			}
+			err = v2model.ValidationFailed(fmt.Sprintf("unknown op %q on a type", probe.Op), issue)
 		}
 		if err != nil {
 			return nil, err
@@ -701,9 +706,10 @@ func typeOpSection(raw json.RawMessage, opPath string) (section string, stated b
 		}
 	}
 	return "", false, v2model.ValidationFailed("unknown section",
-		v2model.Issue{Path: opPath + "/section",
-			Message: fmt.Sprintf("%q is not a section this channel writes", name),
-			Hint:    "use " + strings.Join(v2TypeAuthorableSections, " or ") + ", or null for the plain field list"})
+		enumIssue(opPath+"/section", name, "a section this channel writes", v2TypeAuthorableSections,
+			v2model.Issue{Path: opPath + "/section",
+				Message: fmt.Sprintf("%q is not a section this channel writes", name),
+				Hint:    "use " + strings.Join(v2TypeAuthorableSections, " or ") + ", or null for the plain field list"}))
 }
 
 //

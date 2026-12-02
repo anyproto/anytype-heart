@@ -112,16 +112,18 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 			`"type":"object","additionalProperties":false,"description":"names its property by name or by property, one of the two","properties":{` +
 			`"name":{"type":"string","minLength":1,"maxLength":128,"description":"the property's display name, e.g. Due date; an unknown one is created"},` +
 			`"property":{"type":"string","minLength":1,"maxLength":256,"description":"the property by the key the space serves, for one that exists"},` +
-			`"format":{"type":"string","enum":[` + v2PropertyFormatEnum + `],"description":"the new property's format; omit it and an unknown name is created as text"},` +
+			`"format":{"type":"string","enum":[` + v2PropertyFormatEnum + `],"description":"the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image"},` +
 			`"section":{"type":"string","enum":["featured","hidden"],"description":"featured shows the property on the object itself"},` +
-			`"options":{"type":"array","maxItems":100,"description":"select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true","items":{` +
+			`"options":{"type":"array","maxItems":100,"description":"select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true","items":{` +
 			`"type":"object","additionalProperties":false,"required":["name"],"properties":{` +
 			`"name":{"type":"string","minLength":1,"maxLength":4096},"color":{"type":"string","maxLength":64}}}}}}}}}`,
-		// no `options` here on purpose: declaring them needs
-		// ?create_missing_options=true, and an example that only works with a
-		// non-default query param is one a caller copies and gets refused.
-		// The `property` kind demonstrates options, where they need no flag.
-		example: `{"name":"Plant","plural_name":"Plants","icon":{"format":"emoji","emoji":"🌱"},"layout":"basic","property_definitions":[{"name":"Location","format":"select"},{"name":"Watered","format":"date","section":"featured"}]}`,
+		// A type the way it reads best in the app, because callers copy the
+		// example's shape: an icon, a status select whose options are listed in
+		// life-cycle order (they become the order of a kanban grouped by it), a
+		// date, a number, a url for an outside link, files for an image and an
+		// objects field linking another type. The options need no flag: they
+		// belong to a property this request creates.
+		example: `{"name":"Plant","plural_name":"Plants","icon":{"format":"emoji","emoji":"🌱"},"layout":"basic","property_definitions":[{"name":"Stage","format":"select","section":"featured","options":[{"name":"Seedling","color":"lime"},{"name":"Growing","color":"teal"},{"name":"Flowering","color":"pink"},{"name":"Dormant","color":"grey"}]},{"name":"Planted","format":"date","section":"featured"},{"name":"Water every (days)","format":"number"},{"name":"Care guide","format":"url"},{"name":"Photo","format":"files"},{"name":"Planted by","format":"objects"}]}`,
 	},
 	"type_document": {
 		endpoint: "POST /v2/spaces/{space_id}/types (the interchange document; kind `type` is the body to author one)",
@@ -133,7 +135,7 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 		// into `type_settings`. The key is `plant`, not the `task` this example
 		// carried before — `task` is a bundled type, so the endpoint refused
 		// its own published example with "type key is reserved".
-		example: `{"kind":"object_type","icon":{"format":"emoji","emoji":"🌱"},"properties":{"name":"Plant"},"type_settings":{"api_key":"plant","layout":"basic","plural_name":"Plants","property_definitions":[{"property":"Location","format":"select"},{"property":"Watered","format":"date","section":"featured"}]}}`,
+		example: `{"kind":"object_type","icon":{"format":"emoji","emoji":"🌱"},"properties":{"name":"Plant"},"type_settings":{"api_key":"plant","layout":"basic","plural_name":"Plants","property_definitions":[{"property":"Stage","format":"select","section":"featured","options":[{"name":"Seedling","color":"lime"},{"name":"Growing","color":"teal"},{"name":"Flowering","color":"pink"},{"name":"Dormant","color":"grey"}]},{"property":"Planted","format":"date","section":"featured"},{"property":"Water every (days)","format":"number"},{"property":"Care guide","format":"url"},{"property":"Photo","format":"files"},{"property":"Planted by","format":"objects"}]}}`,
 	},
 	// the document schema unnarrowed: what POST /v2/validate checks, a
 	// document of any kind. The create kinds (object, template,
@@ -167,7 +169,7 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 			`"filter":{"type":"string","maxLength":4096,"description":"compact filter string (grammar on kind filters); the endpoint also accepts a recursive structured filters array, kept out of this schema so it stays simple to decode; see kind filters"},` +
 			`"sorts":{"type":"array","maxItems":10,"items":{"type":"object","additionalProperties":false,"required":["property"],"properties":{` +
 			`"property":{"type":"string","maxLength":256},"direction":{"type":"string","enum":["asc","desc"]},"empty_placement":{"type":"string","enum":["start","end"]}}}},` +
-			`"views":{"type":"array","maxItems":10,"description":"the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All","items":{"type":"object","required":["name"],"properties":{` + v2ViewCreateFieldsDef() + `,` + v2ViewColumnsListDef + `}}}}}`,
+			`"views":{"type":"array","maxItems":10,"description":"the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here; and except groups: a kanban here takes its columns in option order, and update_view can set them), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All","items":{"type":"object","required":["name"],"properties":{` + v2ViewCreateFieldsDef() + `,` + v2ViewColumnsListDef + `}}}}}`,
 		example: `{"name":"Open tasks","type":"task","filter":"done = false","sorts":[{"property":"due_date","direction":"asc"}]}`,
 	},
 	"collection": {
@@ -305,11 +307,22 @@ func (s *Service) SchemaIndex() v2model.SchemaIndex {
 			Url:      "/v2/schemas/ops/" + op,
 		})
 	}
+	for _, kind := range guideKinds() {
+		index.Guides = append(index.Guides, v2model.SchemaGuideEntry{
+			Kind:        kind,
+			Description: v2Guides[kind].description,
+			Url:         "/v2/schemas/" + kind,
+		})
+	}
 	return index
 }
 
-// SchemaKind implements GET /v2/schemas/{kind}.
+// SchemaKind implements GET /v2/schemas/{kind}: a schema kind, or a guide
+// (guides.go).
 func (s *Service) SchemaKind(kind string) (v2model.SchemaEntry, error) {
+	if entry, ok := guideEntry(kind); ok {
+		return entry, nil
+	}
 	return schemaKind(kind)
 }
 
@@ -341,7 +354,7 @@ func schemaKind(kind string) (v2model.SchemaEntry, error) {
 		}
 		sort.Strings(kinds)
 		return v2model.SchemaEntry{}, v2model.NotFound(
-			fmt.Sprintf("unknown schema kind %q — available kinds: %s", kind, strings.Join(kinds, ", ")))
+			fmt.Sprintf("unknown schema kind %q — available kinds: %s; guides: %s", kind, strings.Join(kinds, ", "), strings.Join(guideKinds(), ", ")))
 	}
 	schema := json.RawMessage(entry.schema)
 	if entry.schema == "" {

@@ -1018,13 +1018,28 @@ func TestV2TypeOpsRefuseBeforeMinting(t *testing.T) {
 }
 
 // TestV2TypeOpsDeclaredOptionsNeedConsent: the select vocabulary an op
-// declares is created under the same consent as everywhere else, and the
-// refusal arrives before the mint.
+// declares for a property the batch CREATES is part of its definition and
+// needs no consent; a new name on a property that exists is created under the
+// same consent as everywhere else, and that refusal arrives before the mint.
 func TestV2TypeOpsDeclaredOptionsNeedConsent(t *testing.T) {
 	body := opsBody(`{"op":"add_property","property":"Harvest Season","format":"select",` +
 		`"options":[{"name":"Early summer"}]}`)
 
-	t.Run("without consent the batch is refused and nothing is created", func(t *testing.T) {
+	t.Run("a new property's vocabulary needs no consent", func(t *testing.T) {
+		// given
+		fx := newTypeOpsFixture(t)
+
+		// when: a dry run, consent withheld
+		result, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "", body, true, false)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, result.Created)
+		require.Len(t, result.Created.Options, 1)
+		assert.Equal(t, "Early summer", result.Created.Options[0].Name)
+	})
+
+	t.Run("a new name on an existing property is refused and nothing is created", func(t *testing.T) {
 		// given
 		fx := newTypeOpsFixture(t)
 		created := 0
@@ -1035,14 +1050,16 @@ func TestV2TypeOpsDeclaredOptionsNeedConsent(t *testing.T) {
 					Error: &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL}}
 			}).Maybe()
 
-		// when
-		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "", body, false, false)
+		// when: the batch also mints a property, ahead of the refused op
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "",
+			opsBody(`{"op":"add_property","property":"Harvest Season","format":"select"}`,
+				`{"op":"add_property","property":"location","options":[{"name":"Greenhouse"}]}`), false, false)
 
 		// then
 		apiErr := v2Err(t, err)
 		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
 		require.NotEmpty(t, apiErr.Issues)
-		assert.Equal(t, "/ops/0/options", apiErr.Issues[0].Path,
+		assert.Equal(t, "/ops/1/options", apiErr.Issues[0].Path,
 			"the refusal must point at the op the caller wrote")
 		assert.Zero(t, created, "a refused batch must mint nothing")
 	})

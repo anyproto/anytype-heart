@@ -164,6 +164,10 @@ type v2StateApplier struct {
 	// minted — the view-family twin of createdBlocks (ids are always
 	// server-minted; a view payload has no id slot).
 	createdViews map[string]string
+	// viewDocSpellings maps a stored key to the spelling the dataview an
+	// update_view or insert_view is editing already uses for it, for the
+	// duration of that op (canonicalViewKey).
+	viewDocSpellings map[string]string
 }
 
 func newV2StateApplier(s *Service, spaceId, objectId string, sbType model.SmartBlockType, st *state.State, resolvers *creatingResolvers, v errKeys) *v2StateApplier {
@@ -435,12 +439,15 @@ func (a *v2StateApplier) mintBlockId() string {
 
 // invalidDocError maps a fragment validation failure to the R5-net contract:
 // the whole PATCH is rejected with the format's path-addressed issues under
-// the unchanged agent-facing message.
-func invalidDocError(err error) error {
+// the unchanged agent-facing message. doc is what the verdict's paths point
+// into — the fragment in its scaffold — so an enum verdict gets its
+// did-you-mean (nil: no tip that needs the refused value read back).
+func invalidDocError(err error, doc validatedDoc) error {
 	verr := mapUnmarshalError(nil, err, "")
 	var v2Err *v2model.Error
 	if errors.As(verr, &v2Err) && v2Err.Code == v2model.CodeValidationFailed {
 		v2Err.Message = v2InvalidDocMessage
+		v2Err.Issues = enumTipIssues(v2Err.Issues, doc)
 		return v2Err
 	}
 	return verr
@@ -452,8 +459,8 @@ func invalidDocError(err error) error {
 // batch reported every payload problem as "/blocks/0/type" — indistinguishable
 // between ops. base is the op's payload path ("ops[2].blocks", "ops[2].block",
 // "ops[2].set"); a run-relative "/blocks/3/text" becomes "ops[2].blocks[3].text".
-func invalidFragmentError(base string, err error) error {
-	rebased := invalidDocError(err)
+func invalidFragmentError(base string, err error, doc validatedDoc) error {
+	rebased := invalidDocError(err, doc)
 	var v2Err *v2model.Error
 	if !errors.As(rebased, &v2Err) {
 		return rebased
@@ -505,8 +512,8 @@ func rebaseFragmentPath(base, path string) string {
 // be reported at "ops[i].set.<member>" — a field the request does not contain.
 // When non-nil it reports whether the caller supplied that member; when nil
 // every in-scaffold path is the caller's.
-func invalidPayloadError(base, scaffold string, sent func(member string) bool, err error) error {
-	rebased := invalidDocError(err)
+func invalidPayloadError(base, scaffold string, sent func(member string) bool, err error, doc validatedDoc) error {
+	rebased := invalidDocError(err, doc)
 	var v2Err *v2model.Error
 	if !errors.As(rebased, &v2Err) {
 		return rebased
@@ -560,7 +567,7 @@ func validateEditedDoc(objectId string, doc []byte, createdBlocks map[string]str
 	}
 	if err := anyblockjson.Validate(doc); err != nil {
 		log.Warnf("api v2 edit: object %s post-op document fails validation: %v", objectId, err)
-		return rebaseEditedDocError(doc, createdBlocks, invalidDocError(err))
+		return rebaseEditedDocError(doc, createdBlocks, invalidDocError(err, docLookup(doc)))
 	}
 	return nil
 }
@@ -734,7 +741,8 @@ func (a *v2StateApplier) applyAt(raw json.RawMessage, opPath string) error {
 			v2model.Issue{Path: opPath + ".op", Message: "missing op", Hint: "allowed ops: " + strings.Join(v2OpNames, ", ")})
 	default:
 		return v2model.ValidationFailed(fmt.Sprintf("unknown op %q", probe.Op),
-			v2model.Issue{Path: opPath + ".op", Message: fmt.Sprintf("unknown op %q", probe.Op), Hint: "allowed ops: " + strings.Join(v2OpNames, ", ")})
+			enumIssue(opPath+".op", probe.Op, "an op", v2OpNames,
+				v2model.Issue{Path: opPath + ".op", Message: fmt.Sprintf("unknown op %q", probe.Op), Hint: "allowed ops: " + strings.Join(v2OpNames, ", ")}))
 	}
 }
 
@@ -1015,7 +1023,7 @@ func (a *v2StateApplier) fragmentBlocks(base string, run []map[string]any) ([]*m
 	}
 	blocks, topIds, err := anyblockjson.UnmarshalBlocks(raws, a.importOptions())
 	if err != nil {
-		return nil, nil, invalidFragmentError(base, err)
+		return nil, nil, invalidFragmentError(base, err, blocksDoc(raws...))
 	}
 	a.spaceLinks().Blocks(blocks)
 	return blocks, topIds, nil
@@ -1096,7 +1104,7 @@ func (a *v2StateApplier) checkedPropertyValue(key, spelling, field string, raw a
 	}
 	value, err := anyblockjson.UnmarshalPropertyValueChecked(key, raw, opts)
 	if err != nil {
-		return domain.Invalid(), invalidPayloadError(field+spelling, "", nil, err)
+		return domain.Invalid(), invalidPayloadError(field+spelling, "", nil, err, valueDoc(raw))
 	}
 	if value == nil {
 		return domain.Invalid(), v2model.ValidationFailed("set_properties rejected", v2model.Issue{
@@ -1771,7 +1779,7 @@ func (a *v2StateApplier) applyUpdateBlock(op opUpdateBlock, opPath string) error
 		// merged carries the block's live members too, so only a member the
 		// caller actually set is theirs to repair
 		return invalidPayloadError(opPath+".set", "/blocks/0",
-			func(member string) bool { _, ok := op.Set[member]; return ok }, err)
+			func(member string) bool { _, ok := op.Set[member]; return ok }, err, blocksDoc(raw))
 	}
 	a.spaceLinks().Blocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".set" }); err != nil {
@@ -2107,7 +2115,8 @@ func apiFileDescendantEdges(doc *v2EditDoc) []apiFileDescendantFinding {
 func checkPosition(position, opPath string) error {
 	if position != "first" && position != "last" {
 		return v2model.ValidationFailed("invalid position",
-			v2model.Issue{Path: opPath + ".position", Message: fmt.Sprintf("unknown position %q", position), Hint: "allowed: first, last"})
+			enumIssue(opPath+".position", position, "a position", []string{"first", "last"},
+				v2model.Issue{Path: opPath + ".position", Message: fmt.Sprintf("unknown position %q", position), Hint: "allowed: first, last"}))
 	}
 	return nil
 }
@@ -2363,7 +2372,7 @@ func (a *v2StateApplier) applyReplaceText(op opReplaceText, opPath string) error
 						"find selects inline-markup metadata rather than replaceable text",
 						v2model.Issue{Path: opPath + ".find", Message: "replace_text can edit visible prose or whole markup spans, but not tag attributes or link destinations"})
 				}
-				return invalidDocError(err)
+				return invalidDocError(err, nil)
 			}
 			a.spaceLinks().Marks(marks)
 			content.Text.Text = plain
@@ -2670,7 +2679,7 @@ func (a *v2StateApplier) applySetCell(op opSetCell, opPath string) error {
 		// one cell this op wrote — everything else in the table came from the
 		// live document and is not the caller's to repair
 		return invalidPayloadError(opPath+".value",
-			fmt.Sprintf("/blocks/0/rows/%d/cells/%d", ri, ci), nil, err)
+			fmt.Sprintf("/blocks/0/rows/%d/cells/%d", ri, ci), nil, err, blocksDoc(raw))
 	}
 	a.spaceLinks().Blocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".value" }); err != nil {

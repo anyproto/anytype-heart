@@ -94,6 +94,15 @@ type creatingResolvers struct {
 	mintedSlugs map[string]string
 
 	createdOptions map[optionRef]string
+	// optionRuns are the options this request created, per stored property
+	// key, in creation order — what the order service is handed so they read
+	// back in the order the request listed them (optionorder.go)
+	optionRuns map[string]*optionOrderRun
+	// freshOptionConsent is set while applyDeclaredOptionsAt creates the
+	// vocabulary declared WITH a property this same request minted: those
+	// names are the definition itself, not values that might be typos of an
+	// existing option, so they need no ?create_missing_options consent
+	freshOptionConsent bool
 	// declaredColors carries the colour a type document states beside an
 	// option name. OptionId doubles as the READ resolver's interface, so the
 	// colour travels beside the call rather than in its signature.
@@ -170,6 +179,7 @@ func (s *Service) newCreatingResolvers(ctx context.Context, spaceId string, dryR
 		previewing:           dryRun,
 		createMissingOptions: createMissingOptions,
 		createdOptions:       map[optionRef]string{},
+		optionRuns:           map[string]*optionOrderRun{},
 		declaredColors:       map[optionRef]string{},
 		ambiguousOptions:     map[optionRef]bool{},
 		dryReported:          map[optionRef]bool{},
@@ -358,7 +368,7 @@ func (r *creatingResolvers) OptionId(key domain.RelationKey, name string) (strin
 		}
 		return "", false
 	}
-	if !r.createMissingOptions {
+	if !r.createMissingOptions && !r.freshOptionConsent {
 		// A2 backstop. The pre-lock guard (guardCreateMissing) is what a PATCH
 		// caller actually hits, and it refuses with the whole pending list;
 		// this catches the create paths, which have no such guard, and it
@@ -391,24 +401,22 @@ func (r *creatingResolvers) OptionId(key domain.RelationKey, name string) (strin
 		return "", false
 	}
 	r.sideEffects.Options = append(r.sideEffects.Options, v2model.CreatedOption{Property: string(key), Name: name})
-	details := &types.Struct{Fields: map[string]*types.Value{
-		bundle.RelationKeyRelationKey.String(): pbtypes.String(string(key)),
-		bundle.RelationKeyName.String():        pbtypes.String(name),
-		bundle.RelationKeyOrigin.String():      pbtypes.Int64(int64(model.ObjectOrigin_api)),
-	}}
-	if color := r.declaredColors[ref]; color != "" {
-		details.Fields[bundle.RelationKeyRelationOptionColor.String()] = pbtypes.String(color)
-	}
-	resp := r.mw.ObjectCreateRelationOption(r.ctx, &pb.RpcObjectCreateRelationOptionRequest{
-		SpaceId: r.spaceId,
-		Details: details,
-	})
-	if resp.Error != nil && resp.Error.Code != pb.RpcObjectCreateRelationOptionResponseError_NULL {
-		r.errs = append(r.errs, fmt.Errorf("create option %q of property %q: %s", name, key, resp.Error.Description))
+	id, err := r.svc.createRelationOption(r.ctx, r.spaceId, string(key), name, r.declaredColors[ref])
+	if err != nil {
+		r.errs = append(r.errs, fmt.Errorf("create option %q of property %q: %w", name, key, err))
 		return "", false
 	}
-	r.createdOptions[ref] = resp.ObjectId
-	return resp.ObjectId, true
+	r.createdOptions[ref] = id
+	// the request's options take the order it listed them in: resolution
+	// walks a value list, a declared vocabulary, a filter or a custom order
+	// front to back, so creation order IS the listed order
+	run := r.optionRuns[string(key)]
+	if run == nil {
+		run = r.svc.newOptionOrderRun(r.spaceId, string(key))
+		r.optionRuns[string(key)] = run
+	}
+	r.svc.addToOptionOrderRun(r.ctx, r.spaceId, string(key), run, id)
+	return id, true
 }
 
 func (r *creatingResolvers) recordOptionAmbiguity(key domain.RelationKey, name string, matches []*model.RelationOption) {
@@ -508,22 +516,6 @@ func optionConsentErrorAs(spaceId, spelling, servedKey, name, path string, dryRu
 			Path:    path,
 			Message: fmt.Sprintf("property %q has no option named %q, and this request did not ask to create one", spelling, name),
 		}.Hintf(repair, v2model.RefListPropertyOptions(spaceId, servedKey), resend))
-}
-
-// optionConsentErrorPending is the refusal for options declared on a
-// property this request would create: there is no options route to check
-// against yet, so the one repair offered is the consent resend, which on a
-// dry run keeps dry_run (optionConsentErrorAs).
-func optionConsentErrorPending(spelling, name, path string, dryRun bool) error {
-	repair, resend := "resend with %s to create it", v2model.Resend("create_missing_options", "true")
-	if dryRun {
-		repair, resend = "resend with %s to preview creating it", resend.With("dry_run", "true")
-	}
-	return v2model.ValidationFailed("option does not exist",
-		v2model.Issue{
-			Path:    path,
-			Message: fmt.Sprintf("property %q has no option named %q, and this request did not ask to create one", spelling, name),
-		}.Hintf(repair, resend))
 }
 
 // optionErrorSite is the request member an option refusal is addressed to,

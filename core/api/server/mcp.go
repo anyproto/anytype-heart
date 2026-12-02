@@ -53,6 +53,16 @@ const (
 	// mcpMaxCallsPerKey bounds the calls one key has in flight across all
 	// tiers and sessions, taken before the body is read.
 	mcpMaxCallsPerKey = 8
+	// mcpAdmitWait bounds how long a call over mcpMaxCallsPerKey waits for
+	// one of the key's slots before it is refused with 429. Clients fire
+	// parallel read bursts (a read-back of every object they just made), and
+	// refusing the ninth call at once failed calls a moment's wait would
+	// have served.
+	mcpAdmitWait = 30 * time.Second
+	// mcpMaxWaitingPerKey bounds the calls one key may have waiting for a
+	// slot; past it a call is refused at once, so a runaway client cannot
+	// park an unbounded number of requests.
+	mcpMaxWaitingPerKey = 64
 )
 
 // mcpProtocolVersions are the revisions the HTTP delivery answers, oldest
@@ -78,36 +88,73 @@ type mcpSession struct {
 type mcpSessions struct {
 	mu        sync.Mutex
 	byId      map[string]*mcpSession
-	gates     map[string]chan struct{}
+	gates     map[string]*mcpKeyGate
 	now       func() time.Time
 	idle      time.Duration
 	maxTotal  int
 	maxPerKey int
 	callsPer  int
+	// admitWait and maxWaiting are mcpAdmitWait and mcpMaxWaitingPerKey,
+	// fields so a test can shorten the wait
+	admitWait  time.Duration
+	maxWaiting int
+}
+
+// mcpKeyGate is one key's call slots and the count of calls waiting for one.
+type mcpKeyGate struct {
+	slots   chan struct{}
+	waiting int // guarded by mcpSessions.mu
 }
 
 func newMCPSessions() *mcpSessions {
-	return &mcpSessions{byId: map[string]*mcpSession{}, gates: map[string]chan struct{}{}, now: time.Now,
-		idle: mcpSessionIdle, maxTotal: mcpMaxSessions, maxPerKey: mcpMaxSessionsPerKey, callsPer: mcpMaxCallsPerKey}
+	return &mcpSessions{byId: map[string]*mcpSession{}, gates: map[string]*mcpKeyGate{}, now: time.Now,
+		idle: mcpSessionIdle, maxTotal: mcpMaxSessions, maxPerKey: mcpMaxSessionsPerKey, callsPer: mcpMaxCallsPerKey,
+		admitWait: mcpAdmitWait, maxWaiting: mcpMaxWaitingPerKey}
 }
 
 var errMCPSessionCap = errors.New("too many MCP sessions")
 
-// admit takes one of the key's call slots without waiting, before anything
-// about the request is read; the returned release gives it back.
-func (m *mcpSessions) admit(key string) (func(), bool) {
+// admit takes one of the key's call slots before anything about the request
+// is read; the returned release gives it back. A key at its limit queues:
+// the call waits for a slot up to admitWait, and gives up early when its
+// request ends. It is refused when the wait runs out, or at once when
+// maxWaiting calls of the key are already waiting; the refusal says which.
+func (m *mcpSessions) admit(ctx context.Context, key string) (func(), string) {
 	m.mu.Lock()
 	gate, ok := m.gates[key]
 	if !ok {
-		gate = make(chan struct{}, m.callsPer)
+		gate = &mcpKeyGate{slots: make(chan struct{}, m.callsPer)}
 		m.gates[key] = gate
 	}
 	m.mu.Unlock()
+	release := func() { <-gate.slots }
 	select {
-	case gate <- struct{}{}:
-		return func() { <-gate }, true
+	case gate.slots <- struct{}{}:
+		return release, ""
 	default:
-		return nil, false
+	}
+	busy := fmt.Sprintf("too many MCP calls in flight for this key: at most %d run at once", m.callsPer)
+	m.mu.Lock()
+	if gate.waiting >= m.maxWaiting {
+		m.mu.Unlock()
+		return nil, fmt.Sprintf("%s and %d more may wait — retry once fewer calls are running", busy, m.maxWaiting)
+	}
+	gate.waiting++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		gate.waiting--
+		m.mu.Unlock()
+	}()
+	timer := time.NewTimer(m.admitWait)
+	defer timer.Stop()
+	select {
+	case gate.slots <- struct{}{}:
+		return release, ""
+	case <-timer.C:
+		return nil, fmt.Sprintf("%s, and none finished within %s — retry once fewer calls are running", busy, m.admitWait)
+	case <-ctx.Done():
+		return nil, busy + ", and the request ended while it waited"
 	}
 }
 
@@ -315,20 +362,20 @@ func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error
 var mcpBodyTimeout = 10 * time.Second
 
 // handleMCPPost serves one message. The order is the admission contract:
-// the key's call slot is taken before the body is read; the message is
-// classified before anything is built for it; a session is reserved
-// against the caps before its runner exists; and the slot is given back
-// only when every handler the call started has returned.
+// the key's call slot is taken before the body is read (a key at its limit
+// waits for one, boundedly); the message is classified before anything is
+// built for it; a session is reserved against the caps before its runner
+// exists; and the slot is given back only when every handler the call
+// started has returned.
 func (srv *Server) handleMCPPost(c *gin.Context) {
 	tier, ok := mcpPreamble(c)
 	if !ok {
 		return
 	}
 	bearer := bearerOf(c)
-	releaseKey, ok := srv.mcp.admit(bearer)
-	if !ok {
-		mcpRefuse(c, http.StatusTooManyRequests,
-			fmt.Sprintf("too many MCP calls in flight for this key (at most %d) — wait for one to finish", srv.mcp.callsPer))
+	releaseKey, refused := srv.mcp.admit(c.Request.Context(), bearer)
+	if refused != "" {
+		mcpRefuse(c, http.StatusTooManyRequests, refused)
 		return
 	}
 	var releases []func()

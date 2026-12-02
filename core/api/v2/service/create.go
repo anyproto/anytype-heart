@@ -1157,7 +1157,11 @@ func mapUnmarshalError(body []byte, err error, kind string) error {
 		}
 		return v2model.VersionUnsupported(docVersion, anyblockjson.FormatVersion)
 	}
-	return v2model.ValidationFailed("the document failed AnyBlock validation", documentIssues(kind, validationErr.Issues)...)
+	// an enum verdict gets the did-you-mean, read back from body — `kind`
+	// against what this endpoint takes, not the format's every kind
+	doc := docLookup(body)
+	issues := endpointKindIssues(documentIssues(kind, validationErr.Issues), doc, kind)
+	return v2model.ValidationFailed("the document failed AnyBlock validation", enumTipIssues(issues, doc)...)
 }
 
 // documentCreateKinds are the document kinds POST objects and POST templates

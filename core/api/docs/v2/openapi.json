@@ -1243,6 +1243,10 @@
             "type": "array",
             "uniqueItems": false
           },
+          "guide": {
+            "description": "A guide kind's markdown text; schema, example and endpoint are then empty",
+            "type": "string"
+          },
           "kind": {
             "type": "string"
           },
@@ -1252,8 +1256,29 @@
         },
         "type": "object"
       },
+      "SchemaGuideEntry": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "SchemaIndex": {
         "properties": {
+          "guides": {
+            "items": {
+              "$ref": "#/components/schemas/SchemaGuideEntry"
+            },
+            "type": "array",
+            "uniqueItems": false
+          },
           "kinds": {
             "items": {
               "$ref": "#/components/schemas/SchemaIndexEntry"
@@ -2591,7 +2616,7 @@
         "operationId": "get_schema",
         "parameters": [
           {
-            "description": "Schema kind, as listed by GET /v2/schemas",
+            "description": "Schema kind, as listed by GET /v2/schemas; guide: how to build for someone",
             "in": "path",
             "name": "kind",
             "required": true,
@@ -2609,7 +2634,7 @@
                 }
               }
             },
-            "description": "Schema + example"
+            "description": "Schema + example, or a guide's markdown"
           },
           "404": {
             "content": {
@@ -2800,7 +2825,7 @@
     },
     "/v2/spaces": {
       "get": {
-        "description": "Returns the live spaces this API key can access, including one still loading on this device. A deleted, left, or still-joining space does not appear. has_not_granted_spaces is true when the key's grant excludes other live user spaces; if a requested space is missing, ask the user to grant access. The flag is independent of pagination: total and has_more describe only accessible spaces.",
+        "description": "The Anytype app calls a space a channel: a channel the user names is a space here, not a chat. Returns the live spaces this API key can access, including one still loading; deleted, left or still-joining ones do not appear. has_not_granted_spaces is true when the key's grant excludes other live spaces: if one is missing, ask the user to grant access. total counts accessible spaces only.",
         "operationId": "list_spaces",
         "parameters": [
           {
@@ -2862,7 +2887,7 @@
         ]
       },
       "post": {
-        "description": "A retry the server already handled makes a second space unless it carries the same idempotency key. A dry run validates the body and stops there; creating a space cannot be simulated.",
+        "description": "The Anytype app calls a space a channel: create one when the user asks for a new channel. Every call creates a new space, so after a lost reply check list_spaces before calling again. A dry run validates the body and stops there; creating a space cannot be simulated.",
         "operationId": "create_space",
         "parameters": [
           {
@@ -3035,7 +3060,7 @@
     },
     "/v2/spaces/{space_id}": {
       "get": {
-        "description": "Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
+        "description": "The Anytype app calls a space a channel. Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
         "operationId": "get_space",
         "parameters": [
           {
@@ -3098,7 +3123,7 @@
         ]
       },
       "patch": {
-        "description": "At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.",
+        "description": "The Anytype app calls a space a channel. At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.",
         "operationId": "update_space",
         "parameters": [
           {
@@ -5545,7 +5570,7 @@
         ]
       },
       "post": {
-        "description": "Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. Use `template` to choose a template or omit it to use the type's `default_template`. Unknown type and property keys are rejected. New select options require `create_missing_options=true`.",
+        "description": "Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists.",
         "operationId": "create_object",
         "parameters": [
           {
@@ -5654,6 +5679,7 @@
                         "type": "object"
                       },
                       "kind": {
+                        "description": "document kind: omit it for an ordinary object; template makes a template",
                         "enum": [
                           "page",
                           "template"
@@ -7326,7 +7352,7 @@
                     "type": "string"
                   },
                   "views": {
-                    "description": "the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All",
+                    "description": "the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here; and except groups: a kanban here takes its columns in option order, and update_view can set them), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All",
                     "items": {
                       "properties": {
                         "alternate_rows": {
@@ -7815,7 +7841,7 @@
         "operationId": "search_space",
         "parameters": [
           {
-            "description": "Space id, from GET /v2/spaces",
+            "description": "Space id, from GET /v2/spaces (every space: POST /v2/search)",
             "in": "path",
             "name": "space_id",
             "required": true,
@@ -8563,7 +8589,7 @@
         ]
       },
       "post": {
-        "description": "A `property_definitions` entry naming a property that does not exist creates it alongside the type. The body is either the flat type body or an AnyBlock document with kind \"object_type\"; `kind` or `type_settings` picks the document form.",
+        "description": "A `property_definitions` entry naming an unknown property creates it, with the options it lists. The body is the flat type body or an AnyBlock document with kind \"object_type\" (`kind` or `type_settings` picks it). A type's own views are where its objects are browsed: add a kanban grouped by its status and a table of its useful fields with update_type insert_view.",
         "operationId": "create_type",
         "parameters": [
           {
@@ -8740,7 +8766,7 @@
                           "description": "names its property by name or by property, one of the two",
                           "properties": {
                             "format": {
-                              "description": "the new property's format; omit it and an unknown name is created as text",
+                              "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
                               "enum": [
                                 "text",
                                 "number",
@@ -8763,7 +8789,7 @@
                               "type": "string"
                             },
                             "options": {
-                              "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+                              "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
                               "items": {
                                 "additionalProperties": false,
                                 "properties": {
@@ -9264,7 +9290,7 @@
                           "description": "names its property by name or by property, one of the two",
                           "properties": {
                             "format": {
-                              "description": "the new property's format; omit it and an unknown name is created as text",
+                              "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
                               "enum": [
                                 "text",
                                 "number",
@@ -9287,7 +9313,7 @@
                               "type": "string"
                             },
                             "options": {
-                              "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+                              "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
                               "items": {
                                 "additionalProperties": false,
                                 "properties": {
@@ -9490,7 +9516,7 @@
                               "description": "names its property by name or by property, one of the two",
                               "properties": {
                                 "format": {
-                                  "description": "the new property's format; omit it and an unknown name is created as text",
+                                  "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
                                   "enum": [
                                     "text",
                                     "number",
@@ -9513,7 +9539,7 @@
                                   "type": "string"
                                 },
                                 "options": {
-                                  "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+                                  "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
                                   "items": {
                                     "additionalProperties": false,
                                     "properties": {

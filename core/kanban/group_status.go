@@ -2,9 +2,10 @@ package kanban
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/relationutils"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
@@ -16,6 +17,13 @@ type GroupStatus struct {
 	Options []*model.RelationOption
 }
 
+// InitGroups loads the property's options in option order
+// (relationutils.CompareOptionOrder): the store lists them in no defined
+// order, and that order is the board's column order wherever the view has
+// no stored group order of its own — a board made by any client or the API
+// shows a status in the order its options were declared or reordered in,
+// and an option added later takes its place in that order. A stored group
+// order (the user's drag) still wins in the client.
 func (gs *GroupStatus) InitGroups(spaceID string, f *database.Filters) error {
 	if spaceID == "" {
 		return fmt.Errorf("spaceId is required")
@@ -24,12 +32,16 @@ func (gs *GroupStatus) InitGroups(spaceID string, f *database.Filters) error {
 	if err != nil {
 		return err
 	}
+	options = slices.DeleteFunc(options, func(option *model.RelationOption) bool { return option == nil })
+	slices.SortFunc(options, relationutils.CompareOptionOrder)
 
 	gs.Options = options
 
 	return nil
 }
 
+// MakeGroups makes one group per distinct option name, in option order; of
+// options sharing a name, the first in option order carries the group.
 func (gs *GroupStatus) MakeGroups() (GroupSlice, error) {
 	var groups GroupSlice
 
@@ -48,6 +60,8 @@ func (gs *GroupStatus) MakeGroups() (GroupSlice, error) {
 	return groups, nil
 }
 
+// MakeDataViewGroups lists the no-value group ("empty") first, then the
+// option groups in option order.
 func (gs *GroupStatus) MakeDataViewGroups() ([]*model.BlockContentDataviewGroup, error) {
 	var result []*model.BlockContentDataviewGroup
 
@@ -68,10 +82,6 @@ func (gs *GroupStatus) MakeDataViewGroups() ([]*model.BlockContentDataviewGroup,
 				}},
 		})
 	}
-
-	sort.Slice(groups[:], func(i, j int) bool {
-		return groups[i].Id < groups[j].Id
-	})
 
 	result = append([]*model.BlockContentDataviewGroup{{
 		Id:    "empty",

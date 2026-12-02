@@ -100,11 +100,15 @@ func (s *Service) applyDeclaredOptionsAt(defs []anyblockjson.TypeProperty, resol
 		defPath := pathAt(i)
 
 		storedKey, ok := resolvers.PropertyStoredKey(docKey)
-		if !ok && resolvers.dryRun && resolvers.MintingProperty(docKey) {
+		// a property this request creates is declared WITH its vocabulary:
+		// those names are the definition, not values that might misspell an
+		// option that exists, so creating them needs no consent. Consent stays
+		// the rule for new names on a property that already exists.
+		fresh := resolvers.MintingProperty(docKey)
+		if !ok && resolvers.dryRun && fresh {
 			// a DRY RUN only: the property is not minted, so there is no key to
 			// create against. Preview the options instead of refusing — the
-			// real run creates the property first and then these. Consent is
-			// still required, because the real run would require it.
+			// real run creates the property first and then these.
 			//
 			// Gated on dryRun, not on MintingProperty alone. On a REAL run the
 			// stored-key read-back can also miss (the mint happened, the row
@@ -112,9 +116,6 @@ func (s *Service) applyDeclaredOptionsAt(defs []anyblockjson.TypeProperty, resol
 			// created while creating none — exactly the silent drop the file
 			// exists to end, and the opposite of the refusal
 			// PropertyStoredKey's own comment promises.
-			if !resolvers.CreateMissingConsent() {
-				return optionConsentErrorPending(docKey, def.Options[0].Name, defPath, resolvers.previewing)
-			}
 			for _, opt := range def.Options {
 				if opt.Name != "" {
 					resolvers.PlanOption(docKey, opt.Name)
@@ -140,7 +141,10 @@ func (s *Service) applyDeclaredOptionsAt(defs []anyblockjson.TypeProperty, resol
 				continue
 			}
 			resolvers.DeclareOptionColor(domain.RelationKey(storedKey), opt.Name, opt.Color)
-			if _, created := resolvers.OptionId(domain.RelationKey(storedKey), opt.Name); !created {
+			resolvers.freshOptionConsent = fresh
+			_, created := resolvers.OptionId(domain.RelationKey(storedKey), opt.Name)
+			resolvers.freshOptionConsent = false
+			if !created {
 				// the resolver has recorded the reason (no consent, ambiguity,
 				// an RPC failure) and resolvers.err() surfaces it to the caller
 				continue
@@ -274,12 +278,12 @@ func (s *Service) guardDeclaredOptionsAt(spaceId string, defs []anyblockjson.Typ
 		}
 
 		// a property this request mints holds no options at all, so every
-		// name declared against it is one the request would create
+		// name declared against it is one the request creates — as part of
+		// the definition, which needs no consent (applyDeclaredOptionsAt):
+		// the flag guards values that might misspell an option that exists,
+		// and here none does. The format rule above still applied.
 		if !exists {
-			if createMissingOptions {
-				continue // the format rule above still applied; consent is granted
-			}
-			return optionConsentErrorPending(spelling, def.Options[0].Name, defPath, dryRun)
+			continue
 		}
 		// held counts each name: a declared name two options share is the
 		// resolver's ambiguity refusal, with or without consent — said HERE,

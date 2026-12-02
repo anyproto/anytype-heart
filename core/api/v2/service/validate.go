@@ -38,7 +38,7 @@ func (s *Service) ValidateDocument(data []byte) v2model.ValidateResponse {
 	// the repair names the schema the validator applied: the document kind,
 	// unnarrowed. The create kinds are narrower (a type document with
 	// blocks is valid here and refused on create), so they would misdirect.
-	resp.Issues = append(resp.Issues, documentIssues(apiV2ValidateKind, validationErr.Issues)...)
+	resp.Issues = append(resp.Issues, enumTipIssues(documentIssues(apiV2ValidateKind, validationErr.Issues), docLookup(data))...)
 	if validationErr.NewerFormat {
 		// The formatVersion issue already names both
 		// versions; the hint steers the repair loop.
