@@ -2636,10 +2636,11 @@ paths:
       - Spaces
     post:
       description: 'The Anytype app calls a space a channel: create one when the user
-        asks for a new channel. A retry replays the first reply only with the same
-        idempotency key and body; otherwise it creates another space, so after a lost
-        reply check list_spaces first. A dry run validates the body and stops there;
-        creating a space cannot be simulated.'
+        asks for a new channel. A retry with the same Idempotency-Key and body replays
+        the first reply; the same key with another body gets 409 idempotency_conflict.
+        A tool call has no key, so check list_spaces before repeating one whose outcome
+        is unknown. A dry run validates the body and stops there; creating a space
+        cannot be simulated.'
       operationId: create_space
       parameters:
       - description: Validate the body without creating

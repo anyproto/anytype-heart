@@ -48,7 +48,8 @@ const (
 	// mcpMaxQueue bounds the calls waiting on one session's serialized
 	// runner; past it a call is refused with 429 instead of queueing.
 	mcpMaxQueue = 8
-	// mcpCallTimeout bounds one tool call end to end.
+	// mcpCallTimeout bounds one tool call end to end, from its arrival: the
+	// wait for a slot and the body's arrival count against it.
 	mcpCallTimeout = 60 * time.Second
 	// mcpMaxCallsPerKey bounds the calls one key has in flight across all
 	// tiers and sessions, taken before the body is read.
@@ -386,11 +387,13 @@ func mcpPreamble(c *gin.Context) (wrapper.Tier, bool) {
 // errBodyTimeout is a request body that did not arrive in time.
 var errBodyTimeout = errors.New("request body read timed out")
 
-// readBodyWithin reads at most limit bytes within d. The read deadline is
-// set on the connection where the server supports it; the timer is the
-// backstop that ends the wait regardless.
-func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error) {
-	_ = http.NewResponseController(c.Writer).SetReadDeadline(time.Now().Add(d))
+// readBodyBy reads at most limit bytes, and gives up at by. The read
+// deadline is set on the connection where the server supports it; the
+// timer is the backstop that ends the wait regardless.
+func readBodyBy(c *gin.Context, limit int64, by time.Time) ([]byte, error) {
+	if err := http.NewResponseController(c.Writer).SetReadDeadline(by); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return nil, fmt.Errorf("set the read deadline: %w", err)
+	}
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	type read struct {
 		data []byte
@@ -401,7 +404,7 @@ func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error
 		data, err := io.ReadAll(body)
 		done <- read{data, err}
 	}()
-	timer := time.NewTimer(d)
+	timer := time.NewTimer(time.Until(by))
 	defer timer.Stop()
 	select {
 	case r := <-done:
@@ -414,11 +417,16 @@ func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error
 // mcpBodyTimeout bounds how long one message may take to arrive.
 var mcpBodyTimeout = 10 * time.Second
 
-// mcpCallBudget is what is left of mcpCallTimeout once the call has waited
-// for a slot: admitWait is shorter than mcpCallTimeout, so a call that got a
-// slot always has some left.
-func mcpCallBudget(waited time.Duration) time.Duration {
-	return max(mcpCallTimeout-waited, 0)
+// mcpBodyDeadline is when a call's body must have arrived: mcpBodyTimeout
+// from now, but never past the call's own deadline, so a slow body cannot
+// carry the call past it. callBound reports that the call's deadline is the
+// nearer one.
+func mcpBodyDeadline(now, call time.Time) (by time.Time, callBound bool) {
+	by = now.Add(mcpBodyTimeout)
+	if call.Before(by) {
+		return call, true
+	}
+	return by, false
 }
 
 // handleMCPPost serves one message. The order is the admission contract:
@@ -427,22 +435,24 @@ func mcpCallBudget(waited time.Duration) time.Duration {
 // built for it; a session is reserved against the caps before its runner
 // exists; and the slot is given back only when every handler the call
 // started has returned.
+//
+// A call has one deadline, mcpCallTimeout from its arrival, fixed before it
+// is admitted. The wait for a slot, the body's arrival and the run all
+// count against it: the body read stops at it, and the handler runs under a
+// context that carries it, so a call that queued and then sent its body
+// slowly is answered by the same moment as one that did neither.
 func (srv *Server) handleMCPPost(c *gin.Context) {
+	deadline := time.Now().Add(mcpCallTimeout)
 	tier, ok := mcpPreamble(c)
 	if !ok {
 		return
 	}
 	bearer := bearerOf(c)
-	admitting := time.Now()
 	releaseKey, refusal := srv.mcp.admit(c.Request.Context(), srv.mcpClosing(), bearer)
 	if refusal != nil {
 		mcpRefuse(c, refusal.status, refusal.message)
 		return
 	}
-	// the wait for a slot is part of the call's time, so a call that queued
-	// is answered within mcpCallTimeout of its turn at the door, as one that
-	// never queued is
-	callTimeout := mcpCallBudget(time.Since(admitting))
 	var releases []func()
 	releases = append(releases, releaseKey)
 	lease := NewCallLease(func() {
@@ -452,12 +462,16 @@ func (srv *Server) handleMCPPost(c *gin.Context) {
 	})
 	defer lease.Done()
 
-	body, err := readBodyWithin(c, wrapper.MCPMaxMessageBytes, mcpBodyTimeout)
+	bodyBy, callBound := mcpBodyDeadline(time.Now(), deadline)
+	body, err := readBodyBy(c, wrapper.MCPMaxMessageBytes, bodyBy)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		switch {
 		case errors.As(err, &tooLarge):
 			mcpRefuse(c, http.StatusRequestEntityTooLarge, fmt.Sprintf("one MCP message may be at most %d bytes", wrapper.MCPMaxMessageBytes))
+		case errors.Is(err, errBodyTimeout) && callBound:
+			mcpRefuse(c, http.StatusRequestTimeout,
+				fmt.Sprintf("the message did not arrive within the call's %s limit, which counts the wait for a slot", mcpCallTimeout))
 		case errors.Is(err, errBodyTimeout):
 			mcpRefuse(c, http.StatusRequestTimeout, fmt.Sprintf("the message did not arrive within %s", mcpBodyTimeout))
 		default:
@@ -536,7 +550,7 @@ func (srv *Server) handleMCPPost(c *gin.Context) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(WithCallLease(c.Request.Context(), lease), callTimeout)
+	ctx, cancel := context.WithDeadline(WithCallLease(c.Request.Context(), lease), deadline)
 	defer cancel()
 	handled := server.HandleMessage(ctx, body)
 	if session != nil && handled.Kind == wrapper.MessageRequest && handled.Method == "initialize" {

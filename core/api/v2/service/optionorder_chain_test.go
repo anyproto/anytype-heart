@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	editororder "github.com/anyproto/anytype-heart/core/block/editor/order"
 	"github.com/anyproto/anytype-heart/core/block/editor/smartblock"
 	"github.com/anyproto/anytype-heart/core/block/editor/smartblock/smarttest"
 	"github.com/anyproto/anytype-heart/core/block/object/objectcache"
@@ -168,6 +169,14 @@ func TestV2AppendedOptionKeepsTheOrder(t *testing.T) {
 	_, err := fx.productionOrderSetter(t).SetOptionsOrder(testSpaceId, "stage", []string{planned, doing})
 	require.NoError(t, err)
 	require.Equal(t, []string{"empty", planned, doing}, fx.boardColumns(t, "stage"))
+	rank := func(id string) string {
+		details, err := fx.objectStore.SpaceIndex(testSpaceId).GetDetails(id)
+		require.NoError(t, err)
+		return details.GetString(bundle.RelationKeyOrderId)
+	}
+	plannedRank, doingRank := rank(planned), rank(doing)
+	require.NotEmpty(t, plannedRank)
+	require.NotEmpty(t, doingRank)
 
 	// when: the API creates Done as a value, with consent
 	fx.expectMutate(editRead(t, editBaseDoc), "headB")
@@ -180,6 +189,9 @@ func TestV2AppendedOptionKeepsTheOrder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Planned", "Doing", "Done"}, optionNames(rows))
 	assert.Equal(t, []string{"empty", planned, doing, "opt-done"}, fx.boardColumns(t, "stage"))
+	assert.Equal(t, plannedRank, rank(planned), "Planned keeps its rank byte for byte")
+	assert.Equal(t, doingRank, rank(doing), "Doing keeps its rank byte for byte")
+	assert.Equal(t, editororder.LexId.Next(doingRank), rank("opt-done"), "Done takes the next rank after Doing")
 
 	t.Run("the app's own create still puts a new option first", func(t *testing.T) {
 		appCreate("Idea")

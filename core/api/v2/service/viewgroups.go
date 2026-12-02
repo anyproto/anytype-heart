@@ -35,6 +35,10 @@ import (
 // service's "empty" group).
 const noValueGroupId = "empty"
 
+// plannedGroupIdPrefix marks the column id a dry run gives an option the
+// batch would create: no option id or group id has it.
+const plannedGroupIdPrefix = "planned:"
+
 // maxV2ViewGroups bounds one groups array — the maxItems the served schema
 // advertises (M6: advertised = enforced). A board has one column per option
 // plus the no-value column.
@@ -55,6 +59,9 @@ type viewGroupEntry struct {
 	// byId marks the object form's id member: a term copied from the object
 	// document rather than written by hand
 	byId bool
+	// byName marks the object form's name member: resolved through the
+	// option names only, never as an id or the no-value column
+	byName bool
 	// hidden and color are set only when the entry's object form names them;
 	// a nil keeps what the stored order says for that column
 	hidden *bool
@@ -187,6 +194,7 @@ func decodeViewGroups(raw json.RawMessage, path string, issues *[]v2model.Issue)
 				entryOk = false
 			} else {
 				entry.noValue = entry.term == ""
+				entry.byName = true
 			}
 		case hasId:
 			entry.byId = true
@@ -269,6 +277,14 @@ func (a *v2StateApplier) applyViewGroups(raw json.RawMessage, set map[string]jso
 	options, err := a.s.optionsInOptionOrder(a.spaceId, storedKey)
 	if err != nil {
 		return err
+	}
+	if a.resolvers != nil {
+		// the options this request created, which the index may not list yet
+		for _, created := range a.resolvers.createdOptionsOf(storedKey) {
+			if !slices.ContainsFunc(options, func(o *model.RelationOption) bool { return o.Id == created.Id }) {
+				options = append(options, created)
+			}
+		}
 	}
 	byName := map[string][]string{}
 	isOption := map[string]bool{}
@@ -377,12 +393,14 @@ func (a *v2StateApplier) resolveGroupTerm(entry viewGroupEntry, byName map[strin
 				joinCapped(byName[entry.term])),
 			Hint: `name the column by its option id: {"id": "<one of those ids>"}`})
 		return "", true
-	case isOption[entry.term], entry.term == noValueGroupId:
-		return entry.term, false // an id, as the document spells it
 	case a.pendingDryRunOption(storedKey, entry.term):
 		// a dry run's option an earlier op of this batch would create:
-		// accepted as the real run accepts it; nothing here is committed
-		return entry.term, false
+		// accepted as the real run accepts it, under an id of its own (a
+		// planned option named "empty" is not the no-value column); nothing
+		// here is committed
+		return plannedGroupIdPrefix + entry.term, false
+	case !entry.byName && (isOption[entry.term] || entry.term == noValueGroupId):
+		return entry.term, false // an id, as the document spells it
 	}
 	*issues = append(*issues, unknownGroupIssue(entry, groupBy, names))
 	return "", true

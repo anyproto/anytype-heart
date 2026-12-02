@@ -330,6 +330,22 @@ func (r *creatingResolvers) ResolveFormat(key domain.RelationKey) (model.Relatio
 	return r.reads.ResolveFormat(key)
 }
 
+// createdOptionsOf are the options this request created for the property
+// stored under key, in creation order: the index can lag behind the create,
+// and a later op of the same request must still find them.
+func (r *creatingResolvers) createdOptionsOf(key string) []*model.RelationOption {
+	var out []*model.RelationOption
+	for _, option := range r.sideEffects.Options {
+		if option.Property != key {
+			continue
+		}
+		if id, ok := r.createdOptions[optionRef{property: key, name: option.Name}]; ok {
+			out = append(out, &model.RelationOption{Id: id, Text: option.Name, RelationKey: key})
+		}
+	}
+	return out
+}
+
 // plannedOptionNames are the options a dry run would create for the property
 // a planned slug (or stored key) names, in the order they were planned.
 func (r *creatingResolvers) plannedOptionNames(key string) []string {
@@ -396,6 +412,11 @@ func (r *creatingResolvers) OptionId(key domain.RelationKey, name string) (strin
 		r.recordOptionAmbiguity(key, name, matches)
 		return "", false
 	}
+	if r.dryRun && r.dryReported[ref] {
+		// planned already (declared with its property, or consented): the
+		// real run creates it before this name is resolved
+		return "", false
+	}
 	// consent is checked BEFORE the dry-run branch, or dry_run stops being a
 	// preview: it used to report the option as creatable whatever the flag
 	// said, so a caller got a green dry run and a refusal on the very same
@@ -445,7 +466,11 @@ func (r *creatingResolvers) OptionId(key domain.RelationKey, name string) (strin
 	// front to back, so creation order IS the listed order
 	run := r.optionRuns[string(key)]
 	if run == nil {
-		run = r.svc.newOptionOrderRun(r.spaceId, string(key))
+		var err error
+		if run, err = r.svc.newOptionOrderRun(r.spaceId, string(key)); err != nil {
+			r.errs = append(r.errs, fmt.Errorf("create option %q of property %q: %w", name, key, err))
+			return "", false
+		}
 		r.optionRuns[string(key)] = run
 	}
 	id, err := r.svc.createRelationOption(r.ctx, r.spaceId, string(key), name, r.declaredColors[ref], run.next())
@@ -1260,6 +1285,19 @@ func (r *creatingResolvers) canonicalPropertyKey(key string) string {
 
 // canonicalPropertyKeyIn is canonicalPropertyKey in an explicit scope.
 func (r *creatingResolvers) canonicalPropertyKeyIn(key string, scope map[string]bool) string {
+	// a property this request minted, by the spelling it was declared with
+	// or the slug it was minted under: its stored key, which the live
+	// snapshot taken before the mint does not hold
+	if stored := r.createdPropKeys[key]; stored != "" {
+		return stored
+	}
+	for docKey, slug := range r.mintedSlugByKey {
+		if slug == key {
+			if stored := r.createdPropKeys[docKey]; stored != "" {
+				return stored
+			}
+		}
+	}
 	if _, ok := r.createdProps[key]; ok {
 		return key
 	}

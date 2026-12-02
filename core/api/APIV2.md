@@ -93,8 +93,10 @@ citation is one nothing in the tree pins yet.
   repeated after a lost reply is therefore a new request, and repeating a
   create makes a second object or space. Its instructions say to check
   (list or get) before repeating a write whose reply was lost, and
-  `create_space` states both rules: a keyed retry replays, any other call
-  creates another space.
+  `create_space` states the rules: a retry with the same key and body
+  replays, the same key with another body is `409 idempotency_conflict`, and
+  a tool caller checks `list_spaces` before repeating a call whose outcome is
+  unknown.
 - **Multipart carve-out.** For a streamed multipart body the identity is a
   bounded **64 KiB prefix plus the declared `Content-Length`**, with the
   remainder streaming straight through to the handler, so a keyed upload

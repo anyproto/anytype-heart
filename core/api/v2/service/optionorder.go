@@ -120,12 +120,12 @@ type optionOrderRun struct {
 
 // newOptionOrderRun starts a run for a property, after its greatest orderId.
 // Called before the run's first option exists, so the anchor is an option
-// that existed before the request.
-func (s *Service) newOptionOrderRun(spaceId, storedKey string) *optionOrderRun {
+// that existed before the request. A lookup that fails fails the create: an
+// option sent without an orderId would be placed by the creator, first.
+func (s *Service) newOptionOrderRun(spaceId, storedKey string) (*optionOrderRun, error) {
 	options, err := s.optionsInOptionOrder(spaceId, storedKey)
 	if err != nil {
-		log.Warnf("order new options of property %s: %v", storedKey, err)
-		return &optionOrderRun{}
+		return nil, fmt.Errorf("place new options of property %s: %w", storedKey, err)
 	}
 	run := &optionOrderRun{ranked: len(options) == 0}
 	for _, option := range options {
@@ -135,7 +135,7 @@ func (s *Service) newOptionOrderRun(spaceId, storedKey string) *optionOrderRun {
 			run.ranked, run.last = true, option.OrderId
 		}
 	}
-	return run
+	return run, nil
 }
 
 // next is the orderId of the run's next option, empty when the run assigns

@@ -541,6 +541,19 @@ func TestV2ViewGroupsResolveIdsExactly(t *testing.T) {
 		assert.NotContains(t, byId["opt-empty"], "hidden", "the option named empty stays visible")
 	})
 
+	t.Run(`{"name":"empty"} names an option, never the no-value column`, func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.addSelectWithOptions(t, "stage", testOption{"opt-done", "Done", "b"})
+		fx.expectMutate(editRead(t, boardDoc), "headB")
+
+		_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","view":"viewBoard2","set":{"groups":[{"name":"empty","hidden":true}]}}`), "", false, false)
+
+		apiErr := v2Err(t, err)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, `"empty" is not an option of "stage"`)
+	})
+
 	t.Run("a name two options share is refused with their ids", func(t *testing.T) {
 		fx := newV2Fixture(t)
 		fx.addSelectWithOptions(t, "stage",

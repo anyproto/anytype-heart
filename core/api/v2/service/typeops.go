@@ -234,6 +234,14 @@ func (s *Service) updateTypeOps(ctx context.Context, spaceId string, typeObject 
 	if err != nil {
 		return nil, err
 	}
+	if !dryRun && len(plan.viewOps) > 0 {
+		// the option names the view ops' filters and sort orders carry, as
+		// the object channel resolves them: before the writes, created only
+		// with consent (a dry run previews them in previewTypeViewOps)
+		if err := s.resolveViewOpOptions(plan, resolvers); err != nil {
+			return nil, err
+		}
+	}
 
 	result := &v2model.CreateResult{Id: typeObject.Id, Key: typeKey, Created: resolvers.created()}
 
@@ -312,6 +320,9 @@ func (s *Service) updateTypeOps(ctx context.Context, spaceId string, typeObject 
 // live state with a dry-run resolver, committing nothing: the refusal the
 // real run would give, before the batch writes anything.
 func (s *Service) previewTypeViewOps(ctx context.Context, spaceId, typeId string, plan *typeOpsPlan, resolvers *creatingResolvers) error {
+	if err := s.resolveViewOpOptions(plan, resolvers); err != nil {
+		return err
+	}
 	read, err := s.reader.ReadObject(ctx, spaceId, typeId)
 	if err != nil {
 		return mapReadError(spaceId, typeId, err)
@@ -320,6 +331,19 @@ func (s *Service) previewTypeViewOps(ctx context.Context, spaceId, typeId string
 	if err != nil {
 		return err
 	}
+	// the real run prunes the removed properties' columns before its view
+	// half (pruneTypeDataviewColumns), so the preview's views lose them too
+	if keys := plan.removedKeys(); len(keys) > 0 {
+		if block := typeDataviewBlock(edit.State); block != nil {
+			edited := block.Copy()
+			dv := edited.Model().GetDataview()
+			template.PruneTypeDataviewColumns(dv, keys)
+			for _, key := range keys {
+				template.DropUnreferencedTypeDataviewLink(dv, key)
+			}
+			edit.State.Set(edited)
+		}
+	}
 	applier := newV2StateApplier(s, spaceId, typeId, model.SmartBlockType_STType, edit.State, resolvers, errKeysFor(ctx))
 	for i, raw := range plan.viewOps {
 		if err := applier.applyAt(raw, plan.viewPaths[i]); err != nil {
@@ -327,6 +351,24 @@ func (s *Service) previewTypeViewOps(ctx context.Context, spaceId, typeId string
 		}
 	}
 	return nil
+}
+
+// resolveViewOpOptions resolves the option names the batch's view ops carry
+// in filters and custom sort orders (prewarmViewOptionValues): an existing or
+// planned option resolves, a new name is created only with consent (a dry
+// run plans it), and anything else is refused here.
+func (s *Service) resolveViewOpOptions(plan *typeOpsPlan, resolvers *creatingResolvers) error {
+	for i, raw := range plan.viewOps {
+		var probe struct {
+			Op  string                     `json:"op"`
+			Set map[string]json.RawMessage `json:"set"`
+		}
+		if json.Unmarshal(raw, &probe) != nil || (probe.Op != "insert_view" && probe.Op != "update_view") {
+			continue
+		}
+		s.prewarmViewOptionValues(probe.Set, plan.viewPaths[i]+".set", resolvers, nil)
+	}
+	return resolvers.err()
 }
 
 // applyTypeViewOps runs the view family against the type's own dataview,

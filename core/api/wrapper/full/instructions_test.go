@@ -36,14 +36,17 @@ func TestInstructionsSteerWithoutRecipesThatFail(t *testing.T) {
 
 // TestCreateSpaceStatesTheKeyedRetryRule: create_space's description is the
 // REST operation's. A retry with the same idempotency key and body replays
-// the first reply, as the header's own description promises; any other call
-// creates another space, which is the full tier's case (it mints a fresh key
-// per call), so a lost reply is checked before the create is repeated.
+// the first reply, as the header's own description promises, and the same
+// key with a changed body is a 409 conflict. A tool call carries no key (the
+// full tier mints a fresh one per call), so a call whose outcome is unknown
+// is checked with list_spaces before it is repeated.
 func TestCreateSpaceStatesTheKeyedRetryRule(t *testing.T) {
 	tool, ok := deriveReal(t).Tool("create_space")
 	require.True(t, ok)
 
-	assert.Contains(t, tool.Description, "replays the first reply only with the same idempotency key and body")
-	assert.Contains(t, tool.Description, "after a lost reply check list_spaces first")
+	assert.Contains(t, tool.Description, "A retry with the same Idempotency-Key and body replays the first reply")
+	assert.Contains(t, tool.Description, "the same key with another body gets 409 idempotency_conflict")
+	assert.Contains(t, tool.Description, "check list_spaces before repeating one whose outcome is unknown")
 	assert.NotContains(t, tool.Description, "Every call creates a new space")
+	assert.NotContains(t, tool.Description, "otherwise it creates another space", "a changed body under the same key is a conflict, not a create")
 }

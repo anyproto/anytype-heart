@@ -560,6 +560,13 @@ func dataviewSpellingsInOrder(edited map[string]any) []string {
 func (a *v2StateApplier) viewFormatName() func(string) (string, bool) {
 	base := a.s.formatNameResolver(a.spaceId)
 	return func(key string) (string, bool) {
+		// a property the batch would create has its planned format, which no
+		// store holds yet
+		if a.resolvers != nil && a.resolvers.dryRun {
+			if def, planned := a.resolvers.plannedProps[key]; planned {
+				return anyblockjson.FormatName(def.Format), true
+			}
+		}
 		// a built-in's key the space's own property answers to (a dormant
 		// built-in yields it) takes that property's format, not the
 		// built-in's
@@ -846,6 +853,12 @@ func (a *v2StateApplier) applyViewFilterString(raw json.RawMessage, edited, view
 	refKeys = appendMissing(refKeys, servedBundledSpellings(v2SystemQueryKeys, errKeys{})...)
 	for key := range dataviewMembership(edited) {
 		refKeys = appendMissing(refKeys, key)
+	}
+	if a.resolvers != nil && a.resolvers.dryRun {
+		// a property the batch would create, as the real run will know it
+		for _, entry := range a.resolvers.plannedEntries() {
+			refKeys = appendMissing(refKeys, entry.Key)
+		}
 	}
 	sort.Strings(refKeys)
 	acceptKeys := appendMissing(append([]string(nil), refKeys...), a.s.knownPropertyKeys(a.spaceId, a.v)...)

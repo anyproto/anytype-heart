@@ -666,12 +666,85 @@ func TestMCPAdmissionQueueRecovers(t *testing.T) {
 	})
 }
 
-// TestMCPAdmissionWaitCountsAgainstTheCallDeadline: a call that queued for
-// a slot is answered within the same end-to-end time as one that did not.
+// TestMCPAdmissionWaitCountsAgainstTheCallDeadline: the body of a call is
+// read by the call's own deadline at the latest, and a call that waited the
+// whole admission window still has its body's time and some to run.
 func TestMCPAdmissionWaitCountsAgainstTheCallDeadline(t *testing.T) {
-	assert.Equal(t, mcpCallTimeout, mcpCallBudget(0))
-	assert.Equal(t, mcpCallTimeout-mcpAdmitWait, mcpCallBudget(mcpAdmitWait))
-	assert.Positive(t, mcpCallBudget(mcpAdmitWait), "a call that waited the whole window still gets time to run")
+	arrived := time.Now()
+	deadline := arrived.Add(mcpCallTimeout)
+	assert.Less(t, mcpAdmitWait+mcpBodyTimeout, mcpCallTimeout, "a call that waited the whole window still gets time to run")
+	by, callBound := mcpBodyDeadline(arrived.Add(mcpAdmitWait), deadline)
+	assert.False(t, callBound)
+	assert.Equal(t, arrived.Add(mcpAdmitWait+mcpBodyTimeout), by)
+	by, callBound = mcpBodyDeadline(deadline.Add(-time.Second), deadline)
+	assert.True(t, callBound, "a body due past the call's deadline is due at it")
+	assert.Equal(t, deadline, by)
+}
+
+// TestMCPQueuedPostPropagatesAdmissionDeadline: a call has one deadline,
+// fixed when it arrives. It waits for a slot, then its body arrives late,
+// and the inner /v2 handler the call reaches still runs under that first
+// deadline: neither the wait nor the body's delay moved it later.
+func TestMCPQueuedPostPropagatesAdmissionDeadline(t *testing.T) {
+	const wait, bodyDelay = 100 * time.Millisecond, 300 * time.Millisecond
+	fx := mcpFixture(t)
+	outer := fx.Engine()
+	fx.Server.mcp.callsPer = 1
+	fx.Server.mcp.admitWait = 5 * time.Second
+	// the inner engine records the deadline the call's /v2 request carries
+	gin.SetMode(gin.TestMode)
+	seen := make(chan time.Time, 1)
+	inner := gin.New()
+	inner.GET("/v2/spaces", func(c *gin.Context) {
+		d, ok := c.Request.Context().Deadline()
+		if !ok {
+			d = time.Time{}
+		}
+		seen <- d
+		c.JSON(http.StatusOK, map[string]any{"data": []any{}})
+	})
+	fx.Server.engine = inner
+
+	hold, refusal := fx.Server.mcp.admit(context.Background(), nil, "keyB")
+	require.Nil(t, refusal)
+	granted := make(chan struct{}, 1)
+	fx.Server.mcp.granted = func() {
+		select {
+		case granted <- struct{}{}:
+		default:
+		}
+	}
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/mcp/full", pr)
+	req.Host = localApiHost
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer keyB")
+	done := make(chan *httptest.ResponseRecorder, 1)
+	sent := time.Now()
+	go func() {
+		w := httptest.NewRecorder()
+		outer.ServeHTTP(w, req)
+		done <- w
+	}()
+	waitQueued(t, fx.Server.mcp, "keyB", 1)
+	queued := time.Now() // the call arrived, and fixed its deadline, before it queued
+	time.Sleep(wait)
+	hold()
+	receive(t, granted, 5*time.Second, "the queued call's slot")
+	time.Sleep(bodyDelay)
+	_, err := io.WriteString(pw, toolCall(t, 1, "list_spaces", map[string]any{"limit": 1}))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	w := receive(t, done, 5*time.Second, "the call's answer")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	deadline := receive(t, seen, time.Second, "the inner /v2 request")
+	require.False(t, deadline.IsZero(), "the inner handler runs under the call's deadline")
+	assert.False(t, deadline.Before(sent.Add(mcpCallTimeout)), "the call keeps its whole %s from its arrival", mcpCallTimeout)
+	assert.False(t, deadline.After(queued.Add(mcpCallTimeout)),
+		"the deadline moved %s past the one fixed at arrival: the wait (%s) or the body's delay (%s) was added to it",
+		deadline.Sub(queued.Add(mcpCallTimeout)), wait, bodyDelay)
 }
 
 // TestInProcessTransportHonoursTheDeadline: a blocked inner handler does

@@ -14,6 +14,7 @@ package v2service
 // option id belongs — a value matching nothing that reads as if it matched."
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -263,11 +264,17 @@ func (s *Service) guardDeclaredOptionsAt(spaceId string, defs []anyblockjson.Typ
 				spelling = sent
 			}
 		}
+		// a property is one property however it is spelled: the stored key
+		// when it resolves, else the slug a new one is minted under
+		identity := entry.Key
+		if !resolved || identity == "" {
+			identity = cmp.Or(sanitizeApiSlug(bundle.ApiSlugFromName(docKey)), docKey)
+		}
 		for j, opt := range def.Options {
 			if opt.Name == "" {
 				continue
 			}
-			ref := optionRef{property: docKey, name: opt.Name}
+			ref := optionRef{property: identity, name: opt.Name}
 			optPath := fmt.Sprintf("%s/%d/name", defPath, j)
 			if first, twice := declaredAt[ref]; twice {
 				return v2model.ValidationFailed("an option name is declared twice",

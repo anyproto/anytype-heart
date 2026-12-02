@@ -13,6 +13,7 @@ import (
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 )
 
@@ -119,6 +120,29 @@ func TestV2DuplicateOptionNamesAreRefused(t *testing.T) {
 			`{"op":"add_property","property":"Stage","options":[{"name":"Done","color":"red"}]}`), false, true)
 
 		refused(t, fx, err, "/ops/1/options/0/name", "/ops/0/options/0/name")
+	})
+
+	t.Run("update_type: one property under two spellings", func(t *testing.T) {
+		// harvest_stage and "Harvest stage" are the same property; its
+		// options are declared once
+		fx := newV2Fixture(t)
+		fx.mintIntoStore(t)
+		fx.addPlantType(t)
+		fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{{
+			bundle.RelationKeyId:             domain.String("rel-harvest"),
+			bundle.RelationKeyUniqueKey:      domain.String("rel-6a7663db61fab21cd4b9e7ff"),
+			bundle.RelationKeyRelationKey:    domain.String("6a7663db61fab21cd4b9e7ff"),
+			bundle.RelationKeyApiObjectKey:   domain.String("harvest_stage"),
+			bundle.RelationKeyName:           domain.String("Harvest stage"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+			bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relation)),
+		}})
+
+		_, err := fx.UpdateType(ctx, testSpaceId, "plant", "", []byte(`{"type_settings":{"property_definitions":[`+
+			`{"property":"harvest_stage","options":[{"name":"Done","color":"lime"}]},`+
+			`{"property":"Harvest stage","options":[{"name":"Done","color":"red"}]}]}}`), false, true)
+
+		refused(t, fx, err, "/type_settings/property_definitions/1/options/0/name", "/type_settings/property_definitions/0/options/0/name")
 	})
 
 	t.Run("a dry run refuses as the real run does", func(t *testing.T) {

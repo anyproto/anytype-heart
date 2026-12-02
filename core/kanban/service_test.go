@@ -164,12 +164,25 @@ func newStatusBoard(t *testing.T, options []statusOption) (Service, *objectstore
 }
 
 func statusColumns(t *testing.T, kanbanSrv Service) []string {
+	t.Helper()
+	ids, _ := statusColumnsAndFilters(t, kanbanSrv)
+	return ids
+}
+
+// statusColumnsAndFilters is each column's group id and the option id its
+// card filter takes (the status value), which must be the same option.
+func statusColumnsAndFilters(t *testing.T, kanbanSrv Service) (ids, filters []string) {
+	t.Helper()
 	grouper, err := kanbanSrv.Grouper("space1", "stage")
 	require.NoError(t, err)
 	require.NoError(t, grouper.InitGroups("space1", nil))
 	groups, err := grouper.MakeDataViewGroups()
 	require.NoError(t, err)
-	return GroupsToStrSlice(groups)
+	for _, group := range groups {
+		ids = append(ids, group.Id)
+		filters = append(filters, group.GetStatus().GetId())
+	}
+	return ids, filters
 }
 
 // Test_GrouperStatusOrder: a select board with no stored group order shows its
@@ -226,7 +239,15 @@ func Test_GrouperStatusTwinKeepsItsGroup(t *testing.T) {
 		{id: "opt-doing", name: "Doing", orderId: "m"},
 		{id: "opt-done-b", name: "Done"},
 	})
-	require.Equal(t, []string{"empty", "opt-doing", "opt-done-a"}, statusColumns(t, kanbanSrv))
+	columnsAre := func(want ...string) {
+		t.Helper()
+		ids, filters := statusColumnsAndFilters(t, kanbanSrv)
+		require.Equal(t, want, ids, "group ids")
+		// the no-value column filters on no option; every other column on
+		// the option its id names
+		require.Equal(t, append([]string{""}, want[1:]...), filters, "card filters")
+	}
+	columnsAre("empty", "opt-doing", "opt-done-a")
 
 	// when: the second "Done" is ranked first
 	store := objectStore.SpaceIndex("space1")
@@ -235,12 +256,13 @@ func Test_GrouperStatusTwinKeepsItsGroup(t *testing.T) {
 	details.SetString(bundle.RelationKeyOrderId, "a")
 	require.NoError(t, store.UpdateObjectDetails(context.Background(), "opt-done-b", details))
 
-	// then: the column moves to the twin's rank and keeps its group id
-	require.Equal(t, []string{"empty", "opt-done-a", "opt-doing"}, statusColumns(t, kanbanSrv))
+	// then: the column moves to the twin's rank and keeps its group id and
+	// its card filter
+	columnsAre("empty", "opt-done-a", "opt-doing")
 
 	t.Run("deleting the carrying twin hands the column to the other", func(t *testing.T) {
 		require.NoError(t, store.DeleteDetails(context.Background(), []string{"opt-done-a"}))
-		require.Equal(t, []string{"empty", "opt-done-b", "opt-doing"}, statusColumns(t, kanbanSrv))
+		columnsAre("empty", "opt-done-b", "opt-doing")
 	})
 }
 

@@ -2,6 +2,9 @@ package v2service
 
 import (
 	"context"
+	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,6 +55,44 @@ func TestClosestValues(t *testing.T) {
 			assert.Equal(t, tc.want, closestValues(tc.sent, tc.allowed))
 		})
 	}
+}
+
+// allocatedBy reports the bytes fn allocates.
+func allocatedBy(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestTipCostIsBounded: a refused value of any length costs no more than a
+// short one: the tip is computed on a path the caller controls.
+func TestTipCostIsBounded(t *testing.T) {
+	t.Run("a value over maxSuggestibleLen gets no tip", func(t *testing.T) {
+		// it would normalize to "kanbn", one edit from kanban
+		padded := strings.Repeat(" ", maxSuggestibleLen) + "kanbn"
+		assert.Empty(t, valueTip(padded, anyblockjson.ViewTypeNames()))
+
+		huge := strings.Repeat("x", 4<<20)
+		var tip string
+		allocated := allocatedBy(func() { tip = valueTip(huge, testBlockTypes) })
+		assert.Empty(t, tip)
+		assert.Less(t, allocated, uint64(1<<20), "no edit-distance matrix over a 4 MiB value")
+	})
+
+	t.Run("a candidate past the cutoff by length alone costs no matrix", func(t *testing.T) {
+		long := strings.Repeat("y", maxSuggestibleLen)
+		allowed := make([]string, 0, 200)
+		for i := range 200 {
+			allowed = append(allowed, fmt.Sprintf("value_%03d", i))
+		}
+		var tip string
+		allocated := allocatedBy(func() { tip = valueTip(long, allowed) })
+		assert.Empty(t, tip)
+		assert.Less(t, allocated, uint64(256<<10), "no matrix for a candidate whose length is past the cutoff")
+	})
 }
 
 func TestValueTip(t *testing.T) {

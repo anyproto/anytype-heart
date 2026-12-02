@@ -2,6 +2,7 @@ package v2service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,11 +12,15 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
+	"github.com/anyproto/anytype-heart/core/block/editor/state"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/database"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore/spaceindex"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 )
@@ -287,4 +292,57 @@ func TestV2DeclaredOptionsConsent(t *testing.T) {
 
 		require.NoError(t, err)
 	})
+}
+
+// rankLookupFails is a store whose option-order query fails for one
+// property: the lookup a new option's place is computed from.
+type rankLookupFails struct {
+	objectstore.ObjectStore
+	key string
+}
+
+func (s rankLookupFails) SpaceIndex(spaceId string) spaceindex.Store {
+	return rankLookupFailsIndex{Store: s.ObjectStore.SpaceIndex(spaceId), key: s.key}
+}
+
+type rankLookupFailsIndex struct {
+	spaceindex.Store
+	key string
+}
+
+func (s rankLookupFailsIndex) Query(q database.Query) ([]database.Record, error) {
+	for _, filter := range q.Filters {
+		if filter.RelationKey == bundle.RelationKeyRelationKey && filter.Value.String() == s.key {
+			return nil, errors.New("index unavailable")
+		}
+	}
+	return s.Store.Query(q)
+}
+
+// TestV2OptionRankLookupFailureCreatesNothing: when the property's greatest
+// orderId cannot be read, the write fails before the option is created,
+// rather than creating it without an orderId, where the creator would place
+// it first.
+func TestV2OptionRankLookupFailureCreatesNothing(t *testing.T) {
+	fx := newV2Fixture(t)
+	fx.addSelectWithOptions(t, "stage")
+	fx.mintIntoStore(t)
+	fx.Service.store = rankLookupFails{ObjectStore: fx.Service.store, key: "stage"}
+	read := editRead(t, editBaseDoc)
+	fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
+	fx.mutatorMock.EXPECT().MutateObject(mock.Anything, testSpaceId, "obj1", mock.Anything, mock.Anything).
+		RunAndReturn(func(ctx context.Context, spaceId, objectId string, needs apicore.EditNeeds, apply func(apicore.ObjectEdit) error) ([]string, error) {
+			st, err := state.NewDocFromSnapshot(objectId, &pb.ChangeSnapshot{Data: read.Snapshot})
+			if err != nil {
+				return nil, err
+			}
+			return []string{"headB"}, apply(apicore.ObjectEdit{SbType: read.SbType, Heads: read.Heads, State: st})
+		}).Maybe()
+
+	_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+		patchBody(`{"op":"set_properties","set":{"stage":"Rewatch"}}`), "", false, true)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "index unavailable")
+	assert.Empty(t, fx.optionCreates, "no option is created without its place")
 }
