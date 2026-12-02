@@ -345,12 +345,15 @@ type ListSpacesResponse struct {
 	HasNotGrantedSpaces bool `json:"has_not_granted_spaces"` // True when other live user spaces are excluded by this key's grant, independently of the requested page. Ask the user to grant access if a requested space is missing.
 }
 
-// Space is the space shape shared by GET-one and the space mutations
-// ({id, name, description}). gatewayUrl and
-// networkId are client-infrastructure fields, deliberately absent from v2
-// (they remain reachable via v1). On a dry run (C9) nothing is committed:
-// Id stays empty and DryRun is true.
+// Space describes one live space for the caller.
 type Space struct {
+	SpaceRow
+	Role        string `json:"role" readonly:"true" enums:"owner,admin,editor,viewer,no_permissions" binding:"required"` // The caller's role, or no_permissions until their participant is indexed.
+	MemberCount int    `json:"member_count" readonly:"true" minimum:"0" binding:"required"`                              // Number of active participants in the local index.
+}
+
+// SpaceReceipt describes a space creation or update, including a dry run.
+type SpaceReceipt struct {
 	Id          string `json:"id,omitempty"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`

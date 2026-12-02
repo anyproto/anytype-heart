@@ -36,5 +36,5 @@
 
 ## Finish
 - A home page with an icon that links the types, queries, collections and key objects through object links. A board is a view, not an object: link the type, query or collection that holds it.
-- Pin the home page with create_widget: scope personal, or scope space (everyone's sidebar) only when the user wants that and owns or admins the space (role from get_member_me).
+- Pin the home page. If the space is meant to be shared and you own or admin it, pin for everyone (create_widget scope space); otherwise pin for the user (scope personal). get_space shows your role and the member count.
 - Give the user the `link` the create or get_object result carries. Say in two or three sentences what you built and how to use it.

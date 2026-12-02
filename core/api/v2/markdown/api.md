@@ -106,6 +106,9 @@ document retains its minted spelling in the receipt.
 
 ### Space references
 
+Reading one space returns its `id`, `name`, optional `description` and
+`icon_image`, your `role` and the active `member_count` from the members list.
+
 A space is normally served with a short reference: the last six characters
 of the first half of its full `<cid>.<replicationKey>` id. Space-scoped routes
 accept either spelling. Resolution tries an exact id first, then a unique

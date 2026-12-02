@@ -2,9 +2,7 @@ package v2service
 
 // space.go implements GET /v2/spaces/{space_id}, POST /v2/spaces, and
 // PATCH /v2/spaces/{space_id}.
-// The read is one tech-space store query — NOT v1's WorkspaceOpen +
-// ObjectShow RPC pair per space (service/space.go getSpaceInfo), which is
-// the N+1 shape this route avoids. The mutations are thin over WorkspaceCreate
+// Reads use the local indexes. The mutations are thin over WorkspaceCreate
 // / WorkspaceSetInfo; C8 Idempotency-Key rides the route middleware — a
 // retried space create without it duplicates an entire space, the worst
 // possible duplicate. C9 dry runs validate the body only (a space create
@@ -218,30 +216,39 @@ func spaceNotFoundError(spaceId string) error {
 			Hintf("list spaces with %s", v2model.RefListSpaces()))
 }
 
-// GetSpace implements GET /v2/spaces/{space_id}: the space row read from the
-// tech space's space view (the view mirrors the workspace object's name and
-// description — editor/spaceview.go workspaceKeysToCopy), so the read costs
-// one store query and zero RPCs. Only LIVE spaces are served
-// (isLiveSpaceView) — a deleted or left space's row is indistinguishable
-// from a live one and an agent picking it would then write into a space
-// that can never load. A space that is still loading is live and served.
+// GetSpace reads the live space view and its locally indexed membership.
 func (s *Service) GetSpace(ctx context.Context, spaceId string) (v2model.Space, error) {
-	if spaceId == "" {
-		return v2model.Space{}, v2model.NotFound("space id is required")
-	}
-	// GetSpace deliberately bypasses ensureSpace (the read IS the space-view
-	// lookup), so the grant backstop is consulted directly here.
-	if err := s.ensureSpaceGranted(ctx, spaceId); err != nil {
+	row, err := s.liveSpaceRow(ctx, spaceId)
+	if err != nil {
 		return v2model.Space{}, err
+	}
+	_, count, err := s.store.SpaceIndex(spaceId).QueryAndCount(database.Query{Filters: activeMemberFilters(), Limit: 1})
+	if err != nil {
+		return v2model.Space{}, fmt.Errorf("count members in space %s: %w", spaceId, err)
+	}
+	role := s.indexedMemberMe(spaceId).Role
+	if role == "" {
+		role = memberRole(model.ParticipantPermissions_NoPermissions)
+	}
+	return v2model.Space{SpaceRow: row, Role: role, MemberCount: count}, nil
+}
+
+func (s *Service) liveSpaceRow(ctx context.Context, spaceId string) (v2model.SpaceRow, error) {
+	if spaceId == "" {
+		return v2model.SpaceRow{}, v2model.NotFound("space id is required")
+	}
+	// Check the grant before reading either the view or its membership.
+	if err := s.ensureSpaceGranted(ctx, spaceId); err != nil {
+		return v2model.SpaceRow{}, err
 	}
 	details, err := s.spaceViewOf(spaceId)
 	if err != nil {
-		return v2model.Space{}, spaceNotFoundError(spaceId)
+		return v2model.SpaceRow{}, spaceNotFoundError(spaceId)
 	}
 	if !isLiveSpaceView(details) {
-		return v2model.Space{}, spaceUnavailableError(spaceId)
+		return v2model.SpaceRow{}, spaceUnavailableError(spaceId)
 	}
-	return v2model.Space{
+	return v2model.SpaceRow{
 		// served in the §8.35 short form, exactly as GET /v2/spaces prints
 		// it — one space has one served spelling whichever route produced it
 		Id:          s.servedSpaceRef(ctx, spaceId),
@@ -299,7 +306,7 @@ func validateSpaceField(path, value string) error {
 // except that the description rides the SAME WorkspaceCreate call
 // (CreateWorkspace applies every detail to the workspace object), where v1
 // spent a second WorkspaceSetInfo RPC on it.
-func (s *Service) CreateSpace(ctx context.Context, req v2model.CreateSpaceRequest, dryRun bool) (*v2model.Space, error) {
+func (s *Service) CreateSpace(ctx context.Context, req v2model.CreateSpaceRequest, dryRun bool) (*v2model.SpaceReceipt, error) {
 	// The route gate already refuses a narrowed key on POST /v2/spaces
 	// (GlobalScopedDenied); this is the service-level backstop, because
 	// this method calls no ensureSpace that could catch it.
@@ -327,7 +334,7 @@ func (s *Service) CreateSpace(ctx context.Context, req v2model.CreateSpaceReques
 	if dryRun {
 		// C9, scoped honestly: a space create cannot be simulated — the dry
 		// run validates the body only
-		return &v2model.Space{Name: name, Description: description, DryRun: true}, nil
+		return &v2model.SpaceReceipt{Name: name, Description: description, DryRun: true}, nil
 	}
 
 	iconOption, err := rand.Int(rand.Reader, big.NewInt(spaceIconOptions))
@@ -359,7 +366,7 @@ func (s *Service) CreateSpace(ctx context.Context, req v2model.CreateSpaceReques
 		return nil, v2model.NewError(http.StatusInternalServerError, v2model.CodeInternalError,
 			"create space: the workspace RPC returned no space id")
 	}
-	return &v2model.Space{Id: s.servedSpaceRef(ctx, resp.SpaceId), Name: name, Description: description}, nil
+	return &v2model.SpaceReceipt{Id: s.servedSpaceRef(ctx, resp.SpaceId), Name: name, Description: description}, nil
 }
 
 // UpdateSpace implements PATCH /v2/spaces/{space_id}: thin over
@@ -369,17 +376,15 @@ func (s *Service) CreateSpace(ctx context.Context, req v2model.CreateSpaceReques
 // the patch onto the current space-view row rather than re-reading it: the
 // workspace-object write propagates to the tech-space view asynchronously,
 // so an immediate read-back could return the pre-patch name.
-func (s *Service) UpdateSpace(ctx context.Context, spaceId string, req v2model.UpdateSpaceRequest, dryRun bool) (*v2model.Space, error) {
-	// UpdateSpace bypasses ensureSpace (GetSpace's read IS the space-view
-	// lookup), so both backstop halves are consulted directly, in the route
-	// gate's precedence: space grant first, then the write verb.
+func (s *Service) UpdateSpace(ctx context.Context, spaceId string, req v2model.UpdateSpaceRequest, dryRun bool) (*v2model.SpaceReceipt, error) {
+	// Match the route gate's precedence: space grant first, then the write verb.
 	if err := s.ensureSpaceGranted(ctx, spaceId); err != nil {
 		return nil, err
 	}
 	if err := ensureWriteGranted(ctx); err != nil {
 		return nil, err
 	}
-	current, err := s.GetSpace(ctx, spaceId)
+	current, err := s.liveSpaceRow(ctx, spaceId)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +397,7 @@ func (s *Service) UpdateSpace(ctx context.Context, spaceId string, req v2model.U
 			v2model.Issue{Path: "/name", Message: "omit name to keep the current one; the space row is {id, name}"})
 	}
 
-	next := current
+	next := v2model.SpaceReceipt{Id: current.Id, Name: current.Name, Description: current.Description, IconImage: current.IconImage}
 	fields := map[string]*types.Value{}
 	if req.Name != nil {
 		next.Name = strings.TrimSpace(*req.Name)

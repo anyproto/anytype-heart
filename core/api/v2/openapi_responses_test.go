@@ -188,6 +188,16 @@ func TestV2OpenAPIResponsePolicies(t *testing.T) {
 		assert.Empty(t, file["get"].Responses["304"].Content)
 		assert.Empty(t, file["head"].Responses["200"].Content)
 		assert.Empty(t, file["head"].Responses["304"].Content)
+		space := doc.Components.Schemas["Space"]
+		for _, field := range []string{"role", "member_count"} {
+			assert.Contains(t, space.Required, field, form)
+			property, ok := space.Properties[field].(map[string]any)
+			require.True(t, ok, "%s Space.%s", form, field)
+			assert.Equal(t, true, property["readOnly"], "%s Space.%s", form, field)
+			for _, name := range []string{"SpaceRow", "SpaceReceipt", "CreateSpaceRequest", "UpdateSpaceRequest"} {
+				assert.NotContains(t, doc.Components.Schemas[name].Properties, field, "%s %s", form, name)
+			}
+		}
 		for _, schema := range []string{"Space", "SpaceRow", "MemberRow"} {
 			assert.Contains(t, doc.Components.Schemas[schema].Properties, "icon_image", "%s %s", form, schema)
 		}

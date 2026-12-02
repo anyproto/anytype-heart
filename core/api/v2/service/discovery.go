@@ -179,6 +179,21 @@ func visibleSpaces(views []*domain.Details, grant *util.ApiGrant, techSpaceId st
 	return rows, hasNotGrantedSpaces
 }
 
+func activeMemberFilters() []database.FilterRequest {
+	return []database.FilterRequest{
+		{
+			RelationKey: bundle.RelationKeyResolvedLayout,
+			Condition:   model.BlockContentDataviewFilter_Equal,
+			Value:       domain.Int64(int64(model.ObjectType_participant)),
+		},
+		{
+			RelationKey: bundle.RelationKeyParticipantStatus,
+			Condition:   model.BlockContentDataviewFilter_Equal,
+			Value:       domain.Int64(int64(model.ParticipantStatus_Active)),
+		},
+	}
+}
+
 // ListMembers returns minimal member rows (active participants) — agents
 // need member ids for assignee/creator property values.
 func (s *Service) ListMembers(ctx context.Context, spaceId string, offset, limit int) ([]v2model.MemberRow, int, bool, error) {
@@ -186,18 +201,7 @@ func (s *Service) ListMembers(ctx context.Context, spaceId string, offset, limit
 		return nil, 0, false, err
 	}
 	records, total, err := s.store.SpaceIndex(spaceId).QueryAndCount(database.Query{
-		Filters: []database.FilterRequest{
-			{
-				RelationKey: bundle.RelationKeyResolvedLayout,
-				Condition:   model.BlockContentDataviewFilter_Equal,
-				Value:       domain.Int64(int64(model.ObjectType_participant)),
-			},
-			{
-				RelationKey: bundle.RelationKeyParticipantStatus,
-				Condition:   model.BlockContentDataviewFilter_Equal,
-				Value:       domain.Int64(int64(model.ParticipantStatus_Active)),
-			},
-		},
+		Filters: activeMemberFilters(),
 		Sorts: database.WithIdTieBreak([]database.SortRequest{{
 			RelationKey: bundle.RelationKeyName,
 			Type:        model.BlockContentDataviewSort_Asc,
@@ -236,11 +240,19 @@ func (s *Service) GetMemberMe(ctx context.Context, spaceId string) (v2model.Memb
 	if err := s.ensureSpace(ctx, spaceId); err != nil {
 		return v2model.MemberRow{}, err
 	}
-	if s.accountId == "" {
+	row := s.indexedMemberMe(spaceId)
+	if row.Identity == "" {
 		return v2model.MemberRow{}, v2model.NotFound(
 			"the caller's account identity is not available on this server",
 			v2model.Issue{Message: "the server holds no account identity to answer with"}.
 				Hintf("list members with %s instead", v2model.RefListMembers(spaceId)))
+	}
+	return row, nil
+}
+
+func (s *Service) indexedMemberMe(spaceId string) v2model.MemberRow {
+	if s.accountId == "" {
+		return v2model.MemberRow{}
 	}
 	row := v2model.MemberRow{
 		Id:       domain.NewParticipantId(spaceId, s.accountId),
@@ -253,7 +265,7 @@ func (s *Service) GetMemberMe(ctx context.Context, spaceId string) (v2model.Memb
 		row.IconImage = details.GetString(bundle.RelationKeyIconImage)
 		row.Role = memberRole(model.ParticipantPermissions(details.GetInt64(bundle.RelationKeyParticipantPermissions)))
 	}
-	return row, nil
+	return row
 }
 
 // memberRole maps participant permissions to the API role vocabulary

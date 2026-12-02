@@ -1375,6 +1375,43 @@ components:
       properties:
         description:
           type: string
+        icon_image:
+          description: Icon id; download with GET /v2/spaces/{space_id}/files/{file_id}/content.
+          type: string
+        id:
+          description: |-
+            Id is the space's short reference: the last six characters of the
+            first half of its id. It is the full id instead when that tail is
+            shared with another visible space, or when the request asked for
+            `?ids=full`. Either spelling is accepted back on every route that
+            takes a space.
+          type: string
+        member_count:
+          description: Number of active participants in the local index.
+          minimum: 0
+          readOnly: true
+          type: integer
+        name:
+          type: string
+        role:
+          description: The caller's role, or no_permissions until their participant
+            is indexed.
+          enum:
+          - owner
+          - admin
+          - editor
+          - viewer
+          - no_permissions
+          readOnly: true
+          type: string
+      required:
+      - member_count
+      - role
+      type: object
+    SpaceReceipt:
+      properties:
+        description:
+          type: string
         dry_run:
           type: boolean
         icon_image:
@@ -1828,6 +1865,9 @@ info:
     document retains its minted spelling in the receipt.
 
     ### Space references
+
+    Reading one space returns its `id`, `name`, optional `description` and
+    `icon_image`, your `role` and the active `member_count` from the members list.
 
     A space is normally served with a short reference: the last six characters
     of the first half of its full `<cid>.<replicationKey>` id. Space-scoped routes
@@ -2718,13 +2758,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: Dry run; validation result without committing
         "201":
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: Created space
         "400":
           content:
@@ -2749,9 +2789,9 @@ paths:
       - Spaces
   /v2/spaces/{space_id}:
     get:
-      description: The Anytype app calls a space a channel. Only live spaces are served.
-        A space that is deleted, left, or still joining is a 404; one still loading
-        on this device is served.
+      description: The Anytype app calls a space a channel. Live spaces include your
+        role and the active member_count. A space that is deleted, left, or still
+        joining is a 404; one still loading on this device is served.
       operationId: get_space
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -2831,7 +2871,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: The updated space row
         "400":
           content:
