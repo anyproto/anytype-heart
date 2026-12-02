@@ -118,9 +118,9 @@ func TestService_Init(t *testing.T) {
 	t.Run("old account, no internet, but personal space exists", func(t *testing.T) {
 		enableAccountP2PTestProfile(t)
 		newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
@@ -129,8 +129,16 @@ func TestService_Init(t *testing.T) {
 			fx.techSpace.EXPECT().StartSync()
 		})
 	})
-	t.Run("retry an existing modern tech space after a timeout", func(t *testing.T) {
-		enableAccountP2PTestProfile(t)
+	t.Run("retry a quarantined modern Tech Space when its root is gone", func(t *testing.T) {
+		newFixture(t, func(t *testing.T, fx *fixture) {
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Run(func(context.Context) { fx.service.spaceCore = quarantinedSpaceCore{fx.spaceCore} }).Return(nil, context.DeadlineExceeded).Once()
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+			fx.techSpace.EXPECT().StartSync()
+		})
+	})
+	t.Run("retry an existing modern tech space with global P2P off", func(t *testing.T) {
 		newFixture(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Once()
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
@@ -142,6 +150,7 @@ func TestService_Init(t *testing.T) {
 	t.Run("very old account without tech space", func(t *testing.T) {
 		newFixture(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
@@ -295,6 +304,10 @@ func newFixture(t *testing.T, expectOldAccount func(t *testing.T, fx *fixture)) 
 	})
 	return fx
 }
+
+type quarantinedSpaceCore struct{ spacecore.SpaceCoreService }
+
+func (quarantinedSpaceCore) HasPriorSpaceStorage(string) (bool, error) { return true, nil }
 
 type fixture struct {
 	*service
@@ -900,6 +913,7 @@ func TestService_RecoveryObserver(t *testing.T) {
 		fx := newFixture(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)

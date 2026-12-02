@@ -10,7 +10,7 @@ The reviewed dependency stack includes these local commits.
 
 | Module | Baseline | Review commit |
 | --- | --- | --- |
-| any-sync | `v0.13.9`, `76a618a80e541782f1551e3735e3eeaffa29327a` | `eb75230e047b7ac14d6d9247bcf8f32c3fa2e08d` |
+| any-sync | `v0.13.9`, `76a618a80e541782f1551e3735e3eeaffa29327a` | `b01453a26dbfdb468b94ef31ca68e7df3b902530` |
 | go-iroh | `v0.3.0`, `22573d69a206b949d7730ed69ad3efc376387af0` | `43aa82919d10b662827b9aa1bb8252052f1c33df` |
 
 Before these revisions are published, check out the review commits locally. Create a Go workspace in a separate directory, supplying the absolute paths to the three checkouts.
@@ -18,7 +18,7 @@ Before these revisions are published, check out the review commits locally. Crea
 ```sh
 export GOWORK="$PWD/go.work"
 go work init "$HEART" "$ANY_SYNC" "$GO_IROH"
-go work edit -replace=github.com/anyproto/any-sync@v0.13.10-0.20261202155723-eb75230e047b="$ANY_SYNC"
+go work edit -replace=github.com/anyproto/any-sync@v0.13.10-0.20261202162654-b01453a26dbf="$ANY_SYNC"
 go work edit -replace=github.com/tmc/go-iroh@v0.3.1-0.20261202110245-43aa82919d10="$GO_IROH"
 cd "$HEART"
 go test -tags integration -count=1 -timeout 25m -v ./tests/accountp2p

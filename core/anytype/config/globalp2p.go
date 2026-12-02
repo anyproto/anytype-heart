@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -147,6 +148,18 @@ func (c *Config) ChangesGlobalP2PPreference(p pb.RpcAccountGlobalP2PPreference) 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return p != pb.RpcAccount_GlobalP2PUseSaved && p != c.persisted.GlobalP2P
+}
+
+// ActiveCustomNetworkChanged rereads the explicitly selected active file. All
+// network fields used by nodes, admission and discovery must match the running app.
+func (c *Config) ActiveCustomNetworkChanged() (bool, error) {
+	n, err := c.readNetwork()
+	if err != nil {
+		return false, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !reflect.DeepEqual(c.nodeConf, n.Configuration) || !reflect.DeepEqual(c.globalP2P, n.global(c.persisted.GlobalP2P)), nil
 }
 
 // ValidateNetworkChange checks a restart request before its running account is stopped.

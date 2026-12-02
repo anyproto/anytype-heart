@@ -2,6 +2,7 @@ package rpcstore
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,6 +21,40 @@ type noFurtherDevices struct{}
 func (noFurtherDevices) Enabled() bool { return true }
 func (noFurtherDevices) Demand(context.Context, map[string]bool) (peer.Peer, error) {
 	return nil, accountp2p.ErrNoSibling
+}
+
+func TestPendingNodeReadUsesNewlyProvenSibling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newLocalFixture(t)
+		fx.accounts = peerstore.NewAccountRoutes()
+		fx.connector = noFurtherDevices{}
+		waitNode := make(chan struct{})
+		fx.setNodeScript(func(ctx context.Context) ([]byte, error) {
+			close(waitNode)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		miss := make(chan struct{})
+		a := peerWithConn("a", newPlainConn(func(context.Context) ([]byte, error) { close(miss); return nil, errNoLocalPeers }))
+		fx.accounts.Track(a)
+		fx.accounts.Proof(a, []string{testSpaceId}, "")
+		want := []byte("block on newly proven device")
+		result := make(chan error, 1)
+		go func() {
+			block, err := fx.Get(WithAccountReads(fx.ctx()), testCid(string(want)))
+			if err == nil && string(block.RawData()) != string(want) {
+				err = fmt.Errorf("wrong block")
+			}
+			result <- err
+		}()
+		<-miss
+		<-waitNode
+		synctest.Wait()
+		b := peerWithConn("b", newPlainConn(func(context.Context) ([]byte, error) { return want, nil }))
+		fx.accounts.Track(b)
+		fx.accounts.Proof(b, []string{testSpaceId}, "")
+		require.NoError(t, <-result)
+	})
 }
 
 func TestProgressingSiblingBlockSurvivesThirtySeconds(t *testing.T) {

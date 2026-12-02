@@ -102,7 +102,23 @@ func TestTracker_AccountFetch(t *testing.T) {
 		assert.False(t, got.Error.Retryable)
 	})
 
-	t.Run("a missing tech space is account not found", func(t *testing.T) {
+	t.Run("legacy migration after an aggregate miss is recoverable", func(t *testing.T) {
+		fx := newFixture(t, pb.EventAccountRecovery_ColdRecovery)
+		fx.init(t)
+		fx.OnTechSpaceId(techSpaceId)
+		fx.pull(commonspace.PullEventWaiting, techSpaceId, "", nil)
+		fx.pull(commonspace.PullEventResult, techSpaceId, "", spacesyncproto.ErrSpaceMissing)
+		require.True(t, fx.lastUpdate(t).GetAccountFetchError().Error.Retryable)
+		fx.OnAccountReady()
+		require.True(t, fx.Snapshot().AccountReady)
+		for _, update := range fx.sender.updates() {
+			if failure := update.GetAccountFetchError(); failure != nil {
+				require.NotEqual(t, pb.EventAccountRecovery_AccountNotFound, failure.Error.Class)
+			}
+		}
+	})
+
+	t.Run("an absent account after the legacy fallback is account not found", func(t *testing.T) {
 		// given
 		fx := newFixture(t, pb.EventAccountRecovery_ColdRecovery)
 		fx.init(t)
@@ -119,8 +135,10 @@ func TestTracker_AccountFetch(t *testing.T) {
 		require.False(t, fx.Snapshot().Done)
 		fx.pull(commonspace.PullEventResult, techSpaceId, "", spacesyncproto.ErrSpaceMissing)
 		got := fx.lastUpdate(t).Payload.(*pb.EventAccountRecoveryUpdatePayloadOfAccountFetchError).AccountFetchError
-		assert.Equal(t, pb.EventAccountRecovery_AccountNotFound, got.Error.Class)
-		assert.False(t, got.Error.Retryable)
+		assert.True(t, got.Error.Retryable)
+		fx.Fail(spacesyncproto.ErrSpaceMissing)
+		require.Equal(t, pb.EventAccountRecovery_AccountNotFound, fx.phase.failed.class)
+		require.False(t, fx.phase.failed.retryable)
 	})
 
 	t.Run("successful and cancelled results emit nothing", func(t *testing.T) {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -323,6 +325,26 @@ func (s *service) Pick(ctx context.Context, id string) (space *AnySpace, err err
 	return v.(*AnySpace), nil
 }
 
+// HasPriorSpaceStorage checks durable evidence left when the native Space
+// store was quarantined or removed. It never opens or creates a database.
+func (s *service) HasPriorSpaceStorage(id string) (bool, error) {
+	for _, backup := range s.spaceStorageProvider.ListCorruptedBackups() {
+		if backup.SpaceId == id {
+			return true, nil
+		}
+	}
+	for _, name := range []string{"objects.db", "crdt.db"} {
+		info, err := os.Stat(filepath.Join(s.wallet.RepoPath(), "objectstore", id, name))
+		if err == nil && info.Size() > 0 {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
 func (s *service) StorageExistsLocally(ctx context.Context, spaceId string) (exists bool, err error) {
 	st, err := s.spaceStorageProvider.WaitSpaceStorage(ctx, spaceId)
 	if err != nil && !errors.Is(err, spacestorage.ErrSpaceStorageMissing) {
@@ -408,7 +430,13 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 		}
 		deps.AccountService = &customAccountService{acc}
 	}
-	cc, err := s.commonSpace.NewSpace(ctx, id, deps)
+	storageCtx := ctx
+	if s.discoveryKeys != nil && id == s.techSpaceExchangeInfo().id {
+		// An incoming request may start this cache load before the account's own
+		// opener. Every Tech Space storage read must consult its responsible replicas.
+		storageCtx = peermanager.WithAllReplicas(ctx)
+	}
+	cc, err := s.commonSpace.NewSpace(storageCtx, id, deps)
 
 	if err != nil {
 		return

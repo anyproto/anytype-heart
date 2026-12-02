@@ -27,6 +27,8 @@ The coordinator confirmed and consolidated the four independent, read-only Astra
 | 17 | P1 | The first-source wait starts on-demand discovery only once and ignores its result. If four maintained siblings are empty and a populated fifth device appears later, the original caller can stay blocked with no active demand for the fifth connection. Heart `space/spacecore/peermanager/manager.go:300`, `net/accountp2p/service.go:292`. | Start a cold pull with four empty peers and no other routes. After the first demand completes, add the populated sibling. The pending caller must receive it without issuing a second pull or spinning while the store is empty. |
 | 18 | P2 | An unjoined iroh close callback can notify the process-wide recovery tracker after a different account starts. The old device ID can enter the new account's events and peer snapshot. Any-Sync `net/peerservice/peerservice.go:157`, Heart `core/recovery/recovery.go:185` and `core/recovery/peers.go:256`. | Gate A's close notification, switch to B, then release it. B's events, peer counts and snapshot must remain scoped to B. |
 
+The coordinator’s follow-up covers the next six corrections and their regression checks. [Implementation recheck](2026-12-02-account-device-global-p2p-recheck.md)
+
 ## Evidence and release gates
 
 The frozen candidate passed nine public-process scenarios without skips. All 3,780 injected-order localhost trials completed across 252 cells. Those measurements leave production source order open. The built-in production network currently requires opt-in. The creator-device hint remains a design follow-up.

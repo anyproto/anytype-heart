@@ -9,7 +9,7 @@ require (
 	github.com/anyproto/any-block v0.0.0-20261128164829-302c417a0e64 // v2.0.0-rc8 (module path has no /v2 suffix)
 	github.com/anyproto/any-store v1.0.4
 	github.com/anyproto/any-store/v2 v2.6.1
-	github.com/anyproto/any-sync v0.13.10-0.20261202155723-eb75230e047b
+	github.com/anyproto/any-sync v0.13.10-0.20261202162654-b01453a26dbf
 	github.com/anyproto/anytype-publish-server/publishclient v0.0.0-20260925080338-0fb960f00458
 	github.com/anyproto/anytype-push-server/pushclient v0.0.0-20250801122506-553f6c085a23
 	github.com/anyproto/go-chash v0.1.0

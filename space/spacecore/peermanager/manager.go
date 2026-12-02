@@ -23,6 +23,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -314,6 +315,7 @@ func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers [
 }
 
 func (n *clientPeerManager) waitForAccountSource(ctx context.Context, pull bool) {
+	ctx = accountp2p.WithPendingRead(ctx)
 	for ctx.Err() == nil {
 		_, proofChanged := n.p.accounts.Peers(n.spaceId, pull)
 		var discoveryChanged <-chan struct{}
@@ -751,6 +753,13 @@ func (n *clientPeerManager) Close(ctx context.Context) (err error) {
 	n.ctxCancel()
 	n.peerToPeerStatus.UnregisterSpace(n.spaceId)
 	return
+}
+
+func (n *clientPeerManager) TreeStageDirectory() string {
+	if n.p == nil {
+		return ""
+	}
+	return n.p.stageDirectory
 }
 
 func (n *clientPeerManager) AccountSourcesEnabled() bool {

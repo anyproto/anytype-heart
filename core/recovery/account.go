@@ -63,7 +63,9 @@ func (t *Tracker) ObservePullEvent(ev commonspace.PullEvent) {
 			return
 		}
 		failure := ev.Err
-		if ev.PeerId != "" && errors.Is(failure, spacesyncproto.ErrSpaceMissing) {
+		// Even an aggregate Tech Space miss can precede a valid pre-Tech migration.
+		// The account startup result owns the final verdict after that fallback.
+		if errors.Is(failure, spacesyncproto.ErrSpaceMissing) {
 			failure = peermanager.ErrSourcesUnavailable
 		}
 		info := classifyAccount(failure)

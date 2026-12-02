@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -183,6 +184,15 @@ func runProcesses(t *testing.T, sc scenario) {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "node-offline"), nil, 0600))
 			}
 		}
+		if localOnly {
+			if _, err := os.Stat(filepath.Join(dir, "profile-disabled")); err == nil {
+				if _, err = os.Stat(filepath.Join(dir, "profile-checked")); os.IsNotExist(err) {
+					calls, sessions := pkarrCalls.Load(), listener.sessions.Load()
+					require.Never(t, func() bool { return pkarrCalls.Load() != calls || listener.sessions.Load() != sessions }, 300*time.Millisecond, 20*time.Millisecond)
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "profile-checked"), nil, 0600))
+				}
+			}
+		}
 		if _, err := os.Stat(filepath.Join(dir, "seed.json")); err == nil {
 			break
 		}
@@ -200,6 +210,7 @@ func runProcesses(t *testing.T, sc scenario) {
 		}
 	}
 	offlineCalls, priorRelaySessions := pkarrCalls.Load(), listener.sessions.Load()
+	var abandoned []string
 	if sc.interruptRecovery {
 		err := <-start("interrupted")
 		var exit *exec.ExitError
@@ -207,6 +218,9 @@ func runProcesses(t *testing.T, sc scenario) {
 		if exit.ExitCode() != 81 {
 			failure("interrupted", err)
 		}
+		abandoned, err = filepath.Glob(filepath.Join(dir, "receiver", "*", ".tree-stages", "*", "tree.db"))
+		require.NoError(t, err)
+		require.NotEmpty(t, abandoned, "the crash left no partial staging database")
 	}
 	var empty <-chan error
 	if sc.emptyFirst {
@@ -226,7 +240,9 @@ func runProcesses(t *testing.T, sc scenario) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "done"), nil, 0600))
 	select {
 	case err := <-donor:
-		require.NoError(t, err)
+		if err != nil {
+			failure("donor", err)
+		}
 	case <-ctx.Done():
 		failure("donor", ctx.Err())
 	}
@@ -236,6 +252,9 @@ func runProcesses(t *testing.T, sc scenario) {
 				failure(role, err)
 			}
 		}
+	}
+	for _, stage := range abandoned {
+		require.NoDirExists(t, filepath.Dir(stage))
 	}
 	if reconnect {
 		err := <-start("offline")
@@ -487,11 +506,16 @@ func device(t *testing.T, role string, sc scenario) {
 		}
 		if sc.interruptRecovery {
 			// Generate enough distinct signed changes to exceed two normal 1 MiB frames.
-			for range 6 {
+			for i := range 6 {
 				data := make([]byte, 512<<10)
 				_, err := rand.Read(data)
 				require.NoError(t, err)
-				set := mw.ObjectSetDetails(ctx, &pb.RpcObjectSetDetailsRequest{ContextId: file.ObjectId, Details: []*model.Detail{{Key: "description", Value: domain.String(base64.StdEncoding.EncodeToString(data)).ToProto()}}})
+				description := base64.StdEncoding.EncodeToString(data)
+				if i == 5 {
+					digest := sha256.Sum256([]byte(description))
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "description.sha256"), digest[:], 0600))
+				}
+				set := mw.ObjectSetDetails(ctx, &pb.RpcObjectSetDetailsRequest{ContextId: file.ObjectId, Details: []*model.Detail{{Key: "description", Value: domain.String(description).ToProto()}}})
 				require.Equal(t, pb.RpcObjectSetDetailsResponseError_NULL, set.GetError().GetCode())
 			}
 		}
@@ -526,7 +550,20 @@ func device(t *testing.T, role string, sc scenario) {
 			netData, err := os.ReadFile(netPath)
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(copyPath, netData, 0600))
+			reselect(pb.RpcAccount_CustomConfig, copyPath, pb.RpcAccount_GlobalP2PEnabled)
+			before := mw.GetApp()
 			reselect(pb.RpcAccount_CustomConfig, copyPath, pb.RpcAccount_GlobalP2PUseSaved)
+			require.Same(t, before, mw.GetApp(), "unchanged custom profile must retain the running account")
+			require.True(t, app.MustComponent[*accountp2p.Service](before).Enabled())
+			require.NoError(t, os.WriteFile(copyPath, []byte("nodes: ["), 0600))
+			bad := mw.AccountSelect(ctx, &pb.RpcAccountSelectRequest{Id: a.Account.Id, RootPath: repo, NetworkMode: pb.RpcAccount_CustomConfig, NetworkCustomConfigFilePath: copyPath})
+			require.NotEqual(t, pb.RpcAccountSelectResponseError_NULL, bad.GetError().GetCode())
+			require.Same(t, before, mw.GetApp())
+			require.NoError(t, os.WriteFile(copyPath, bytes.Replace(netData, []byte("enabled: true"), []byte("enabled: false"), 1), 0600))
+			reselect(pb.RpcAccount_CustomConfig, copyPath, pb.RpcAccount_GlobalP2PUseSaved)
+			require.False(t, app.MustComponent[*accountp2p.Service](mw.GetApp()).Enabled())
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "profile-disabled"), nil, 0600))
+			awaitFile(t, ctx, dir, "profile-checked")
 			reselect(pb.RpcAccount_LocalOnly, "", pb.RpcAccount_GlobalP2PDisabled)
 			reselect(pb.RpcAccount_CustomConfig, netPath, pb.RpcAccount_GlobalP2PDisabled)
 			reselect(pb.RpcAccount_LocalOnly, "", pb.RpcAccount_GlobalP2PEnabled)
@@ -550,7 +587,9 @@ func device(t *testing.T, role string, sc scenario) {
 			require.Equal(t, pb.RpcAccountSelectResponseError_NULL, on.GetError().GetCode(), on.GetError().GetDescription())
 		}
 		if priority {
+			awaitFile(t, ctx, dir, "matrix-start")
 			waitPath()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "donor-path-observed"), nil, 0600))
 			awaitFile(t, ctx, dir, "done")
 			stopAccount()
 			return
@@ -675,9 +714,23 @@ func device(t *testing.T, role string, sc scenario) {
 		}
 		if priority {
 			stage("measuring sources")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "matrix-start"), nil, 0600))
 			measureSources(t, ctx, mw, state, dir, relayOnly)
+			awaitFile(t, ctx, dir, "donor-path-observed")
 			stopAccount()
 			return
+		}
+		if sc.interruptRecovery {
+			open := mw.ObjectOpen(ctx, &pb.RpcObjectOpenRequest{SpaceId: state.Space, ObjectId: state.File})
+			require.Equal(t, pb.RpcObjectOpenResponseError_NULL, open.GetError().GetCode())
+			var description string
+			for _, d := range open.GetObjectView().GetDetails() {
+				if d.Id == state.File {
+					description = d.Details.GetFields()["description"].GetStringValue()
+				}
+			}
+			digest := sha256.Sum256([]byte(description))
+			require.Equal(t, awaitFile(t, ctx, dir, "description.sha256"), digest[:])
 		}
 		stage("reverse edit and upload")
 		set := mw.ObjectSetDetails(ctx, &pb.RpcObjectSetDetailsRequest{ContextId: state.File, Details: []*model.Detail{{Key: "description", Value: domain.String("edited on receiver").ToProto()}}})

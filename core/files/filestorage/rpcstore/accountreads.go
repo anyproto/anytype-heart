@@ -29,25 +29,54 @@ func (s *store) readBlock(ctx context.Context, space string, id cid.Cid) ([]byte
 		data []byte
 		err  error
 	}
-	ch := make(chan result, 2)
-	go func() { data, err := s.getLocalThenNode(call, space, id); ch <- result{data, err} }()
-	go func() { data, err := s.readAccountBlock(call, space, id); ch <- result{data, err} }()
-	var errs []error
-	for range 2 {
+	node, account := make(chan result, 1), make(chan result, 1)
+	go func() { data, err := s.getLocalThenNode(call, space, id); node <- result{data, err} }()
+	tried := make(map[string]bool)
+	var nodeErr error
+	for {
+		_, proofChanged := s.accounts.Peers(space, false)
+		var ticketsChanged <-chan struct{}
+		if connector, ok := s.connector.(interface{ Changes() <-chan struct{} }); ok {
+			ticketsChanged = connector.Changes()
+		}
+		go func() { data, err := s.readAccountBlock(call, space, id, tried); account <- result{data, err} }()
+		var accountErr error
+		for accountErr == nil {
+			select {
+			case <-call.Done():
+				return nil, call.Err()
+			case res := <-node:
+				if res.err == nil {
+					return res.data, nil
+				}
+				nodeErr = res.err
+			case res := <-account:
+				if res.err == nil {
+					return res.data, nil
+				}
+				accountErr = res.err
+			}
+		}
+		if nodeErr != nil {
+			return nil, errors.Join(nodeErr, accountErr)
+		}
+		// The node can wait for an unbacked CID indefinitely. New proof or a
+		// newly resolved sibling must be able to serve the original caller.
 		select {
 		case <-call.Done():
 			return nil, call.Err()
-		case res := <-ch:
+		case res := <-node:
 			if res.err == nil {
 				return res.data, nil
 			}
-			errs = append(errs, res.err)
+			return nil, errors.Join(res.err, accountErr)
+		case <-proofChanged:
+		case <-ticketsChanged:
 		}
 	}
-	return nil, errors.Join(errs...)
 }
-func (s *store) readAccountBlock(ctx context.Context, space string, id cid.Cid) ([]byte, error) {
-	tried := map[string]bool{}
+
+func (s *store) readAccountBlock(ctx context.Context, space string, id cid.Cid, tried map[string]bool) ([]byte, error) {
 	var last error = errNoLocalPeers
 	for ctx.Err() == nil {
 		discover, stopDiscovery := context.WithTimeout(ctx, 10*time.Second)

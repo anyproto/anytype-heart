@@ -82,7 +82,14 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 				// The zero-valued select field means keep the active profile.
 				mode, path = conf.NetworkMode, conf.NetworkCustomConfigFilePath
 			}
-			if mode != conf.NetworkMode || path != conf.NetworkCustomConfigFilePath || conf.ChangesGlobalP2PPreference(req.GlobalP2P) {
+			changed := mode != conf.NetworkMode || path != conf.NetworkCustomConfigFilePath || conf.ChangesGlobalP2PPreference(req.GlobalP2P)
+			if !changed && req.NetworkMode == pb.RpcAccount_CustomConfig {
+				changed, err = conf.ActiveCustomNetworkChanged()
+				if err != nil {
+					return nil, err
+				}
+			}
+			if changed {
 				return s.restartWithNetwork(ctx, conf, mode, path, req.GlobalP2P)
 			}
 		}

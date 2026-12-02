@@ -28,8 +28,10 @@ Space startup flow:
 
 import (
 	"context"
+
 	"errors"
 	"fmt"
+	syncpeers "github.com/anyproto/any-sync/commonspace/peermanager"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -309,7 +311,7 @@ func (s *service) Run(ctx context.Context) (err error) {
 
 func (s *service) createTechSpaceForOldAccounts(ctx context.Context) (err error) {
 	// check if we have a personal space
-	_, err = s.spaceCore.Get(ctx, s.personalSpaceId)
+	_, err = s.spaceCore.Get(syncpeers.WithAllReplicas(ctx), s.personalSpaceId)
 	if err != nil {
 		// then we don't have a personal space, so we have nothing, sorry, there is no point in creating tech space
 		return fmt.Errorf("init tech space: %w", err)
@@ -326,6 +328,17 @@ func (s *service) createTechSpaceForOldAccounts(ctx context.Context) (err error)
 		return fmt.Errorf("start personal space: %w", err)
 	}
 	return nil
+}
+
+func (s *service) hadTechSpace(ctx context.Context) (bool, error) {
+	exists, err := s.spaceCore.StorageExistsLocally(ctx, s.techSpaceId)
+	if exists || err != nil {
+		return exists, err
+	}
+	if history, ok := s.spaceCore.(interface{ HasPriorSpaceStorage(string) (bool, error) }); ok {
+		return history.HasPriorSpaceStorage(s.techSpaceId)
+	}
+	return false, nil
 }
 
 func (s *service) initAccount(ctx context.Context) (err error) {
@@ -351,8 +364,8 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 		}
 		// ok no space locally, then we have to get a reply from server to know if we have a tech space
 		techExists := false
-		if personalExists && s.config != nil && s.config.GlobalP2PConfig().Enabled {
-			techExists, err = s.spaceCore.StorageExistsLocally(ctx, s.techSpaceId)
+		if personalExists {
+			techExists, err = s.hadTechSpace(ctx)
 			if err != nil {
 				return fmt.Errorf("check existing tech space: %w", err)
 			}
@@ -373,7 +386,14 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 	}
 	// nolint:nestif
 	if errors.Is(err, spacesyncproto.ErrSpaceMissing) {
-		// no tech space on nodes, this is our only chance
+		// An absent replica set cannot turn a previously seen Tech Space into a legacy account.
+		prior, historyErr := s.hadTechSpace(ctx)
+		if historyErr != nil {
+			return historyErr
+		}
+		if prior {
+			return fmt.Errorf("existing tech space unavailable: %w", syncpeers.ErrSourcesUnavailable)
+		}
 		err = s.createTechSpaceForOldAccounts(ctx)
 		if err != nil {
 			return fmt.Errorf("create tech space for old accounts: %w", err)

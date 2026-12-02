@@ -2,8 +2,12 @@ package accountp2p
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
+
+	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
@@ -124,6 +128,66 @@ func TestLateDialCannotBackOffCurrentRoute(t *testing.T) {
 			require.Len(t, s.attempts, 2)
 		})
 	}
+}
+
+type retryDevice struct {
+	rpctest.MockPeer
+	done chan struct{}
+}
+
+func (*retryDevice) Id() string                   { return "fifth" }
+func (p *retryDevice) CloseChan() <-chan struct{} { return p.done }
+func (p *retryDevice) Close() error {
+	select {
+	case <-p.done:
+	default:
+		close(p.done)
+	}
+	return nil
+}
+func (*retryDevice) IsClosed() bool { return false }
+
+type retryDial struct {
+	irohDialer
+	p     peer.Peer
+	calls []time.Time
+}
+
+func (d *retryDial) DialIroh(context.Context, string) (peer.Peer, error) {
+	d.calls = append(d.calls, time.Now())
+	if len(d.calls) == 1 {
+		return nil, errors.New("route briefly unavailable")
+	}
+	return d.p, nil
+}
+
+func TestPendingFifthDeviceRetriesAtBackoffExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, s := New()
+		s.layer = &accountLayer{self: "self"}
+		s.discoveryComplete = true
+		s.tickets["fifth"] = "ticket"
+		skip := map[string]bool{}
+		for i := range 4 {
+			id := fmt.Sprint(i)
+			s.live[id] = &livePeer{}
+			s.outbound[id] = true
+			skip[id] = true
+		}
+		d := &retryDial{p: &retryDevice{done: make(chan struct{})}}
+		s.dialer = d
+		ctx, cancel := context.WithCancel(t.Context())
+		go s.connectLoop(ctx)
+		start := time.Now()
+		p, err := s.Demand(WithPendingRead(ctx), skip)
+		require.NoError(t, err)
+		require.Equal(t, d.p, p)
+		require.Len(t, d.calls, 2)
+		require.Equal(t, 30*time.Second, d.calls[1].Sub(start))
+		require.Len(t, s.demandAttempts, 2)
+		cancel()
+		s.wg.Wait()
+	})
 }
 
 func TestKnownOfflineSiblingIsUncertain(t *testing.T) {

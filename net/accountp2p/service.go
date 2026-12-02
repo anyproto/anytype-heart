@@ -439,6 +439,14 @@ var (
 	ErrSiblingUnavailable = errors.New("an untried account device is currently unavailable")
 )
 
+type persistentDemandKey struct{}
+
+// WithPendingRead keeps a first-source waiter registered through a failed dial's
+// backoff. The connector's existing attempt budget and retry timer still govern it.
+func WithPendingRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, persistentDemandKey{}, true)
+}
+
 // Demand asks the single connector to bring up an additional sibling after
 // a missing Space, Object or block. Concurrent consumers share attempts.
 func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, error) {
@@ -475,7 +483,7 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 				break
 			}
 		}
-		if known && (!haveCandidate || len(s.outbound)-len(s.extra) >= 4 && len(s.live)+len(s.pending) >= 8) {
+		if known && ((!haveCandidate && ctx.Value(persistentDemandKey{}) != true) || len(s.outbound)-len(s.extra) >= 4 && len(s.live)+len(s.pending) >= 8) {
 			return nil, ErrSiblingUnavailable
 		}
 		if !known && s.discoveryComplete {
