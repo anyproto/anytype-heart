@@ -31,6 +31,9 @@ func (s *service) getCtrl(ctx context.Context, spaceId string) (ctrl spacecontro
 	}
 	if w, ok := s.waiting[spaceId]; ok {
 		s.mu.Unlock()
+		if s.waitHook != nil {
+			s.waitHook(spaceId)
+		}
 		select {
 		case <-w.wait:
 		case <-ctx.Done():
