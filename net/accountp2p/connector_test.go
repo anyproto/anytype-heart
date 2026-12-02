@@ -177,16 +177,16 @@ func TestPendingFifthDeviceRetriesAtBackoffExpiry(t *testing.T) {
 		d := &retryDial{p: &retryDevice{done: make(chan struct{})}}
 		s.dialer = d
 		ctx, cancel := context.WithCancel(t.Context())
-		go s.connectLoop(ctx)
+		s.wg.Go(func() { s.connectLoop(ctx) })
 		start := time.Now()
 		p, err := s.Demand(WithPendingRead(ctx), skip)
+		cancel()
+		s.wg.Wait()
 		require.NoError(t, err)
 		require.Equal(t, d.p, p)
 		require.Len(t, d.calls, 2)
 		require.Equal(t, 30*time.Second, d.calls[1].Sub(start))
 		require.Len(t, s.demandAttempts, 2)
-		cancel()
-		s.wg.Wait()
 	})
 }
 
