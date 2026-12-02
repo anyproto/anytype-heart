@@ -35,7 +35,7 @@ const maxValueSuggestions = 3
 // matrix per candidate.
 const maxSuggestibleLen = 256
 
-// v2ValueTipTable is the one place a suggestion is not computed: colour names
+// v2ValueTipTable is the one place a suggestion is not computed: color names
 // models reach for that the option palette spells otherwise, and that are
 // too far from it for any distance rule. It feeds the tip ONLY — a value it
 // names is still refused — and a row applies only when its target is one of
@@ -49,7 +49,7 @@ var v2ValueTipTable = map[string]string{
 
 // v2EndTipTable names the ends of a list in the spelling each slot takes: a
 // position says first and last, a sort's empty_placement start and end, and
-// models carry one vocabulary into the other. Unlike the colour table it is
+// models carry one vocabulary into the other. Unlike the color table it is
 // not consulted for every enum — only by the slots whose values ARE list
 // ends (positionIssue, and the format's empty_placement verdict), so a
 // property or column named first or start is never offered for "start".
@@ -110,7 +110,7 @@ func closestValues(sent string, allowed []string) []string {
 }
 
 // closestValuesWith is closestValues with a slot's own synonym table, which
-// is consulted after the colour table and before the computed rules.
+// is consulted after the color table and before the computed rules.
 func closestValuesWith(sent string, allowed []string, synonyms map[string]string) []string {
 	if len(sent) > maxSuggestibleLen {
 		return nil
