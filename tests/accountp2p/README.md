@@ -1,6 +1,6 @@
 # Account-device P2P acceptance tests
 
-The integration package starts a separate Heart process and repository for each device. Discovery and relay traffic stays on loopback. The cold receiver uses the public wallet and account APIs. The tests check the recovered SpaceView, open a replicated Object, decrypt the attachment and verify the bytes in both directions. The file test also cancels a public download after the donor has accepted the block request. The empty-device test connects two recovering clients before their full sibling comes online. The restart test terminates a disposable receiver at its first account fetch and reopens its repository.
+The integration package starts a separate Heart process and repository for each device. Discovery and relay traffic stays on loopback. The cold receiver uses the public wallet and account APIs. The tests check the recovered SpaceView, open a replicated Object, decrypt the attachment and verify the bytes in both directions. The file test also cancels a public download after the donor has accepted the block request. The empty-device test connects two recovering clients before their full sibling comes online. The restart test terminates a disposable receiver after its second verified frame of a multi-megabyte file Object and reopens the same repository. The LAN recovery test joins a Space owned by a different account and decrypts the attachment while the donor has global P2P disabled.
 
 ## Running the tests
 
@@ -10,7 +10,7 @@ The reviewed dependency stack includes these local commits.
 
 | Module | Baseline | Review commit |
 | --- | --- | --- |
-| any-sync | `v0.13.9`, `76a618a80e541782f1551e3735e3eeaffa29327a` | `1b5231528be656f793057c9b1ed692582160c1ac` |
+| any-sync | `v0.13.9`, `76a618a80e541782f1551e3735e3eeaffa29327a` | `eb75230e047b7ac14d6d9247bcf8f32c3fa2e08d` |
 | go-iroh | `v0.3.0`, `22573d69a206b949d7730ed69ad3efc376387af0` | `43aa82919d10b662827b9aa1bb8252052f1c33df` |
 
 Before these revisions are published, check out the review commits locally. Create a Go workspace in a separate directory, supplying the absolute paths to the three checkouts.
@@ -18,7 +18,7 @@ Before these revisions are published, check out the review commits locally. Crea
 ```sh
 export GOWORK="$PWD/go.work"
 go work init "$HEART" "$ANY_SYNC" "$GO_IROH"
-go work edit -replace=github.com/anyproto/any-sync@v0.13.10-0.20261202132527-1b5231528be6="$ANY_SYNC"
+go work edit -replace=github.com/anyproto/any-sync@v0.13.10-0.20261202155723-eb75230e047b="$ANY_SYNC"
 go work edit -replace=github.com/tmc/go-iroh@v0.3.1-0.20261202110245-43aa82919d10="$GO_IROH"
 cd "$HEART"
 go test -tags integration -count=1 -timeout 25m -v ./tests/accountp2p
@@ -43,7 +43,7 @@ The missing-source scenarios ask the real selected server for an absent ID or CI
 
 The test output records path mode, workload, condition, candidate order, successes, serving route, median and tail milliseconds, bytes in the completed response, total source attempts and the three individual microsecond samples. These are localhost measurements. WAN latency, relay geography, mobile radio transitions and device power use require separate measurements.
 
-All 3,780 trials completed across five independent invocations. The table shows median / 95th-percentile milliseconds with all sources available. The first candidate served all fifteen requests in each cell. The three orders shown are node/LAN/iroh, LAN/iroh/node and iroh/node/LAN. With fifteen samples, the nearest-rank 95th percentile equals the slowest sample. [Full results for all 252 comparisons](source-order-results.csv)
+The initial review candidate at Heart `5b2e7ff98` completed all 3,780 trials across five independent invocations. The table shows median / 95th-percentile milliseconds with all sources available. The first candidate served all fifteen requests in each cell. The three orders shown are node/LAN/iroh, LAN/iroh/node and iroh/node/LAN. With fifteen samples, the nearest-rank 95th percentile equals the slowest sample. [Full results for all 252 comparisons](source-order-results.csv)
 
 | iroh path | Read | Node first | LAN first | iroh first |
 | --- | --- | ---: | ---: | ---: |

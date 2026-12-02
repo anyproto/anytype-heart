@@ -22,6 +22,37 @@ func (noFurtherDevices) Demand(context.Context, map[string]bool) (peer.Peer, err
 	return nil, accountp2p.ErrNoSibling
 }
 
+func TestProgressingSiblingBlockSurvivesThirtySeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newLocalFixture(t)
+		fx.accounts = peerstore.NewAccountRoutes()
+		fx.connector = noFurtherDevices{}
+		fx.setNodeScript(silent())
+		stalled := peerWithConn("a", newPlainConn(silent()))
+		conn := newProgressConn(0)
+		want := []byte("slow authenticated data")
+		conn.script = func(ctx context.Context) ([]byte, error) {
+			for range 40 {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(time.Second):
+					conn.bytes.Add(100)
+				}
+			}
+			return want, nil
+		}
+		holder := peerWithConn("b", conn)
+		for _, p := range []peer.Peer{stalled, holder} {
+			fx.accounts.Track(p)
+			fx.accounts.Proof(p, []string{testSpaceId}, "")
+		}
+		got, err := fx.Get(WithAccountReads(fx.ctx()), testCid(string(want)))
+		require.NoError(t, err)
+		require.Equal(t, want, got.RawData())
+	})
+}
+
 func TestVerifiedSplitBlocksAndCancelledNode(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fx := newLocalFixture(t)

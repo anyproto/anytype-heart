@@ -24,6 +24,18 @@ import (
 	"github.com/anyproto/anytype-heart/tests/testutil"
 )
 
+func TestFirstMobileWiFiReport(t *testing.T) {
+	n := &networkState{mobile: true}
+	var reports []model.DeviceNetworkType
+	n.RegisterHook(func(v model.DeviceNetworkType) { reports = append(reports, v) })
+	require.Equal(t, model.DeviceNetworkType_NOT_CONNECTED, n.GetNetworkState())
+	n.SetNetworkState(model.DeviceNetworkType_WIFI, "first")
+	n.SetNetworkState(model.DeviceNetworkType_WIFI, "first")
+	require.Equal(t, []model.DeviceNetworkType{model.DeviceNetworkType_WIFI}, reports)
+	require.Equal(t, model.DeviceNetworkType_WIFI, n.GetNetworkState())
+	require.Equal(t, model.DeviceNetworkType_WIFI, (&networkState{}).GetNetworkState())
+}
+
 // spaceSyncerStub is a minimal spaceHeadSyncer that counts SyncAllSpaceHeads calls.
 type spaceSyncerStub struct {
 	mu     sync.Mutex

@@ -23,7 +23,7 @@ func (s *store) readBlock(ctx context.Context, space string, id cid.Cid) ([]byte
 	// The enabled preview takes whichever verified source responds. Preserve
 	// the existing LAN/file-node path while allowing a sibling to make progress
 	// through a stalled node Wait or a long file-node dial.
-	call, cancel := context.WithTimeout(ctx, 30*time.Second)
+	call, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
 		data []byte
@@ -48,11 +48,11 @@ func (s *store) readBlock(ctx context.Context, space string, id cid.Cid) ([]byte
 }
 func (s *store) readAccountBlock(ctx context.Context, space string, id cid.Cid) ([]byte, error) {
 	tried := map[string]bool{}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	var last error = errNoLocalPeers
 	for ctx.Err() == nil {
-		peers, err := s.accounts.More(ctx, space, tried, false, s.connector)
+		discover, stopDiscovery := context.WithTimeout(ctx, 10*time.Second)
+		peers, err := s.accounts.More(discover, space, tried, false, s.connector)
+		stopDiscovery()
 		if err != nil {
 			return nil, err
 		}
@@ -61,13 +61,14 @@ func (s *store) readAccountBlock(ctx context.Context, space string, id cid.Cid) 
 		}
 		for _, p := range peers {
 			tried[p.Id()] = true
-			budget := 8 * time.Second
-			if deadline, ok := ctx.Deadline(); ok {
-				budget = min(budget, time.Until(deadline)/2)
-			}
-			call, cancel := context.WithTimeout(ctx, budget)
-			data, err := s.getBlock(call, p, space, id, false)
+			connect, cancel := context.WithTimeout(ctx, localPeerConnectTimeout)
+			conn, err := p.AcquireDrpcConn(connect)
 			cancel()
+			if err != nil {
+				last = err
+				continue
+			}
+			data, err := s.fetchBlockFromLocalPeer(ctx, p, conn, space, id)
 			if err == nil {
 				return data, nil
 			}

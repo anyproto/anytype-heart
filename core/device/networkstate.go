@@ -490,6 +490,9 @@ func (n *networkState) Name() (name string) {
 func (n *networkState) GetNetworkState() model.DeviceNetworkType {
 	n.networkMu.Lock()
 	defer n.networkMu.Unlock()
+	if n.mobile && !n.networkStateReported {
+		return model.DeviceNetworkType_NOT_CONNECTED
+	}
 	return n.networkState
 }
 
@@ -498,7 +501,7 @@ func (n *networkState) SetNetworkState(networkState model.DeviceNetworkType, net
 	n.networkMu.Lock()
 	first := !n.networkStateReported
 	n.networkStateReported = true
-	typeChanged := n.networkState != networkState
+	typeChanged := n.networkState != networkState || first && n.mobile
 	// The identity only counts as changed when known both before and after —
 	// an empty id (older clients, callbacks without one) keeps type-only
 	// semantics instead of registering spurious changes.

@@ -34,6 +34,9 @@ func TestGlobalP2PNetwork(t *testing.T) {
 		{"http", "p2p: {global: {enabled: true, relayUrls: [http://127.0.0.1], pkarrRelayUrls: [https://p]}}", pb.RpcAccount_CustomConfig, false, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.mode == pb.RpcAccount_LocalOnly {
+				t.Setenv("ANYTYPE_NETWORKMODE", "0")
+			}
 			path := writeNetwork(t, tt.data)
 			c := New(DisableFileConfig(true), WithDisabledLocalNetworkSync())
 			c.NetworkMode, c.RequestedGlobalP2P = tt.mode, pb.RpcAccount_GlobalP2PEnabled
@@ -81,6 +84,16 @@ func TestGlobalP2PPreferencePersistence(t *testing.T) {
 		require.Equal(t, tc.enabled, c.GlobalP2PConfig().Enabled)
 		require.False(t, c.ChangesGlobalP2PPreference(tc.pref))
 	}
+}
+
+func TestActiveProfileUsesSelectedNetworkID(t *testing.T) {
+	c := New(DisableFileConfig(true))
+	c.DisableNetworkIdCheck = true
+	c.persisted.NetworkId = "previous"
+	c.NetworkMode, c.NetworkCustomConfigFilePath = pb.RpcAccount_CustomConfig, writeNetwork(t, enabledNetwork)
+	require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+	require.Equal(t, "previous", c.NetworkId())
+	require.Equal(t, "custom", c.GetNodeConf().NetworkId)
 }
 
 func TestGlobalP2PTestRelay(t *testing.T) {

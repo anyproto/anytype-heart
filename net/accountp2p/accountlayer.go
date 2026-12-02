@@ -21,6 +21,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
+	"github.com/anyproto/anytype-heart/net/accountp2p/internal/privatecache"
 )
 
 const (
@@ -267,7 +268,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Record {
 	fresh := make(map[string]account.Device)
 	for _, d := range devices {
-		if now.Sub(d.LastSeen) > account.MaxAge || !a.cfg.AllowsRelay(d.Relay) {
+		if now.Sub(d.LastSeen) > account.MaxAge {
 			continue
 		}
 		if d.LastSeen.After(now) {
@@ -297,7 +298,7 @@ func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Re
 func (a *accountLayer) expose(rec account.Record, now time.Time, complete bool) {
 	tickets := make(map[string]string)
 	for _, d := range a.merge(rec.Devices, now).Devices {
-		if d.PeerId == a.self {
+		if d.PeerId == a.self || !a.cfg.AllowsRelay(d.Relay) {
 			continue
 		}
 		// HTTP has already been restricted to the test configuration.
@@ -334,7 +335,7 @@ func (a *accountLayer) remember(p *account.SignedPacket, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(a.cachePath), ".account-devices-*")
+	f, err := privatecache.Create(filepath.Dir(a.cachePath))
 	if err != nil {
 		return err
 	}
@@ -359,7 +360,7 @@ func (a *accountLayer) loadCache() {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 || !privatecache.IsPrivate(f, info) {
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 8193))

@@ -26,6 +26,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
@@ -236,11 +237,9 @@ func (s *techSpace) accountObjectExists(ctx context.Context) (exists bool, err e
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, spaceViewCheckTimeout)
-	defer cancel()
-	ctx = peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers)
+	ctx = peer.CtxWithPeerId(peermanager.WithAllReplicas(ctx), peer.CtxResponsiblePeers)
 	_, getErr := s.objectCache.GetObject(ctx, objId)
-	if errors.Is(getErr, treechangeproto.ErrGetTree) {
+	if errors.Is(getErr, treechangeproto.ErrTreeAbsent) {
 		return false, nil
 	}
 	return getErr == nil, getErr

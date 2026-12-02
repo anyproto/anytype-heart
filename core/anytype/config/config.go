@@ -466,7 +466,11 @@ func (c *Config) initFromFileAndEnv(repoPath string) error {
 
 	}
 
+	mode, path := c.NetworkMode, c.NetworkCustomConfigFilePath
 	err := envconfig.Process("ANYTYPE", c)
+	if mode != pb.RpcAccount_DefaultConfig {
+		c.NetworkMode, c.NetworkCustomConfigFilePath = mode, path
+	}
 	if err != nil {
 		log.Errorf("failed to read config from env: %v", err)
 	}

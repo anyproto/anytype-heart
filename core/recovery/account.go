@@ -4,6 +4,8 @@ import (
 	"errors"
 
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 
 	"github.com/anyproto/anytype-heart/pb"
 )
@@ -60,7 +62,11 @@ func (t *Tracker) ObservePullEvent(ev commonspace.PullEvent) {
 			// AccountReady follows once the space is open
 			return
 		}
-		info := classifyAccount(ev.Err)
+		failure := ev.Err
+		if ev.PeerId != "" && errors.Is(failure, spacesyncproto.ErrSpaceMissing) {
+			failure = peermanager.ErrSourcesUnavailable
+		}
+		info := classifyAccount(failure)
 		if info == nil {
 			return // cancelled: the caller gave up, not a failure
 		}

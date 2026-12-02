@@ -41,11 +41,13 @@ type result struct {
 }
 
 type downloader struct {
-	routes    *peerstore.AccountRoutes
-	wake      chan struct{}
-	completed chan result
-	ctx       context.Context
-	ctxCancel context.CancelFunc
+	routes        *peerstore.AccountRoutes
+	wake          chan struct{}
+	wakeMu        sync.Mutex
+	changedSpaces map[string]bool
+	completed     chan result
+	ctx           context.Context
+	ctxCancel     context.CancelFunc
 
 	crossSpaceSubService crossspacesub.Service
 	objectGetter         cache.ObjectGetter
@@ -248,9 +250,49 @@ func (s *downloader) eligible(t downloadTask) bool {
 	peers, _ := s.routes.Peers(t.spaceId, false)
 	return len(peers) > 0
 }
+func (s *downloader) spaceChanged(id string) {
+	s.wakeMu.Lock()
+	if s.changedSpaces == nil {
+		s.changedSpaces = make(map[string]bool)
+	}
+	s.changedSpaces[id] = true
+	s.wakeMu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *downloader) runManager() {
 	active := map[string]downloadJob{}
 	retry := map[string]time.Time{}
+	ready := map[string]bool{}
+	bySpace := map[string]map[string]bool{}
+	refresh := func(id string) {
+		t, ok := s.tasks[id]
+		eligible := ok && s.eligible(t)
+		if job, running := active[id]; running {
+			if !eligible || job.task != t {
+				job.cancel()
+			}
+			return
+		}
+		if eligible && !time.Now().Before(retry[id]) {
+			ready[id] = true
+		} else {
+			delete(ready, id)
+		}
+	}
+	remove := func(id string) {
+		space := s.tasks[id].spaceId
+		delete(bySpace[space], id)
+		if len(bySpace[space]) == 0 {
+			delete(bySpace, space)
+		}
+		delete(s.tasks, id)
+		delete(ready, id)
+		delete(retry, id)
+	}
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	defer s.close()
@@ -261,38 +303,55 @@ func (s *downloader) runManager() {
 		case req := <-s.requestTaskCh:
 			s.waitingRequests = append(s.waitingRequests, req)
 		case task := <-s.addTaskCh:
+			remove(task.objectId)
 			s.tasks[task.objectId] = task
+			if bySpace[task.spaceId] == nil {
+				bySpace[task.spaceId] = make(map[string]bool)
+			}
+			bySpace[task.spaceId][task.objectId] = true
+			refresh(task.objectId)
 		case id := <-s.removeTaskCh:
-			delete(s.tasks, id)
-			delete(retry, id)
+			remove(id)
+			refresh(id)
 		case res := <-s.completed:
 			id := res.job.task.objectId
 			delete(active, id)
+			cancelled := res.job.ctx.Err() != nil
 			res.job.cancel()
-			if res.err == nil && s.tasks[id] == res.job.task {
-				delete(s.tasks, id)
-				delete(retry, id)
+			if res.err == nil && !cancelled && s.tasks[id] == res.job.task {
+				remove(id)
 			} else if _, ok := s.tasks[id]; ok {
-				retry[id] = time.Now().Add(30 * time.Second)
+				if !cancelled {
+					retry[id] = time.Now().Add(30 * time.Second)
+				}
+				refresh(id)
 			}
 		case <-s.wake:
-			clear(retry)
-		case <-ticker.C:
-		}
-		for id, job := range active {
-			if t, ok := s.tasks[id]; !ok || t != job.task || !s.eligible(t) {
-				job.cancel()
+			s.wakeMu.Lock()
+			spaces := s.changedSpaces
+			s.changedSpaces = nil
+			s.wakeMu.Unlock()
+			for space := range spaces {
+				for id := range bySpace[space] {
+					delete(retry, id)
+					refresh(id)
+				}
+			}
+		case now := <-ticker.C:
+			for id, when := range retry {
+				if !now.Before(when) {
+					delete(retry, id)
+					refresh(id)
+				}
 			}
 		}
-		for id, t := range s.tasks {
+		for id := range ready {
 			if len(s.waitingRequests) == 0 {
 				break
 			}
-			if _, ok := active[id]; ok || time.Now().Before(retry[id]) || !s.eligible(t) {
-				continue
-			}
+			delete(ready, id)
 			ctx, cancel := context.WithCancel(s.ctx)
-			job := downloadJob{task: t, ctx: ctx, cancel: cancel}
+			job := downloadJob{task: s.tasks[id], ctx: ctx, cancel: cancel}
 			active[id] = job
 			last := len(s.waitingRequests) - 1
 			s.waitingRequests[last] <- job
@@ -309,7 +368,10 @@ func (s *downloader) runDownloadWorker() {
 		}
 		task := job.task
 		err := s.handleTask(job.ctx, task)
-		if err == nil && job.ctx.Err() == nil {
+		if err == nil {
+			err = job.ctx.Err()
+		}
+		if err == nil {
 			err = cache.Do(s.objectGetter, task.objectId, func(sb smartblock.SmartBlock) error {
 				if !s.eligible(task) {
 					return context.Canceled

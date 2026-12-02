@@ -13,6 +13,7 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/net/transport/iroh"
+	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/tmc/go-iroh/endpointticket"
 
@@ -27,7 +28,7 @@ var (
 
 type globalConfig interface {
 	GlobalP2PConfig() config.GlobalP2P
-	NetworkId() string
+	GetNodeConf() nodeconf.Configuration
 	GetRepoPath() string
 }
 

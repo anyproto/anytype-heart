@@ -324,6 +324,90 @@ func TestWifiPreferenceSurvivesCellular(t *testing.T) {
 	fx.waitForSubscribe(t)
 }
 
+func TestCancelledAfterDownloadRequeuesFile(t *testing.T) {
+	fx := newFixture(t)
+	defer fx.stop()
+	fx.routes = peerstore.NewAccountRoutes()
+	p := new(sibling)
+	fx.routes.Track(p)
+	fx.routes.Proof(p, []string{"space"}, "")
+	bytesWritten := make(chan struct{})
+	cancelled := make(chan struct{})
+	retried := make(chan struct{})
+	first := true
+	fx.handleTask = func(ctx context.Context, _ downloadTask) error {
+		if first {
+			first = false
+			close(bytesWritten)
+			<-ctx.Done()
+			close(cancelled)
+			return nil // the last byte reached the local store
+		}
+		close(retried)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	go fx.runManager()
+	go fx.runDownloadWorker()
+	fx.addTaskCh <- downloadTask{objectId: "file", fileId: "id", spaceId: "space"}
+	<-bytesWritten
+	fx.routes.Remove(p)
+	fx.spaceChanged("space")
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("did not cancel after writing bytes")
+	}
+	fx.routes.Track(p)
+	fx.routes.Proof(p, []string{"space"}, "")
+	fx.spaceChanged("space")
+	select {
+	case <-retried:
+	case <-time.After(time.Second):
+		t.Fatal("completed bytes prevented a retry")
+	}
+}
+
+type countingSibling struct {
+	*sibling
+	lookups int
+}
+
+func (p *countingSibling) IsClosed() bool { p.lookups++; return false }
+
+func TestDormantQueueScalesWithArrivalsAndChangedSpace(t *testing.T) {
+	fx := newFixture(t)
+	fx.routes = peerstore.NewAccountRoutes()
+	p := &countingSibling{sibling: new(sibling)}
+	fx.routes.Track(p)
+	fx.routes.Proof(p, nil, "")
+	done := make(chan struct{})
+	go func() { defer close(done); fx.runManager() }()
+	defer func() { fx.stop(); <-done }()
+	waiting := make(chan downloadJob, 1)
+	fx.requestTaskCh <- waiting
+	for i := range 10000 {
+		space := "other"
+		if i < 2 {
+			space = "shared"
+		}
+		fx.addTaskCh <- downloadTask{objectId: fmt.Sprint(i), spaceId: space, fileId: "cid"}
+	}
+	// A second request is a barrier after the final enqueue.
+	fx.requestTaskCh <- make(chan downloadJob, 1)
+	require.LessOrEqual(t, p.lookups, 10000)
+	fx.routes.Proof(p, []string{"shared"}, "")
+	fx.spaceChanged("shared")
+	select {
+	case job := <-waiting:
+		require.Equal(t, "shared", job.task.spaceId)
+	case <-time.After(time.Second):
+		t.Fatal("did not dispatch")
+	}
+	fx.requestTaskCh <- make(chan downloadJob, 1)
+	require.LessOrEqual(t, p.lookups, 10003)
+}
+
 type sibling struct{ peer.Peer }
 
 func (*sibling) Id() string     { return "A" }
@@ -343,7 +427,7 @@ func TestUnbackedFileBecomesEligibleOnSpaceProof(t *testing.T) {
 				fx.addTaskCh <- task
 			}
 			fx.routes.Proof(p, []string{"shared", "tech"}, "tech")
-			fx.wake <- struct{}{}
+			fx.spaceChanged("shared")
 			if !objectFirst {
 				fx.addTaskCh <- task
 			}
@@ -351,7 +435,7 @@ func TestUnbackedFileBecomesEligibleOnSpaceProof(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, task, job.task)
 			fx.routes.Remove(p)
-			fx.wake <- struct{}{}
+			fx.spaceChanged("shared")
 			select {
 			case <-job.ctx.Done():
 			case <-time.After(time.Second):

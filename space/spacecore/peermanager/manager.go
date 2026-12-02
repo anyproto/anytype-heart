@@ -300,7 +300,7 @@ func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers [
 			if stopDemand == nil && (pull || selector == peer.CtxResponsiblePeers) && n.AccountSourcesEnabled() && n.p.accounts != nil {
 				var demandCtx context.Context
 				demandCtx, stopDemand = context.WithCancel(ctx)
-				go n.p.accounts.More(demandCtx, n.spaceId, nil, pull, n.p.connector)
+				go n.waitForAccountSource(demandCtx, pull)
 			}
 			if err = n.waitResponsiblePeers(ctx, ch, changed); err != nil {
 				return nil, err
@@ -310,6 +310,23 @@ func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers [
 		n.Unlock()
 		log.Debug("get responsible peers", zap.Int("peerCount", len(peers)), zap.String("spaceId", n.spaceId))
 		return
+	}
+}
+
+func (n *clientPeerManager) waitForAccountSource(ctx context.Context, pull bool) {
+	for ctx.Err() == nil {
+		_, proofChanged := n.p.accounts.Peers(n.spaceId, pull)
+		var discoveryChanged <-chan struct{}
+		if connector, ok := n.p.connector.(interface{ Changes() <-chan struct{} }); ok {
+			discoveryChanged = connector.Changes()
+		}
+		_, _ = n.p.accounts.More(ctx, n.spaceId, nil, pull, n.p.connector)
+		select {
+		case <-ctx.Done():
+			return
+		case <-proofChanged:
+		case <-discoveryChanged:
+		}
 	}
 }
 
@@ -713,11 +730,11 @@ func (n *clientPeerManager) watchPeer(p peer.Peer) {
 }
 
 func (n *clientPeerManager) getNodeIds() []string {
+	n.responsibleNodeIdsMu.Lock()
+	defer n.responsibleNodeIdsMu.Unlock()
 	if len(n.responsibleNodeIds) != 0 && time.Since(n.responsibleNodeIdsUpdated.Load()) < time.Minute {
 		return n.responsibleNodeIds
 	}
-	n.responsibleNodeIdsMu.Lock()
-	defer n.responsibleNodeIdsMu.Unlock()
 	n.responsibleNodeIds = n.peerStore.ResponsibleNodeIds(n.spaceId)
 	n.responsibleNodeIdsUpdated.Store(time.Now())
 	return n.responsibleNodeIds
@@ -743,7 +760,8 @@ func (n *clientPeerManager) AccountSourcesEnabled() bool {
 // MoreAccountPeers waits for the selected connection's outbound v2 result;
 // identity authentication alone says nothing about the remote's holdings.
 func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[string]bool, pull bool) ([]peer.Peer, error) {
-	if !n.AccountSourcesEnabled() || n.p.accounts == nil {
+	global := n.AccountSourcesEnabled() && n.p.accounts != nil
+	if !global && !peermanager.RequiresAllReplicas(ctx) {
 		return nil, nil
 	}
 	n.Lock()
@@ -757,13 +775,48 @@ func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[stri
 	if len(ready) > 0 {
 		return ready, nil
 	}
+	if global {
+		current, _ := n.p.accounts.Peers(n.spaceId, pull)
+		for _, p := range current {
+			if !tried["iroh://"+p.Id()] {
+				ready = append(ready, p)
+			}
+		}
+		if len(ready) > 0 {
+			return ready, nil
+		}
+	}
+	var dialErr error
+	ids := n.getNodeIds()
+	for _, id := range ids {
+		if tried[id] || tried["dial://"+id] {
+			continue
+		}
+		tried["dial://"+id] = true
+		// Share the lookup window across replicas and leave time for discovery.
+		budget := 2 * time.Second
+		if end, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(end)/time.Duration(len(ids)+1))
+		}
+		call, cancel := context.WithTimeout(ctx, budget)
+		p, err := n.p.pool.Get(call, id)
+		cancel()
+		if err == nil {
+			return []peer.Peer{p}, nil
+		}
+		dialErr = errors.Join(dialErr, err)
+	}
+	if !global {
+		return nil, dialErr
+	}
 	skip := make(map[string]bool)
 	for key := range tried {
 		if id, ok := strings.CutPrefix(key, "iroh://"); ok {
 			skip[id] = true
 		}
 	}
-	return n.p.accounts.More(ctx, n.spaceId, skip, pull, n.p.connector)
+	peers, err := n.p.accounts.More(ctx, n.spaceId, skip, pull, n.p.connector)
+	return peers, errors.Join(err, dialErr)
 }
 
 func (n *clientPeerManager) AccountReadPeer(id string) peer.Peer {

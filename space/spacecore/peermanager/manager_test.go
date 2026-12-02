@@ -12,6 +12,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/ocache"
+	readmanager "github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
@@ -19,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
@@ -183,6 +185,89 @@ func Test_getStreamResponsiblePeers(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Len(t, peers, 1)
 	})
+}
+
+type arrivalConnector struct {
+	routes    *peerstore.AccountRoutes
+	initial   []peer.Peer
+	fifth     peer.Peer
+	announced chan struct{}
+	exhausted chan struct{}
+	first     sync.Once
+}
+
+func (c *arrivalConnector) Changes() <-chan struct{} {
+	select {
+	case <-c.announced:
+		return nil
+	default:
+		return c.announced
+	}
+}
+func (*arrivalConnector) Enabled() bool { return true }
+func (c *arrivalConnector) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, error) {
+	for _, p := range c.initial {
+		if !skip[p.Id()] {
+			return p, nil
+		}
+	}
+	select {
+	case <-c.announced:
+		if !skip[c.fifth.Id()] {
+			c.routes.Track(c.fifth)
+			c.routes.Proof(c.fifth, []string{"needed"}, "")
+			return c.fifth, nil
+		}
+	default:
+	}
+	c.first.Do(func() { close(c.exhausted) })
+	return nil, accountp2p.ErrNoSibling
+}
+
+func TestFirstPullDemandsNewlyDiscoveredFifthDevice(t *testing.T) {
+	f := newFixtureManager(t, "needed")
+	routes := peerstore.NewAccountRoutes()
+	conn := &arrivalConnector{routes: routes, fifth: newTestPeer("holder"), announced: make(chan struct{}), exhausted: make(chan struct{})}
+	for i := range 4 {
+		p := newTestPeer(fmt.Sprint(i))
+		conn.initial = append(conn.initial, p)
+		routes.Track(p)
+		routes.Proof(p, nil, "")
+	}
+	f.cm.p.accounts, f.cm.p.connector = routes, conn
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result := make(chan []peer.Peer, 1)
+	go func() { p, _ := f.cm.GetSpacePullPeers(ctx); result <- p }()
+	select {
+	case <-conn.exhausted:
+	case <-ctx.Done():
+		t.Fatal("did not exhaust initial four")
+	}
+	close(conn.announced)
+	require.Equal(t, []peer.Peer{conn.fifth}, <-result)
+}
+
+func TestAccountObjectTriesAnotherResponsibleReplica(t *testing.T) {
+	for _, initialErr := range []error{fmt.Errorf("legacy ambiguous result"), fmt.Errorf("storage I/O")} {
+		f := newFixtureManager(t, "tech")
+		f.cm.responsibleNodeIds = []string{"first", "second"}
+		first, second := newTestPeer("first"), newTestPeer("second")
+		first.ctx, second.ctx = context.Background(), context.Background()
+		f.cm.responsiblePeers = []peer.Peer{first}
+		f.pool.EXPECT().Get(gomock.Any(), "second").Return(second, nil)
+		ctx := readmanager.WithAllReplicas(t.Context())
+		var seen []string
+		err := readmanager.ReadSources(ctx, f.cm, []peer.Peer{first}, false, fmt.Errorf("authoritative absence"), func(_ context.Context, p peer.Peer) error {
+			seen = append(seen, p.Id())
+			if p == first {
+				return initialErr
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, []string{"first", "second"}, seen)
+	}
 }
 
 func newTestPeer(id string) *testPeer {

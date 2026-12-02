@@ -52,10 +52,23 @@ type networkConnectivity interface {
 // a superseded connection may arrive after the Connected for its replacement,
 // and the pool's idle-TTL closes carry no reason.
 func (t *Tracker) ObservePeerEvent(ev peerobserver.Event) {
+	t.observePeerEvent("", ev)
+}
+
+type runPeerObserver struct {
+	tracker *Tracker
+	runID   string
+}
+
+func (o runPeerObserver) ObservePeerEvent(ev peerobserver.Event) {
+	o.tracker.observePeerEvent(o.runID, ev)
+}
+
+func (t *Tracker) observePeerEvent(runID string, ev peerobserver.Event) {
 	defer containTelemetry("peer event")
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.begun || t.terminalLocked() {
+	if !t.begun || t.terminalLocked() || runID != "" && runID != t.run.runId {
 		return
 	}
 	switch ev.Kind {

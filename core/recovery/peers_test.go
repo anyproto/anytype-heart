@@ -17,6 +17,28 @@ import (
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 )
 
+func TestDelayedPeerEventFromPreviousAccount(t *testing.T) {
+	fx := newFixture(t, pb.EventAccountRecovery_ColdRecovery)
+	fx.init(t)
+	old := fx.mux.observers[0]
+	released := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-released
+		old.ObservePeerEvent(peerobserver.Event{Kind: peerobserver.KindClosed, Scheme: "iroh", PeerId: "account-A-device"})
+	}()
+	require.NoError(t, fx.Close(t.Context()))
+	fx.Begin(Run{Mode: pb.EventAccountRecovery_ColdRecovery, Sender: fx.sender})
+	fx.init(t)
+	before := fx.Snapshot()
+	n := len(fx.sender.updates())
+	close(released)
+	<-done
+	require.Equal(t, n, len(fx.sender.updates()))
+	require.Equal(t, before.Peers, fx.Snapshot().Peers)
+}
+
 func TestDeviceNetworkStateCNameDrift(t *testing.T) {
 	assert.Equal(t, device.CName, deviceNetworkStateCName)
 }
@@ -188,7 +210,7 @@ func TestTracker_PeerFolding(t *testing.T) {
 
 		// then
 		require.Len(t, fx.mux.observers, 1)
-		assert.Same(t, fx.Tracker, fx.mux.observers[0])
+		assert.Equal(t, runPeerObserver{tracker: fx.Tracker, runID: fx.run.runId}, fx.mux.observers[0])
 		assert.Len(t, fx.discovery.hooks, 1)
 		assert.Len(t, fx.network.hooks, 1)
 	})

@@ -189,7 +189,10 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 			SpaceSettingsPayloadId: spaceDesc.SpaceSettingsId,
 		},
 	}
-	if isIrohContext(ctx) {
+	// Include membership history for an authenticated account device on either
+	// transport. Other LAN callers keep the existing root-only response.
+	identity, _ := peer.CtxPubKey(ctx)
+	if isIrohContext(ctx) || identity != nil && r.s.wallet.GetAccountPrivkey().GetPublic().Equals(identity) {
 		resp.AclRecords = spaceDesc.AclRecords
 	}
 	return

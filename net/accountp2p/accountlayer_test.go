@@ -17,6 +17,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
+	"github.com/anyproto/anytype-heart/net/accountp2p/internal/privatecache"
 )
 
 const testRelay = "https://relay.example"
@@ -111,9 +112,12 @@ func TestDivergentDiscoveryAndCache(t *testing.T) {
 		require.Contains(t, fresh.peers, dev2)
 		require.NotContains(t, fresh.peers, excluded)
 	}
-	info, err := os.Stat(a.cachePath)
+	f, err := os.Open(a.cachePath)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	info, err := f.Stat()
+	require.NoError(t, err)
+	require.True(t, privatecache.IsPrivate(f, info))
+	require.NoError(t, f.Close())
 	restored := testLayer(t, identity, dir, s2.URL, s1.URL)
 	require.Equal(t, a.cachePath, restored.cachePath)
 	restored.loadCache()
@@ -129,6 +133,44 @@ func TestDivergentDiscoveryAndCache(t *testing.T) {
 	restored.last = nil
 	restored.loadCache()
 	require.Nil(t, restored.last)
+}
+
+func TestDiscoveryCacheScopedToSelectedNetwork(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	store := httptest.NewServer(dnsserver.New())
+	repo := t.TempDir()
+	writer := testLayer(t, identity, repo, store.URL)
+	writer.online(t)
+	require.NoError(t, writer.cycle(t.Context()))
+	store.Close()
+	other, err := newAccountLayer(identity, deviceID(t), writer.cfg, "other", repo, func() string { return "" }, func(map[string]string, bool) {})
+	require.NoError(t, err)
+	other.loadCache()
+	require.Nil(t, other.last)
+	require.Error(t, other.cycle(t.Context()))
+	require.Zero(t, other.known)
+}
+
+func TestPublishPreservesDevicesOnOtherRelays(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	store := httptest.NewServer(dnsserver.New())
+	defer store.Close()
+	a := testLayer(t, identity, "", store.URL)
+	b := testLayer(t, identity, "", store.URL)
+	a.online(t)
+	b.cfg.RelayURLs = []string{"https://other.example"}
+	b.ticket, err = iroh.TicketForPeer(b.id, b.cfg.RelayURLs[0], false)
+	require.NoError(t, err)
+	for _, d := range []*testDevice{a, b, a, b} {
+		require.NoError(t, d.cycle(t.Context()))
+		require.Empty(t, d.peers)
+	}
+	reader := testLayer(t, identity, "", store.URL)
+	reader.cfg.RelayURLs = append(reader.cfg.RelayURLs, b.cfg.RelayURLs...)
+	require.NoError(t, reader.cycle(t.Context()))
+	require.Len(t, reader.peers, 2)
 }
 
 type conflictRelay struct {

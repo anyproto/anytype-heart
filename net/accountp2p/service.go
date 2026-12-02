@@ -53,6 +53,7 @@ type Service struct {
 	mu                sync.Mutex
 	closed            bool
 	discoveryComplete bool
+	networkGeneration uint64
 	lan               map[string][]string
 	tickets           map[string]string
 	pending           map[string]time.Time
@@ -99,7 +100,7 @@ func (s *Service) Init(a *app.App) error {
 	}
 	keys := app.MustComponent[accountservice.Service](a).Account()
 	var err error
-	s.layer, err = newAccountLayer(keys.SignKey, keys.PeerId, g, cfg.NetworkId(), cfg.GetRepoPath(), s.transport.inner.Ticket, s.setTickets)
+	s.layer, err = newAccountLayer(keys.SignKey, keys.PeerId, g, cfg.GetNodeConf().NetworkId, cfg.GetRepoPath(), s.transport.inner.Ticket, s.setTickets)
 	if err != nil {
 		return err
 	}
@@ -170,6 +171,7 @@ func (s *Service) connectivityChanged(online bool) {
 		s.mu.Unlock()
 		return
 	}
+	s.networkGeneration++
 	clear(s.retry)
 	s.broadcastLocked()
 	s.mu.Unlock()
@@ -178,6 +180,12 @@ func (s *Service) connectivityChanged(online bool) {
 		s.observer.AccountNetworkRestored()
 	}
 }
+func (s *Service) Changes() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.changed
+}
+
 func (s *Service) Wake()            { signal(s.resolve); signal(s.wake) }
 func (s *Service) broadcastLocked() { close(s.changed); s.changed = make(chan struct{}) }
 
@@ -314,6 +322,9 @@ func (s *Service) nextDial() (string, bool, time.Duration) {
 }
 
 func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
+	s.mu.Lock()
+	generation, ticket := s.networkGeneration, s.tickets[id]
+	s.mu.Unlock()
 	dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	p, err := s.dialer.DialIroh(dctx, id)
@@ -326,6 +337,9 @@ func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed || generation != s.networkGeneration || s.tickets[id] != ticket {
+		return
+	}
 	r := s.retry[id]
 	if r.delay == 0 {
 		r.delay = 30 * time.Second

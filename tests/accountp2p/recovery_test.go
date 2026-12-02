@@ -5,7 +5,9 @@ package accountp2p_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,10 +24,12 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/anyproto/anytype-heart/core"
+	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/event"
 	"github.com/anyproto/anytype-heart/core/files/filestorage"
@@ -47,7 +51,7 @@ var responseAttachment = bytes.Repeat([]byte("Another device made this file with
 var attachment = bytes.Repeat([]byte("An encrypted attachment shared by two account devices.\n"), 24000)
 
 type scenario struct {
-	relayOnly, joined, localOnly, reconnect, priority, autoDownload, interruptRecovery, emptyFirst, liveNode bool
+	relayOnly, joined, localOnly, reconnect, priority, autoDownload, interruptRecovery, emptyFirst, liveNode, joinedLAN bool
 }
 
 func TestAccountP2PColdRecovery(t *testing.T) { runProcesses(t, scenario{}) }
@@ -62,6 +66,9 @@ func TestAccountP2PFiles(t *testing.T) {
 }
 func TestAccountP2PJoinedSpace(t *testing.T) {
 	runProcesses(t, scenario{relayOnly: true, joined: true})
+}
+func TestAccountP2PJoinedSpaceOverLAN(t *testing.T) {
+	runProcesses(t, scenario{joined: true, joinedLAN: true})
 }
 func TestAccountP2PReconnect(t *testing.T) {
 	runProcesses(t, scenario{relayOnly: true, reconnect: true})
@@ -157,7 +164,7 @@ func runProcesses(t *testing.T, sc scenario) {
 		data, _ := os.ReadFile(filepath.Join(dir, role+".log"))
 		var diagnostics []string
 		for _, line := range strings.Split(string(data), "\n") {
-			if strings.Contains(line, "priority_test.go:") || strings.Contains(line, "invalid cid") || strings.Contains(line, "missing Object") || strings.Contains(line, "Messages:") || strings.Contains(line, "panic:") || strings.Contains(line, "Error:") || strings.Contains(line, "recovery_test.go:") {
+			if strings.Contains(line, "priority_test.go:") || strings.Contains(line, `"msg":"can't run service"`) || strings.Contains(line, "invalid cid") || strings.Contains(line, "missing Object") || strings.Contains(line, "Messages:") || strings.Contains(line, "panic:") || strings.Contains(line, "Error:") || strings.Contains(line, "recovery_test.go:") {
 				diagnostics = append(diagnostics, line)
 			}
 		}
@@ -197,7 +204,9 @@ func runProcesses(t *testing.T, sc scenario) {
 		err := <-start("interrupted")
 		var exit *exec.ExitError
 		require.ErrorAs(t, err, &exit)
-		require.Equal(t, 81, exit.ExitCode(), "receiver must stop at its account pull")
+		if exit.ExitCode() != 81 {
+			failure("interrupted", err)
+		}
 	}
 	var empty <-chan error
 	if sc.emptyFirst {
@@ -291,6 +300,13 @@ func device(t *testing.T, role string, sc scenario) {
 			return nil
 		}
 		served.Add(1)
+		if sc.autoDownload && role == "donor" {
+			if name, err := os.ReadFile(filepath.Join(dir, "public-read")); err == nil {
+				if err = os.WriteFile(filepath.Join(dir, "served-"+string(name)), nil, 0600); err != nil {
+					return err
+				}
+			}
+		}
 		if !sc.autoDownload || role != "donor" {
 			return nil
 		}
@@ -333,18 +349,28 @@ func device(t *testing.T, role string, sc scenario) {
 	netPath := filepath.Join(dir, "network.yml")
 	ctx, stop := context.WithTimeout(context.Background(), 220*time.Second)
 	defer stop()
+	if role == "interrupted" {
+		var state seed
+		require.NoError(t, json.Unmarshal(awaitFile(t, ctx, dir, "seed.json"), &state))
+		synctree.OnStagedFrameForTest(func(id string, frame int) {
+			if id == state.File && frame == 2 {
+				os.Exit(81)
+			}
+		})
+	}
 	mw := core.New()
 	mw.SetEventSender(event.NewCallbackSender(func(ev *pb.Event) {
 		for _, msg := range ev.Messages {
 			update := msg.GetAccountRecoveryUpdate()
+			if role == "interrupted" && update.GetAccountFetchStarted() != nil {
+				_ = os.WriteFile(filepath.Join(dir, "interrupted-account-fetch"), nil, 0600)
+			}
 			if sc.emptyFirst && (role == "receiver" || role == "empty") && update.GetPeerConnected().GetKind() == pb.EventAccountRecovery_GlobalPeer {
 				// The full holder is still disabled. Both empty accounts observed
 				// an authenticated sibling before it can come online.
 				_ = os.WriteFile(filepath.Join(dir, role+".empty-connected"), nil, 0600)
 			}
-			if role == "interrupted" && update.GetAccountFetchStarted() != nil {
-				os.Exit(81)
-			}
+
 		}
 	}))
 	init := mw.InitialSetParameters(ctx, &pb.RpcInitialSetParametersRequest{Platform: "integration-test", Version: "1.0.0"})
@@ -356,7 +382,7 @@ func device(t *testing.T, role string, sc scenario) {
 	}
 	metrics.Service.InitWithKeys(metrics.DefaultInHouseKey)
 	waitPath := func() {
-		if localOnly {
+		if localOnly || sc.joinedLAN {
 			return
 		}
 		t.Helper()
@@ -413,7 +439,9 @@ func device(t *testing.T, role string, sc scenario) {
 		awaitFile(t, ctx, dir, "node-offline")
 		restart := mw.AccountChangeNetworkConfigAndRestart(ctx, &pb.RpcAccountChangeNetworkConfigAndRestartRequest{NetworkMode: pb.RpcAccount_CustomConfig, NetworkCustomConfigFilePath: netPath, GlobalP2P: pb.RpcAccount_GlobalP2PEnabled})
 		require.Equal(t, pb.RpcAccountChangeNetworkConfigAndRestartResponseError_NULL, restart.GetError().GetCode(), restart.GetError().GetDescription())
-		checkForeignAccount(t, ctx, mw, dir, role, "donor")
+		if !sc.joinedLAN {
+			checkForeignAccount(t, ctx, mw, dir, role, "donor")
+		}
 		resp := mw.AccountStop(ctx, &pb.RpcAccountStopRequest{})
 		require.Equal(t, pb.RpcAccountStopResponseError_NULL, resp.GetError().GetCode())
 		return
@@ -428,9 +456,11 @@ func device(t *testing.T, role string, sc scenario) {
 			create.NetworkMode = pb.RpcAccount_CustomConfig
 			create.NetworkCustomConfigFilePath = filepath.Join(dir, "live.yml")
 		}
-		if priority || sc.liveNode {
+		if priority || sc.liveNode || sc.joinedLAN {
 			create.DisableLocalNetworkSync = false
-			create.NetworkCustomConfigFilePath = netPath
+			if !sc.joinedLAN {
+				create.NetworkCustomConfigFilePath = netPath
+			}
 		}
 		a := mw.AccountCreate(ctx, create)
 		require.Equal(t, pb.RpcAccountCreateResponseError_NULL, a.GetError().GetCode(), a.GetError().GetDescription())
@@ -452,10 +482,27 @@ func device(t *testing.T, role string, sc scenario) {
 		require.NoError(t, os.WriteFile(source, attachment, 0600))
 		file := mw.FileUpload(ctx, &pb.RpcFileUploadRequest{SpaceId: spaceID, LocalPath: source})
 		require.Equal(t, pb.RpcFileUploadResponseError_NULL, file.GetError().GetCode(), file.GetError().GetDescription())
+		if sc.autoDownload {
+			uploadPublicReadFiles(t, ctx, mw, spaceID, dir)
+		}
+		if sc.interruptRecovery {
+			// Generate enough distinct signed changes to exceed two normal 1 MiB frames.
+			for range 6 {
+				data := make([]byte, 512<<10)
+				_, err := rand.Read(data)
+				require.NoError(t, err)
+				set := mw.ObjectSetDetails(ctx, &pb.RpcObjectSetDetailsRequest{ContextId: file.ObjectId, Details: []*model.Detail{{Key: "description", Value: domain.String(base64.StdEncoding.EncodeToString(data)).ToProto()}}})
+				require.Equal(t, pb.RpcObjectSetDetailsResponseError_NULL, set.GetError().GetCode())
+			}
+		}
 		stage("ChangeNetworkConfigAndRestart")
-		resp := mw.AccountChangeNetworkConfigAndRestart(ctx, &pb.RpcAccountChangeNetworkConfigAndRestartRequest{NetworkMode: pb.RpcAccount_CustomConfig, NetworkCustomConfigFilePath: netPath, GlobalP2P: pb.RpcAccount_GlobalP2PEnabled})
+		pref := pb.RpcAccount_GlobalP2PEnabled
+		if sc.joinedLAN {
+			pref = pb.RpcAccount_GlobalP2PDisabled
+		}
+		resp := mw.AccountChangeNetworkConfigAndRestart(ctx, &pb.RpcAccountChangeNetworkConfigAndRestartRequest{NetworkMode: pb.RpcAccount_CustomConfig, NetworkCustomConfigFilePath: netPath, GlobalP2P: pref})
 		require.Equal(t, pb.RpcAccountChangeNetworkConfigAndRestartResponseError_NULL, resp.GetError().GetCode(), resp.GetError().GetDescription())
-		if joined {
+		if joined && !sc.joinedLAN {
 			checkForeignAccount(t, ctx, mw, dir, role, "owner")
 		}
 		if localOnly {
@@ -466,9 +513,23 @@ func device(t *testing.T, role string, sc scenario) {
 			r = mw.AccountSelect(ctx, &pb.RpcAccountSelectRequest{Id: a.Account.Id, RootPath: repo})
 			require.Equal(t, pb.RpcAccountSelectResponseError_NULL, r.GetError().GetCode())
 			require.False(t, app.MustComponent[*accountp2p.Service](mw.GetApp()).Enabled())
-			stage("switch to LocalOnly with enabled saved preference")
-			off := mw.AccountChangeNetworkConfigAndRestart(ctx, &pb.RpcAccountChangeNetworkConfigAndRestartRequest{NetworkMode: pb.RpcAccount_LocalOnly, GlobalP2P: pb.RpcAccount_GlobalP2PEnabled})
-			require.Equal(t, pb.RpcAccountChangeNetworkConfigAndRestartResponseError_NULL, off.GetError().GetCode(), off.GetError().GetDescription())
+			t.Setenv("ANYTYPE_NETWORKMODE", "0")
+			reselect := func(mode pb.RpcAccountNetworkMode, path string, pref pb.RpcAccountGlobalP2PPreference) {
+				t.Helper()
+				resp := mw.AccountSelect(ctx, &pb.RpcAccountSelectRequest{Id: a.Account.Id, RootPath: repo, NetworkMode: mode, NetworkCustomConfigFilePath: path, GlobalP2P: pref})
+				require.Equal(t, pb.RpcAccountSelectResponseError_NULL, resp.GetError().GetCode(), resp.GetError().GetDescription())
+				active := app.MustComponent[*config.Config](mw.GetApp())
+				require.Equal(t, mode, active.NetworkMode)
+				require.Equal(t, path, active.NetworkCustomConfigFilePath)
+			}
+			copyPath := filepath.Join(dir, "alternate.yml")
+			netData, err := os.ReadFile(netPath)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(copyPath, netData, 0600))
+			reselect(pb.RpcAccount_CustomConfig, copyPath, pb.RpcAccount_GlobalP2PUseSaved)
+			reselect(pb.RpcAccount_LocalOnly, "", pb.RpcAccount_GlobalP2PDisabled)
+			reselect(pb.RpcAccount_CustomConfig, netPath, pb.RpcAccount_GlobalP2PDisabled)
+			reselect(pb.RpcAccount_LocalOnly, "", pb.RpcAccount_GlobalP2PEnabled)
 			require.False(t, app.MustComponent[*accountp2p.Service](mw.GetApp()).Enabled())
 			lan := mw.AccountEnableLocalNetworkSync(ctx, &pb.RpcAccountEnableLocalNetworkSyncRequest{})
 			require.Equal(t, pb.RpcAccountEnableLocalNetworkSyncResponseError_NULL, lan.GetError().GetCode())
@@ -509,8 +570,8 @@ func device(t *testing.T, role string, sc scenario) {
 			network(model.DeviceNetworkType_WIFI)
 		}
 		reverse := awaitFile(t, ctx, dir, "reverse.id")
-		waitPath()
 		checkDownload(t, ctx, mw, state.Space, string(reverse), responseAttachment)
+		waitPath()
 		require.Eventually(t, func() bool {
 			open := mw.ObjectOpen(ctx, &pb.RpcObjectOpenRequest{SpaceId: state.Space, ObjectId: state.File})
 			for _, d := range open.GetObjectView().GetDetails() {
@@ -532,7 +593,7 @@ func device(t *testing.T, role string, sc scenario) {
 		require.Equal(t, pb.RpcWalletRecoverResponseError_NULL, w.GetError().GetCode())
 		stage("AccountSelect")
 		sel := &pb.RpcAccountSelectRequest{Id: state.Account, RootPath: repo, NetworkMode: pb.RpcAccount_CustomConfig, NetworkCustomConfigFilePath: netPath, GlobalP2P: pb.RpcAccount_GlobalP2PEnabled, DisableLocalNetworkSync: true}
-		if priority || sc.liveNode {
+		if priority || sc.liveNode || sc.joinedLAN {
 			sel.DisableLocalNetworkSync = false
 		}
 		if localOnly {
@@ -561,8 +622,9 @@ func device(t *testing.T, role string, sc scenario) {
 			}, 30*time.Second, 100*time.Millisecond)
 		}
 		stage("ObjectOpen and FileDownload")
-		waitPath()
 		if sc.autoDownload {
+			stage("uncached gateway and API reads")
+			checkPublicReadFiles(t, ctx, mw, state.Space, dir)
 			stage("cancel stalled FileDownload")
 			open := mw.ObjectOpen(ctx, &pb.RpcObjectOpenRequest{SpaceId: state.Space, ObjectId: state.File})
 			require.Equal(t, pb.RpcObjectOpenResponseError_NULL, open.GetError().GetCode())
@@ -603,6 +665,7 @@ func device(t *testing.T, role string, sc scenario) {
 			require.Eventually(t, available, 25*time.Second, 100*time.Millisecond)
 		}
 		checkDownload(t, ctx, mw, state.Space, state.File, attachment)
+		waitPath()
 		if reconnect {
 			network(model.DeviceNetworkType_WIFI)
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "receiver-warm"), nil, 0600))
@@ -646,18 +709,23 @@ func device(t *testing.T, role string, sc scenario) {
 			stage("recovery completion")
 			require.Eventually(t, func() bool { return mw.AccountRecoveryState(ctx, &pb.RpcAccountRecoveryStateRequest{}).Snapshot.Done }, 45*time.Second, 100*time.Millisecond)
 			ss := mw.AccountRecoveryState(ctx, &pb.RpcAccountRecoveryStateRequest{}).Snapshot
-			require.True(t, ss.AccountFetchStarted, "no observed sibling Tech Space pull")
+			if sc.interruptRecovery {
+				// The initial process recovered the Tech Space before it stopped in the file Object.
+				require.FileExists(t, filepath.Join(dir, "interrupted-account-fetch"))
+			} else {
+				require.True(t, ss.AccountFetchStarted, "no observed sibling Tech Space pull")
+			}
 			if !sc.liveNode {
 				require.False(t, ss.ViewsConfirmed)
 			}
 			for _, p := range ss.Peers {
-				if !sc.liveNode && p.OpenConnections > 0 {
+				if !sc.liveNode && !sc.joinedLAN && p.OpenConnections > 0 {
 					require.Equal(t, pb.EventAccountRecovery_GlobalPeer, p.Kind, "unexpected route %s %s discovery=%v exchanged=%v nodeTypes=%v", p.Kind, p.Transport, p.DiscoveredLocally, p.Exchanged, p.NodeTypes)
 				}
 			}
 		}
 	}
-	if !sc.localOnly && !sc.liveNode {
+	if !sc.localOnly && !sc.liveNode && !sc.joinedLAN {
 		require.Positive(t, served.Load(), "no Heart BlockGet served over the admitted iroh connection")
 	}
 	stopAccount()
@@ -683,13 +751,15 @@ func checkDownload(t *testing.T, ctx context.Context, mw *core.Middleware, space
 	t.Helper()
 	var reason string
 	opened := func() bool {
-		call, cancel := context.WithTimeout(ctx, 6*time.Second)
+		call, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		open := mw.ObjectOpen(call, &pb.RpcObjectOpenRequest{SpaceId: space, ObjectId: id})
 		reason = open.GetError().GetDescription()
 		return open.GetError().GetCode() == pb.RpcObjectOpenResponseError_NULL
 	}
-	deadline := time.Now().Add(25 * time.Second)
+	// A killed donor may leave a QUIC connection open on its sibling until its
+	// idle timeout. Allow the connector's regular 30-second retry to run.
+	deadline := time.Now().Add(90 * time.Second)
 	for !opened() {
 		if ctx.Err() != nil || time.Now().After(deadline) {
 			t.Fatalf("open replicated Object: %s", reason)

@@ -8,6 +8,7 @@ import (
 	anystorev1 "github.com/anyproto/any-store"
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net"
@@ -69,7 +70,7 @@ func classify(err error) *errInfo {
 	case errors.Is(err, spacesyncproto.ErrTooManyRequestsFromPeer),
 		errors.Is(err, spacesyncproto.ErrDuplicateRequest):
 		info.class, info.retryable = pb.EventAccountRecovery_RateLimited, true
-	case errors.Is(err, net.ErrUnableToConnect),
+	case errors.Is(err, net.ErrUnableToConnect), errors.Is(err, peermanager.ErrSourcesUnavailable),
 		errors.Is(err, peerservice.ErrAddrsNotFound),
 		errors.Is(err, handshake.ErrDeadlineExceeded),
 		errors.Is(err, context.DeadlineExceeded),

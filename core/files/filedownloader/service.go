@@ -113,14 +113,11 @@ func (s *service) Init(a *app.App) error {
 		s.routes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
 	}
 	if s.routes != nil {
-		s.routes.Subscribe(func(string) {
+		s.routes.Subscribe(func(spaceID string) {
 			s.lock.Lock()
 			defer s.lock.Unlock()
 			if d := s.downloader; d != nil {
-				select {
-				case d.wake <- struct{}{}:
-				default:
-				}
+				d.spaceChanged(spaceID)
 			}
 		})
 	}

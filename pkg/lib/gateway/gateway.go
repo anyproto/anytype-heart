@@ -439,7 +439,7 @@ func (g *gateway) fileHandler(w http.ResponseWriter, r *http.Request) {
 	stall := newStallTimeout(g.fileStallTimeout, cancel)
 	defer stall.stop()
 
-	file, reader, err := g.getFile(rpcstore.ContextWithWaitAvailable(ctx), r)
+	file, reader, err := g.getFile(rpcstore.WithAccountReads(rpcstore.ContextWithWaitAvailable(ctx)), r)
 	if err != nil {
 		log.With("path", cleanUpPathForLogging(r.URL.Path)).Errorf("error getting file: %s", err)
 		http.Error(w, err.Error(), 500)
@@ -497,7 +497,7 @@ func (g *gateway) imageHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), getImageTimeout)
 	defer cancel()
 
-	res, err := g.getImage(rpcstore.ContextWithWaitAvailable(ctx), r)
+	res, err := g.getImage(rpcstore.WithAccountReads(rpcstore.ContextWithWaitAvailable(ctx)), r)
 	if err != nil {
 		log.With("path", cleanUpPathForLogging(r.URL.Path)).Errorf("error getting image: %s", err)
 		http.Error(w, err.Error(), 500)

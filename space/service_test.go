@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -115,7 +116,9 @@ func TestService_Init(t *testing.T) {
 		})
 	})
 	t.Run("old account, no internet, but personal space exists", func(t *testing.T) {
+		enableAccountP2PTestProfile(t)
 		newFixture(t, func(t *testing.T, fx *fixture) {
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
@@ -123,6 +126,16 @@ func TestService_Init(t *testing.T) {
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
 			fx.factory.EXPECT().NewPersonalSpace(mock.Anything, mock.Anything).Return(prCtrl, nil)
 			prCtrl.EXPECT().Close(mock.Anything).Return(nil)
+			fx.techSpace.EXPECT().StartSync()
+		})
+	})
+	t.Run("retry an existing modern tech space after a timeout", func(t *testing.T) {
+		enableAccountP2PTestProfile(t)
+		newFixture(t, func(t *testing.T, fx *fixture) {
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Once()
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(true, nil)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			fx.techSpace.EXPECT().StartSync()
 		})
 	})
@@ -204,6 +217,13 @@ func TestService_UpdateSharedLimits(t *testing.T) {
 		// then
 		require.NoError(t, err)
 	})
+}
+
+func enableAccountP2PTestProfile(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "network.yml")
+	require.NoError(t, os.WriteFile(path, []byte("networkId: test\np2p:\n  global:\n    enabled: true\n    relayUrls: [https://relay.example]\n    pkarrRelayUrls: [https://discovery.example]\n"), 0600))
+	t.Setenv("ANY_SYNC_NETWORK", path)
 }
 
 func newFixture(t *testing.T, expectOldAccount func(t *testing.T, fx *fixture)) *fixture {

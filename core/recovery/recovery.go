@@ -182,7 +182,7 @@ func (t *Tracker) Init(a *app.App) error {
 		t.nodeTypes = resolver
 	}
 	if mux, ok := a.Component(peerobserver.CName).(observerRegistry); ok {
-		mux.Add(t)
+		mux.Add(runPeerObserver{tracker: t, runID: t.run.runId})
 	}
 	if discovery, ok := a.Component(localdiscovery.CName).(discoveryHookRegistrar); ok {
 		discovery.RegisterDiscoveryPossibilityHook(t.onDiscoveryPossibility)

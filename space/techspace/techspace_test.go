@@ -41,6 +41,19 @@ func TestTechSpace_Run(t *testing.T) {
 	defer fx.finish(t)
 }
 
+func TestLegacyObjectOpenErrorCannotCreateAccount(t *testing.T) {
+	fx := newFixture(t, nil)
+	defer fx.finish(t)
+	fx.objectCache.EXPECT().GetObject(mock.Anything, accountObjectId).Return(nil, treechangeproto.ErrGetTree).Once()
+	exists, err := fx.TechSpace.(*techSpace).accountObjectExists(t.Context())
+	require.False(t, exists)
+	require.ErrorIs(t, err, treechangeproto.ErrGetTree)
+	fx.objectCache.EXPECT().GetObject(mock.Anything, accountObjectId).Return(nil, treechangeproto.ErrTreeAbsent).Once()
+	exists, err = fx.TechSpace.(*techSpace).accountObjectExists(t.Context())
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
 type spaceViewStub struct {
 	*smarttest.SmartTest
 	data *domain.Details

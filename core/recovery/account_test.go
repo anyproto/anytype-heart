@@ -113,6 +113,11 @@ func TestTracker_AccountFetch(t *testing.T) {
 		fx.pull(commonspace.PullEventResult, techSpaceId, "node1", spacesyncproto.ErrSpaceMissing)
 
 		// then
+		first := fx.lastUpdate(t).Payload.(*pb.EventAccountRecoveryUpdatePayloadOfAccountFetchError).AccountFetchError
+		require.True(t, first.Error.Retryable)
+		require.NotEqual(t, pb.EventAccountRecovery_AccountNotFound, first.Error.Class)
+		require.False(t, fx.Snapshot().Done)
+		fx.pull(commonspace.PullEventResult, techSpaceId, "", spacesyncproto.ErrSpaceMissing)
 		got := fx.lastUpdate(t).Payload.(*pb.EventAccountRecoveryUpdatePayloadOfAccountFetchError).AccountFetchError
 		assert.Equal(t, pb.EventAccountRecovery_AccountNotFound, got.Error.Class)
 		assert.False(t, got.Error.Retryable)

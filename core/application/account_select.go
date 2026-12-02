@@ -75,10 +75,15 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		s.accountLease != nil &&
 		s.accountLease.Matches(rootPath, req.Id) &&
 		s.accountLease.Usable() {
-		if req.GlobalP2P != pb.RpcAccount_GlobalP2PUseSaved {
+		if req.NetworkMode != pb.RpcAccount_DefaultConfig || req.GlobalP2P != pb.RpcAccount_GlobalP2PUseSaved {
 			conf := app.MustComponent[*config.Config](s.app)
-			if conf.ChangesGlobalP2PPreference(req.GlobalP2P) {
-				return s.restartWithNetwork(ctx, conf, conf.NetworkMode, conf.NetworkCustomConfigFilePath, req.GlobalP2P)
+			mode, path := req.NetworkMode, req.NetworkCustomConfigFilePath
+			if mode == pb.RpcAccount_DefaultConfig {
+				// The zero-valued select field means keep the active profile.
+				mode, path = conf.NetworkMode, conf.NetworkCustomConfigFilePath
+			}
+			if mode != conf.NetworkMode || path != conf.NetworkCustomConfigFilePath || conf.ChangesGlobalP2PPreference(req.GlobalP2P) {
+				return s.restartWithNetwork(ctx, conf, mode, path, req.GlobalP2P)
 			}
 		}
 

@@ -48,7 +48,7 @@ func Get(ctx context.Context, fileService apicore.FileObjectService, objectId st
 		return nil, fmt.Errorf("%w: file service not available", ErrDownload)
 	}
 
-	ctx = rpcstore.ContextWithWaitAvailable(ctx)
+	ctx = rpcstore.WithAccountReads(rpcstore.ContextWithWaitAvailable(ctx))
 
 	// Try the image pipeline first — it handles width variants and SVG
 	// processing. If the object isn't an image, fall through to the

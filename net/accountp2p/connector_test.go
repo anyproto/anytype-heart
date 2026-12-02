@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,6 +84,46 @@ func TestConnectivityRecoveryClearsOldBackoff(t *testing.T) {
 	require.Equal(t, []time.Time{now}, s.attempts)
 	id, _, _ := s.nextDial()
 	require.Equal(t, "sibling", id)
+}
+
+type heldDial struct {
+	irohDialer
+	entered, release chan struct{}
+}
+
+func (d heldDial) DialIroh(context.Context, string) (peer.Peer, error) {
+	close(d.entered)
+	<-d.release
+	return nil, fmt.Errorf("previous path closed")
+}
+
+type addressSink struct{ peerservice.PeerService }
+
+func (addressSink) SetPeerAddrs(string, []string) {}
+func TestLateDialCannotBackOffCurrentRoute(t *testing.T) {
+	for _, event := range []string{"network", "ticket"} {
+		t.Run(event, func(t *testing.T) {
+			_, s := New()
+			s.peerService = addressSink{}
+			s.tickets["peer"] = "old"
+			d := heldDial{entered: make(chan struct{}), release: make(chan struct{})}
+			s.dialer = d
+			id, demand, _ := s.nextDial()
+			done := make(chan struct{})
+			go func() { defer close(done); s.dial(t.Context(), id, demand) }()
+			<-d.entered
+			if event == "ticket" {
+				s.setTickets(map[string]string{"peer": "new"}, true)
+			} else {
+				s.connectivityChanged(true)
+			}
+			close(d.release)
+			<-done
+			id, _, _ = s.nextDial()
+			require.Equal(t, "peer", id)
+			require.Len(t, s.attempts, 2)
+		})
+	}
 }
 
 func TestKnownOfflineSiblingIsUncertain(t *testing.T) {
