@@ -797,9 +797,9 @@ func TestV2ViewGroupsUnknownNameHintIsCapped(t *testing.T) {
 // must lose the old order too.
 func TestV2ViewGroupsClearingSyncs(t *testing.T) {
 	for name, set := range map[string]string{
-		"groups null":      `{"groups":null}`,
-		"a new group_by":   `{"group_by":"status"}`,
-		"Watched shown":    `{"groups":[{"name":"Watched","hidden":false}]}`,
+		"groups null":    `{"groups":null}`,
+		"a new group_by": `{"group_by":"status"}`,
+		"Watched shown":  `{"groups":[{"name":"Watched","hidden":false}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			// given: viewBoard3 stores an order with Watched hidden

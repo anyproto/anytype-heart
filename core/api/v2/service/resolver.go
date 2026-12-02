@@ -126,7 +126,7 @@ type creatingResolvers struct {
 	// preflight) resolves them as the real run resolves the minted ones
 	plannedProps map[string]anyblockjson.PropertyDefinition
 	sideEffects  v2model.SideEffects
-	errs            []error
+	errs         []error
 	// definitionPaths locates each property_definitions entry by the term it
 	// names its property with, for a refusal PropertyId raises on it
 	// (definitionPathsOf); nil outside a type body.
