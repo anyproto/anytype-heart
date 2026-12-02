@@ -94,7 +94,7 @@ WaitingForNetwork (overlay: calm, auto-retrying — NOT an error screen)
 |---|---|
 | `LookingForPeers` | "Looking for peers…" |
 | `Connecting` | "Connecting…" (dials are happening; `DialFailed` underneath is normal) |
-| `FetchingAccount` | "Fetching your account…" — a network node is connected and the account is being pulled |
+| `FetchingAccount` | "Fetching your account…" — a network node is connected during an account pull, or an authenticated account device is serving a Tech Space pull attempt |
 | `LoadingSpaces` | "Loading spaces…" — the account is here; `AccountReady` was emitted |
 | `WaitingForNetwork` | "Waiting for network…" with `PhaseChanged.error.class` as a hint (`NoNetwork`, `PeerUnreachable`, `IncompatibleVersion`). Retrying automatically; do not show a failure. |
 | `Done` | Dismiss. See §6 for what may be claimed. |
@@ -148,6 +148,11 @@ SpaceView subscription as they always did.
 
 ---
 
+Recovery from another authenticated device can finish with `viewsConfirmed=false`.
+The device has supplied the available SpaceViews and Heart has settled their loads.
+A responsible node supplies network confirmation.
+
+
 ## 7. Spaces
 
 `SpaceDiscovered { spaceId, spaceViewId, kind }` then `SpaceStateChanged { spaceId, state, fromState,
@@ -181,7 +186,7 @@ any    -> Removed                                      (deleted while recovering
 ## 8. Peers
 
 `DialStarted`, `PeerConnected`, `DialFailed`, `PeerDisconnected`, `PeerDiscovered` — each carries
-`peerId`, `kind` (`NetworkNode` | `LocalPeer`) and `nodeTypes`.
+`peerId`, `kind` (`NetworkNode` | `LocalPeer` | `GlobalPeer`) and `nodeTypes`.
 
 - `PeerConnected.openConnections` / `PeerDisconnected.openConnections` are **counts**, not a
   boolean: a peer may briefly have two connections while one replaces the other.
@@ -194,6 +199,11 @@ any    -> Removed                                      (deleted while recovering
   Never wait for it.
 - `WaitingForNetwork` is derived server-side (no open connection, a dial failed, ~10 s elapsed —
   or the device reported offline). Bind to the phase; do not derive your own from peer events.
+
+`GlobalPeer` is an authenticated iroh connection to a device on this account.
+Key each displayed route by `(peerId, kind)` because one device can also appear
+on the LAN. Global peer connection events omit the address. `LocalPeersState`
+continues to describe LAN discovery and exchange.
 
 ### 8.1 LAN peers and the account
 

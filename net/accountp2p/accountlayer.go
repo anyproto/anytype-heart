@@ -49,6 +49,7 @@ type accountLayer struct {
 	readAt              time.Time
 	mu                  sync.RWMutex
 	resolved, published time.Time
+	fullyResolved       bool
 	known               int
 }
 
@@ -178,12 +179,15 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		reachable++
 		writable[i] = true
 	}
+	a.mu.Lock()
+	a.fullyResolved = reachable == len(results) && reachable > 0
+	if reachable > 0 {
+		a.resolved = now
+	}
+	a.mu.Unlock()
 	if reachable == 0 {
 		return errors.Join(failures...)
 	}
-	a.mu.Lock()
-	a.resolved = now
-	a.mu.Unlock()
 	merged := a.merge(devices, now)
 	a.expose(merged, now)
 	if future != nil {

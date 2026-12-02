@@ -227,3 +227,10 @@ func (p *provider) ExpectedACLHead(ctx context.Context) string {
 	return spacedomain.ExpectedACLHead(ctx)
 }
 func (p *provider) AccountSourcesEnabled() bool { return p.connector != nil && p.connector.Enabled() }
+
+func (p *provider) PendingAccountPull(space string) func() {
+	if p.AccountSourcesEnabled() && p.accounts != nil {
+		return p.accounts.Pending(space)
+	}
+	return func() {}
+}

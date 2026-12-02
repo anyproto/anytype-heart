@@ -46,6 +46,8 @@ github.com/anyproto/any-store/v2 v2.6.1 h1:nYWolFFhMhnDVZOCp0PEbkq+Qk4FpZoDDQ6ks
 github.com/anyproto/any-store/v2 v2.6.1/go.mod h1:uW/zPL7osK9sAyFCq3sLYj6yfBqfAfBRt6ELQNfbODs=
 github.com/anyproto/any-sync v0.13.9 h1:QhBnSluVJgVy6gm8acu4iJZy8+qjEDJ0/K7qaup0370=
 github.com/anyproto/any-sync v0.13.9/go.mod h1:UTCykTRTSRLMqLN/JUbxLYPDqk1PJaiOwLpRfYnApzc=
+github.com/anyproto/any-sync v0.13.10-0.20261202132527-1b5231528be6 h1:w2P8SoqYMy+C65bjbkk+NqVNZg6guAX7VPQ7nPgCV8w=
+github.com/anyproto/any-sync v0.13.10-0.20261202132527-1b5231528be6/go.mod h1:eGgOqkRFVVgruJZ7OLxYB8tcU2qiI7Fz2Xo2k+Fz8RA=
 github.com/anyproto/anytype-publish-server/publishclient v0.0.0-20260925080338-0fb960f00458 h1:kg/BHaimoLI2suFe4Kq1MfNxFvWYlFfPPkgVehU9+FE=
 github.com/anyproto/anytype-publish-server/publishclient v0.0.0-20260925080338-0fb960f00458/go.mod h1:lRppnNvn5vAw/ASBOYV6LTYPqEg+XC34AzloxK1E/Ac=
 github.com/anyproto/anytype-push-server/pushclient v0.0.0-20250801122506-553f6c085a23 h1:jXAjKY4g9ec7lDtayIlzM9u0/b3xGS9YgGA6JtRhHfU=
@@ -928,6 +930,8 @@ github.com/tklauser/numcpus v0.11.0 h1:nSTwhKH5e1dMNsCdVBukSZrURJRoHbSEQjdEbY+9R
 github.com/tklauser/numcpus v0.11.0/go.mod h1:z+LwcLq54uWZTX0u/bGobaV34u6V7KNlTZejzM6/3MQ=
 github.com/tmc/go-iroh v0.3.0 h1:lGf/UE0vgVqw0eJknqyNn/Mtv/r+gaaDFBoSLqNAp3c=
 github.com/tmc/go-iroh v0.3.0/go.mod h1:zQvct9n65xAV5dYXISMXQvXyCHwjygnigYArCPA04Fk=
+github.com/tmc/go-iroh v0.3.1-0.20261202110245-43aa82919d10 h1:6JrI3UhFf81urA0w1L7abLfgGY7ZurX/KVvCE07gOwY=
+github.com/tmc/go-iroh v0.3.1-0.20261202110245-43aa82919d10/go.mod h1:zQvct9n65xAV5dYXISMXQvXyCHwjygnigYArCPA04Fk=
 github.com/tmc/grpc-websocket-proxy v0.0.0-20170815181823-89b8d40f7ca8/go.mod h1:ncp9v5uamzpCO7NfCPTXjqaC+bZgJeR0sMTm6dMHP7U=
 github.com/twitchyliquid64/golang-asm v0.15.1 h1:SU5vSMR7hnwNxj24w34ZyCi/FmDZTkS4MhqMhdFk5YI=
 github.com/twitchyliquid64/golang-asm v0.15.1/go.mod h1:a1lVb/DtPvCB8fslRZhAngC2+aY1QWCk3Cedj/Gdt08=

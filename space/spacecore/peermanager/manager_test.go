@@ -1544,3 +1544,41 @@ func peerIds(peers []peer.Peer) []string {
 	}
 	return ids
 }
+
+type holdingConnector struct {
+	routes *peerstore.AccountRoutes
+	peers  []peer.Peer
+}
+
+func (c *holdingConnector) Enabled() bool { return true }
+func (c *holdingConnector) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, error) {
+	for i, p := range c.peers {
+		if skip[p.Id()] {
+			continue
+		}
+		c.routes.Track(p)
+		var proof []string
+		if i == len(c.peers)-1 {
+			proof = []string{"target"}
+		}
+		c.routes.Proof(p, proof, "tech")
+		return p, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestFirstReadDemandsBeyondFourEmptyDevices(t *testing.T) {
+	for _, pull := range []bool{false, true} {
+		c := &holdingConnector{routes: peerstore.NewAccountRoutes()}
+		for i := range 5 {
+			c.peers = append(c.peers, newTestPeer(fmt.Sprint(i)))
+		}
+		n := &clientPeerManager{spaceId: "target", p: &provider{accounts: c.routes, connector: c}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		peers, err := n.responsible(peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers), pull)
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, []peer.Peer{c.peers[4]}, peers)
+	}
+}

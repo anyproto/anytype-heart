@@ -259,6 +259,15 @@ func (n *clientPeerManager) OnSpacePullSuccess(p peer.Peer) {
 }
 
 func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers []peer.Peer, err error) {
+	// Only reads may open extra connections. Periodic broadcasts share this
+	// manager and should stay within the background connection budget.
+	selector, _ := peer.CtxPeerId(ctx)
+	var stopDemand context.CancelFunc
+	defer func() {
+		if stopDemand != nil {
+			stopDemand()
+		}
+	}()
 	for {
 		peers = nil
 		n.Lock()
@@ -288,6 +297,11 @@ func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers [
 			}
 			ch := n.availableResponsiblePeers
 			n.Unlock()
+			if stopDemand == nil && (pull || selector == peer.CtxResponsiblePeers) && n.AccountSourcesEnabled() && n.p.accounts != nil {
+				var demandCtx context.Context
+				demandCtx, stopDemand = context.WithCancel(ctx)
+				go n.p.accounts.More(demandCtx, n.spaceId, nil, pull, n.p.connector)
+			}
 			if err = n.waitResponsiblePeers(ctx, ch, changed); err != nil {
 				return nil, err
 			}

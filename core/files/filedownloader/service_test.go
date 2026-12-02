@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileservice"
+	"github.com/anyproto/any-sync/net/peer"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -27,6 +28,8 @@ import (
 	"github.com/anyproto/anytype-heart/core/wallet/mock_wallet"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/anyproto/anytype-heart/tests/testutil"
 )
 
@@ -301,4 +304,59 @@ func TestSubscriptionReloadOnLimitChange(t *testing.T) {
 		_, ok = findSizeFilter(req.Filters)
 		assert.False(t, ok, "expected no SizeInBytes filter after switching to unlimited")
 	})
+}
+
+func TestWifiPreferenceSurvivesCellular(t *testing.T) {
+	fx := newServiceFixture(t)
+	fx.networkState.(*mock_device.MockNetworkState).EXPECT().GetNetworkState().Return(model.DeviceNetworkType_CELLULAR)
+	fx.setDownloadState(true, true, 20)
+	require.Nil(t, fx.downloader)
+	fx.networkStateChanged(model.DeviceNetworkType_WIFI)
+	first := fx.downloader
+	require.NotNil(t, first)
+	fx.waitForSubscribe(t)
+	fx.networkStateChanged(model.DeviceNetworkType_CELLULAR)
+	require.Nil(t, fx.downloader)
+	require.True(t, fx.isEnabled)
+	require.ErrorIs(t, first.ctx.Err(), context.Canceled)
+	fx.networkStateChanged(model.DeviceNetworkType_WIFI)
+	require.NotNil(t, fx.downloader)
+	fx.waitForSubscribe(t)
+}
+
+type sibling struct{ peer.Peer }
+
+func (*sibling) Id() string     { return "A" }
+func (*sibling) IsClosed() bool { return false }
+func TestUnbackedFileBecomesEligibleOnSpaceProof(t *testing.T) {
+	for _, objectFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(objectFirst), func(t *testing.T) {
+			fx := newFixture(t)
+			defer fx.stop()
+			fx.routes = peerstore.NewAccountRoutes()
+			p := new(sibling)
+			fx.routes.Track(p)
+			go fx.runManager()
+			task := downloadTask{objectId: "file", fileId: "cid", spaceId: "shared"}
+			require.False(t, fx.eligible(task))
+			if objectFirst {
+				fx.addTaskCh <- task
+			}
+			fx.routes.Proof(p, []string{"shared", "tech"}, "tech")
+			fx.wake <- struct{}{}
+			if !objectFirst {
+				fx.addTaskCh <- task
+			}
+			job, ok := fx.getNextTask()
+			require.True(t, ok)
+			require.Equal(t, task, job.task)
+			fx.routes.Remove(p)
+			fx.wake <- struct{}{}
+			select {
+			case <-job.ctx.Done():
+			case <-time.After(time.Second):
+				t.Fatal("job survived loss of its source")
+			}
+		})
+	}
 }

@@ -48,19 +48,22 @@ type Service struct {
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
 
-	mu       sync.Mutex
-	closed   bool
-	lan      map[string][]string
-	tickets  map[string]string
-	pending  map[string]time.Time
-	live     map[string]peer.Peer
-	outbound map[string]bool
-	retry    map[string]retry
-	attempts []time.Time
-	demands  map[*demand]struct{}
-	changed  chan struct{}
-	wake     chan struct{}
-	resolve  chan struct{}
+	admissionMu    sync.Mutex
+	mu             sync.Mutex
+	closed         bool
+	lan            map[string][]string
+	tickets        map[string]string
+	pending        map[string]time.Time
+	live           map[string]peer.Peer
+	outbound       map[string]bool
+	retry          map[string]retry
+	attempts       []time.Time
+	demandAttempts []time.Time
+	extra          map[string]bool
+	demands        map[*demand]struct{}
+	changed        chan struct{}
+	wake           chan struct{}
+	resolve        chan struct{}
 }
 
 type demand struct{ skip map[string]bool }
@@ -70,7 +73,7 @@ var newTransport = iroh.New
 func New() (*Transport, *Service) {
 	s := &Service{
 		lan: map[string][]string{}, tickets: map[string]string{}, pending: map[string]time.Time{},
-		live: map[string]peer.Peer{}, outbound: map[string]bool{}, retry: map[string]retry{}, demands: map[*demand]struct{}{},
+		live: map[string]peer.Peer{}, outbound: map[string]bool{}, extra: map[string]bool{}, retry: map[string]retry{}, demands: map[*demand]struct{}{},
 		wake: make(chan struct{}, 1), resolve: make(chan struct{}, 1), changed: make(chan struct{}),
 	}
 	s.transport = &Transport{inner: newTransport(), isKnown: s.known, onAuthenticated: s.pendingInbound}
@@ -99,7 +102,7 @@ func (s *Service) Init(a *app.App) error {
 		return err
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.dialer.SetIrohAccepter(func(p peer.Peer) error { return s.track(s.ctx, p, false) })
+	s.dialer.SetIrohAccepter(func(p peer.Peer) error { return s.track(s.ctx, p, false, false) })
 	s.observer, _ = app.GetComponent[SpacePeerObserver](a)
 	s.stats, _ = app.GetComponent[debugstat.StatService](a)
 	if s.stats != nil {
@@ -222,9 +225,9 @@ func (s *Service) setTickets(tickets map[string]string) {
 
 func (s *Service) connectLoop(ctx context.Context) {
 	for ctx.Err() == nil {
-		id, delay := s.nextDial()
+		id, onDemand, delay := s.nextDial()
 		if id != "" {
-			s.dial(ctx, id)
+			s.dial(ctx, id, onDemand)
 			continue
 		}
 		t := time.NewTimer(delay)
@@ -237,7 +240,7 @@ func (s *Service) connectLoop(ctx context.Context) {
 	}
 }
 
-func (s *Service) nextDial() (string, time.Duration) {
+func (s *Service) nextDial() (string, bool, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -250,8 +253,12 @@ func (s *Service) nextDial() (string, time.Duration) {
 		}
 	}
 	s.attempts = slices.DeleteFunc(s.attempts, func(t time.Time) bool { return now.Sub(t) >= time.Minute })
+	s.demandAttempts = slices.DeleteFunc(s.demandAttempts, func(t time.Time) bool { return now.Sub(t) >= time.Minute })
+	if len(s.live)+len(s.pending) >= 12 {
+		return "", false, delay
+	}
 	if len(s.attempts) >= 6 {
-		return "", min(delay, s.attempts[0].Add(time.Minute).Sub(now))
+		return "", false, min(delay, s.attempts[0].Add(time.Minute).Sub(now))
 	}
 	ids := slices.Sorted(maps.Keys(s.tickets))
 	for _, id := range ids {
@@ -262,7 +269,8 @@ func (s *Service) nextDial() (string, time.Duration) {
 			delay = min(delay, r.next.Sub(now))
 			continue
 		}
-		if len(s.outbound) >= 4 {
+		onDemand := len(s.outbound)-len(s.extra) >= 4
+		if onDemand {
 			need := false
 			for d := range s.demands {
 				if !d.skip[id] {
@@ -270,22 +278,27 @@ func (s *Service) nextDial() (string, time.Duration) {
 					break
 				}
 			}
-			if !need || len(s.live) >= 11 {
+			if !need || len(s.live)+len(s.pending) >= 8 {
 				continue
 			}
+			if len(s.demandAttempts) >= 3 {
+				delay = min(delay, s.demandAttempts[0].Add(time.Minute).Sub(now))
+				continue
+			}
+			s.demandAttempts = append(s.demandAttempts, now)
 		}
 		s.attempts = append(s.attempts, now)
-		return id, 0
+		return id, onDemand, 0
 	}
-	return "", delay
+	return "", false, delay
 }
 
-func (s *Service) dial(ctx context.Context, id string) {
+func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
 	dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	p, err := s.dialer.DialIroh(dctx, id)
 	if err == nil {
-		err = s.track(ctx, p, true)
+		err = s.track(ctx, p, true, onDemand)
 		if err == nil {
 			return
 		}
@@ -304,7 +317,9 @@ func (s *Service) dial(ctx context.Context, id string) {
 	s.broadcastLocked()
 }
 
-func (s *Service) track(ctx context.Context, p peer.Peer, out bool) error {
+func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) error {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
 	s.mu.Lock()
 	id := p.Id()
 	delete(s.pending, id)
@@ -322,6 +337,11 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out bool) error {
 		return errors.New("already connected to account device")
 	}
 	s.live[id] = p
+	delete(s.extra, id)
+	if onDemand {
+		s.extra[id] = true
+		p.SetTTL(5 * time.Minute)
+	}
 	if out {
 		s.outbound[id] = true
 	} else {
@@ -330,10 +350,10 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out bool) error {
 	delete(s.retry, id)
 	s.broadcastLocked()
 	s.wg.Add(1)
+	s.mu.Unlock()
 	if s.observer != nil {
 		s.observer.AccountPeerAdmitted(p)
 	}
-	s.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
 	}
@@ -343,10 +363,18 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out bool) error {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			select {
-			case <-p.CloseChan():
-				cancel()
-			case <-pctx.Done():
+			gc := time.NewTicker(time.Minute)
+			defer gc.Stop()
+			for {
+				select {
+				case <-gc.C:
+					_, _ = p.TryClose(30 * time.Minute)
+				case <-p.CloseChan():
+					cancel()
+					return
+				case <-pctx.Done():
+					return
+				}
 			}
 		}()
 		if s.observer != nil {
@@ -360,6 +388,7 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out bool) error {
 		if s.live[id] == p {
 			delete(s.live, id)
 			delete(s.outbound, id)
+			delete(s.extra, id)
 			s.broadcastLocked()
 		}
 		s.mu.Unlock()
@@ -389,6 +418,9 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 				return p, nil
 			}
 		}
+		if len(s.outbound)-len(s.extra) >= 4 && len(s.live)+len(s.pending) >= 8 {
+			return nil, ErrNoSibling
+		}
 		haveCandidate := false
 		for id := range s.tickets {
 			if !skip[id] && !s.retry[id].next.After(time.Now()) {
@@ -415,7 +447,7 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 func (a *accountLayer) unresolved() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.resolved.IsZero()
+	return !a.fullyResolved
 }
 
 func (s *Service) ProvideStat() any {

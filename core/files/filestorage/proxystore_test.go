@@ -2,6 +2,7 @@ package filestorage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -239,4 +240,25 @@ func newTestBocks(ids ...string) (bs []blocks.Block) {
 		bs = append(bs, blocks.NewBlock([]byte(id)))
 	}
 	return
+}
+
+type failingCache struct{ localStore }
+
+func (f failingCache) Add(context.Context, []blocks.Block) error {
+	return errors.New("cache write failed")
+}
+func TestCacheWriteFailureIsVisibleToDownloads(t *testing.T) {
+	fx := newPSFixture(t)
+	defer fx.Finish(t)
+	b := blocks.NewBlock([]byte("remote leaf"))
+	ctx := context.Background()
+	require.NoError(t, fx.origin.Add(ctx, []blocks.Block{b}))
+	fx.proxyStore.localStore = failingCache{fx.proxyStore.localStore}
+	_, err := fx.Get(ctx, b.Cid())
+	require.ErrorContains(t, err, "cache write failed")
+	for range fx.GetMany(ctx, []cid.Cid{b.Cid()}) {
+		t.Fatal("failed cache write returned a block")
+	}
+	_, err = fx.Get(context.WithValue(ctx, CtxKeyRemoteLoadDisabled, true), b.Cid())
+	require.ErrorIs(t, err, ErrRemoteLoadDisabled)
 }
