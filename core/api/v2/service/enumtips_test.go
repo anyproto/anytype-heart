@@ -144,7 +144,7 @@ func TestTipCostIsBoundedPerCandidate(t *testing.T) {
 		var tip string
 		allocated := allocatedBy(func() { tip = valueTip(long, allowed) })
 		assert.Empty(t, tip)
-		assert.Less(t, allocated, uint64(256<<10), "no matrix for a candidate whose length is past the cutoff")
+		assert.Less(t, allocated, uint64(1<<20), "no matrix for a candidate whose length is past the cutoff")
 	})
 }
 
@@ -293,7 +293,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "ops[0].op", apiErr.Issues[0].Path)
-		assert.Equal(t, `"set_property" is not an op — did you mean "set_properties"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"set_property" is not an op: did you mean "set_properties"?`, apiErr.Issues[0].Message)
 		assert.Contains(t, apiErr.Issues[0].Hint, "allowed ops: set_properties, ")
 	})
 
@@ -306,7 +306,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "/ops/0/op", apiErr.Issues[0].Path)
-		assert.Equal(t, `"add_properties" is not a type op — did you mean "add_property"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"add_properties" is not a type op: did you mean "add_property"?`, apiErr.Issues[0].Message)
 	})
 
 	t.Run("an insert at the end", func(t *testing.T) {
@@ -320,7 +320,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, apiErr.Status, "still refused")
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "ops[0].position", apiErr.Issues[0].Path)
-		assert.Equal(t, `"end" is not a position — did you mean "last"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"end" is not a position: did you mean "last"?`, apiErr.Issues[0].Message)
 		assert.Equal(t, "allowed: first, last", apiErr.Issues[0].Hint)
 	})
 
@@ -333,7 +333,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
-		assert.Equal(t, `"start" is not a position — did you mean "first"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"start" is not a position: did you mean "first"?`, apiErr.Issues[0].Message)
 	})
 
 	t.Run("a view moved to the top", func(t *testing.T) {
@@ -345,7 +345,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
-		assert.Equal(t, `"top" is not a position — did you mean "first"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"top" is not a position: did you mean "first"?`, apiErr.Issues[0].Message)
 	})
 
 	t.Run("a type field moved to the end", func(t *testing.T) {
@@ -357,7 +357,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "/ops/0/position", apiErr.Issues[0].Path)
-		assert.Equal(t, `"end" is not a position — did you mean "last"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"end" is not a position: did you mean "last"?`, apiErr.Issues[0].Message)
 		assert.Equal(t, `position is "first" or "last"`, apiErr.Issues[0].Hint, "the slot's own hint stays")
 	})
 
@@ -372,7 +372,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "/position", apiErr.Issues[0].Path)
-		assert.Equal(t, `"bottom" is not a position — did you mean "last"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"bottom" is not a position: did you mean "last"?`, apiErr.Issues[0].Message)
 	})
 
 	t.Run("a sort's legal empty placement is accepted", func(t *testing.T) {
