@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -244,43 +246,77 @@ func (n *clientPeerManager) SendMessage(ctx context.Context, peerId string, msg 
 }
 
 func (n *clientPeerManager) GetResponsiblePeers(ctx context.Context) (peers []peer.Peer, err error) {
-	n.Lock()
-	// Serve only live peers. Right after a connection-pool flush (foreground
-	// resume, network switch) the cached list still holds the just-closed
-	// peers until the rebuild swaps it; handing those out made the immediate
-	// post-recovery head-sync and opened-object refresh silent no-ops that
-	// waited for the next periodic tick (~20s). Filtering makes callers fall
-	// into the wait below and sync the moment the fresh dial lands.
-	for _, p := range n.responsiblePeers {
-		if !p.IsClosed() {
-			peers = append(peers, p)
-		}
+	return n.responsible(ctx, false)
+}
+
+func (n *clientPeerManager) GetSpacePullPeers(ctx context.Context) ([]peer.Peer, error) {
+	return n.responsible(ctx, true)
+}
+
+func (n *clientPeerManager) OnSpacePullSuccess(p peer.Peer) {
+	if n.p != nil && n.p.accounts != nil {
+		n.p.accounts.Pulled(p, n.spaceId)
 	}
-	if dropped := len(n.responsiblePeers) - len(peers); dropped > 0 && n.p != nil {
-		n.p.stats.closedPeersFiltered.Add(int64(dropped))
-	}
-	if len(peers) == 0 {
-		if n.availableResponsiblePeers == nil {
-			n.availableResponsiblePeers = make(chan struct{})
+}
+
+func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers []peer.Peer, err error) {
+	for {
+		peers = nil
+		n.Lock()
+		// Serve only live peers. Right after a connection-pool flush (foreground
+		// resume, network switch) the cached list still holds the just-closed
+		// peers until the rebuild swaps it; handing those out made the immediate
+		// post-recovery head-sync and opened-object refresh silent no-ops that
+		// waited for the next periodic tick (~20s). Filtering makes callers fall
+		// into the wait below and sync the moment the fresh dial lands.
+		for _, p := range n.responsiblePeers {
+			if !p.IsClosed() {
+				peers = append(peers, p)
+			}
 		}
-		ch := n.availableResponsiblePeers
+		if dropped := len(n.responsiblePeers) - len(peers); dropped > 0 && n.p != nil {
+			n.p.stats.closedPeersFiltered.Add(int64(dropped))
+		}
+		var changed <-chan struct{}
+		if n.p != nil && n.p.accounts != nil {
+			var devices []peer.Peer
+			devices, changed = n.p.accounts.Peers(n.spaceId, pull)
+			peers = appendDevices(peers, devices)
+		}
+		if len(peers) == 0 {
+			if n.availableResponsiblePeers == nil {
+				n.availableResponsiblePeers = make(chan struct{})
+			}
+			ch := n.availableResponsiblePeers
+			n.Unlock()
+			if err = n.waitResponsiblePeers(ctx, ch, changed); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		n.Unlock()
-		if err = n.waitResponsiblePeers(ctx, ch); err != nil {
-			return nil, err
-		}
-		return n.GetResponsiblePeers(ctx)
+		log.Debug("get responsible peers", zap.Int("peerCount", len(peers)), zap.String("spaceId", n.spaceId))
+		return
 	}
-	n.Unlock()
-	log.Debug("get responsible peers", zap.Int("peerCount", len(peers)), zap.String("spaceId", n.spaceId))
-	return
+}
+
+func appendDevices(peers, devices []peer.Peer) []peer.Peer {
+	for _, d := range devices {
+		if !slices.ContainsFunc(peers, func(p peer.Peer) bool { return p.Id() == d.Id() }) {
+			peers = append(peers, d)
+		}
+	}
+	return peers
 }
 
 // waitResponsiblePeers blocks until a rebuild publishes live peers (ch is
 // closed), the optional peer-find deadline passes, or ctx is done.
-func (n *clientPeerManager) waitResponsiblePeers(ctx context.Context, ch <-chan struct{}) error {
+func (n *clientPeerManager) waitResponsiblePeers(ctx context.Context, ch, changed <-chan struct{}) error {
 	deadline, _ := ctx.Value(ContextPeerFindDeadlineKey).(time.Time)
 	if deadline.IsZero() {
 		select {
+		case <-changed:
+			return nil
 		case <-ch:
 			return nil
 		case <-ctx.Done():
@@ -291,6 +327,8 @@ func (n *clientPeerManager) waitResponsiblePeers(ctx context.Context, ch <-chan 
 		return ErrPeerFindDeadlineExceeded
 	}
 	select {
+	case <-changed:
+		return nil
 	case <-ch:
 		return nil
 	case <-time.After(time.Until(deadline)):
@@ -301,6 +339,14 @@ func (n *clientPeerManager) waitResponsiblePeers(ctx context.Context, ch <-chan 
 }
 
 func (n *clientPeerManager) getExactPeer(ctx context.Context, peerId string) (peers []peer.Peer, err error) {
+	if n.p.accounts != nil {
+		peers, _ := n.p.accounts.Peers(n.spaceId, false)
+		for _, p := range peers {
+			if p.Id() == peerId {
+				return []peer.Peer{p}, nil
+			}
+		}
+	}
 	p, err := n.p.pool.Get(ctx, peerId)
 	if err != nil {
 		return nil, err
@@ -309,6 +355,11 @@ func (n *clientPeerManager) getExactPeer(ctx context.Context, peerId string) (pe
 }
 
 func (n *clientPeerManager) getStreamResponsiblePeers(ctx context.Context) (peers []peer.Peer, err error) {
+	if n.p.accounts != nil {
+		if devices, _ := n.p.accounts.Peers(n.spaceId, false); len(devices) > 0 {
+			return n.GetResponsiblePeers(ctx)
+		}
+	}
 	var peerIds []string
 	// lookup in common pool for existing connection
 	p, nodeErr := n.p.pool.GetOneOf(ctx, n.getNodeIds())
@@ -534,6 +585,9 @@ func (n *clientPeerManager) getLocalPeer(peerId string) (peer.Peer, error) {
 	defer cancel()
 	p, err := n.p.pool.Get(ctx, peerId)
 	if err == nil {
+		if n.p.accounts != nil && strings.HasPrefix(peer.CtxPeerAddr(p.Context()), "iroh://") {
+			return nil, errors.New("local route unavailable")
+		}
 		return p, nil
 	}
 	if n.ctx.Err() == nil {
@@ -667,4 +721,45 @@ func (n *clientPeerManager) Close(ctx context.Context) (err error) {
 	n.ctxCancel()
 	n.peerToPeerStatus.UnregisterSpace(n.spaceId)
 	return
+}
+
+func (n *clientPeerManager) AccountSourcesEnabled() bool {
+	return n.p != nil && n.p.AccountSourcesEnabled()
+}
+
+// MoreAccountPeers waits for the selected connection's outbound v2 result;
+// identity authentication alone says nothing about the remote's holdings.
+func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[string]bool, pull bool) ([]peer.Peer, error) {
+	if !n.AccountSourcesEnabled() || n.p.accounts == nil {
+		return nil, nil
+	}
+	skip := maps.Clone(tried)
+	if skip == nil {
+		skip = make(map[string]bool)
+	}
+	for ctx.Err() == nil {
+		eligible, _ := n.p.accounts.Peers(n.spaceId, pull)
+		eligible = slices.DeleteFunc(eligible, func(p peer.Peer) bool { return tried[p.Id()] })
+		if len(eligible) > 0 {
+			return eligible, nil
+		}
+		p, err := n.p.connector.Demand(ctx, skip)
+		if err != nil {
+			return nil, err
+		}
+		for {
+			done, changed := n.p.accounts.ProbeStatus(p)
+			if done || p.IsClosed() {
+				break
+			}
+			select {
+			case <-changed:
+			case <-p.CloseChan():
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		skip[p.Id()] = true
+	}
+	return nil, ctx.Err()
 }

@@ -103,6 +103,7 @@ type service struct {
 	spaceStorageProvider storage.ClientStorage
 	streamPool           streampool.StreamPool
 	peerStore            peerstore.PeerStore
+	accountRoutes        *peerstore.AccountRoutes
 	peerService          peerservice.PeerService
 	deviceAddrs          interface{ SetLANAddrs(string, []string) }
 	poolManager          PoolManager
@@ -171,6 +172,7 @@ func (s *service) Init(a *app.App) (err error) {
 	s.poolManager = a.MustComponent(peermanager.CName).(PoolManager)
 	s.spaceStorageProvider = a.MustComponent(spacestorage.CName).(storage.ClientStorage)
 	s.discoveryKeys = newDiscoveryKeySource(s.spaceStorageProvider, s.accountKeys)
+	s.accountRoutes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	s.peerService = a.MustComponent(peerservice.CName).(peerservice.PeerService)
 	s.deviceAddrs, _ = app.GetComponent[interface{ SetLANAddrs(string, []string) }](a)
@@ -376,6 +378,10 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 	// before anything else: a load pulls a space that is not on disk
 	if s.IsLoadForbidden(id) {
 		return nil, ErrSpaceOffloaded
+	}
+	if s.accountRoutes != nil && !s.spaceStorageProvider.SpaceExists(id) {
+		done := s.accountRoutes.Pending(id)
+		defer done()
 	}
 	// about to pull: every proven account peer is a candidate for this space
 	if s.accountPeers != nil {

@@ -125,7 +125,7 @@ func (ls *loadingSpace) isNotRetryable(err error) bool {
 }
 
 func (ls *loadingSpace) load(ctx context.Context) (ok bool, err error) {
-	sp, err := ls.spaceServiceProvider.open(ctx)
+	sp, err := ls.spaceServiceProvider.open(spacedomain.WithExpectedACLHead(ctx, ls.latestAclHeadId))
 	if err != nil {
 		notRetryable := ls.isNotRetryable(err)
 		ls.logErrors(ctx, err, false, notRetryable)

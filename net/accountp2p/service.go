@@ -73,6 +73,8 @@ func New() (*Transport, *Service) {
 	return s.transport, s
 }
 
+func (s *Service) Enabled() bool { return s.layer != nil }
+
 func (s *Service) Name() string { return CName }
 func (s *Service) Init(a *app.App) error {
 	s.peerService = app.MustComponent[peerservice.PeerService](a)
@@ -90,6 +92,13 @@ func (s *Service) Init(a *app.App) error {
 	}
 	s.pool = app.MustComponent[pool.Service](a)
 	s.observer, _ = app.GetComponent[SpacePeerObserver](a)
+	if nc, err := app.GetComponent[interface{ RegisterConnectivityHook(func(bool)) }](a); err == nil {
+		nc.RegisterConnectivityHook(func(online bool) {
+			if online {
+				s.Wake()
+			}
+		})
+	}
 	return nil
 }
 

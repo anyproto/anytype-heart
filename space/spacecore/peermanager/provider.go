@@ -26,11 +26,13 @@ import (
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/samber/lo"
 	"go.uber.org/atomic"
 
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
+	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
 // DeviceNetworkStateCName mirrors core/device.CName; importing the package
@@ -56,8 +58,13 @@ type networkConnectivity interface {
 }
 
 type provider struct {
-	pool         pool.Pool
-	peerStore    peerstore.PeerStore
+	pool      pool.Pool
+	peerStore peerstore.PeerStore
+	accounts  *peerstore.AccountRoutes
+	connector interface {
+		Demand(context.Context, map[string]bool) (peer.Peer, error)
+		Enabled() bool
+	}
 	connectivity networkConnectivity
 
 	mu       sync.Mutex
@@ -110,6 +117,11 @@ func (p *provider) Init(a *app.App) (err error) {
 	p.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	poolService := a.MustComponent(pool.CName).(pool.Service)
 	p.pool = poolService
+	p.accounts, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+	p.connector, _ = app.GetComponent[interface {
+		Demand(context.Context, map[string]bool) (peer.Peer, error)
+		Enabled() bool
+	}](a)
 	p.managers = make(map[*clientPeerManager]struct{})
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
 	// optional: absent in some test apps
@@ -210,3 +222,8 @@ func (p *provider) UnaryPeerPool() pool.Pool {
 func (p *provider) StreamPeerPool() pool.Pool {
 	return p.pool
 }
+
+func (p *provider) ExpectedACLHead(ctx context.Context) string {
+	return spacedomain.ExpectedACLHead(ctx)
+}
+func (p *provider) AccountSourcesEnabled() bool { return p.connector != nil && p.connector.Enabled() }

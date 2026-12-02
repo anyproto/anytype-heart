@@ -271,6 +271,7 @@ func Bootstrap(a *app.App, components ...app.Component) {
 		// the single peerobserver slot, as a fan-out: the recovery status
 		// tracker registers with it at Init, diagnostics can later
 		Register(peerstore.New()).
+		Register(peerstore.NewAccountRoutes()).
 		Register(peerobservermux.New()).
 		Register(storage.New()).
 		Register(secureservice.New()).

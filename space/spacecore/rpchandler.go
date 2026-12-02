@@ -42,6 +42,9 @@ func (r *rpcHandler) ObjectSyncRequestStream(req *spacesyncproto.ObjectSyncMessa
 }
 
 func (r *rpcHandler) SpaceExchange(ctx context.Context, request *clientspaceproto.SpaceExchangeRequest) (resp *clientspaceproto.SpaceExchangeResponse, err error) {
+	if isIrohContext(ctx) {
+		return nil, errors.New("account devices require SpaceExchangeV2")
+	}
 	allIds, err := r.s.spaceStorageProvider.AllSpaceIds()
 	if err != nil {
 		return
@@ -142,7 +145,7 @@ func (r *rpcHandler) SpaceExchangeV2(ctx context.Context, request *clientspacepr
 	shared, respTokens := respondTokens(allIds, keys, request.SpaceTokens, request.Nonce, callerPeerId, selfPeerId)
 	// a request without LocalServer is a plain probe: answer the proofs but
 	// record nothing
-	if request.LocalServer != nil {
+	if request.LocalServer != nil && !isIrohContext(ctx) {
 		r.s.recordLocalPeer(ctx, callerPeerId, request.LocalServer, shared, true)
 	}
 	log.Debug("space exchange v2 received", zap.String("peerId", callerPeerId), zap.Int("shared", len(shared)))
@@ -181,6 +184,9 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 			SpaceSettingsPayload:   spaceDesc.SpaceSettingsPayload,
 			SpaceSettingsPayloadId: spaceDesc.SpaceSettingsId,
 		},
+	}
+	if isIrohContext(ctx) {
+		resp.AclRecords = spaceDesc.AclRecords
 	}
 	return
 }
