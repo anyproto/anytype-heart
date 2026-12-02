@@ -344,8 +344,8 @@ func TestLoadingSpaceIsLive(t *testing.T) {
 		// then
 		require.NoError(t, loadingErr)
 		require.NoError(t, loadedErr)
-		assert.Equal(t, v2model.Space{Id: loadingSpaceId, Name: "Loading"}, loading)
-		assert.Equal(t, v2model.Space{Id: loadedSpaceId, Name: "Loaded"}, loaded)
+		assert.Equal(t, v2model.Space{SpaceRow: v2model.SpaceRow{Id: loadingSpaceId, Name: "Loading"}, Role: "no_permissions"}, loading)
+		assert.Equal(t, v2model.Space{SpaceRow: v2model.SpaceRow{Id: loadedSpaceId, Name: "Loaded"}, Role: "no_permissions"}, loaded)
 		requireSpaceUnavailable(t, failedErr)
 	})
 
@@ -537,7 +537,7 @@ func TestDoubledSpaceViewIsJudgedAsTheListServesIt(t *testing.T) {
 			bundle.RelationKeySpaceAccountStatus: domain.Int64(int64(v.account)),
 		}})
 	}
-	want := v2model.Space{Id: "doubled", Name: "Live twin"}
+	want := v2model.Space{SpaceRow: v2model.SpaceRow{Id: "doubled", Name: "Live twin"}, Role: "no_permissions"}
 
 	// when
 	rows, _, _, _, listErr := fx.ListSpaces(context.Background(), 0, 25)

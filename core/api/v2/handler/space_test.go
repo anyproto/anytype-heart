@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
-	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
@@ -35,6 +34,7 @@ func spaceRouterFixture(t *testing.T) *v2HandlerFixture {
 		bundle.RelationKeyDescription:    domain.String("The wiki"),
 	}})
 	fx.router.Use(withDryRunFlag())
+	fx.router.GET("/v2/spaces", withPagination(), ListSpacesHandler(fx.svc))
 	fx.router.GET("/v2/spaces/:space_id", GetSpaceHandler(fx.svc))
 	fx.router.POST("/v2/spaces", CreateSpaceHandler(fx.svc))
 	fx.router.PATCH("/v2/spaces/:space_id", UpdateSpaceHandler(fx.svc))
@@ -49,7 +49,7 @@ func serveSpace(fx *v2HandlerFixture, method, target, body string) *httptest.Res
 }
 
 func TestGetSpaceHandler(t *testing.T) {
-	t.Run("returns the row from the space view", func(t *testing.T) {
+	t.Run("only get-one includes membership, even with no indexed participants", func(t *testing.T) {
 		// given
 		fx := spaceRouterFixture(t)
 
@@ -58,9 +58,16 @@ func TestGetSpaceHandler(t *testing.T) {
 
 		// then
 		require.Equal(t, http.StatusOK, w.Code)
-		var got v2model.Space
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
-		assert.Equal(t, v2model.Space{Id: "space1", Name: "Work", Description: "The wiki"}, got)
+		assert.JSONEq(t, `{"id":"space1","name":"Work","description":"The wiki","role":"no_permissions","member_count":0}`, w.Body.String())
+
+		list := serveSpace(fx, http.MethodGet, "/v2/spaces", "")
+		require.Equal(t, http.StatusOK, list.Code)
+		var page struct {
+			Data []json.RawMessage `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(list.Body.Bytes(), &page))
+		require.Len(t, page.Data, 1)
+		assert.JSONEq(t, `{"id":"space1","name":"Work","description":"The wiki"}`, string(page.Data[0]))
 	})
 
 	t.Run("unknown space is a C6 404", func(t *testing.T) {
@@ -88,7 +95,7 @@ func TestCreateSpaceHandler(t *testing.T) {
 
 		// then
 		require.Equal(t, http.StatusCreated, w.Code)
-		assert.Contains(t, w.Body.String(), `"id":"newSpace1"`)
+		assert.JSONEq(t, `{"id":"newSpace1","name":"Research"}`, w.Body.String())
 	})
 
 	t.Run("dry_run=true sends nothing and responds 200 (C9)", func(t *testing.T) {
@@ -101,7 +108,7 @@ func TestCreateSpaceHandler(t *testing.T) {
 
 		// then
 		require.Equal(t, http.StatusOK, w.Code)
-		assert.Contains(t, w.Body.String(), `"dry_run":true`)
+		assert.JSONEq(t, `{"name":"Research","dry_run":true}`, w.Body.String())
 	})
 
 	t.Run("an unknown body field is a strict 400 naming it", func(t *testing.T) {
@@ -129,9 +136,7 @@ func TestUpdateSpaceHandler(t *testing.T) {
 
 		// then
 		require.Equal(t, http.StatusOK, w.Code)
-		var got v2model.Space
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
-		assert.Equal(t, v2model.Space{Id: "space1", Name: "Renamed", Description: "The wiki"}, got)
+		assert.JSONEq(t, `{"id":"space1","name":"Renamed","description":"The wiki"}`, w.Body.String())
 	})
 
 	t.Run("an empty update body is a 400", func(t *testing.T) {
@@ -155,7 +160,6 @@ func TestUpdateSpaceHandler(t *testing.T) {
 
 		// then
 		require.Equal(t, http.StatusOK, w.Code)
-		assert.Contains(t, w.Body.String(), `"dry_run":true`)
-		assert.Contains(t, w.Body.String(), `"description":"New"`)
+		assert.JSONEq(t, `{"id":"space1","name":"Work","description":"New","dry_run":true}`, w.Body.String())
 	})
 }

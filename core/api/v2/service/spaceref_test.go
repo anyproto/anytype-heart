@@ -349,7 +349,7 @@ func TestSpacesSurfaceServesShortRefs(t *testing.T) {
 		// given
 		fx := newV2FixtureBare(t)
 		fx.registerSpaceView(t, realSpaceEval, "APIv2 eval", "The eval space")
-		want := v2model.Space{Id: "hxwz2i", Name: "APIv2 eval", Description: "The eval space"}
+		want := v2model.Space{SpaceRow: v2model.SpaceRow{Id: "hxwz2i", Name: "APIv2 eval", Description: "The eval space"}, Role: "no_permissions"}
 
 		// when: the store is addressed by the FULL id (the route middleware
 		// has already resolved), and the served id is the short one
@@ -398,7 +398,7 @@ func TestSpacesSurfaceServesFullRefsOnRequest(t *testing.T) {
 		// given
 		fx := newV2FixtureBare(t)
 		fx.registerSpaceView(t, realSpaceEval, "APIv2 eval", "The eval space")
-		want := v2model.Space{Id: realSpaceEval, Name: "APIv2 eval", Description: "The eval space"}
+		want := v2model.Space{SpaceRow: v2model.SpaceRow{Id: realSpaceEval, Name: "APIv2 eval", Description: "The eval space"}, Role: "no_permissions"}
 
 		// when: the route middleware has already resolved the caller's short
 		// reference to this full id — accepting is unchanged, serving is not

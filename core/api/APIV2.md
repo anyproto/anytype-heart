@@ -2113,13 +2113,15 @@ Design: `docs/superpowers/specs/2026-10-06-apiv2-space-chat-stream-design.md`.
 ### Phase 7 — spaces
 
 ```
-GET   /v2/spaces/{space_id}      # RPC-free tech-space-view read
+GET   /v2/spaces/{space_id}      # id, name, optional description and icon_image, role, member_count
 POST  /v2/spaces                 # ONE WorkspaceCreate call
 PATCH /v2/spaces/{space_id}
 GET   /v2/spaces/stream          # SSE: GET /v2/spaces held open; when enabled
 GET   /v2/spaces/{space_id}/sync # the app's sync status + the storage quota
 ```
 
+- GET-one reads the caller's `role` from their participant and `member_count`
+  from the active participants counted by the members list. Both are output-only.
 - **`GET /v2/spaces/{space_id}/sync`** (`get_sync_status`) is the space's
   sync state for an agent asked "is my data syncing?". It is a unary read,
   not a stream, and never waits on the backup node: the quota is a snapshot

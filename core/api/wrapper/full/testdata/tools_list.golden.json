@@ -298,7 +298,7 @@
   },
   {
    "name": "get_space",
-   "description": "Get a space. The Anytype app calls a space a channel. Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
+   "description": "Get a space. The Anytype app calls a space a channel. Live spaces include your role and the active member_count. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {

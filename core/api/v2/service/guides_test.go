@@ -107,7 +107,7 @@ func TestBuildGuideRecommendsOnlyRecipesThatWork(t *testing.T) {
 
 	t.Run("pinning for everyone is conditional", func(t *testing.T) {
 		assert.NotContains(t, guide, "pin it for everyone")
-		assert.Contains(t, guide, "scope personal")
-		assert.Contains(t, guide, "owns or admins the space")
+		assert.Contains(t, guide, "otherwise pin for the user (scope personal)")
+		assert.Contains(t, guide, "if the space is meant to be shared and you own or admin it, pin for everyone")
 	})
 }

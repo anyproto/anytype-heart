@@ -73,8 +73,8 @@ const Instructions = "Anytype tools over the local API, one per operation. " +
 	"Model richly: a type per kind of thing with typed fields, people and recurring things as linked objects, " +
 	"a status select in life-cycle order with a kanban, and a table of the useful fields. " +
 	"Use what the person told you; add labeled examples only when they gave nothing real. " +
-	"Pin what you made with create_widget: scope personal, or scope space for everyone only when the user wants that " +
-	"and owns or admins the space (get_member_me role). To link the user to an object, give the link its create or get_object result carries."
+	"Pin what you made: for everyone (create_widget scope space) when the space is meant to be shared and you own or admin it, " +
+	"otherwise for the user only (scope personal). get_space shows your role and the member count. To link the user to an object, give the link its create or get_object result carries."
 
 // Run executes one tool call.
 func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*wrapper.Result, error) {

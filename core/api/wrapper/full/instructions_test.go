@@ -28,9 +28,9 @@ func TestInstructionsSteerWithoutRecipesThatFail(t *testing.T) {
 	})
 
 	t.Run("pinning for everyone is conditional", func(t *testing.T) {
-		assert.Contains(t, text, "scope personal")
-		assert.Contains(t, text, "owns or admins the space")
-		assert.NotContains(t, text, "for everyone (create_widget scope space)")
+		assert.Contains(t, text, "otherwise for the user only (scope personal)")
+		assert.Contains(t, text, "when the space is meant to be shared and you own or admin it")
+		assert.NotContains(t, text, "member_count >")
 	})
 }
 
