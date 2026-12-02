@@ -154,8 +154,7 @@ func respellWarnings(body []byte) []byte {
 	if err != nil {
 		return body
 	}
-	out := make([]byte, 0, len(body)-(end-start)+len(encoded))
-	out = append(out, body[:start]...)
+	out := append([]byte(nil), body[:start]...)
 	out = append(out, encoded...)
 	return append(out, body[end:]...)
 }

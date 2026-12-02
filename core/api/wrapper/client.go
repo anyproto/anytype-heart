@@ -429,7 +429,10 @@ func refusalWithoutBody(status int) []byte {
 	default:
 		message = fmt.Sprintf("Anytype refused this call (HTTP %d), and its explanation did not arrive.", status)
 	}
-	body, _ := json.Marshal(v2model.Error{Status: status, Message: message})
+	body, err := json.Marshal(v2model.Error{Status: status, Message: message})
+	if err != nil { // unreachable: an int and a string always encode
+		return []byte(message)
+	}
 	return body
 }
 
