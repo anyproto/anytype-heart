@@ -207,6 +207,30 @@ func TestService_UpdateSharedLimits(t *testing.T) {
 }
 
 func newFixture(t *testing.T, expectOldAccount func(t *testing.T, fx *fixture)) *fixture {
+	fx := prepareFixture(t, expectOldAccount == nil, ctx)
+	fx.expectRun(t, expectOldAccount)
+
+	require.NoError(t, fx.a.Start(ctx))
+	t.Cleanup(func() { fx.closeApp(t) })
+	return fx
+}
+
+// closeApp closes the app once. A test that asserts what closing does calls
+// it itself: the mocks it made assert their expectations in cleanups that
+// run before newFixture's.
+func (fx *fixture) closeApp(t *testing.T) {
+	t.Helper()
+	if fx.appClosed {
+		return
+	}
+	fx.appClosed = true
+	require.NoError(t, fx.a.Close(ctx))
+}
+
+// prepareFixture registers the service and its dependencies; the caller
+// sets the start's expectations and starts (and closes) the app, with
+// startCtx: the mocks expect their Run to get exactly that context.
+func prepareFixture(t *testing.T, newAccount bool, startCtx context.Context) *fixture {
 	ctrl := gomock.NewController(t)
 	fx := &fixture{
 		spaceId:            "bafyreifhyhdwrhwc23yi52w42osr4erqhiu2domqd3vwnngdee23kulpre.3aop5yrnf383q",
@@ -220,7 +244,7 @@ func newFixture(t *testing.T, expectOldAccount func(t *testing.T, fx *fixture)) 
 		notificationSender: mock_space.NewMockNotificationSender(t),
 		objectStore:        objectstore.NewStoreFixture(t),
 		updater:            mock_space.NewMockcoordinatorStatusUpdater(t),
-		config:             config.New(config.WithNewAccount(expectOldAccount == nil)),
+		config:             config.New(config.WithNewAccount(newAccount)),
 	}
 	keys, err := accountdata.NewRandom()
 	require.NoError(t, err)
@@ -228,7 +252,7 @@ func newFixture(t *testing.T, expectOldAccount func(t *testing.T, fx *fixture)) 
 	wallet := mock_wallet.NewMockWallet(t)
 	path, err := os.MkdirTemp("", "repo")
 	require.NoError(t, err)
-	defer os.RemoveAll(path)
+	t.Cleanup(func() { _ = os.RemoveAll(path) })
 	wallet.EXPECT().Account().Return(keys)
 	wallet.EXPECT().RepoPath().Return(path)
 
@@ -242,42 +266,37 @@ func newFixture(t *testing.T, expectOldAccount func(t *testing.T, fx *fixture)) 
 	}).Maybe()
 	collService := &dummyCollectionService{}
 	subscriptionService := subscription.New()
-	identityService := testutil.PrepareMock(ctx, fx.a, mock_dependencies.NewMockIdentityService(t))
+	identityService := testutil.PrepareMock(startCtx, fx.a, mock_dependencies.NewMockIdentityService(t))
 	inboxSenderMock := mock_inboxservice.NewMockSender(t)
 	inboxSenderMock.EXPECT().Run(mock.Anything).Return(nil).Maybe()
 	inboxSenderMock.EXPECT().Close(mock.Anything).Return(nil).Maybe()
-	inboxSenderService := testutil.PrepareMock(ctx, fx.a, inboxSenderMock)
+	inboxSenderService := testutil.PrepareMock(startCtx, fx.a, inboxSenderMock)
 	fx.a.
-		Register(testutil.PrepareMock(ctx, fx.a, wallet)).
+		Register(testutil.PrepareMock(startCtx, fx.a, wallet)).
 		Register(fx.config).
 		Register(&mockAclJoiner{}).
-		Register(testutil.PrepareMock(ctx, fx.a, kanbanService)).
-		Register(testutil.PrepareMock(ctx, fx.a, eventSender)).
+		Register(testutil.PrepareMock(startCtx, fx.a, kanbanService)).
+		Register(testutil.PrepareMock(startCtx, fx.a, eventSender)).
 		Register(fx.objectStore).
 		Register(collService).
 		Register(subscriptionService).
-		Register(testutil.PrepareMock(ctx, fx.a, fx.notificationSender)).
-		Register(testutil.PrepareMock(ctx, fx.a, fx.updater)).
-		Register(testutil.PrepareMock(ctx, fx.a, fx.spaceCore)).
-		Register(testutil.PrepareMock(ctx, fx.a, fx.coordClient)).
-		Register(testutil.PrepareMock(ctx, fx.a, fx.factory)).
-		Register(testutil.PrepareMock(ctx, fx.a, mock_notifications.NewMockNotifications(t))).
+		Register(testutil.PrepareMock(startCtx, fx.a, fx.notificationSender)).
+		Register(testutil.PrepareMock(startCtx, fx.a, fx.updater)).
+		Register(testutil.PrepareMock(startCtx, fx.a, fx.spaceCore)).
+		Register(testutil.PrepareMock(startCtx, fx.a, fx.coordClient)).
+		Register(testutil.PrepareMock(startCtx, fx.a, fx.factory)).
+		Register(testutil.PrepareMock(startCtx, fx.a, mock_notifications.NewMockNotifications(t))).
 		Register(identityService).
 		Register(inboxSenderService).
 		Register(&testSpaceLoaderListener{}).
 		Register(fx.recovery).
 		Register(fx.service)
-	fx.expectRun(t, expectOldAccount)
-
-	require.NoError(t, fx.a.Start(ctx))
-	t.Cleanup(func() {
-		require.NoError(t, fx.a.Close(ctx))
-	})
 	return fx
 }
 
 type fixture struct {
 	*service
+	appClosed          bool
 	recovery           *fakeRecoveryObserver
 	spaceId            string
 	a                  *app.App
@@ -321,8 +340,9 @@ func (fx *fixture) expectRun(t *testing.T, expectOldAccount func(t *testing.T, f
 		prCtrl.EXPECT().SpaceId().Return(fx.spaceId)
 		commonSpace := mock_commonspace.NewMockSpace(fx.ctrl)
 		commonSpace.EXPECT().Id().Return(fx.spaceId).AnyTimes()
-		fx.spaceCore.EXPECT().Create(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&spacecore.AnySpace{Space: commonSpace}, nil)
-		fx.factory.EXPECT().CreateShareableSpace(mock.Anything, mock.Anything, mock.Anything).Return(prCtrl, nil)
+		// Once: the account's first space; a test that creates more sets its own
+		fx.spaceCore.EXPECT().Create(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&spacecore.AnySpace{Space: commonSpace}, nil).Once()
+		fx.factory.EXPECT().CreateShareableSpace(mock.Anything, mock.Anything, mock.Anything).Return(prCtrl, nil).Once()
 		lw := lwMock{clientSpace}
 		clientSpace.EXPECT().Id().Return(fx.spaceId)
 		prCtrl.EXPECT().Current().Return(lw)
