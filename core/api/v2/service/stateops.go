@@ -2115,7 +2115,7 @@ func apiFileDescendantEdges(doc *v2EditDoc) []apiFileDescendantFinding {
 func checkPosition(position, opPath string) error {
 	if position != "first" && position != "last" {
 		return v2model.ValidationFailed("invalid position",
-			enumIssue(opPath+".position", position, "a position", []string{"first", "last"},
+			positionIssue(opPath+".position", position,
 				v2model.Issue{Path: opPath + ".position", Message: fmt.Sprintf("unknown position %q", position), Hint: "allowed: first, last"}))
 	}
 	return nil

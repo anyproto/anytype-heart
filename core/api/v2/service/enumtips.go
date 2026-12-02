@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
@@ -26,6 +27,13 @@ import (
 
 // maxValueSuggestions caps how many close values one tip names.
 const maxValueSuggestions = 3
+
+// maxSuggestibleLen bounds the refused values a tip is computed for, in
+// bytes. Every allowed value and every key a slot takes is far shorter, so
+// nothing longer can be close to one; and the tip runs on a refusal path a
+// caller controls, where a megabyte value must not cost an edit-distance
+// matrix per candidate.
+const maxSuggestibleLen = 256
 
 // v2ValueTipTable is the one place a suggestion is not computed: colour names
 // models reach for that the option palette spells otherwise, and that are
@@ -39,6 +47,26 @@ var v2ValueTipTable = map[string]string{
 	"violet": "purple",
 }
 
+// v2EndTipTable names the ends of a list in the spelling each slot takes: a
+// position says first and last, a sort's empty_placement start and end, and
+// models carry one vocabulary into the other. Unlike the colour table it is
+// not consulted for every enum — only by the slots whose values ARE list
+// ends (positionIssue, and the format's empty_placement verdict), so a
+// property or column named first or start is never offered for "start".
+// It feeds the tip ONLY, and a row applies only when its target is allowed,
+// so end stays legal on empty_placement and first on a position.
+var v2EndTipTable = map[string]string{
+	"end":    "last",
+	"start":  "first",
+	"bottom": "last",
+	"top":    "first",
+	"first":  "start",
+	"last":   "end",
+}
+
+// v2Positions is the position vocabulary every placement slot takes.
+var v2Positions = []string{"first", "last"}
+
 // normalizeEnumValue folds the spellings a value can differ in without being
 // another value: case, surrounding space, and the separator between words.
 func normalizeEnumValue(s string) string {
@@ -46,24 +74,55 @@ func normalizeEnumValue(s string) string {
 	return strings.NewReplacer("-", "_", " ", "_", ".", "_").Replace(s)
 }
 
+// singularWords folds each word of a normalized value to its singular —
+// "properties" → "property", "blocks" → "block" — so two values that differ
+// only in number fold to one. It is a fold for comparing, not a spelling:
+// "status" folds to "statu", on both sides alike.
+func singularWords(s string) string {
+	words := strings.Split(s, "_")
+	for i, word := range words {
+		switch {
+		case len(word) > 4 && strings.HasSuffix(word, "ies"):
+			words[i] = word[:len(word)-3] + "y"
+		case len(word) > 3 && strings.HasSuffix(word, "s") && !strings.HasSuffix(word, "ss"):
+			words[i] = word[:len(word)-1]
+		}
+	}
+	return strings.Join(words, "_")
+}
+
 // closestValues returns the allowed values a refused one most likely meant,
 // at most maxValueSuggestions, in the allowed list's order — from the first
 // of these rules that matches anything:
-//  1. the same value up to case and separators ("Heading 1", "multiselect");
+//  1. the same value up to case, separators and number ("Heading 1",
+//     "multiselect", "set_property" → "set_properties", "widgets" →
+//     "widget");
 //  2. one is a prefix of the other, or a whole word of the other, three
 //     characters or more ("bulleted" → "bulleted_list_item", "ascending" →
 //     "asc", "kanban_board" → "kanban");
 //  3. the smallest edit distance within a cutoff: none under three
 //     characters, one up to five, two beyond ("kanbn" → "kanban").
 //
-// A colour from v2ValueTipTable comes first when its target is allowed.
-// Nothing close returns nil.
+// A row of v2ValueTipTable comes first when its target is allowed.
+// Nothing close, or a value longer than maxSuggestibleLen, returns nil.
 func closestValues(sent string, allowed []string) []string {
+	return closestValuesWith(sent, allowed, nil)
+}
+
+// closestValuesWith is closestValues with a slot's own synonym table, which
+// is consulted after the colour table and before the computed rules.
+func closestValuesWith(sent string, allowed []string, synonyms map[string]string) []string {
+	if len(sent) > maxSuggestibleLen {
+		return nil
+	}
 	in := normalizeEnumValue(sent)
 	if in == "" || len(allowed) == 0 {
 		return nil
 	}
 	if target, ok := v2ValueTipTable[in]; ok && slices.Contains(allowed, target) {
+		return []string{target}
+	}
+	if target, ok := synonyms[in]; ok && slices.Contains(allowed, target) {
 		return []string{target}
 	}
 	squash := func(s string) string { return strings.ReplaceAll(s, "_", "") }
@@ -76,14 +135,16 @@ func closestValues(sent string, allowed []string) []string {
 		}
 		return out
 	}
-	if out := tier(func(c string) bool { return c == in || squash(c) == squash(in) }); len(out) > 0 {
+	fold := func(s string) string { return squash(singularWords(s)) }
+	if out := tier(func(c string) bool { return c == in || squash(c) == squash(in) || fold(c) == fold(in) }); len(out) > 0 {
 		return capValues(out)
 	}
 	if out := tier(func(c string) bool { return relatedByPrefixOrWord(in, c) }); len(out) > 0 {
 		return capValues(out)
 	}
 	cutoff := 2
-	switch n := len([]rune(in)); {
+	n := utf8.RuneCountInString(in)
+	switch {
 	case n < 3:
 		return nil
 	case n <= 5:
@@ -92,7 +153,11 @@ func closestValues(sent string, allowed []string) []string {
 	best := cutoff + 1
 	var out []string
 	for _, value := range allowed {
-		d := optimalStringAlignment(in, normalizeEnumValue(value))
+		candidate := normalizeEnumValue(value)
+		if diff := n - utf8.RuneCountInString(candidate); diff > cutoff || -diff > cutoff {
+			continue // the length difference alone is past the cutoff
+		}
+		d := optimalStringAlignment(in, candidate)
 		switch {
 		case d < best:
 			best, out = d, []string{value}
@@ -156,7 +221,11 @@ func optimalStringAlignment(a, b string) int {
 // valueTip is the "did you mean" for a refused value: `did you mean "x"?`,
 // `did you mean "x" or "y"?`, or "" when nothing allowed is close.
 func valueTip(sent string, allowed []string) string {
-	closest := closestValues(sent, allowed)
+	return tipWording(closestValues(sent, allowed))
+}
+
+// tipWording words the values a tip names, or "" for none.
+func tipWording(closest []string) string {
 	if len(closest) == 0 {
 		return ""
 	}
@@ -176,13 +245,27 @@ func valueTip(sent string, allowed []string) string {
 // the allowed list as the hint; otherwise the slot's own refusal is returned
 // unchanged.
 func enumIssue(path, sent, noun string, allowed []string, fallback v2model.Issue) v2model.Issue {
-	tip := valueTip(sent, allowed)
-	if tip == "" {
+	return tippedIssue(path, sent, noun, closestValues(sent, allowed), allowed, fallback)
+}
+
+// positionIssue is enumIssue for a placement slot's position, the one slot
+// family the list-end synonyms apply to: `"end" is not a position — did you
+// mean "last"?`.
+func positionIssue(path, sent string, fallback v2model.Issue) v2model.Issue {
+	return tippedIssue(path, sent, "a position", closestValuesWith(sent, v2Positions, v2EndTipTable), v2Positions, fallback)
+}
+
+// tippedIssue is the one formatter every tip goes through: the values
+// computed once (closest), the refused value and the vocabulary named, the
+// slot's own hint kept, or the allowed list when it has none. No close
+// value returns fallback unchanged.
+func tippedIssue(path, sent, noun string, closest, allowed []string, fallback v2model.Issue) v2model.Issue {
+	if len(closest) == 0 {
 		return fallback
 	}
 	tipped := fallback
 	tipped.Path = path
-	tipped.Message = fmt.Sprintf("%q is not %s — %s", sent, noun, tip)
+	tipped.Message = fmt.Sprintf("%q is not %s — %s", sent, noun, tipWording(closest))
 	if tipped.Hint == "" {
 		tipped.Hint = "allowed: " + strings.Join(allowed, ", ")
 	}
@@ -331,7 +414,11 @@ func enumTipIssue(v v2model.Issue, doc validatedDoc) v2model.Issue {
 			return v
 		}
 		allowed := strings.Split(m[3], ", ")
-		tip := valueTip(sent, allowed)
+		var synonyms map[string]string
+		if m[1] == "unknown empty_placement" {
+			synonyms = v2EndTipTable // its values are list ends, like a position's
+		}
+		tip := tipWording(closestValuesWith(sent, allowed, synonyms))
 		if tip == "" {
 			return v
 		}

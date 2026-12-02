@@ -707,13 +707,25 @@ func parseSearchFilter(filter string, opts filterstring.Options, advertised []st
 // with the property it belongs to.
 var filterNoOptionMessage = regexp.MustCompile(`^property "([^"]+)" has no option named`)
 
+// unexpectedBareWordPrefix opens the parser's verdict on an unquoted word
+// in a value position.
+const unexpectedBareWordPrefix = "unexpected bare word "
+
+// bareWordInstruction is the repair for a bare word in a value position:
+// the compact form's writing rules, each a way a bare word arises.
+const bareWordInstruction = "quote text values, write a date preset as a call like currentWeek(), join conditions with AND or OR, and separate list items with commas"
+
 // filterStringError maps a filterstring parse error to the C6 shape: one
 // issue at /filter carrying the offset-addressed message and a hint with the
 // reference the fault calls for (F6). The parser is a library that knows no
 // space and no operation table — it composes a did-you-mean and spells a
 // raw route for the fallback — so the hint is re-composed here: an unknown
 // key points at the property list, an unknown option name at the option
-// list, and every other parse error at the grammar.
+// list, and every other parse error at the grammar. A bare word in a value
+// position gets the compact form's writing rules as its instruction
+// (bareWordInstruction): which of them the caller broke — a text value left
+// unquoted, a preset written without its call, a missing AND or comma — is
+// the caller's to see, so no rewrite of the filter is offered.
 func filterStringError(spaceId string, err error) error {
 	var pe *filterstring.Error
 	if !errors.As(err, &pe) {
@@ -749,6 +761,9 @@ func filterStringError(spaceId string, err error) error {
 		}
 	} else if before, after, found := strings.Cut(guess, "? — "); found {
 		guess, steer = before+"?", after
+	}
+	if strings.HasPrefix(pe.Message, unexpectedBareWordPrefix) {
+		steer = bareWordInstruction
 	}
 	text := repair.Text
 	if guess != "" {

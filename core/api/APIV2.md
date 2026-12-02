@@ -1044,8 +1044,8 @@ more of it.
 { "ops": [
     { "op": "set_properties", "set": { "status": ["Done"] }, "unset": ["oldKey"] },
     { "op": "update_block",   "id": "b5", "set": { "checked": true } },
-    { "op": "replace_subtree","id": "b7", "blocks": [ { "type": "bulletedListItem", "text": "a" },
-                                                     { "indent": 1, "type": "paragraph", "text": "b" } ] },
+    { "op": "replace_subtree","id": "b7", "blocks": [ { "type": "bulleted_list_item", "text": "a" },
+                                                     { "relative_indent": 1, "type": "paragraph", "text": "b" } ] },
     { "op": "insert_blocks",  "after": "b3", "blocks": [ { "type": "checkbox", "text": "todo" } ] },
     { "op": "move_block",     "id": "b9", "inside": "b2", "position": "last" },
     { "op": "delete_block",   "id": "b4", "recursive": true }
@@ -1064,13 +1064,20 @@ with no positional/index/offset addressing anywhere (§3.1–3.2). It is:
   explicit `null` clears a field. The op for checkbox toggles, color/align
   changes, language switches, retypes and text rewrites alike.
   `replace_subtree` swaps block + descendants for the payload run.
-- **Relative indent in payloads** (R3): for `after`/`before` and
-  `replace_subtree`, payload `indent: 0` = the anchor's level. For `inside`,
-  payload `indent: 0` = **the container's child level** (anchor + 1). Worked
-  examples: sibling-insert —
+- **Relative indent in payloads** (R3): in a run of blocks —
+  `insert_blocks.blocks` and `replace_subtree.blocks` — a block's depth is
+  `relative_indent` (default 0), never a read's `indent`, which is the
+  absolute depth in the document; a block of such a run carrying `indent`
+  is refused naming the rename (`core/api/v2/service/stateops.go`
+  `payloadRelativeIndent`). Other block payloads keep the document's own
+  spelling: a cell's blocks in `set_cell.value` nest with `indent`. For
+  `after`/`before` and `replace_subtree`,
+  payload `relative_indent: 0` = the anchor's level. For `inside`, payload
+  `relative_indent: 0` = **the container's child level** (anchor + 1).
+  Worked examples: sibling-insert —
   `{"op":"insert_blocks","after":"b3","blocks":[{"type":"paragraph","text":"same level as b3"}]}`;
   child-insert —
-  `{"op":"insert_blocks","inside":"b3","position":"last","blocks":[{"type":"paragraph","text":"child of b3"},{"indent":1,"type":"paragraph","text":"grandchild"}]}`.
+  `{"op":"insert_blocks","inside":"b3","position":"last","blocks":[{"type":"paragraph","text":"child of b3"},{"relative_indent":1,"type":"paragraph","text":"grandchild"}]}`.
 - **Targeting.** `insert_blocks` and `move_block` take **at most one** of
   `after`/`before`/`inside`; more than one is 400 `ambiguous_input` naming the
   fields supplied. `position` is legal only with `inside`, where it defaults
@@ -1085,7 +1092,7 @@ with no positional/index/offset addressing anywhere (§3.1–3.2). It is:
 - **Root targeting.** Omitting all of `after`/`before`/`inside` appends at the
   end of the document root. This is the ops-path into an empty object: SPEC §7
   keeps title/description out of the document, so a fresh object has zero
-  addressable blocks. Payload `indent: 0` = the document's top level.
+  addressable blocks. Payload `relative_indent: 0` = the document's top level.
   `position: "first"` means the start of the **document**, not the state
   root's first child: it anchors before the first document block, so inserted
   content never lands above the title or the other structural header blocks,

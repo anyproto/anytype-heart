@@ -28,6 +28,7 @@ package v2service
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -91,13 +92,20 @@ func resolveByText(doc *v2EditDoc, text, field, path string, scope locatorScope)
 		// 404-class (C6): the steer is the outline read, and the exact-copy
 		// tip is the one the id path already ships — the snippet may have
 		// missed only because text is markup source
+		issue := v2model.Issue{
+			Path:    path,
+			Message: fmt.Sprintf("the %s text must appear in exactly one block for the locator to resolve", field),
+		}.Hintf("read the object with %s and copy the text exactly as it is served — or give the block id. %s truncates text to a snippet, so copy from the full read",
+			v2model.NewRef(v2model.OpGetObject), v2model.NewRef(v2model.OpGetObject).With("outline", "true"))
+		if m := markdownLineMarker.FindStringSubmatch(text); m != nil {
+			// copied from a markdown read with its line's block marker: the
+			// instruction only — which block the line was, and so what to
+			// send instead, is the caller's to read, never guessed here
+			issue.Message = fmt.Sprintf("%q starts with %q, the block marker a markdown read writes, which is not part of a block's text — send the block's text without it", text, m[1])
+		}
 		return -1, v2model.NotFound(
 			fmt.Sprintf("no block contains %q — copy the %s text exactly, including inline markup (text is markdown source: ** [ ] etc. count)", text, field),
-			v2model.Issue{
-				Path:    path,
-				Message: fmt.Sprintf("the %s text must appear in exactly one block for the locator to resolve", field),
-			}.Hintf("read the object with %s and copy the text exactly as it is served — or give the block id. %s truncates text to a snippet, so copy from the full read",
-				v2model.NewRef(v2model.OpGetObject), v2model.NewRef(v2model.OpGetObject).With("outline", "true")))
+			issue)
 	default:
 		var b strings.Builder
 		fmt.Fprintf(&b, "%q appears in %d blocks — retry with id naming one of:", text, len(matches))
@@ -118,6 +126,12 @@ func resolveByText(doc *v2EditDoc, text, field, path string, scope locatorScope)
 			})
 	}
 }
+
+// markdownLineMarker matches the start of a line a markdown read writes for
+// a marked block — its indent, then a checkbox, bulleted or numbered list
+// item, quote or heading marker (core/converter/md) — which is the line's
+// block type, not part of its text. Group 1 is the marker.
+var markdownLineMarker = regexp.MustCompile(`^ *(- \[[ x]\] |- |\d{1,9}\. |> |#{1,4} )`)
 
 // locatorContext excerpts ~locatorContextWindow bytes around the locator
 // text's first occurrence — enough context to tell candidate blocks apart

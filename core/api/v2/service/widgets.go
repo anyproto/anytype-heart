@@ -251,7 +251,7 @@ func (s *Service) ListWidgets(ctx context.Context, spaceId, scopeFilter string, 
 	for _, scope := range scopes {
 		entries, err := s.widgets.ListWidgets(ctx, spaceId, scope)
 		if err != nil {
-			return nil, 0, false, nil, widgetPortError("list widgets", err)
+			return nil, 0, false, nil, widgetPortError("list widgets", scope, err)
 		}
 		for _, entry := range entries {
 			rows = append(rows, s.servedWidgetRow(spaceId, entry, &warnings))
@@ -261,10 +261,12 @@ func (s *Service) ListWidgets(ctx context.Context, spaceId, scopeFilter string, 
 	return page, len(rows), hasMore, warnings, nil
 }
 
-// widgetPortError classifies an adapter failure: the editor's space
-// configuration lock (a member who is not the owner or an admin touching the
-// space root) is a 403, an unknown widget id a 404, the rest a 500.
-func widgetPortError(op string, err error) error {
+// widgetPortError classifies an adapter failure on a root of the given
+// scope: the editor's lock (a member who is not the owner or an admin
+// touching the space root, or one who cannot write touching the personal
+// root) is a 403 worded for that root, an unknown widget id a 404, the
+// rest a 500.
+func widgetPortError(op string, scope apicore.WidgetScope, err error) error {
 	switch {
 	case errors.Is(err, apicore.ErrWidgetNotFound):
 		return v2model.NotFound(fmt.Sprintf("%s: %s", op, err.Error()))
@@ -280,28 +282,72 @@ func widgetPortError(op string, err error) error {
 		return v2model.ValidationFailed(fmt.Sprintf("%s: %s", op, err.Error()),
 			v2model.Issue{Path: "/target", Message: "one widget per target per scope, the way the app toggles them; update the existing widget instead"})
 	case errors.Is(err, restriction.ErrRestricted):
-		return v2model.NewError(http.StatusForbidden, v2model.CodeForbidden,
-			fmt.Sprintf("%s: the space sidebar is space configuration, changed only by the space owner or an admin; scope personal is this account's own", op))
+		// a create's repair is its own to add (widgetCreateRefusal); an
+		// update or a delete of an existing widget has none
+		return widgetRootRefusal(op+": ", scope)
 	}
 	return fmt.Errorf("%s: %w", op, err)
 }
 
-// ensureWidgetWritable is the per-scope permission gate, asked before any
-// validation so a member who cannot write the root learns that first.
-func (s *Service) ensureWidgetWritable(ctx context.Context, spaceId string, scope apicore.WidgetScope) error {
+// spaceSidebarOwnersOnly is why a write to the space sidebar is refused:
+// the desktop's pin gate, owner or admin.
+const spaceSidebarOwnersOnly = "the space sidebar is changed only by the space owner or an admin"
+
+// spaceWidgetOwnersOnly is the refusal of an update or a delete of a widget
+// in the space sidebar. It names no other scope: a PATCH takes no scope and
+// the widget stays where it is, so there is nothing to resend.
+const spaceWidgetOwnersOnly = "this widget is in the space sidebar, which is changed only by the space owner or an admin"
+
+// personalSidebarUnwritable is why a write to the personal sidebar is
+// refused: the account cannot write in the space at all.
+const personalSidebarUnwritable = "this account cannot write in the space, so it keeps no sidebar of its own there"
+
+// canEditWidgets is the per-scope permission gate, asked before any
+// validation so a member who cannot write the root learns that first. The
+// refusal is the caller's to word, for its operation.
+func (s *Service) canEditWidgets(ctx context.Context, spaceId string, scope apicore.WidgetScope) (bool, error) {
 	ok, err := s.widgets.CanEditWidgets(ctx, spaceId, scope)
 	if err != nil {
-		return fmt.Errorf("check widget permission: %w", err)
+		return false, fmt.Errorf("check widget permission: %w", err)
 	}
-	if ok {
-		return nil
-	}
+	return ok, nil
+}
+
+// widgetRootRefusal is the 403 for a write to a root the caller cannot
+// change, with no repair: the space sidebar's owner/admin rule, or the
+// personal sidebar's need to write in the space.
+func widgetRootRefusal(prefix string, scope apicore.WidgetScope) *v2model.Error {
+	reason := personalSidebarUnwritable
 	if scope == apicore.WidgetScopeSpace {
-		return v2model.NewError(http.StatusForbidden, v2model.CodeForbidden,
-			"the space sidebar is changed only by the space owner or an admin; scope personal is this account's own sidebar and takes the same body")
+		reason = spaceSidebarOwnersOnly
 	}
-	return v2model.NewError(http.StatusForbidden, v2model.CodeForbidden,
-		"this account cannot write in the space, so it keeps no sidebar of its own there")
+	return v2model.NewError(http.StatusForbidden, v2model.CodeForbidden, prefix+reason)
+}
+
+// widgetEditRefusal is the 403 for an update or a delete of a widget whose
+// root the caller cannot change. No scope moves an existing widget, so it
+// names who can and nothing to resend.
+func widgetEditRefusal(scope apicore.WidgetScope) *v2model.Error {
+	if scope == apicore.WidgetScopeSpace {
+		return v2model.NewError(http.StatusForbidden, v2model.CodeForbidden, spaceWidgetOwnersOnly)
+	}
+	return widgetRootRefusal("", scope)
+}
+
+// personalPinInstruction is what a create the space sidebar refused is told
+// about the personal sidebar: the rules a personal pin follows, not a body
+// to resend — whether this caller can write it, and which members to change,
+// is the caller's to apply.
+const personalPinInstruction = "scope personal pins it to this account's own sidebar instead, for a member who can write in the space; a personal widget takes no view_id, and after or before must name a widget of the personal sidebar"
+
+// widgetCreateRefusal is the 403 for a create the scope's gate refused: a
+// refused pin to the space sidebar names the owner/admin rule and how a
+// personal pin differs (personalPinInstruction).
+func widgetCreateRefusal(prefix string, scope apicore.WidgetScope) *v2model.Error {
+	if scope != apicore.WidgetScopeSpace {
+		return widgetRootRefusal(prefix, scope)
+	}
+	return v2model.NewError(http.StatusForbidden, v2model.CodeForbidden, prefix+spaceSidebarOwnersOnly+"; "+personalPinInstruction)
 }
 
 // resolveWidgetTarget answers what a create may point a widget at.
@@ -623,7 +669,8 @@ func resolveWidgetPlacement(entries []apicore.WidgetEntry, after, before, positi
 		return apicore.WidgetPlacement{}, nil
 	}
 	return apicore.WidgetPlacement{}, v2model.ValidationFailed(fmt.Sprintf("unknown position %q", position),
-		v2model.Issue{Path: "/position", Message: "position is first or last; after and before place relative to a sibling"})
+		positionIssue("/position", position,
+			v2model.Issue{Path: "/position", Message: "position is first or last; after and before place relative to a sibling"}))
 }
 
 // siblingWidgetId resolves an after/before reference within one root.
@@ -682,7 +729,7 @@ func (s *Service) resolveWidget(ctx context.Context, spaceId, ref, scopeFilter s
 	for _, scope := range scopes {
 		entries, err := s.widgets.ListWidgets(ctx, spaceId, scope)
 		if err != nil {
-			return apicore.WidgetEntry{}, nil, widgetPortError("resolve widget", err)
+			return apicore.WidgetEntry{}, nil, widgetPortError("resolve widget", scope, err)
 		}
 		byScope[scope] = entries
 		matches = append(matches, matchWidgetRef(entries, ref)...)
@@ -730,8 +777,10 @@ func (s *Service) CreateWidget(ctx context.Context, spaceId string, req v2model.
 	if err := s.ensureSpaceLoaded(ctx, spaceId); err != nil {
 		return nil, err
 	}
-	if err := s.ensureWidgetWritable(ctx, spaceId, scope); err != nil {
+	if writable, err := s.canEditWidgets(ctx, spaceId, scope); err != nil {
 		return nil, err
+	} else if !writable {
+		return nil, widgetCreateRefusal("", scope)
 	}
 	target, err := s.resolveWidgetTarget(spaceId, req.Target, dryRun)
 	if err != nil {
@@ -739,7 +788,7 @@ func (s *Service) CreateWidget(ctx context.Context, spaceId string, req v2model.
 	}
 	entries, err := s.widgets.ListWidgets(ctx, spaceId, scope)
 	if err != nil {
-		return nil, widgetPortError("create widget", err)
+		return nil, widgetPortError("create widget", scope, err)
 	}
 	for _, entry := range entries {
 		if entry.Target == target.stored {
@@ -780,8 +829,13 @@ func (s *Service) CreateWidget(ctx context.Context, spaceId string, req v2model.
 		return result, nil
 	}
 	entry, err := s.widgets.CreateWidget(ctx, spaceId, scope, create)
+	if errors.Is(err, restriction.ErrRestricted) {
+		// the gate's verdict went stale before the lock: the refusal the
+		// gate gives, with the same repair
+		return nil, widgetCreateRefusal("create widget: ", scope)
+	}
 	if err != nil {
-		return nil, widgetPortError("create widget", err)
+		return nil, widgetPortError("create widget", scope, err)
 	}
 	result := &v2model.WidgetResult{WidgetRow: widgetRow(entry), Warnings: warnings}
 	if asked {
@@ -816,8 +870,10 @@ func (s *Service) UpdateWidget(ctx context.Context, spaceId, ref, scopeFilter st
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureWidgetWritable(ctx, spaceId, entry.Scope); err != nil {
+	if writable, err := s.canEditWidgets(ctx, spaceId, entry.Scope); err != nil {
 		return nil, err
+	} else if !writable {
+		return nil, widgetEditRefusal(entry.Scope)
 	}
 	target := s.existingWidgetTarget(spaceId, entry)
 	// the members that need no lock: a view id resolves against the target,
@@ -932,7 +988,7 @@ func (s *Service) UpdateWidget(ctx context.Context, spaceId, ref, scopeFilter st
 		if errors.As(err, &v2e) {
 			return nil, err
 		}
-		return nil, widgetPortError("update widget", err)
+		return nil, widgetPortError("update widget", entry.Scope, err)
 	}
 	result := &v2model.WidgetResult{WidgetRow: s.servedWidgetRow(spaceId, updated, &warnings), Warnings: warnings}
 	result.Warnings = warnings
@@ -957,8 +1013,10 @@ func (s *Service) DeleteWidget(ctx context.Context, spaceId, ref, scopeFilter st
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureWidgetWritable(ctx, spaceId, entry.Scope); err != nil {
+	if writable, err := s.canEditWidgets(ctx, spaceId, entry.Scope); err != nil {
 		return nil, err
+	} else if !writable {
+		return nil, widgetEditRefusal(entry.Scope)
 	}
 	var warnings []v2model.Issue
 	if dryRun {
@@ -967,7 +1025,7 @@ func (s *Service) DeleteWidget(ctx context.Context, spaceId, ref, scopeFilter st
 	}
 	removed, err := s.widgets.DeleteWidget(ctx, spaceId, entry.Scope, entry.Id, entry.Target)
 	if err != nil {
-		return nil, widgetPortError("delete widget", err)
+		return nil, widgetPortError("delete widget", entry.Scope, err)
 	}
 	row := s.servedWidgetRow(spaceId, removed, &warnings)
 	return &v2model.WidgetResult{WidgetRow: row, Removed: true, Warnings: warnings}, nil

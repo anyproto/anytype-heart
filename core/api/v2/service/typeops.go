@@ -677,9 +677,10 @@ func (p typePlacement) validate(opPath string, required bool) error {
 	}
 	if p.position != "" && p.position != "first" && p.position != "last" {
 		return v2model.ValidationFailed("unknown position",
-			v2model.Issue{Path: opPath + "/position",
-				Message: fmt.Sprintf("%q is not a position", p.position),
-				Hint:    `position is "first" or "last"`})
+			positionIssue(opPath+"/position", p.position,
+				v2model.Issue{Path: opPath + "/position",
+					Message: fmt.Sprintf("%q is not a position", p.position),
+					Hint:    `position is "first" or "last"`}))
 	}
 	return nil
 }

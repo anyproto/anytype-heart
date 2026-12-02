@@ -1269,7 +1269,7 @@ func (a *v2StateApplier) resolveViewListTarget(views []any, after, before, posit
 		return len(views), nil
 	default:
 		return -1, v2model.ValidationFailed("invalid position",
-			enumIssue(opPath+".position", position, "a position", []string{"first", "last"},
+			positionIssue(opPath+".position", position,
 				v2model.Issue{Path: opPath + ".position", Message: fmt.Sprintf("unknown position %q", position), Hint: "allowed: first, last"}))
 	}
 }

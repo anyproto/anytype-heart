@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -373,8 +374,13 @@ func schemaKind(kind string) (v2model.SchemaEntry, error) {
 			kinds = append(kinds, k)
 		}
 		sort.Strings(kinds)
+		var issues []v2model.Issue
+		if tip, ok := schemaKindTip(kind, append(slices.Clone(kinds), guideKinds()...)); ok {
+			issues = append(issues, tip)
+		}
 		return v2model.SchemaEntry{}, v2model.NotFound(
-			fmt.Sprintf("unknown schema kind %q — available kinds: %s; guides: %s", kind, strings.Join(kinds, ", "), strings.Join(guideKinds(), ", ")))
+			fmt.Sprintf("unknown schema kind %q — available kinds: %s; guides: %s", kind, strings.Join(kinds, ", "), strings.Join(guideKinds(), ", ")),
+			issues...)
 	}
 	schema := json.RawMessage(entry.schema)
 	if entry.schema == "" {

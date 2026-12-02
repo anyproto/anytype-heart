@@ -2,13 +2,18 @@ package v2service
 
 import (
 	"context"
+	"net/http"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
 var testBlockTypes = []string{"paragraph", "heading_1", "heading_2", "heading_3", "heading_4", "header_4", "quote", "code",
@@ -19,6 +24,7 @@ func TestClosestValues(t *testing.T) {
 	palette := v2ViewGroupColors
 	viewTypes := anyblockjson.ViewTypeNames()
 	formats := v2PropertyFormatNames()
+	positions := []string{"first", "last"}
 	for _, tc := range []struct {
 		name    string
 		sent    string
@@ -42,6 +48,13 @@ func TestClosestValues(t *testing.T) {
 		{"cyan", "cyan", palette, []string{"ice"}},
 		{"violet", "Violet", palette, []string{"purple"}},
 		{"the table only where its target is allowed", "green", viewTypes, nil},
+		{"the plural of an op", "set_property", v2AllOpNames(), []string{"set_properties"}},
+		{"the singular of an op", "add_properties", v2AllOpNames(), []string{"add_property"}},
+		{"a trailing s", "delete_blocks", v2AllOpNames(), []string{"delete_block"}},
+		{"a plural kind", "widgets", []string{"object", "type", "widget"}, []string{"widget"}},
+		{"the list-end synonyms are not consulted for other enums", "end", positions, nil},
+		{"a key named first is not offered for start", "start", []string{"first", "start_date"}, []string{"start_date"}},
+		{"nothing is computed for a value longer than any allowed one", strings.Repeat("kanban", 100), viewTypes, nil},
 		{"nothing close", "board", viewTypes, nil},
 		{"no synonym lists", "todo", testBlockTypes, nil},
 		{"too short to guess", "t", formats, nil},
@@ -52,6 +65,48 @@ func TestClosestValues(t *testing.T) {
 			assert.Equal(t, tc.want, closestValues(tc.sent, tc.allowed))
 		})
 	}
+}
+
+// TestClosestValuesWithEndSynonyms: the list-end synonyms, which only the
+// position and empty_placement slots consult.
+func TestClosestValuesWithEndSynonyms(t *testing.T) {
+	positions := []string{"first", "last"}
+	emptyPlacements := []string{"start", "end"}
+	for _, tc := range []struct {
+		name    string
+		sent    string
+		allowed []string
+		want    []string
+	}{
+		{"end is a position's last", "end", positions, []string{"last"}},
+		{"start is a position's first", "start", positions, []string{"first"}},
+		{"bottom", "bottom", positions, []string{"last"}},
+		{"top", "Top", positions, []string{"first"}},
+		{"last is an empty placement's end", "last", emptyPlacements, []string{"end"}},
+		{"first is an empty placement's start", "first", emptyPlacements, []string{"start"}},
+		{"a row only where its target is allowed", "end", anyblockjson.ViewTypeNames(), nil},
+		{"no synonym for middle", "middle", positions, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, closestValuesWith(tc.sent, tc.allowed, v2EndTipTable))
+		})
+	}
+}
+
+// TestTipCostIsBounded: a refused value of any length costs no more than a
+// short one — the tip is computed on a path the caller controls.
+func TestTipCostIsBounded(t *testing.T) {
+	huge := strings.Repeat("x", 4<<20)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	issue := positionIssue("/ops/0/position", huge, v2model.Issue{Path: "/ops/0/position", Message: "unknown position"})
+	tip := valueTip(huge, v2AllOpNames())
+	runtime.ReadMemStats(&after)
+
+	assert.Equal(t, "unknown position", issue.Message, "no tip")
+	assert.Empty(t, tip)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "no edit-distance matrix over a 4 MiB value")
 }
 
 func TestValueTip(t *testing.T) {
@@ -187,6 +242,185 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, `"multiselect" is not a property format — did you mean "multi_select"?`, apiErr.Issues[0].Message)
 		assert.Contains(t, apiErr.Issues[0].Hint, "allowed: text, number, select, multi_select")
+	})
+
+	t.Run("a patch op in the singular", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editBaseDoc))
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_property","set":{"name":"x"}}`), "", false, true)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "ops[0].op", apiErr.Issues[0].Path)
+		assert.Equal(t, `"set_property" is not an op — did you mean "set_properties"?`, apiErr.Issues[0].Message)
+		assert.Contains(t, apiErr.Issues[0].Hint, "allowed ops: set_properties, ")
+	})
+
+	t.Run("a type op in the plural", func(t *testing.T) {
+		fx := newTypeOpsFixture(t)
+
+		_, err := fx.UpdateType(ctx, testSpaceId, "plant",
+			"", opsBody(`{"op":"add_properties","property":"location"}`), true, false)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/ops/0/op", apiErr.Issues[0].Path)
+		assert.Equal(t, `"add_properties" is not a type op — did you mean "add_property"?`, apiErr.Issues[0].Message)
+	})
+
+	t.Run("an insert at the end", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editBaseDoc))
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"insert_blocks","markdown":"closing line","position":"end"}`), "", false, true)
+
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status, "still refused")
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "ops[0].position", apiErr.Issues[0].Path)
+		assert.Equal(t, `"end" is not a position — did you mean "last"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, "allowed: first, last", apiErr.Issues[0].Hint)
+	})
+
+	t.Run("a block moved to the start", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editBaseDoc))
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"move_block","id":"blockSibling2","position":"start"}`), "", false, true)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, `"start" is not a position — did you mean "first"?`, apiErr.Issues[0].Message)
+	})
+
+	t.Run("a view moved to the top", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editTwoViewsDoc))
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"move_view","view":"viewBoard2","position":"top"}`), "", false, true)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, `"top" is not a position — did you mean "first"?`, apiErr.Issues[0].Message)
+	})
+
+	t.Run("a type field moved to the end", func(t *testing.T) {
+		fx := newTypeOpsFixture(t)
+
+		_, err := fx.UpdateType(ctx, testSpaceId, "plant",
+			"", opsBody(`{"op":"move_property","property":"water_needs","position":"end"}`), true, false)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/ops/0/position", apiErr.Issues[0].Path)
+		assert.Equal(t, `"end" is not a position — did you mean "last"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `position is "first" or "last"`, apiErr.Issues[0].Hint, "the slot's own hint stays")
+	})
+
+	t.Run("a widget pinned at the bottom", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.addWidgetTarget(t, "page1", model.ObjectType_basic)
+		fx.allowWidgets(apicore.WidgetScopeSpace, true)
+		fx.holdWidgets(apicore.WidgetScopeSpace)
+
+		_, err := fx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "page1", Scope: "space", Position: strPtr("bottom")}, true)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/position", apiErr.Issues[0].Path)
+		assert.Equal(t, `"bottom" is not a position — did you mean "last"?`, apiErr.Issues[0].Message)
+	})
+
+	t.Run("a sort's legal empty placement is accepted", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		captured := fx.expectMutate(editRead(t, editSetDoc), "headB")
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","set":{"sorts":[{"property":"name","direction":"asc","empty_placement":"start"}]}}`), "", false, false)
+
+		require.NoError(t, err)
+		sorts, _ := viewsOf(t, dataviewOf(t, *captured, "dataview"))[0]["sorts"].([]any)
+		require.Len(t, sorts, 1)
+		assert.Equal(t, "start", sorts[0].(map[string]any)["empty_placement"])
+	})
+
+	t.Run("a sort's empty placement spelled first", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editSetDoc))
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","set":{"sorts":[{"property":"name","direction":"asc","empty_placement":"first"}]}}`), "", false, false)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Contains(t, apiErr.Issues[0].Message, `did you mean "start"?`)
+	})
+
+	t.Run("a position nothing is close to keeps each slot's own refusal", func(t *testing.T) {
+		fx := newTypeOpsFixture(t)
+		_, err := fx.UpdateType(ctx, testSpaceId, "plant",
+			"", opsBody(`{"op":"move_property","property":"water_needs","position":"middle"}`), true, false)
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/ops/0/position", apiErr.Issues[0].Path)
+		assert.Equal(t, `"middle" is not a position`, apiErr.Issues[0].Message)
+
+		wfx := newV2Fixture(t)
+		wfx.addWidgetTarget(t, "page1", model.ObjectType_basic)
+		wfx.allowWidgets(apicore.WidgetScopeSpace, true)
+		wfx.holdWidgets(apicore.WidgetScopeSpace)
+		_, err = wfx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "page1", Scope: "space", Position: strPtr("middle")}, true)
+		apiErr = v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/position", apiErr.Issues[0].Path)
+		assert.Equal(t, "position is first or last; after and before place relative to a sibling", apiErr.Issues[0].Message)
+	})
+
+	t.Run("a column key is never offered a list-end synonym", func(t *testing.T) {
+		// columns first and start_date: "start" means start_date, and a
+		// position's synonym table must not send it to first
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"set","properties":{"name":"Bugs"},"query_source":{"types":["ot-bug"]},"blocks":[`+
+			`{"id":"dataview","type":"dataview",`+
+			`"properties":[{"property":"name","format":"text"},{"property":"first","format":"text"},{"property":"start_date","format":"date"}],`+
+			`"views":[{"id":"viewAll1","name":"All","columns":[{"property":"name"},{"property":"first"},{"property":"start_date"}]}]}]}`))
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","columns":{"start":{"hidden":true}}}`), "", false, false)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Contains(t, apiErr.Issues[0].Message, `did you mean "start_date"?`)
+		assert.NotContains(t, apiErr.Issues[0].Message, `"first"`)
+	})
+
+	t.Run("a sort's empty placement spelled like a position", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editSetDoc))
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","set":{"sorts":[{"property":"name","direction":"asc","empty_placement":"last"}]}}`), "", false, false)
+
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Contains(t, apiErr.Issues[0].Message, `"last"`)
+		assert.Contains(t, apiErr.Issues[0].Message, `did you mean "end"?`)
+
+		resent := newV2Fixture(t)
+		captured := resent.expectMutate(editRead(t, editSetDoc), "headB")
+		_, err = resent.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","set":{"sorts":[{"property":"name","direction":"asc","empty_placement":"end"}]}}`), "", false, false)
+		require.NoError(t, err, "the value the tip names is accepted")
+		sorts, _ := viewsOf(t, dataviewOf(t, *captured, "dataview"))[0]["sorts"].([]any)
+		require.Len(t, sorts, 1)
+		assert.Equal(t, "end", sorts[0].(map[string]any)["empty_placement"])
 	})
 
 	t.Run("a kanban column's colour", func(t *testing.T) {

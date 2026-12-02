@@ -599,8 +599,13 @@ var v2OpSchemas = map[string]v2SchemaKind{
 func (s *Service) SchemaOp(op string) (v2model.SchemaEntry, error) {
 	entry, ok := v2OpSchemas[op]
 	if !ok {
+		var issues []v2model.Issue
+		if tip, ok := schemaOpTip(op); ok {
+			issues = append(issues, tip)
+		}
 		return v2model.SchemaEntry{}, v2model.NotFound(
-			fmt.Sprintf("unknown op %q — available ops: %s", op, strings.Join(v2AllOpNames(), ", ")))
+			fmt.Sprintf("unknown op %q — available ops: %s", op, strings.Join(v2AllOpNames(), ", ")),
+			issues...)
 	}
 	schema, err := strictDiscoverySchema(json.RawMessage(entry.schema))
 	if err != nil {
