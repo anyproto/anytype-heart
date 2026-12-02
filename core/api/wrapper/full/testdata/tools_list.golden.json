@@ -271,7 +271,7 @@
   },
   {
    "name": "create_space",
-   "description": "Create a space. The Anytype app calls a space a channel: create one when the user asks for a new channel. Every call creates a new space, so after a lost reply check list_spaces before calling again. A dry run validates the body and stops there; creating a space cannot be simulated.",
+   "description": "Create a space. The Anytype app calls a space a channel: create one when the user asks for a new channel. A retry with the same Idempotency-Key and body replays the first reply; the same key with another body gets 409 idempotency_conflict. A tool call has no key, so check list_spaces before repeating one whose outcome is unknown. A dry run validates the body and stops there; creating a space cannot be simulated.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -3138,7 +3138,7 @@
       "type": "object"
      },
      "create_missing_options": {
-      "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+      "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
       "type": "boolean"
      },
      "default_template": {
@@ -3379,7 +3379,7 @@
     "description": "the flat type body with the fields to change, a partial type document, or an ops envelope that edits the property list and the views one op at a time",
     "properties": {
      "create_missing_options": {
-      "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+      "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
       "type": "boolean"
      },
      "default_template": {

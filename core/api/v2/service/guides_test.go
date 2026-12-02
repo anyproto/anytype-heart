@@ -3,6 +3,7 @@ package v2service
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,8 +33,26 @@ func TestGuidesServedThroughTheSchemaLookup(t *testing.T) {
 		var served map[string]any
 		require.NoError(t, json.Unmarshal(raw, &served))
 		assert.Equal(t, buildGuide, served["guide"], "the markdown rides the guide member")
-		assert.Nil(t, served["schema"])
-		assert.Nil(t, served["example"])
+		// the published response schema types schema and example as objects
+		// and endpoint as a string: a guide omits them rather than serving
+		// null or "", which a validating client refuses
+		for _, member := range []string{"schema", "example", "endpoint"} {
+			assert.NotContains(t, served, member)
+		}
+	})
+
+	t.Run("a schema kind still serves its endpoint, schema and example", func(t *testing.T) {
+		entry, err := fx.SchemaKind("object")
+		require.NoError(t, err)
+
+		raw, err := json.Marshal(entry)
+		require.NoError(t, err)
+		var served map[string]any
+		require.NoError(t, json.Unmarshal(raw, &served))
+		assert.NotEmpty(t, served["endpoint"])
+		assert.IsType(t, map[string]any{}, served["schema"])
+		assert.IsType(t, map[string]any{}, served["example"])
+		assert.NotContains(t, served, "guide")
 	})
 
 	t.Run("list_schemas names every guide with a line on what it is for", func(t *testing.T) {
@@ -64,5 +83,31 @@ func TestGuidesServedThroughTheSchemaLookup(t *testing.T) {
 		apiErr := v2Err(t, err)
 		assert.Equal(t, http.StatusNotFound, apiErr.Status)
 		assert.Contains(t, apiErr.Message, "guides: guide")
+	})
+}
+
+// TestBuildGuideRecommendsOnlyRecipesThatWork: the guide is followed
+// literally, so each recipe it names must succeed. A query covers one type
+// (the create_query shortcut takes one), a board made by insert_view is a
+// view whose id opens nothing as a link, and a space widget is refused to an
+// editor and changes every member's sidebar.
+func TestBuildGuideRecommendsOnlyRecipesThatWork(t *testing.T) {
+	guide := strings.ToLower(buildGuide)
+
+	t.Run("a query is one type; a cross-type group is a collection or a search", func(t *testing.T) {
+		assert.NotContains(t, guide, "query for a list across types")
+		assert.Contains(t, guide, "one query per type")
+		assert.Contains(t, guide, "collection holds a hand-picked group, of any types")
+	})
+
+	t.Run("links go to objects, never to a view", func(t *testing.T) {
+		assert.NotContains(t, guide, "links the types, boards")
+		assert.Contains(t, guide, "a board is a view, not an object")
+	})
+
+	t.Run("pinning for everyone is conditional", func(t *testing.T) {
+		assert.NotContains(t, guide, "pin it for everyone")
+		assert.Contains(t, guide, "scope personal")
+		assert.Contains(t, guide, "owns or admins the space")
 	})
 }

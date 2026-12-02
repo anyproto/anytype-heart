@@ -332,8 +332,8 @@ func TestMCPAdmissionBeforeTheBody(t *testing.T) {
 		fx := mcpFixture(t)
 		fx.Server.mcp.callsPer = 1
 		fx.Server.mcp.admitWait = 20 * time.Millisecond
-		release, refused := fx.Server.mcp.admit(context.Background(), "keyB")
-		require.Empty(t, refused)
+		release, refused := fx.Server.mcp.admit(context.Background(), nil, "keyB")
+		require.Nil(t, refused)
 		w := fx.mcpDo(t, mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)})
 		assert.Equal(t, http.StatusTooManyRequests, w.Code)
 		release()
@@ -355,9 +355,9 @@ func TestMCPAdmissionBeforeTheBody(t *testing.T) {
 		fx.Engine().ServeHTTP(w, req)
 		assert.Equal(t, http.StatusRequestTimeout, w.Code)
 		fx.Server.mcp.admitWait = 20 * time.Millisecond
-		release, refused := fx.Server.mcp.admit(context.Background(), "keyA")
-		assert.Empty(t, refused, "the timed-out request gave its slot back")
-		if refused == "" {
+		release, refused := fx.Server.mcp.admit(context.Background(), nil, "keyA")
+		assert.Nil(t, refused, "the timed-out request gave its slot back")
+		if refused == nil {
 			release()
 		}
 	})
@@ -373,16 +373,17 @@ func TestMCPCallsOverTheKeyLimitQueue(t *testing.T) {
 		fx := mcpFixture(t)
 		fx.Server.mcp.callsPer = 1
 		fx.Server.mcp.admitWait = 5 * time.Second
-		release, refused := fx.Server.mcp.admit(context.Background(), "keyB")
-		require.Empty(t, refused)
+		release, refused := fx.Server.mcp.admit(context.Background(), nil, "keyB")
+		require.Nil(t, refused)
 		done := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
 			done <- fx.mcpDo(t, mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)})
 		}()
+		waitQueued(t, fx.Server.mcp, "keyB", 1)
 		select {
 		case <-done:
 			t.Fatal("the call ran while the only slot was held")
-		case <-time.After(50 * time.Millisecond):
+		default:
 		}
 		release()
 		select {
@@ -402,9 +403,9 @@ func TestMCPCallsOverTheKeyLimitQueue(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				release, refused := m.admit(context.Background(), "keyA")
-				if refused != "" {
-					t.Errorf("refused: %s", refused)
+				release, refused := m.admit(context.Background(), nil, "keyA")
+				if refused != nil {
+					t.Errorf("refused: %s", refused.message)
 					return
 				}
 				n := running.Add(1)
@@ -426,19 +427,20 @@ func TestMCPCallsOverTheKeyLimitQueue(t *testing.T) {
 		fx := mcpFixture(t)
 		fx.Server.mcp.callsPer = 1
 		fx.Server.mcp.admitWait = 30 * time.Millisecond
-		release, refused := fx.Server.mcp.admit(context.Background(), "keyB")
-		require.Empty(t, refused)
+		release, refused := fx.Server.mcp.admit(context.Background(), nil, "keyB")
+		require.Nil(t, refused)
 		defer release()
 		w := fx.mcpDo(t, mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)})
 		assert.Equal(t, http.StatusTooManyRequests, w.Code)
 		assert.Contains(t, w.Body.String(), "at most 1 run at once")
-		assert.Contains(t, w.Body.String(), "none finished within 30ms")
+		assert.Contains(t, w.Body.String(), "this call waited 30ms for one without getting it")
+		assert.NotContains(t, w.Body.String(), "none finished", "earlier waiters may have had the slots that freed")
 	})
 	t.Run("a waiting call gives up when its request ends", func(t *testing.T) {
 		m := newMCPSessions()
 		m.callsPer = 1
-		release, refused := m.admit(context.Background(), "keyA")
-		require.Empty(t, refused)
+		release, refused := m.admit(context.Background(), nil, "keyA")
+		require.Nil(t, refused)
 		defer release()
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
@@ -446,32 +448,31 @@ func TestMCPCallsOverTheKeyLimitQueue(t *testing.T) {
 			cancel()
 		}()
 		start := time.Now()
-		_, refused = m.admit(ctx, "keyA")
-		assert.Contains(t, refused, "the request ended while it waited")
+		_, refused = m.admit(ctx, nil, "keyA")
+		require.NotNil(t, refused)
+		assert.Contains(t, refused.message, "the request ended while it waited")
 		assert.Less(t, time.Since(start), 5*time.Second, "it did not wait out the whole admission window")
 	})
 	t.Run("past the waiting bound a call is refused at once", func(t *testing.T) {
 		m := newMCPSessions()
 		m.callsPer = 1
 		m.maxWaiting = 1
-		release, refused := m.admit(context.Background(), "keyA")
-		require.Empty(t, refused)
+		release, refused := m.admit(context.Background(), nil, "keyA")
+		require.Nil(t, refused)
 		defer release()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		waiting := make(chan string, 1)
+		waiting := make(chan *mcpRefusal, 1)
 		go func() {
-			_, r := m.admit(ctx, "keyA")
+			_, r := m.admit(ctx, nil, "keyA")
 			waiting <- r
 		}()
-		require.Eventually(t, func() bool {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			return m.gates["keyA"].waiting == 1
-		}, time.Second, 5*time.Millisecond)
+		waitQueued(t, m, "keyA", 1)
 		start := time.Now()
-		_, refused = m.admit(context.Background(), "keyA")
-		assert.Contains(t, refused, "1 more may wait")
+		_, refused = m.admit(context.Background(), nil, "keyA")
+		require.NotNil(t, refused)
+		assert.Contains(t, refused.message, "1 more are already waiting")
+		assert.Equal(t, http.StatusTooManyRequests, refused.status)
 		assert.Less(t, time.Since(start), time.Second)
 		cancel()
 		<-waiting
@@ -479,15 +480,271 @@ func TestMCPCallsOverTheKeyLimitQueue(t *testing.T) {
 	t.Run("another key is not held up by a busy one", func(t *testing.T) {
 		m := newMCPSessions()
 		m.callsPer = 1
-		release, refused := m.admit(context.Background(), "keyA")
-		require.Empty(t, refused)
+		release, refused := m.admit(context.Background(), nil, "keyA")
+		require.Nil(t, refused)
 		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
-		other, refused := m.admit(ctx, "keyB")
-		require.Empty(t, refused)
+		other, refused := m.admit(ctx, nil, "keyB")
+		require.Nil(t, refused)
 		other()
 	})
+}
+
+// waitQueued blocks until n calls of key are waiting for a slot: the
+// ordering a queue test needs, observed rather than slept for.
+func waitQueued(t *testing.T, m *mcpSessions, key string, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		gate := m.gates[key]
+		return gate != nil && gate.waiting == n
+	}, 5*time.Second, time.Millisecond, "%d calls of %s never queued", n, key)
+}
+
+// receive is the next value from ch, or a failure after d.
+func receive[T any](t *testing.T, ch <-chan T, d time.Duration, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(d):
+		t.Fatalf("%s did not happen within %s", what, d)
+	}
+	var zero T
+	return zero
+}
+
+// TestMCPAdmissionQueueRecovers: whatever ends the call that holds a slot,
+// or the call that waits for one, the slot and the waiting place come back,
+// and a call that can no longer be answered holds neither.
+func TestMCPAdmissionQueueRecovers(t *testing.T) {
+	// failFirst makes the first full-tier call fail inside its handler, after
+	// it was admitted, once the test lets it go on
+	failFirst := func(fx *fixture, fail func() (*full.Table, error)) (entered, proceed chan struct{}) {
+		entered, proceed = make(chan struct{}), make(chan struct{})
+		served := fx.Server.fullTable
+		var calls atomic.Int32
+		fx.Server.fullTable = func() (*full.Table, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-proceed
+				return fail()
+			}
+			return served()
+		}
+		return entered, proceed
+	}
+	for _, tc := range []struct {
+		name string
+		fail func() (*full.Table, error)
+	}{
+		{"a queued call runs after the admitted call panics", func() (*full.Table, error) { panic("the admitted handler failed") }},
+		{"a queued call runs after the admitted call fails", func() (*full.Table, error) { return nil, errors.New("the admitted handler failed") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := mcpFixture(t)
+			fx.Server.mcp.callsPer = 1
+			fx.Server.mcp.admitWait = 5 * time.Second
+			entered, proceed := failFirst(fx, tc.fail)
+			call := mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)}
+			first, second := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+			go func() { first <- fx.mcpDo(t, call) }()
+			receive(t, entered, 5*time.Second, "the first call's admission")
+			go func() { second <- fx.mcpDo(t, call) }()
+			waitQueued(t, fx.Server.mcp, "keyB", 1)
+			close(proceed)
+			assert.Equal(t, http.StatusInternalServerError, receive(t, first, 5*time.Second, "the failed call's answer").Code)
+			w := receive(t, second, 5*time.Second, "the queued call's answer")
+			assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		})
+	}
+
+	// reuse is the follow-up both waiting-place cases end with: one waiting
+	// place, so a place the ended wait kept would refuse this call at once
+	reuse := func(t *testing.T, m *mcpSessions, release func()) {
+		t.Helper()
+		waitQueued(t, m, "keyA", 0) // the ended wait gave its place back
+		m.admitWait = 5 * time.Second
+		type admitted struct {
+			release func()
+			refusal *mcpRefusal
+		}
+		got := make(chan admitted, 1)
+		go func() {
+			r, refusal := m.admit(context.Background(), nil, "keyA")
+			got <- admitted{r, refusal}
+		}()
+		waitQueued(t, m, "keyA", 1)
+		select {
+		case early := <-got:
+			t.Fatalf("the next call did not get the waiting place: %+v", early.refusal)
+		default:
+		}
+		release()
+		next := receive(t, got, 5*time.Second, "the next waiter's admission")
+		require.Nil(t, next.refusal, "the waiting place came back")
+		next.release()
+	}
+	t.Run("the waiting place is reused after a wait runs out", func(t *testing.T) {
+		m := newMCPSessions()
+		m.callsPer, m.maxWaiting, m.admitWait = 1, 1, 20*time.Millisecond
+		release, refusal := m.admit(context.Background(), nil, "keyA")
+		require.Nil(t, refusal)
+		_, refusal = m.admit(context.Background(), nil, "keyA")
+		require.NotNil(t, refusal)
+		assert.Contains(t, refusal.message, "this call waited")
+		reuse(t, m, release)
+	})
+	t.Run("the waiting place is reused after a waiting call is cancelled", func(t *testing.T) {
+		m := newMCPSessions()
+		m.callsPer, m.maxWaiting, m.admitWait = 1, 1, 5*time.Second
+		release, refusal := m.admit(context.Background(), nil, "keyA")
+		require.Nil(t, refusal)
+		ctx, cancel := context.WithCancel(context.Background())
+		ended := make(chan *mcpRefusal, 1)
+		go func() {
+			_, r := m.admit(ctx, nil, "keyA")
+			ended <- r
+		}()
+		waitQueued(t, m, "keyA", 1)
+		cancel()
+		r := receive(t, ended, 5*time.Second, "the cancelled wait's end")
+		require.NotNil(t, r)
+		assert.Contains(t, r.message, "the request ended while it waited")
+		reuse(t, m, release)
+	})
+	t.Run("a waiting call is answered when the server shuts down", func(t *testing.T) {
+		fx := mcpFixture(t)
+		fx.Server.mcp.callsPer = 1
+		fx.Server.mcp.admitWait = 5 * time.Second
+		release, refusal := fx.Server.mcp.admit(context.Background(), nil, "keyB")
+		require.Nil(t, refusal)
+		defer release()
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- fx.mcpDo(t, mcpCall{tier: "full", key: "keyB", body: rpcLine(t, 1, "tools/list", nil)})
+		}()
+		waitQueued(t, fx.Server.mcp, "keyB", 1)
+		fx.Server.CloseStreams() // what every shutdown of the API calls first
+		w := receive(t, done, time.Second, "the waiting call's answer after shutdown")
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+		assert.Contains(t, w.Body.String(), "shutting down")
+		waitQueued(t, fx.Server.mcp, "keyB", 0)
+	})
+	t.Run("a slot granted to a call that already ended goes back", func(t *testing.T) {
+		m := newMCPSessions()
+		m.callsPer, m.admitWait = 1, 5*time.Second
+		release, refusal := m.admit(context.Background(), nil, "keyA")
+		require.Nil(t, refusal)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// the request ends at the very moment its slot arrives
+		m.granted = cancel
+		type admitted struct {
+			release func()
+			refusal *mcpRefusal
+		}
+		got := make(chan admitted, 1)
+		go func() {
+			r, refusal := m.admit(ctx, nil, "keyA")
+			got <- admitted{r, refusal}
+		}()
+		waitQueued(t, m, "keyA", 1)
+		release()
+		late := receive(t, got, 5*time.Second, "the waiter's admission")
+		if late.release != nil {
+			late.release()
+		}
+		require.NotNil(t, late.refusal, "a call that ended must not keep the slot")
+		assert.Contains(t, late.refusal.message, "the request ended while it waited")
+		m.mu.Lock()
+		held := len(m.gates["keyA"].slots)
+		m.mu.Unlock()
+		assert.Zero(t, held, "the slot went back")
+	})
+}
+
+// TestMCPAdmissionWaitCountsAgainstTheCallDeadline: the body of a call is
+// read by the call's own deadline at the latest, and a call that waited the
+// whole admission window still has its body's time and some to run.
+func TestMCPAdmissionWaitCountsAgainstTheCallDeadline(t *testing.T) {
+	arrived := time.Now()
+	deadline := arrived.Add(mcpCallTimeout)
+	assert.Less(t, mcpAdmitWait+mcpBodyTimeout, mcpCallTimeout, "a call that waited the whole window still gets time to run")
+	by, callBound := mcpBodyDeadline(arrived.Add(mcpAdmitWait), deadline)
+	assert.False(t, callBound)
+	assert.Equal(t, arrived.Add(mcpAdmitWait+mcpBodyTimeout), by)
+	by, callBound = mcpBodyDeadline(deadline.Add(-time.Second), deadline)
+	assert.True(t, callBound, "a body due past the call's deadline is due at it")
+	assert.Equal(t, deadline, by)
+}
+
+// TestMCPQueuedPostPropagatesAdmissionDeadline: a call has one deadline,
+// fixed when it arrives. It waits for a slot, then its body arrives late,
+// and the inner /v2 handler the call reaches still runs under that first
+// deadline: neither the wait nor the body's delay moved it later.
+func TestMCPQueuedPostPropagatesAdmissionDeadline(t *testing.T) {
+	const wait, bodyDelay = 100 * time.Millisecond, 300 * time.Millisecond
+	fx := mcpFixture(t)
+	outer := fx.Engine()
+	fx.Server.mcp.callsPer = 1
+	fx.Server.mcp.admitWait = 5 * time.Second
+	// the inner engine records the deadline the call's /v2 request carries
+	gin.SetMode(gin.TestMode)
+	seen := make(chan time.Time, 1)
+	inner := gin.New()
+	inner.GET("/v2/spaces", func(c *gin.Context) {
+		d, ok := c.Request.Context().Deadline()
+		if !ok {
+			d = time.Time{}
+		}
+		seen <- d
+		c.JSON(http.StatusOK, map[string]any{"data": []any{}})
+	})
+	fx.Server.engine = inner
+
+	hold, refusal := fx.Server.mcp.admit(context.Background(), nil, "keyB")
+	require.Nil(t, refusal)
+	granted := make(chan struct{}, 1)
+	fx.Server.mcp.granted = func() {
+		select {
+		case granted <- struct{}{}:
+		default:
+		}
+	}
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/mcp/full", pr)
+	req.Host = localApiHost
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer keyB")
+	done := make(chan *httptest.ResponseRecorder, 1)
+	sent := time.Now()
+	go func() {
+		w := httptest.NewRecorder()
+		outer.ServeHTTP(w, req)
+		done <- w
+	}()
+	waitQueued(t, fx.Server.mcp, "keyB", 1)
+	queued := time.Now() // the call arrived, and fixed its deadline, before it queued
+	time.Sleep(wait)
+	hold()
+	receive(t, granted, 5*time.Second, "the queued call's slot")
+	time.Sleep(bodyDelay)
+	_, err := io.WriteString(pw, toolCall(t, 1, "list_spaces", map[string]any{"limit": 1}))
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	w := receive(t, done, 5*time.Second, "the call's answer")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	deadline := receive(t, seen, time.Second, "the inner /v2 request")
+	require.False(t, deadline.IsZero(), "the inner handler runs under the call's deadline")
+	assert.False(t, deadline.Before(sent.Add(mcpCallTimeout)), "the call keeps its whole %s from its arrival", mcpCallTimeout)
+	assert.False(t, deadline.After(queued.Add(mcpCallTimeout)),
+		"the deadline moved %s past the one fixed at arrival: the wait (%s) or the body's delay (%s) was added to it",
+		deadline.Sub(queued.Add(mcpCallTimeout)), wait, bodyDelay)
 }
 
 // TestInProcessTransportHonoursTheDeadline: a blocked inner handler does

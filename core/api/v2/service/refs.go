@@ -181,8 +181,16 @@ func (s *Service) typeNotFoundError(spaceId, typeKey string, v errKeys) error {
 	// type is just not here yet (the eval's get_type recipe after create_type
 	// recipe was refused as reserved)
 	if builtIn, found, removed, err := s.builtInTypeState(context.Background(), spaceId, typeKey); found && !removed && err == nil {
-		return v2model.NotFound(fmt.Sprintf("type %q is the built-in type %q, not installed in space %q: creating an object with type %q installs it",
-			typeKey, builtIn.Name, spaceId, builtIn.Slug))
+		message := fmt.Sprintf("type %q is the built-in type %q, not installed in space %q", typeKey, builtIn.Name, spaceId)
+		switch builtInTypeUseOf(builtIn) {
+		case builtInUseCreate:
+			return v2model.NotFound(fmt.Sprintf("%s: creating an object with type %q installs it", message, builtIn.Slug))
+		case builtInUseUpload:
+			return v2model.NewError(http.StatusNotFound, v2model.CodeNotFound, message,
+				v2model.Issue{Message: fmt.Sprintf("%q objects come from file uploads", builtIn.Slug)}.
+					Hintf("upload one with %s", v2model.RefUploadFile(spaceId)))
+		}
+		return v2model.NotFound(fmt.Sprintf("%s, and its objects cannot be created through the API", message))
 	}
 	return notFoundWithKeys(
 		fmt.Sprintf("type %q not found in space %q", typeKey, spaceId),
@@ -194,6 +202,33 @@ func (s *Service) typeNotFoundError(spaceId, typeKey string, v errKeys) error {
 // API addresses it by, and its display name.
 type builtInType struct {
 	Key, Slug, Name string
+}
+
+// builtInUse is how an uninstalled built-in type comes into use.
+type builtInUse int
+
+const (
+	// builtInUseCreate: create_object with the type installs it
+	builtInUseCreate builtInUse = iota
+	// builtInUseUpload: its objects come from file uploads
+	builtInUseUpload
+	// builtInUseNone: create_object refuses its objects, and no other route
+	// makes one
+	builtInUseNone
+)
+
+// builtInTypeUseOf asks the check create_object runs (rejectRestrictedType),
+// so a hint only offers a repair that endpoint accepts: image, for one, is a
+// built-in whose objects come from uploads, and create_object refuses it.
+func builtInTypeUseOf(builtIn builtInType) builtInUse {
+	switch domain.TypeKey(builtIn.Key) {
+	case bundle.TypeKeyFile, bundle.TypeKeyImage, bundle.TypeKeyAudio, bundle.TypeKeyVideo:
+		return builtInUseUpload
+	}
+	if rejectRestrictedType(builtIn.Key, builtIn.Slug) != nil {
+		return builtInUseNone
+	}
+	return builtInUseCreate
 }
 
 // builtInTypeState is what this space has of the built-in type a term names:
@@ -232,11 +267,19 @@ func (s *Service) builtInTypeKeyError(ctx context.Context, spaceId, submitted st
 	builtIn, found, removed, err := s.builtInTypeState(ctx, spaceId, holder.Key)
 	switch {
 	case found && err == nil && !removed:
-		return v2model.ValidationFailed("type key belongs to a built-in type",
-			v2model.Issue{Path: path,
-				Message: fmt.Sprintf("%q is the key of the built-in type %q, which this space has not installed yet", submitted, builtIn.Name),
-			}.Hintf("to use it, create an object with type %q (%s) — that installs it — then add fields with %s; or choose another key and a name of its own",
-				builtIn.Slug, v2model.NewRef(v2model.OpCreateObject, "space_id", spaceId), v2model.RefUpdateType(spaceId, builtIn.Slug)))
+		issue := v2model.Issue{Path: path,
+			Message: fmt.Sprintf("%q is the key of the built-in type %q, which this space has not installed yet", submitted, builtIn.Name),
+		}
+		switch builtInTypeUseOf(builtIn) {
+		case builtInUseCreate:
+			issue = issue.Hintf("to use it, create an object with type %q (%s), which installs it, then add fields with %s; or choose another key and a name of its own",
+				builtIn.Slug, v2model.NewRef(v2model.OpCreateObject, "space_id", spaceId), v2model.RefUpdateType(spaceId, builtIn.Slug))
+		case builtInUseUpload:
+			issue = issue.Hintf("its objects come from file uploads (%s); or choose another key and a name of its own", v2model.RefUploadFile(spaceId))
+		default:
+			issue = issue.WithHint(v2model.Plain("its objects cannot be created through the API; choose another key and a name of its own"))
+		}
+		return v2model.ValidationFailed("type key belongs to a built-in type", issue)
 	case found && err == nil && removed:
 		return v2model.ValidationFailed("type key belongs to a built-in type",
 			v2model.Issue{Path: path,
@@ -493,13 +536,17 @@ func listKnown(what string, known []string) string {
 	if len(known) == 0 {
 		return "the space has no " + what + " yet"
 	}
-	listed := known
-	suffix := ""
-	if len(listed) > maxListedKeys {
-		suffix = fmt.Sprintf(", … (%d total)", len(known))
-		listed = listed[:maxListedKeys]
+	return "known " + what + ": " + joinCapped(known)
+}
+
+// joinCapped joins candidates for a message, capped at maxListedKeys: a
+// hint names enough to pick from, and a property with hundreds of options
+// or a dataview with hundreds of columns does not print them all.
+func joinCapped(items []string) string {
+	if len(items) <= maxListedKeys {
+		return strings.Join(items, ", ")
 	}
-	return "known " + what + ": " + strings.Join(listed, ", ") + suffix
+	return strings.Join(items[:maxListedKeys], ", ") + fmt.Sprintf(", … (%d total)", len(items))
 }
 
 // didYouMean picks the closest known keys for the hint; fallback steers to

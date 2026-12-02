@@ -66,28 +66,35 @@ func createdTypeRead(t *testing.T, fx *v2Fixture, inView ...string) apicore.Obje
 	}
 }
 
-// expectCreatedTypeRead wires the type create RPC and the reads of the new type:
-// the first answers with the built type, a later one with the settled heads.
+// expectCreatedTypeRead wires the type create RPC and the read of the new
+// type, which answers with the built type. A later read fails: the receipt's
+// etag must come from the settle's own commit, not from a read after it.
 func (fx *v2Fixture) expectCreatedTypeRead(read apicore.ObjectRead) {
 	fx.mwMock.EXPECT().ObjectCreateObjectType(mock.Anything, mock.Anything).Return(&pb.RpcObjectCreateObjectTypeResponse{
 		ObjectId: "type-chore",
 		Error:    &pb.RpcObjectCreateObjectTypeResponseError{Code: pb.RpcObjectCreateObjectTypeResponseError_NULL},
 	})
 	fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "type-chore").Return(read, nil).Once()
-	fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "type-chore").Return(apicore.ObjectRead{Heads: []string{"headB"}}, nil).Maybe()
+	fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "type-chore").Return(apicore.ObjectRead{}, errors.New("read failed")).Maybe()
 }
 
 // expectTypeViewsSettle runs the settle against a state built from the read
 // and captures it.
 func (fx *v2Fixture) expectTypeViewsSettle(read apicore.ObjectRead) **state.State {
+	return fx.expectTypeViewsSettleOn(read.Snapshot)
+}
+
+// expectTypeViewsSettleOn runs the settle against a state built from the
+// snapshot the lock finds, which may have moved on since the read.
+func (fx *v2Fixture) expectTypeViewsSettleOn(locked *model.SmartBlockSnapshotBase) **state.State {
 	var captured *state.State
 	fx.mutatorMock.EXPECT().MutateObject(mock.Anything, testSpaceId, "type-chore", mock.Anything, mock.Anything).
 		RunAndReturn(func(ctx context.Context, spaceId, objectId string, needs apicore.EditNeeds, apply func(apicore.ObjectEdit) error) ([]string, error) {
-			st, err := state.NewDocFromSnapshot(objectId, &pb.ChangeSnapshot{Data: read.Snapshot})
+			st, err := state.NewDocFromSnapshot(objectId, &pb.ChangeSnapshot{Data: locked})
 			if err != nil {
 				return nil, err
 			}
-			if err := apply(apicore.ObjectEdit{SbType: read.SbType, Heads: read.Heads, State: st}); err != nil {
+			if err := apply(apicore.ObjectEdit{SbType: model.SmartBlockType_STType, Heads: []string{"headA"}, State: st}); err != nil {
 				return nil, err
 			}
 			captured = st
@@ -132,7 +139,7 @@ func TestCreatedTypeViewShowsTheTypesOwnFields(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "type-chore", result.Id)
 			assert.Empty(t, result.Warnings)
-			assert.Equal(t, ComputeEtag([]string{"headB"}), result.Etag, "the etag is read after the settle")
+			assert.Equal(t, ComputeEtag([]string{"headB"}), result.Etag, "the etag is the settle's commit")
 			require.NotNil(t, *captured)
 			dv := (*captured).Pick(state.DataviewBlockID).Model().GetDataview()
 			require.Len(t, dv.Views, 1)
@@ -168,6 +175,31 @@ func TestCreatedTypeViewShowsTheTypesOwnFields(t *testing.T) {
 		assert.Equal(t, ComputeEtag([]string{"headA"}), result.Etag)
 	})
 
+	t.Run("a view another client adds before the settle keeps its columns", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		read := createdTypeRead(t, fx, "createdDate", "creator", "severity", "links")
+		fx.expectCreatedTypeRead(read)
+		// the lock finds an "Audit" view the read did not have, showing the
+		// creation date on purpose
+		locked := pbtypes.CopyBlock(read.Snapshot.Blocks[1])
+		dv := locked.GetDataview()
+		dv.Views = append(dv.Views, &model.BlockContentDataviewView{Id: "audit", Name: "Audit",
+			Relations: []*model.BlockContentDataviewRelation{{Key: "name", IsVisible: true}, {Key: "createdDate", IsVisible: true}}})
+		snapshot := *read.Snapshot
+		snapshot.Blocks = []*model.Block{read.Snapshot.Blocks[0], locked}
+		captured := fx.expectTypeViewsSettleOn(&snapshot)
+
+		_, err := fx.CreateType(ctx, testSpaceId, []byte(`{"name":"Chore","property_definitions":[{"property":"severity"}]}`), false, true)
+
+		require.NoError(t, err)
+		views := (*captured).Pick(state.DataviewBlockID).Model().GetDataview().Views
+		require.Len(t, views, 2)
+		shown, _ := viewColumns(views[0])
+		assert.Equal(t, []string{"name", "severity"}, shown, "the created view is settled")
+		assert.Equal(t, []*model.BlockContentDataviewRelation{{Key: "name", IsVisible: true}, {Key: "createdDate", IsVisible: true}},
+			views[1].Relations, "the other client's view is left as it was")
+	})
+
 	t.Run("a settle that fails is a warning: the type was created", func(t *testing.T) {
 		fx := newV2Fixture(t)
 		read := createdTypeRead(t, fx, "createdDate", "creator", "severity", "links")
@@ -191,7 +223,7 @@ func TestCreatedTypeViewShowsTheTypesOwnFields(t *testing.T) {
 		// covers the update_type path end to end)
 		fx := newV2Fixture(t)
 		dv := createdTypeRead(t, fx, "createdDate", "creator", "severity", "links").Snapshot.Blocks[1].GetDataview()
-		settleTypeDataview(dv, nil)
+		settleTypeDataview(dv, map[string]bool{dv.Views[0].Id: true}, nil)
 
 		gained, changed := template.AddTypeDataviewColumn(dv, &model.RelationLink{Key: "due", Format: model.RelationFormat_date}, true)
 

@@ -2,6 +2,7 @@ package v2service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"runtime"
 	"strings"
@@ -109,6 +110,44 @@ func TestTipCostIsBounded(t *testing.T) {
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "no edit-distance matrix over a 4 MiB value")
 }
 
+// allocatedBy reports the bytes fn allocates.
+func allocatedBy(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestTipCostIsBoundedPerCandidate: the two bounds one at a time, the input
+// length and the per-candidate length difference.
+func TestTipCostIsBoundedPerCandidate(t *testing.T) {
+	t.Run("a value over maxSuggestibleLen gets no tip", func(t *testing.T) {
+		// it would normalize to "kanbn", one edit from kanban
+		padded := strings.Repeat(" ", maxSuggestibleLen) + "kanbn"
+		assert.Empty(t, valueTip(padded, anyblockjson.ViewTypeNames()))
+
+		huge := strings.Repeat("x", 4<<20)
+		var tip string
+		allocated := allocatedBy(func() { tip = valueTip(huge, testBlockTypes) })
+		assert.Empty(t, tip)
+		assert.Less(t, allocated, uint64(1<<20), "no edit-distance matrix over a 4 MiB value")
+	})
+
+	t.Run("a candidate past the cutoff by length alone costs no matrix", func(t *testing.T) {
+		long := strings.Repeat("y", maxSuggestibleLen)
+		allowed := make([]string, 0, 200)
+		for i := range 200 {
+			allowed = append(allowed, fmt.Sprintf("value_%03d", i))
+		}
+		var tip string
+		allocated := allocatedBy(func() { tip = valueTip(long, allowed) })
+		assert.Empty(t, tip)
+		assert.Less(t, allocated, uint64(256<<10), "no matrix for a candidate whose length is past the cutoff")
+	})
+}
+
 func TestValueTip(t *testing.T) {
 	assert.Equal(t, `did you mean "bulleted_list_item"?`, valueTip("bulleted", testBlockTypes))
 	assert.Equal(t, `did you mean "heading_1", "heading_2" or "heading_3"?`, valueTip("heading", testBlockTypes))
@@ -121,20 +160,20 @@ func TestEnumTipIssue(t *testing.T) {
 		got := enumTipIssue(v2model.Issue{Path: "/blocks/1/type", Message: "value must be one of 'paragraph', 'bulleted_list_item', 'numbered_list_item'"}, doc)
 		assert.Equal(t, v2model.Issue{
 			Path:    "/blocks/1/type",
-			Message: `"bulleted" is not a block type — did you mean "bulleted_list_item"?`,
+			Message: `"bulleted" is not a block type: did you mean "bulleted_list_item"?`,
 			Hint:    "allowed: paragraph, bulleted_list_item, numbered_list_item",
 		}, got)
 	})
 
 	t.Run("the format's unknown-word verdict names the value itself", func(t *testing.T) {
 		got := enumTipIssue(v2model.Issue{Path: "/sorts/0/direction", Message: `unknown direction "ascending" — allowed: asc, desc, custom`}, nil)
-		assert.Equal(t, `unknown direction "ascending" — did you mean "asc"?`, got.Message)
+		assert.Equal(t, `unknown direction "ascending": did you mean "asc"?`, got.Message)
 		assert.Equal(t, "allowed: asc, desc, custom", got.Hint)
 	})
 
 	t.Run("an issue with a hint of its own keeps the list in the message", func(t *testing.T) {
 		got := enumTipIssue(v2model.Issue{Message: `unknown condition "equals" — allowed: equal, not_equal`, Hint: "see the schema"}, nil)
-		assert.Equal(t, `unknown condition "equals" — did you mean "equal"? (allowed: equal, not_equal)`, got.Message)
+		assert.Equal(t, `unknown condition "equals": did you mean "equal"? (allowed: equal, not_equal)`, got.Message)
 		assert.Equal(t, "see the schema", got.Hint)
 	})
 
@@ -164,7 +203,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "/blocks/1/type", apiErr.Issues[0].Path)
-		assert.Equal(t, `"bulleted" is not a block type — did you mean "bulleted_list_item"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"bulleted" is not a block type: did you mean "bulleted_list_item"?`, apiErr.Issues[0].Message)
 		assert.Contains(t, apiErr.Issues[0].Hint, "allowed: paragraph, heading_1")
 	})
 
@@ -178,7 +217,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "ops[0].blocks[0].type", apiErr.Issues[0].Path)
-		assert.Equal(t, `"numbered" is not a block type — did you mean "numbered_list_item"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"numbered" is not a block type: did you mean "numbered_list_item"?`, apiErr.Issues[0].Message)
 	})
 
 	t.Run("a create_type option colour", func(t *testing.T) {
@@ -190,7 +229,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "/property_definitions/0/options/1/color", apiErr.Issues[0].Path, "addressed in the flat body sent")
-		assert.Equal(t, `"green" is not a color — did you mean "lime"?`, apiErr.Issues[0].Message, "refused, with the tip")
+		assert.Equal(t, `"green" is not a color: did you mean "lime"?`, apiErr.Issues[0].Message, "refused, with the tip")
 		assert.Equal(t, "allowed: grey, yellow, orange, red, pink, purple, blue, ice, teal, lime", apiErr.Issues[0].Hint)
 	})
 
@@ -204,7 +243,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "ops[0].set.type", apiErr.Issues[0].Path)
-		assert.Equal(t, `"kanbn" is not a view type — did you mean "kanban"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"kanbn" is not a view type: did you mean "kanban"?`, apiErr.Issues[0].Message)
 		assert.Equal(t, "allowed: table, list, gallery, kanban, calendar, graph", apiErr.Issues[0].Hint)
 	})
 
@@ -230,7 +269,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "ops[0].set.sorts[0].direction", apiErr.Issues[0].Path)
-		assert.Equal(t, `unknown direction "descending" — did you mean "desc"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `unknown direction "descending": did you mean "desc"?`, apiErr.Issues[0].Message)
 	})
 
 	t.Run("a property format", func(t *testing.T) {
@@ -240,7 +279,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
-		assert.Equal(t, `"multiselect" is not a property format — did you mean "multi_select"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"multiselect" is not a property format: did you mean "multi_select"?`, apiErr.Issues[0].Message)
 		assert.Contains(t, apiErr.Issues[0].Hint, "allowed: text, number, select, multi_select")
 	})
 
@@ -434,7 +473,7 @@ func TestV2EnumRefusalsCarryATip(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "ops[0].set.groups[0].background_color", apiErr.Issues[0].Path)
-		assert.Equal(t, `"green" is not a color — did you mean "lime"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `"green" is not a color: did you mean "lime"?`, apiErr.Issues[0].Message)
 	})
 }
 
@@ -453,5 +492,5 @@ func TestV2EnumTipOnCreateQueryViews(t *testing.T) {
 	apiErr := v2Err(t, err)
 	require.Len(t, apiErr.Issues, 1)
 	assert.Equal(t, "/views/0/type", apiErr.Issues[0].Path)
-	assert.Equal(t, `"kanbn" is not a view type — did you mean "kanban"? (allowed: table, list, gallery, kanban, calendar, graph)`, apiErr.Issues[0].Message)
+	assert.Equal(t, `"kanbn" is not a view type: did you mean "kanban"? (allowed: table, list, gallery, kanban, calendar, graph)`, apiErr.Issues[0].Message)
 }
