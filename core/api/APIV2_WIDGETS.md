@@ -220,7 +220,7 @@ DELETE answers 200 with the removed row, never 204).
 | limit ∈ fixed list for the layout (§3.3); default = first option; ignored/refused on `link` (§7 Q4) | 400 `/limit` listing the allowed values |
 | `view_id` only for Set/Collection/Type targets and must name one of the target's views (reuse `listViews` in `list_read.go`); refused on `personal` scope | 400 `/view_id` with the view list |
 | one widget per target per scope | 400 `/target` naming the existing widget id |
-| `scope: space` requires `CanManageSpace`; `personal` requires a writing participant | 403 |
+| `scope: space` requires `CanManageSpace`; `personal` requires a writing participant | 403; a refused space create says how a personal pin differs (it is for a member who can write in the space, takes no `view_id`, and its `after`/`before` name a personal widget) without composing a resend; a refused update or delete names only the requirement of the widget's own root, since no scope moves it |
 | `target` immutable after creation | update body has no `target` (schema refuses) |
 
 ### 5.2 Implementation shape

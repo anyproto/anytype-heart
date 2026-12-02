@@ -37,6 +37,7 @@ type fixture struct {
 	// plain fixture).
 	objectStore *objectstore.StoreFixture
 	readerMock  *mock_apicore.MockObjectReader
+	creatorMock *mock_apicore.MockObjectCreator
 	// objectSearchMock is the v2 fixture's live search port; a spaces stream
 	// test makes it serve space views (withSpaceViews).
 	objectSearchMock *mock_apicore.MockObjectSearchService

@@ -26,6 +26,8 @@ import (
 	"io"
 	"net/http"
 	"sync"
+
+	"github.com/anyproto/anytype-heart/core/api/wrapper"
 )
 
 // InProcessBaseURL is the base URL a client over the in-process transport
@@ -76,12 +78,14 @@ type inProcessTransport struct {
 // runs.
 func (t *inProcessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	// the two refusals before a handler starts are marked so: the client
+	// then knows nothing ran
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("in-process api: %w", err)
+		return nil, wrapper.NotDispatched(fmt.Errorf("in-process api: %w", err))
 	}
 	handler, err := t.resolve()
 	if err != nil {
-		return nil, fmt.Errorf("in-process api: %w", err)
+		return nil, wrapper.NotDispatched(fmt.Errorf("in-process api: %w", err))
 	}
 	served := req.Clone(ctx)
 	served.RemoteAddr = inProcessRemoteAddr

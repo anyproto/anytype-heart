@@ -16,9 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
@@ -73,6 +76,21 @@ type apiRequest struct {
 	// headers are extra request headers (the full table's header
 	// arguments), set after the ones above so a caller cannot unset them.
 	headers http.Header
+	// readOnly marks a request that changes nothing although its method
+	// could (a search or a validation sent as POST).
+	readOnly bool
+}
+
+// writes reports whether the request can change anything: a mutating
+// method, not marked read-only, and not a dry run (?dry_run=true, the one
+// spelling the server takes as one).
+func (r apiRequest) writes() bool {
+	switch r.method {
+	case http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete:
+	default:
+		return false
+	}
+	return !r.readOnly && r.query.Get("dry_run") != "true"
 }
 
 // RawRequest is one call to the server as the full tool table makes it:
@@ -86,6 +104,9 @@ type RawRequest struct {
 	Headers        http.Header
 	Body           []byte
 	IdempotencyKey string
+	// ReadOnly marks a request that changes nothing although its method
+	// could (the tool is read-only).
+	ReadOnly bool
 }
 
 // DoRaw runs a RawRequest under the client's retry policy and returns the
@@ -98,7 +119,87 @@ func (c *Client) DoRaw(ctx context.Context, r RawRequest) (int, []byte, error) {
 		rawBody:        r.Body,
 		idempotencyKey: r.IdempotencyKey,
 		headers:        r.Headers,
+		readOnly:       r.ReadOnly,
 	})
+}
+
+// A write whose answer was lost may have reached Anytype, whose handler
+// runs on: its outcome is unknown, and repeating it blindly can apply it
+// twice (a second object, space or message). A check made at once can miss
+// it (a new space reaches the lists a moment after its create returns), so
+// a check that does not settle it is the user's to decide, not a reason to
+// call again. A caller's own key replays the result only while Anytype
+// holds it: in memory, for the last 1,024 keys, until it restarts.
+const (
+	msgWriteUnconfirmed      = "Anytype did not confirm this write: it may have been applied, or may still finish. Wait a few seconds, then check (read the target, or list what it would have made). If the check does not settle it, stop and tell the user rather than calling again."
+	msgWriteUnconfirmedKeyed = "Anytype did not confirm this write: it may have been applied, or may still finish. Repeat the identical call with the same idempotency_key %q while Anytype still holds its result; after Anytype restarts, check the reaction first."
+	msgNoAnswer              = "Anytype did not answer in time. Call again."
+)
+
+// NoAnswerError is a request whose outcome Anytype did not confirm: the
+// call ended first (its deadline, its caller's cancellation, the HTTP
+// client's timeout), or a write may have reached a handler and no whole
+// 2xx receipt settled it since (see do). Its text says what that means for
+// the caller, so a tool that wraps it keeps what it knows (the objects it
+// wrote before) and adds only this request's uncertainty, and makes no
+// zero-effect claim about it.
+type NoAnswerError struct {
+	// Write is an unconfirmed write: it may have been applied, or may yet
+	// be.
+	Write bool
+	// RetryKey is the idempotency key the caller chose, if it chose one:
+	// the identical call under it replays the result while Anytype holds it.
+	RetryKey string
+	Err      error
+}
+
+func (e *NoAnswerError) Error() string {
+	switch {
+	case e.Write && e.RetryKey != "":
+		return fmt.Sprintf(msgWriteUnconfirmedKeyed, e.RetryKey)
+	case e.Write:
+		return msgWriteUnconfirmed
+	}
+	return msgNoAnswer
+}
+
+func (e *NoAnswerError) Unwrap() error { return e.Err }
+
+// unconfirmedWrite reports whether err is a write whose outcome is unknown.
+func unconfirmedWrite(err error) bool {
+	var na *NoAnswerError
+	return errors.As(err, &na) && na.Write
+}
+
+// notDispatched marks a transport error raised before the request could
+// reach any handler.
+type notDispatched struct{ err error }
+
+func (e notDispatched) Error() string { return e.err.Error() }
+func (e notDispatched) Unwrap() error { return e.err }
+
+// NotDispatched marks err, returned by a RoundTripper, as raised before the
+// request reached a handler, so the client knows nothing ran.
+func NotDispatched(err error) error { return notDispatched{err} }
+
+// dialFailed reports whether connecting failed: a dial error, whatever its
+// cause, including a deadline.
+func dialFailed(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// timedOut reports whether an attempt ended on a timeout of its own.
+func timedOut(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ue *url.Error
+	return errors.As(err, &ue) && ue.Timeout()
 }
 
 // ToolError is a server-reported C6 error surfaced by a tool: the text is
@@ -122,38 +223,103 @@ func (e *ToolError) Error() string { return e.Text }
 // retryable STATUS, the last (status, body) is returned so the server's C6
 // message still reaches the caller — swallowing it would drop the steering
 // exactly when the agent needs it most.
+//
+// A write follows one rule, erring on the safe side: once an attempt may
+// have reached a handler (it sent bytes, or nothing proves it did not), the
+// write is unconfirmed, a *NoAnswerError, unless a later attempt brings
+// back a whole 2xx receipt (the write's own, or its idempotent replay). A
+// later refusal, a dial failure or the call ending does not settle it. A
+// server failure (a 5xx but 503) may have applied part of it, and a 2xx
+// whose receipt is cut off or does not decode was applied, so both are
+// unconfirmed too. Only a refusal of the first send, with nothing sent
+// before it, says the write was not applied. Some cases where nothing ran
+// still read as unconfirmed (a resend after a write of zero bytes, a
+// followed redirect): the price of never calling an applied write
+// unapplied.
 func (c *Client) do(ctx context.Context, r apiRequest) (int, []byte, error) {
-	var lastErr error
-	var lastStatus int
-	var lastBody []byte
-	for attempt := 1; attempt <= clientMaxAttempts; attempt++ {
-		if attempt > 1 && c.Backoff != nil {
+	write := r.writes()
+	var last attempt
+	// reached: an attempt may have reached a handler, and nothing since has
+	// settled what it did
+	reached := false
+	for i := 1; i <= clientMaxAttempts; i++ {
+		if i > 1 && c.Backoff != nil {
 			select {
-			case <-time.After(c.Backoff(attempt - 1)):
+			case <-time.After(c.Backoff(i - 1)):
 			case <-ctx.Done():
-				return 0, nil, ctx.Err()
 			}
 		}
-		status, body, err := c.once(ctx, r)
+		if ctx.Err() != nil {
+			break // the call ended before this attempt went out
+		}
+		last = c.once(ctx, r)
+		reached = reached || last.resent
 		switch {
-		case err != nil:
-			lastErr, lastStatus, lastBody = err, 0, nil
-		case status == http.StatusTooManyRequests ||
-			status == http.StatusBadGateway ||
-			status == http.StatusServiceUnavailable ||
-			status == http.StatusGatewayTimeout:
-			lastErr, lastStatus, lastBody = nil, status, body
+		case last.err != nil:
+			reached = reached || !last.unsent
+		case last.status >= 200 && last.status <= 299:
+			if !write || last.whole {
+				return last.status, last.body, nil
+			}
+			// applied, its receipt lost; a retry under the same key can
+			// bring back the replay
+			reached = true
+		case last.status == http.StatusTooManyRequests ||
+			last.status == http.StatusServiceUnavailable:
+			// refused before anything ran: the admission gate, an account
+			// or a space not ready
+		case last.status == http.StatusBadGateway ||
+			last.status == http.StatusGatewayTimeout:
+			// a gateway answering for a server that may have run it
+			reached = true
+		case write && (reached || last.status >= 500):
+			return 0, nil, &NoAnswerError{Write: true}
 		default:
-			return status, body, nil
+			return last.status, last.body, nil
 		}
 	}
-	if lastStatus != 0 {
-		return lastStatus, lastBody, nil
+	cause := ctx.Err()
+	if cause == nil {
+		cause = last.err
 	}
-	return 0, nil, fmt.Errorf("call %s %s: %w", r.method, r.path, lastErr)
+	switch {
+	case reached && write:
+		return 0, nil, &NoAnswerError{Write: true, Err: cause}
+	case reached && (ctx.Err() != nil || timedOut(last.err)):
+		// a read the call's end cut short
+		return 0, nil, &NoAnswerError{Err: cause}
+	case last.status != 0:
+		return last.status, last.body, nil
+	case last.err != nil && (last.connecting || !isContextError(last.err)):
+		// nothing was sent; a connection that could not be had keeps its
+		// diagnosis, a deadline included
+		return 0, nil, fmt.Errorf("call %s %s: %w", r.method, r.path, last.err)
+	}
+	// the call ended before any attempt went out
+	return 0, nil, &NoAnswerError{Err: cause}
 }
 
-func (c *Client) once(ctx context.Context, r apiRequest) (int, []byte, error) {
+// maxResponseBytes bounds one response body.
+const maxResponseBytes = 32 << 20
+
+// attempt is what one try of a request came to.
+type attempt struct {
+	status int
+	body   []byte
+	err    error
+	// whole: a 2xx body arrived complete and, if not empty, is JSON
+	whole bool
+	// unsent: the try provably failed before any byte of the request could
+	// reach a handler
+	unsent bool
+	// connecting: it failed without ever having a connection
+	connecting bool
+	// resent: the transport sent the request twice by itself, so the first
+	// send may have reached a handler
+	resent bool
+}
+
+func (c *Client) once(ctx context.Context, r apiRequest) attempt {
 	target := c.BaseURL + r.path
 	if len(r.query) > 0 {
 		target += "?" + r.query.Encode()
@@ -166,13 +332,13 @@ func (c *Client) once(ctx context.Context, r apiRequest) (int, []byte, error) {
 	case r.body != nil:
 		payload, err := json.Marshal(r.body)
 		if err != nil {
-			return 0, nil, fmt.Errorf("encode request body: %w", err)
+			return attempt{err: fmt.Errorf("encode request body: %w", err), unsent: true}
 		}
 		reader = bytes.NewReader(payload)
 	}
 	req, err := http.NewRequestWithContext(ctx, r.method, target, reader)
 	if err != nil {
-		return 0, nil, fmt.Errorf("build request: %w", err)
+		return attempt{err: fmt.Errorf("build request: %w", err), unsent: true}
 	}
 	for name, values := range r.headers {
 		for _, v := range values {
@@ -191,16 +357,83 @@ func (c *Client) once(ctx context.Context, r apiRequest) (int, []byte, error) {
 	if r.ifMatch != "" {
 		req.Header.Set("If-Match", r.ifMatch)
 	}
+	// Go's socket transport reports when it has a connection: an error
+	// before the first one left no byte of the request on the wire, though
+	// Go can return it bare, with no dial error to recognize it by. A dial
+	// error after one (Go redialling by itself after a send on a reused
+	// connection broke) proves nothing. Go also resends, by itself and
+	// once, a request carrying an Idempotency-Key when a reused connection
+	// breaks under it: the first send may have reached a handler, and only
+	// the resend's answer arrives. Another transport marks its own refusals
+	// before dispatch (NotDispatched).
+	var connected atomic.Bool
+	var sends atomic.Int32
+	traced := c.socketTransport()
+	if traced {
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn:      func(httptrace.GotConnInfo) { connected.Store(true) },
+			WroteRequest: func(httptrace.WroteRequestInfo) { sends.Add(1) },
+		}))
+	}
 	resp, err := c.HTTP.Do(req)
+	resent := sends.Load() > 1
 	if err != nil {
-		return 0, nil, err
+		connecting := dialFailed(err)
+		if traced {
+			connecting = !connected.Load()
+		}
+		return attempt{err: err, unsent: connecting || errors.As(err, new(notDispatched)), connecting: connecting, resent: resent}
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return 0, nil, fmt.Errorf("read response: %w", err)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	cut := err != nil || len(body) > maxResponseBytes
+	if len(body) > maxResponseBytes {
+		body = body[:maxResponseBytes]
 	}
-	return resp.StatusCode, body, nil
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode <= 299:
+		if err != nil {
+			// a success whose receipt was cut off on the way
+			return attempt{err: fmt.Errorf("read response: %w", err), resent: resent}
+		}
+		return attempt{status: resp.StatusCode, body: body, whole: !cut && (len(body) == 0 || json.Valid(body)), resent: resent}
+	case cut:
+		// the status arrived and its explanation did not
+		return attempt{status: resp.StatusCode, body: refusalWithoutBody(resp.StatusCode), resent: resent}
+	}
+	return attempt{status: resp.StatusCode, body: body, resent: resent}
+}
+
+// socketTransport reports whether the client sends over Go's own socket
+// transport, which reports when it has a connection.
+func (c *Client) socketTransport() bool {
+	switch c.HTTP.Transport.(type) {
+	case nil, *http.Transport:
+		return true
+	}
+	return false
+}
+
+// refusalWithoutBody stands in for the C6 envelope of a refusal whose
+// status arrived and whose body did not, so the refusal is still rendered
+// as one.
+func refusalWithoutBody(status int) []byte {
+	var message string
+	switch {
+	case status == http.StatusTooManyRequests:
+		message = "Anytype refused this call before running it: too many calls at once (its explanation did not arrive). Try again in a moment."
+	case status == http.StatusServiceUnavailable:
+		message = "Anytype was not ready for this call and did not run it (its explanation did not arrive). Try again in a moment."
+	case status >= 500:
+		message = fmt.Sprintf("Anytype failed this call (HTTP %d), and its explanation did not arrive.", status)
+	default:
+		message = fmt.Sprintf("Anytype refused this call (HTTP %d), and its explanation did not arrive.", status)
+	}
+	body, err := json.Marshal(v2model.Error{Status: status, Message: message})
+	if err != nil { // unreachable: an int and a string always encode
+		return []byte(message)
+	}
+	return body
 }
 
 // decode runs a request and unmarshals a 2xx response into out (nil out
@@ -217,6 +450,10 @@ func (c *Client) decode(ctx context.Context, r apiRequest, out any) error {
 		return nil
 	}
 	if err := json.Unmarshal(body, out); err != nil {
+		if r.writes() {
+			// applied, with a receipt that does not decode: unconfirmed
+			return &NoAnswerError{Write: true, Err: err}
+		}
 		return fmt.Errorf("decode response of %s %s: %w", r.method, r.path, err)
 	}
 	return nil

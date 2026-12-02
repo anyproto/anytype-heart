@@ -6,7 +6,6 @@ package v2service
 // the format's vocabulary (C2: keys and names, no id/key duality).
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -325,6 +324,7 @@ func (s *Service) GetType(ctx context.Context, spaceId, typeKey string, q Object
 	if err != nil {
 		return nil, "", err
 	}
+	q.noLink = true
 	return s.GetObject(ctx, spaceId, entry.Id, q)
 }
 
@@ -383,18 +383,16 @@ func (s *Service) ListPropertyOptions(ctx context.Context, spaceId, propertyKey,
 	if err != nil {
 		return nil, 0, false, err
 	}
-	options, err := s.store.SpaceIndex(spaceId).ListRelationOptions(domain.RelationKey(entry.Key))
+	// option order (relationutils.CompareOptionOrder), the order the app shows them in and
+	// the order the creating request listed them in: by orderId, options
+	// without one last, ties by name. The store returns options in no defined
+	// order, and a page is a slice of this one.
+	options, err := s.optionsInOptionOrder(spaceId, entry.Key)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("list options of property %s: %w", propertyKey, err)
 	}
-
 	options = slices.DeleteFunc(options, func(option *model.RelationOption) bool {
-		return option == nil || (prefix != "" && !strings.HasPrefix(strings.ToLower(option.Text), strings.ToLower(prefix)))
-	})
-	// by name, ties by id: the store returns options in no defined order, and
-	// a page is a slice of this order
-	slices.SortFunc(options, func(a, b *model.RelationOption) int {
-		return cmp.Or(strings.Compare(a.Text, b.Text), strings.Compare(a.Id, b.Id))
+		return prefix != "" && !strings.HasPrefix(strings.ToLower(option.Text), strings.ToLower(prefix))
 	})
 	rows := make([]v2model.OptionRow, 0, len(options))
 	for _, option := range options {

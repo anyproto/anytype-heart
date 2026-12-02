@@ -94,6 +94,15 @@ type creatingResolvers struct {
 	mintedSlugs map[string]string
 
 	createdOptions map[optionRef]string
+	// optionRuns place the options this request creates, per stored property
+	// key, so they read back in the order the request listed them
+	// (optionorder.go)
+	optionRuns map[string]*optionOrderRun
+	// freshOptionConsent is set while applyDeclaredOptionsAt creates the
+	// vocabulary declared WITH a property this same request minted: those
+	// names are the definition itself, not values that might be typos of an
+	// existing option, so they need no ?create_missing_options consent
+	freshOptionConsent bool
 	// declaredColors carries the colour a type document states beside an
 	// option name. OptionId doubles as the READ resolver's interface, so the
 	// colour travels beside the call rather than in its signature.
@@ -112,8 +121,12 @@ type creatingResolvers struct {
 	// under (its document key, its stored key) to the served slug, for the
 	// receipt: the vocabulary was built before the mint and cannot know it
 	mintedSlugByKey map[string]string
-	sideEffects     v2model.SideEffects
-	errs            []error
+	// plannedProps are the properties a DRY RUN would mint, by document key
+	// and by served slug: a view op previewed in the same batch (update_type's
+	// preflight) resolves them as the real run resolves the minted ones
+	plannedProps map[string]anyblockjson.PropertyDefinition
+	sideEffects  v2model.SideEffects
+	errs         []error
 	// definitionPaths locates each property_definitions entry by the term it
 	// names its property with, for a refusal PropertyId raises on it
 	// (definitionPathsOf); nil outside a type body.
@@ -170,11 +183,13 @@ func (s *Service) newCreatingResolvers(ctx context.Context, spaceId string, dryR
 		previewing:           dryRun,
 		createMissingOptions: createMissingOptions,
 		createdOptions:       map[optionRef]string{},
+		optionRuns:           map[string]*optionOrderRun{},
 		declaredColors:       map[optionRef]string{},
 		ambiguousOptions:     map[optionRef]bool{},
 		dryReported:          map[optionRef]bool{},
 		createdProps:         map[string]anyblockjson.PropertyDefinition{},
 		mintedSlugByKey:      map[string]string{},
+		plannedProps:         map[string]anyblockjson.PropertyDefinition{},
 		createdPropIds:       map[string]string{},
 		createdPropKeys:      map[string]string{},
 		mintedSlugs:          map[string]string{},
@@ -309,7 +324,57 @@ func (r *creatingResolvers) ResolveFormat(key domain.RelationKey) (model.Relatio
 	if def, ok := r.createdProps[string(key)]; ok {
 		return def.Format, true
 	}
+	if def, ok := r.plannedProps[string(key)]; ok {
+		return def.Format, true
+	}
 	return r.reads.ResolveFormat(key)
+}
+
+// createdOptionsOf are the options this request created for the property
+// stored under key, in creation order: the index can lag behind the create,
+// and a later op of the same request must still find them.
+func (r *creatingResolvers) createdOptionsOf(key string) []*model.RelationOption {
+	var out []*model.RelationOption
+	for _, option := range r.sideEffects.Options {
+		if option.Property != key {
+			continue
+		}
+		if id, ok := r.createdOptions[optionRef{property: key, name: option.Name}]; ok {
+			out = append(out, &model.RelationOption{Id: id, Text: option.Name, RelationKey: key})
+		}
+	}
+	return out
+}
+
+// plannedOptionNames are the options a dry run would create for the property
+// a planned slug (or stored key) names, in the order they were planned.
+func (r *creatingResolvers) plannedOptionNames(key string) []string {
+	if !r.dryRun {
+		return nil
+	}
+	var names []string
+	for _, option := range r.sideEffects.Options {
+		if option.Property == key || r.mintedSlugByKey[option.Property] == key {
+			names = append(names, option.Name)
+		}
+	}
+	return names
+}
+
+// plannedEntries are the properties a dry run would mint, as the property
+// rows they will be once minted (served and addressed by their slug).
+func (r *creatingResolvers) plannedEntries() []propertyEntry {
+	var out []propertyEntry
+	seen := map[string]bool{}
+	for _, row := range r.sideEffects.Properties {
+		def, planned := r.plannedProps[row.Key]
+		if !planned || seen[row.Key] {
+			continue
+		}
+		seen[row.Key] = true
+		out = append(out, propertyEntry{Id: "planned:" + row.Key, Key: row.Key, Slug: row.Key, Name: def.Name, Format: def.Format})
+	}
+	return out
 }
 
 // OptionName implements anyblockjson.OptionResolver (export side; unused on
@@ -347,6 +412,11 @@ func (r *creatingResolvers) OptionId(key domain.RelationKey, name string) (strin
 		r.recordOptionAmbiguity(key, name, matches)
 		return "", false
 	}
+	if r.dryRun && r.dryReported[ref] {
+		// planned already (declared with its property, or consented): the
+		// real run creates it before this name is resolved
+		return "", false
+	}
 	// consent is checked BEFORE the dry-run branch, or dry_run stops being a
 	// preview: it used to report the option as creatable whatever the flag
 	// said, so a caller got a green dry run and a refusal on the very same
@@ -358,7 +428,7 @@ func (r *creatingResolvers) OptionId(key domain.RelationKey, name string) (strin
 		}
 		return "", false
 	}
-	if !r.createMissingOptions {
+	if !r.createMissingOptions && !r.freshOptionConsent {
 		// A2 backstop. The pre-lock guard (guardCreateMissing) is what a PATCH
 		// caller actually hits, and it refuses with the whole pending list;
 		// this catches the create paths, which have no such guard, and it
@@ -391,24 +461,25 @@ func (r *creatingResolvers) OptionId(key domain.RelationKey, name string) (strin
 		return "", false
 	}
 	r.sideEffects.Options = append(r.sideEffects.Options, v2model.CreatedOption{Property: string(key), Name: name})
-	details := &types.Struct{Fields: map[string]*types.Value{
-		bundle.RelationKeyRelationKey.String(): pbtypes.String(string(key)),
-		bundle.RelationKeyName.String():        pbtypes.String(name),
-		bundle.RelationKeyOrigin.String():      pbtypes.Int64(int64(model.ObjectOrigin_api)),
-	}}
-	if color := r.declaredColors[ref]; color != "" {
-		details.Fields[bundle.RelationKeyRelationOptionColor.String()] = pbtypes.String(color)
+	// the request's options take the order it listed them in: resolution
+	// walks a value list, a declared vocabulary, a filter or a custom order
+	// front to back, so creation order IS the listed order
+	run := r.optionRuns[string(key)]
+	if run == nil {
+		var err error
+		if run, err = r.svc.newOptionOrderRun(r.spaceId, string(key)); err != nil {
+			r.errs = append(r.errs, fmt.Errorf("create option %q of property %q: %w", name, key, err))
+			return "", false
+		}
+		r.optionRuns[string(key)] = run
 	}
-	resp := r.mw.ObjectCreateRelationOption(r.ctx, &pb.RpcObjectCreateRelationOptionRequest{
-		SpaceId: r.spaceId,
-		Details: details,
-	})
-	if resp.Error != nil && resp.Error.Code != pb.RpcObjectCreateRelationOptionResponseError_NULL {
-		r.errs = append(r.errs, fmt.Errorf("create option %q of property %q: %s", name, key, resp.Error.Description))
+	id, err := r.svc.createRelationOption(r.ctx, r.spaceId, string(key), name, r.declaredColors[ref], run.next())
+	if err != nil {
+		r.errs = append(r.errs, fmt.Errorf("create option %q of property %q: %w", name, key, err))
 		return "", false
 	}
-	r.createdOptions[ref] = resp.ObjectId
-	return resp.ObjectId, true
+	r.createdOptions[ref] = id
+	return id, true
 }
 
 func (r *creatingResolvers) recordOptionAmbiguity(key domain.RelationKey, name string, matches []*model.RelationOption) {
@@ -508,22 +579,6 @@ func optionConsentErrorAs(spaceId, spelling, servedKey, name, path string, dryRu
 			Path:    path,
 			Message: fmt.Sprintf("property %q has no option named %q, and this request did not ask to create one", spelling, name),
 		}.Hintf(repair, v2model.RefListPropertyOptions(spaceId, servedKey), resend))
-}
-
-// optionConsentErrorPending is the refusal for options declared on a
-// property this request would create: there is no options route to check
-// against yet, so the one repair offered is the consent resend, which on a
-// dry run keeps dry_run (optionConsentErrorAs).
-func optionConsentErrorPending(spelling, name, path string, dryRun bool) error {
-	repair, resend := "resend with %s to create it", v2model.Resend("create_missing_options", "true")
-	if dryRun {
-		repair, resend = "resend with %s to preview creating it", resend.With("dry_run", "true")
-	}
-	return v2model.ValidationFailed("option does not exist",
-		v2model.Issue{
-			Path:    path,
-			Message: fmt.Sprintf("property %q has no option named %q, and this request did not ask to create one", spelling, name),
-		}.Hintf(repair, resend))
 }
 
 // optionErrorSite is the request member an option refusal is addressed to,
@@ -1110,6 +1165,8 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 	rowIndex := len(r.sideEffects.Properties) - 1
 	r.mintedSlugByKey[docKey] = reportedKey
 	if r.dryRun {
+		planned := anyblockjson.PropertyDefinition{Key: domain.RelationKey(reportedKey), Name: name, Format: format}
+		r.plannedProps[docKey], r.plannedProps[reportedKey] = planned, planned
 		return "", false
 	}
 	resp := r.mw.ObjectCreateRelation(r.ctx, &pb.RpcObjectCreateRelationRequest{
@@ -1146,7 +1203,14 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 			r.mintedSlugByKey[docKey] = stored
 		}
 	}
-	if key, ok := r.svc.storedRelationKeyById(r.ctx, r.spaceId, resp.ObjectId); ok {
+	// the stored key is the create's own answer; the index read-back is the
+	// fallback for a response without one, and it can miss a row not yet
+	// indexed, which leaves the property with no address for its options
+	key := resp.Key
+	if key == "" {
+		key, _ = r.svc.storedRelationKeyById(r.ctx, r.spaceId, resp.ObjectId)
+	}
+	if key != "" {
 		r.createdPropKeys[docKey] = key
 		r.mintedSlugByKey[key] = reportedKey
 	}
@@ -1221,6 +1285,19 @@ func (r *creatingResolvers) canonicalPropertyKey(key string) string {
 
 // canonicalPropertyKeyIn is canonicalPropertyKey in an explicit scope.
 func (r *creatingResolvers) canonicalPropertyKeyIn(key string, scope map[string]bool) string {
+	// a property this request minted, by the spelling it was declared with
+	// or the slug it was minted under: its stored key, which the live
+	// snapshot taken before the mint does not hold
+	if stored := r.createdPropKeys[key]; stored != "" {
+		return stored
+	}
+	for docKey, slug := range r.mintedSlugByKey {
+		if slug == key {
+			if stored := r.createdPropKeys[docKey]; stored != "" {
+				return stored
+			}
+		}
+	}
 	if _, ok := r.createdProps[key]; ok {
 		return key
 	}

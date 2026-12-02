@@ -302,6 +302,11 @@ const v2ViewBlockPropDef = `"block":{"$ref":"#/$defs/blockRef","description":"a 
 const v2ViewFieldsDef = `"name":{"type":["string","null"],"maxLength":4096},` +
 	`"type":{"type":["string","null"],"enum":["table","list","gallery","kanban","calendar","graph",null]},` +
 	`"group_by":{"type":["string","null"],"maxLength":256,"description":"property key to group by (kanban/board views)"},` +
+	`"groups":{"type":["array","null"],"maxItems":512,"description":"kanban columns in display order: option names of group_by, a select property; options left out follow in option order. A board with no stored order already shows option order (as declared), so send groups only for another order. null in the list is the no-value column, first unless placed. An entry may be {name, hidden, background_color}","items":{"type":["string","null","object"],"maxLength":4096,"additionalProperties":false,"properties":{` +
+	`"name":{"type":["string","null"],"maxLength":4096,"description":"option name; null is the no-value column"},` +
+	`"id":{"type":"string","maxLength":256,"description":"an option id instead of name, as the object document spells it"},` +
+	`"hidden":{"type":["boolean","null"]},` +
+	`"background_color":{` + v2IconColorProp + `}}}},` +
 	`"cover_property":{"type":["string","null"],"maxLength":256},` +
 	`"end_property":{"type":["string","null"],"maxLength":256},` +
 	`"hide_icon":{"type":["boolean","null"]},` +
@@ -340,6 +345,11 @@ func v2ViewCreateFieldsDef() string {
 		}
 	}
 	fields["filters"]["description"] = "filter nodes (schema kind filters), at most 32 at the top level (group more under and/or nodes); a created view takes nodes only; the compact string is the query's top-level filter"
+	// the column order is authored by option NAME and resolved by the view
+	// ops; a created view's JSON goes to the document import as it is, which
+	// would store the names where option ids belong. A query's board is
+	// ordered with insert_view or update_view on it.
+	delete(fields, "groups")
 	out, err := json.Marshal(fields)
 	if err != nil {
 		panic(fmt.Sprintf("view create field defs: %v", err))
@@ -369,7 +379,7 @@ const v2ViewColumnsListDef = `"columns":{"type":"array","maxItems":64,"items":{"
 
 // v2ViewSetPropDef is the shared `set` channel of update_view and insert_view:
 // the authorable §6.2 view-level fields, merge semantics.
-const v2ViewSetPropDef = `"set":{"type":"object","maxProperties":18,"additionalProperties":false,"description":"merge: only the named fields change, null clears one to its default. sorts and filters replace whole. filter is the compact-string alternative to filters; never both. Columns use the columns channel.","properties":{` +
+const v2ViewSetPropDef = `"set":{"type":"object","maxProperties":19,"additionalProperties":false,"description":"merge: only the named fields change, null clears one to its default. sorts, filters and groups replace whole. filter is the compact-string alternative to filters; never both. Columns use the columns channel.","properties":{` +
 	v2ViewFieldsDef + `,` +
 	`"filter":{"type":"string","maxLength":4096,"description":"compact filter syntax (schema kind filters serves the grammar); parsed server-side into filters"}}}`
 
@@ -385,7 +395,7 @@ const v2ViewColumnsPropDef = `"columns":{"type":"object","maxProperties":64,"des
 // (null included) would silently defeat it (§8.19-E).
 var v2ViewSetPropDefNoName = strings.Replace(strings.Replace(v2ViewSetPropDef,
 	`"name":{"type":["string","null"],"maxLength":4096},`, "", 1),
-	`"maxProperties":18`, `"maxProperties":17`, 1)
+	`"maxProperties":19`, `"maxProperties":18`, 1)
 
 // v2TypePropertyRefDef is how the type ops name a property: the api key this
 // surface serves, or a display name. Everything on this surface resolves the
@@ -517,7 +527,7 @@ var v2OpSchemas = map[string]v2SchemaKind{
 			`"position":{"type":"string","enum":["first","last"],"description":"at most one of after/before/position; omitted = append; the FIRST view is the client's default tab"}`,
 			v2ViewSetPropDefNoName,
 			v2ViewColumnsPropDef),
-		example: `{"op":"insert_view","name":"Board","copy_from":"viewAll1","set":{"type":"kanban","group_by":"status"}}`,
+		example: `{"op":"insert_view","name":"Board","copy_from":"viewAll1","set":{"type":"kanban","group_by":"status","groups":["Suggested","Upcoming","Watched"]}}`,
 	},
 	"move_view": {
 		endpoint: v2ViewOpsEndpoints,
@@ -549,12 +559,13 @@ var v2OpSchemas = map[string]v2SchemaKind{
 			v2TypePropertyRefDef,
 			`"format":{"type":"string","enum":[`+v2PropertyFormatEnum+`],"description":"required when no property answers to the name yet, which is the case where this op creates one; on one that exists it must match the format it already has"}`,
 			v2TypeSectionPropDef,
-			`"options":{"type":"array","maxItems":`+strconv.Itoa(maxV2PropertyOptions)+`,"description":"select and multi_select only: the option names the property may take. Creating one needs create_missing_options=true.","items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","maxLength":4096},"color":{"type":"string","maxLength":64}}}}`,
+			`"options":{"type":"array","maxItems":`+strconv.Itoa(maxV2PropertyOptions)+`,"description":"select and multi_select only: the option names the property may take, in the order they read (a status in life-cycle order; a kanban grouped by it shows its columns in that order). The options of a property this op creates are created with it; a new name on a property that exists needs create_missing_options=true.","items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","maxLength":4096},"color":{"type":"string","maxLength":64}}}}`,
 			v2TypeAfterPropDef, v2TypeBeforePropDef, v2TypePositionPropDef),
-		// no `options`: creating them needs ?create_missing_options=true, and an
-		// example that only works with a non-default query param is one a
-		// caller copies and gets refused by.
-		example: `{"op":"add_property","property":"Harvest Season","format":"select","section":"featured"}`,
+		// the options need no flag: they belong to the property this op
+		// creates (a new name on an existing property would need
+		// ?create_missing_options=true, and an example that only works with a
+		// non-default query param is one a caller copies and gets refused by)
+		example: `{"op":"add_property","property":"Harvest Season","format":"select","section":"featured","options":[{"name":"Spring"},{"name":"Summer"},{"name":"Autumn"}]}`,
 	},
 	"remove_property": {
 		endpoint: v2TypeOpsEndpoint,
@@ -588,8 +599,13 @@ var v2OpSchemas = map[string]v2SchemaKind{
 func (s *Service) SchemaOp(op string) (v2model.SchemaEntry, error) {
 	entry, ok := v2OpSchemas[op]
 	if !ok {
+		var issues []v2model.Issue
+		if tip, ok := schemaOpTip(op); ok {
+			issues = append(issues, tip)
+		}
 		return v2model.SchemaEntry{}, v2model.NotFound(
-			fmt.Sprintf("unknown op %q — available ops: %s", op, strings.Join(v2AllOpNames(), ", ")))
+			fmt.Sprintf("unknown op %q — available ops: %s", op, strings.Join(v2AllOpNames(), ", ")),
+			issues...)
 	}
 	schema, err := strictDiscoverySchema(json.RawMessage(entry.schema))
 	if err != nil {

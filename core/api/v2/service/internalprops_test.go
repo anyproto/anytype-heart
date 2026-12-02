@@ -146,6 +146,83 @@ func TestV2HiddenInternalProperties(t *testing.T) {
 		}
 	})
 
+	t.Run("a flat body's dropped entry is reported at the member it sent", func(t *testing.T) {
+		// the flat body has property_definitions at its root: a warning at
+		// /type_settings/… points at a member this caller never wrote
+		t.Run("create", func(t *testing.T) {
+			// given
+			fx := newV2Fixture(t)
+			fx.addSelectProperty(t)
+			fx.expectTypeCreate("type-game")
+
+			// when
+			result, err := fx.CreateType(context.Background(), testSpaceId,
+				[]byte(`{"name":"Game","api_key":"game","property_definitions":[{"property":"severity","section":"featured"},{"property":"_score"}]}`), false, true)
+
+			// then
+			require.NoError(t, err)
+			require.Len(t, result.Warnings, 1)
+			assert.Equal(t, "/property_definitions/1", result.Warnings[0].Path)
+		})
+
+		t.Run("update", func(t *testing.T) {
+			// given
+			fx := newV2Fixture(t)
+			fx.addSelectProperty(t)
+			fx.addTaskType(t)
+			fx.mwMock.EXPECT().ObjectSetDetails(mock.Anything, mock.Anything).
+				Return(&pb.RpcObjectSetDetailsResponse{Error: &pb.RpcObjectSetDetailsResponseError{Code: pb.RpcObjectSetDetailsResponseError_NULL}})
+			fx.expectEtagRead("type-chore")
+
+			// when
+			result, err := fx.UpdateType(context.Background(), testSpaceId, "chore", "",
+				[]byte(`{"property_definitions":[{"property":"severity","section":"featured"},{"property":"_score"}]}`), false, true)
+
+			// then
+			require.NoError(t, err)
+			require.Len(t, result.Warnings, 1)
+			assert.Equal(t, "/property_definitions/1", result.Warnings[0].Path)
+		})
+	})
+
+	t.Run("a dry run reports a dropped entry at the member the body sent", func(t *testing.T) {
+		const defs = `[{"property":"severity","section":"featured"},{"property":"_score"}]`
+		for _, tc := range []struct {
+			name   string
+			create bool
+			body   string
+			want   string
+		}{
+			{"create, document", true, `{"kind":"object_type","properties":{"name":"Game"},"type_settings":{"api_key":"game","property_definitions":` + defs + `}}`, "/type_settings/property_definitions/1"},
+			{"create, flat", true, `{"name":"Game","api_key":"game","property_definitions":` + defs + `}`, "/property_definitions/1"},
+			{"update, document", false, `{"type_settings":{"property_definitions":` + defs + `}}`, "/type_settings/property_definitions/1"},
+			{"update, flat", false, `{"property_definitions":` + defs + `}`, "/property_definitions/1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// given — no write expectation: a dry run writes nothing
+				fx := newV2Fixture(t)
+				fx.addSelectProperty(t)
+				fx.addTaskType(t)
+
+				// when
+				var (
+					result *v2model.CreateResult
+					err    error
+				)
+				if tc.create {
+					result, err = fx.CreateType(context.Background(), testSpaceId, []byte(tc.body), true, true)
+				} else {
+					result, err = fx.UpdateType(context.Background(), testSpaceId, "chore", "", []byte(tc.body), true, true)
+				}
+
+				// then
+				require.NoError(t, err)
+				require.Len(t, result.Warnings, 1, "%+v", result.Warnings)
+				assert.Equal(t, tc.want, result.Warnings[0].Path)
+			})
+		}
+	})
+
 	t.Run("a hidden internal entry the type already lists survives the echo", func(t *testing.T) {
 		// given: the bundled template type lists templateIsBundled; a read
 		// echoed back must not detach it

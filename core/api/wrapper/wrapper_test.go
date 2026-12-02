@@ -36,6 +36,32 @@ type stubResponse struct {
 	body   string
 }
 
+// stubCutReply as a stub's status loses the reply on its way back: the
+// request is handled, its 200 status line and the start of its body arrive,
+// and the connection closes before the rest.
+const stubCutReply = -1
+
+// stubDropReply as a stub's status handles the request and closes the
+// connection without a reply.
+const stubDropReply = -2
+
+// stubTruncatedReceipt as a stub's status answers 200 with a receipt
+// delimited by the connection's close, which comes halfway through it: the
+// body reads without error and does not decode.
+const stubTruncatedReceipt = -3
+
+// stubCutFailure as a stub's status answers 500, and the connection closes
+// before its explanation arrives.
+const stubCutFailure = -4
+
+// cutReplies is what each lost-reply stub writes before it closes.
+var cutReplies = map[int]string{
+	stubCutReply:         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"diff_stats\"",
+	stubDropReply:        "",
+	stubTruncatedReceipt: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"diff_stats\":{",
+	stubCutFailure:       "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"status\":500",
+}
+
 type fixture struct {
 	*Runner
 	t        *testing.T
@@ -80,6 +106,17 @@ func newFixture(t *testing.T) *fixture {
 			fx.mu.Lock()
 			fx.stubs[key] = queue[1:]
 			fx.mu.Unlock()
+		}
+		if cut, ok := cutReplies[resp.status]; ok {
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack the connection: %v", err)
+				return
+			}
+			fmt.Fprint(buf, cut)
+			_ = buf.Flush()
+			_ = conn.Close()
+			return
 		}
 		w.WriteHeader(resp.status)
 		fmt.Fprint(w, resp.body)
@@ -304,6 +341,95 @@ func TestFind(t *testing.T) {
 		require.Len(t, session.Handles, 1)
 		assert.Equal(t, 1, session.Handles[0].N)
 		assert.Equal(t, "bafyobj2", session.Handles[0].Id)
+	})
+
+	t.Run("a type the search matched is listed unnumbered and counted", func(t *testing.T) {
+		// a text query's search leads with the types whose names match it.
+		// A handle is where a write goes, so a type gets none; it is listed
+		// by name and counts in total like every row the search served
+		fx := newFixture(t)
+		fx.stub("POST /v2/spaces/space1/search", 200, searchResponse(3, false,
+			v2model.ObjectRow{Id: "bafytype1", Name: "Grocery Item", Kind: "type", Key: "grocery_item", PluralName: "Grocery Items"},
+			v2model.ObjectRow{Id: "bafyobj1", Name: "Milk", Type: "grocery_item"},
+			v2model.ObjectRow{Id: "bafyobj2", Name: "Bread", Type: "grocery_item"},
+		))
+
+		result, err := fx.Run(ctx, "find", map[string]any{"space": "space1", "query": "grocery"})
+
+		require.NoError(t, err)
+		assert.Equal(t, "type Grocery Item: find or create with type \"grocery_item\"\n"+
+			"1. Milk (grocery_item)\n"+
+			"2. Bread (grocery_item)\n"+
+			"3 matches", result.Text)
+		js, ok := result.JSON.(findResult)
+		require.True(t, ok)
+		assert.Equal(t, []findType{{Id: "bafytype1", Name: "Grocery Item", Key: "grocery_item", PluralName: "Grocery Items"}}, js.Types)
+		assert.Equal(t, 3, js.Total)
+		session, _ := fx.store.Load()
+		assert.Equal(t, []Handle{
+			{N: 1, Id: "bafyobj1", Name: "Milk", Type: "grocery_item"},
+			{N: 2, Id: "bafyobj2", Name: "Bread", Type: "grocery_item"},
+		}, session.Handles)
+	})
+
+	t.Run("a matched type's argument is its key, which find and create pass on verbatim", func(t *testing.T) {
+		// a custom type NAMED task but keyed shopping_task: the name would
+		// select the built-in Task, since a key wins over a display name.
+		// Two types sharing the name Errand: the name selects neither. The
+		// key is the one spelling that selects the type listed
+		fx := newFixture(t)
+		fx.stub("POST /v2/spaces/space1/search", 200, searchResponse(3, false,
+			v2model.ObjectRow{Id: "bafytask", Name: "task", Kind: "type", Key: "shopping_task", PluralName: "Shopping tasks"},
+			v2model.ObjectRow{Id: "bafyhome", Name: "Errand", Kind: "type", Key: "errand_home"},
+			v2model.ObjectRow{Id: "bafywork", Name: "Errand", Kind: "type", Key: "errand_work"},
+		))
+		fx.stub("POST /v2/spaces/space1/search", 200, searchResponse(0, false))
+		fx.stub("POST /v2/spaces/space1/objects", 200, `{"id":"bafynew","type":"shopping_task","etag":"e1"}`)
+
+		result, err := fx.Run(ctx, "find", map[string]any{"space": "space1", "query": "task errand"})
+		require.NoError(t, err)
+		assert.Equal(t, "type task: find or create with type \"shopping_task\"\n"+
+			"type Errand: find or create with type \"errand_home\"\n"+
+			"type Errand: find or create with type \"errand_work\"\n"+
+			"3 matches", result.Text)
+
+		// when: the printed arguments are followed
+		_, err = fx.Run(ctx, "find", map[string]any{"space": "space1", "type": "errand_work"})
+		require.NoError(t, err)
+		_, err = fx.Run(ctx, "create", map[string]any{"space": "space1", "type": "shopping_task", "name": "Oat milk"})
+		require.NoError(t, err)
+
+		// then: the key reaches the server as printed, which resolves it to
+		// that type (the service tests pin the resolution)
+		searches := fx.sent("POST /v2/spaces/space1/search")
+		require.Len(t, searches, 2)
+		assert.Equal(t, "errand_work", bodyJSON(t, searches[1])["type"])
+		creates := fx.sent("POST /v2/spaces/space1/objects")
+		require.Len(t, creates, 1)
+		assert.Equal(t, "shopping_task", bodyJSON(t, creates[0])["type"])
+	})
+
+	t.Run("a clipped page holding only a type says the total is a lower bound", func(t *testing.T) {
+		// the type fills the page; the server's total counts one object of
+		// lookahead, so more may follow
+		fx := newFixture(t)
+		fx.seedSession("space1", Handle{N: 1, Id: "old1"})
+		fx.stub("POST /v2/spaces/space1/search", 200, searchResponse(3, true,
+			v2model.ObjectRow{Id: "bafytype1", Name: "Grocery Item", Kind: "type", Key: "grocery_item", PluralName: "Grocery Items"},
+		))
+
+		result, err := fx.Run(ctx, "find", map[string]any{"space": "space1", "query": "grocery", "limit": 1})
+
+		require.NoError(t, err)
+		assert.Equal(t, "type Grocery Item: find or create with type \"grocery_item\"\n"+
+			"at least 3 matches — showing 1; narrow with filter or query, or raise limit", result.Text)
+		js, ok := result.JSON.(findResult)
+		require.True(t, ok)
+		assert.Empty(t, js.Handles)
+		assert.Equal(t, 3, js.Total)
+		assert.True(t, js.HasMore)
+		session, _ := fx.store.Load()
+		assert.Empty(t, session.Handles, "the old handle is gone and the type got none")
 	})
 
 	t.Run("the text channel spells each result's type by display name", func(t *testing.T) {

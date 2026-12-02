@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -51,8 +52,35 @@ const v2IconColorProp = `"type":"string","enum":["grey","yellow","orange","red",
 // kind has it added to the narrowed document schema (apiV2KindNarrowings).
 // One text, because two would drift the moment one of them learned the word
 // none.
+//
+// A create that sends a body (markdown or blocks) starts from that body: the
+// type's default is for an object the caller left empty (createFromDocument).
 const apiV2TemplateMember = `{"type":"string","maxLength":256,` +
-	`"description":"id of the template this object starts from. Leave it out: the type's default_template applies when it has one, and nothing is applied when it does not. Reading the type first is not needed. The result names the template that was applied, how many blocks it added, and whether the body is those blocks followed by yours. Send \"none\" to start from nothing"}`
+	`"description":"id of the template this object starts from, or \"none\". Left out, the type's default_template applies only when the create sends no non-empty markdown or blocks; otherwise the object starts from your body alone. Reading the type first is not needed. The result names the template applied, whether your body follows it, and once created how many blocks it added"}`
+
+// apiV2IconMember is the icon both the create shortcut and the flat type
+// body take: the document's own icon slot, narrowed to the three shapes an
+// author writes, closed per variant as the format closes it. One text,
+// because the two bodies take the same member and two spellings would drift.
+//
+// The variant members are evaluated only by their own oneOf branch, and the
+// root admits nothing that is not evaluated, so a name or a file beside the
+// wrong format is refused here as the format refuses it. The one shared
+// member besides format and color is emoji, because a read serves a named
+// icon with the legacy emoji it superseded beside it, and a type body is
+// sent back after a read: emoji is allowed with format emoji and, as that
+// read-back, with format icon, and the file branch refuses it.
+//
+// The bounds are the format's: a named icon is an opaque name of at most 64
+// characters with no slash, a file an object id of at most 255 (the pattern
+// also rules out the empty string).
+const apiV2IconMember = `{"type":"object","unevaluatedProperties":false,"description":"give format plus its own member: emoji, name or file","properties":{` +
+	`"format":{"type":"string","enum":["emoji","icon","file"]},` +
+	`"emoji":{"type":"string","minLength":1,"maxLength":32},` +
+	`"color":{` + v2IconColorProp + `}},` +
+	`"oneOf":[{"required":["format","emoji"],"properties":{"format":{"const":"emoji"}}},` +
+	`{"required":["format","name"],"properties":{"format":{"const":"icon"},"name":{"type":"string","maxLength":64,"pattern":"^[^/]+$","description":"a built-in icon name, with format icon"}}},` +
+	`{"required":["format","file"],"properties":{"format":{"const":"file"},"file":{"type":"string","maxLength":255,"pattern":"^[^/]+$","description":"id of an image object in this space, with format file"},"emoji":false}}]}`
 
 var v2SchemaKinds = map[string]v2SchemaKind{
 	"object": {
@@ -71,6 +99,7 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 		schema: `{"type":"object","additionalProperties":false,"required":["type"],"properties":{` +
 			`"type":{"type":"string","maxLength":256,"description":"type key, e.g. page or task"},` +
 			`"name":{"type":"string","maxLength":4096,"description":"display name. The object displays it above its body, so a markdown body that repeats it as a heading shows it twice"},` +
+			`"icon":` + apiV2IconMember + `,` +
 			`"properties":{"type":"object","maxProperties":128,"additionalProperties":{"type":["string","number","boolean","array","null"]},"description":"property key → value. ` + apiV2PropertyValues + `"},` +
 			`"layout_width_percent":{"type":"number","description":"Page width from 100 to 200 percent. Omit for the template or type default. Out-of-range values clamp with a warning."},` +
 			`"markdown":{"type":"string","maxLength":1048576,"description":"markdown body parsed into blocks server-side, part of the same single create (dry runs validate it too); at most 2048 parsed blocks. Start it at the first section: a leading heading that repeats the name is dropped, and with no name a leading # heading becomes the name"},` +
@@ -95,33 +124,27 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 			`"name":{"type":"string","minLength":1,"maxLength":4096,"description":"display name, singular. Required on POST; on PATCH send it only to rename"},` +
 			`"plural_name":{"type":"string","maxLength":4096},` +
 			`"layout_width_percent":{"type":["number","null"],"description":"Default width of pages of this type, from 100 (standard) to 200 (widest), including decimals. Out-of-range inputs clamp with a warning. On PATCH send null to clear the default."},` +
-			`"icon":{"type":"object","additionalProperties":false,"description":"give format plus its own member: emoji, name or file","properties":{` +
-			`"format":{"type":"string","enum":["emoji","icon","file"]},` +
-			`"emoji":{"type":"string","minLength":1,"maxLength":32},` +
-			`"name":{"type":"string","minLength":1,"maxLength":256,"description":"a built-in icon name, with format icon"},` +
-			`"file":{"type":"string","minLength":1,"maxLength":4096,"description":"id of an image object in this space, with format file"},` +
-			`"color":{` + v2IconColorProp + `}},` +
-			`"oneOf":[{"required":["format","emoji"],"properties":{"format":{"const":"emoji"}}},` +
-			`{"required":["format","name"],"properties":{"format":{"const":"icon"}}},` +
-			`{"required":["format","file"],"properties":{"format":{"const":"file"}}}]},` +
+			`"icon":` + apiV2IconMember + `,` +
 			`"layout":{"type":"string","enum":["basic","note","todo","profile","bookmark","set","collection"],"description":"the layout instances of this type get; basic unless you need another"},` +
 			`"api_key":{"type":"string","maxLength":256,"pattern":"^[a-zA-Z0-9_]+$","description":"the key object bodies name this type by; derived from the name when omitted"},` +
 			`"default_view":{"type":"string","enum":["table","list","gallery","kanban","calendar","graph"],"description":"how a set or collection of this type opens; applies to ones created after the change"},` +
-			`"default_template":{"type":"string","maxLength":256,"description":"id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it"},` +
+			`"default_template":{"type":"string","maxLength":256,"description":"id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it"},` +
 			`"property_definitions":{"type":"array","maxItems":128,"description":"the type's whole field list; an unknown name mints a property. On PATCH it replaces the list, so to change one field send an ops envelope with add_property to update_type instead, and to rename a property send {name} to update_property","items":{` +
 			`"type":"object","additionalProperties":false,"description":"names its property by name or by property, one of the two","properties":{` +
 			`"name":{"type":"string","minLength":1,"maxLength":128,"description":"the property's display name, e.g. Due date; an unknown one is created"},` +
 			`"property":{"type":"string","minLength":1,"maxLength":256,"description":"the property by the key the space serves, for one that exists"},` +
-			`"format":{"type":"string","enum":[` + v2PropertyFormatEnum + `],"description":"the new property's format; omit it and an unknown name is created as text"},` +
+			`"format":{"type":"string","enum":[` + v2PropertyFormatEnum + `],"description":"the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image"},` +
 			`"section":{"type":"string","enum":["featured","hidden"],"description":"featured shows the property on the object itself"},` +
-			`"options":{"type":"array","maxItems":100,"description":"select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true","items":{` +
+			`"options":{"type":"array","maxItems":100,"description":"select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true","items":{` +
 			`"type":"object","additionalProperties":false,"required":["name"],"properties":{` +
 			`"name":{"type":"string","minLength":1,"maxLength":4096},"color":{"type":"string","maxLength":64}}}}}}}}}`,
-		// no `options` here on purpose: declaring them needs
-		// ?create_missing_options=true, and an example that only works with a
-		// non-default query param is one a caller copies and gets refused.
-		// The `property` kind demonstrates options, where they need no flag.
-		example: `{"name":"Plant","plural_name":"Plants","icon":{"format":"emoji","emoji":"🌱"},"layout":"basic","property_definitions":[{"name":"Location","format":"select"},{"name":"Watered","format":"date","section":"featured"}]}`,
+		// A type the way it reads best in the app, because callers copy the
+		// example's shape: an icon, a status select whose options are listed in
+		// life-cycle order (they become the order of a kanban grouped by it), a
+		// date, a number, a url for an outside link, files for an image and an
+		// objects field linking another type. The options need no flag: they
+		// belong to a property this request creates.
+		example: `{"name":"Plant","plural_name":"Plants","icon":{"format":"emoji","emoji":"🌱"},"layout":"basic","property_definitions":[{"name":"Stage","format":"select","section":"featured","options":[{"name":"Seedling","color":"lime"},{"name":"Growing","color":"teal"},{"name":"Flowering","color":"pink"},{"name":"Dormant","color":"grey"}]},{"name":"Planted","format":"date","section":"featured"},{"name":"Water every (days)","format":"number"},{"name":"Care guide","format":"url"},{"name":"Photo","format":"files"},{"name":"Planted by","format":"objects"}]}`,
 	},
 	"type_document": {
 		endpoint: "POST /v2/spaces/{space_id}/types (the interchange document; kind `type` is the body to author one)",
@@ -133,7 +156,7 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 		// into `type_settings`. The key is `plant`, not the `task` this example
 		// carried before — `task` is a bundled type, so the endpoint refused
 		// its own published example with "type key is reserved".
-		example: `{"kind":"object_type","icon":{"format":"emoji","emoji":"🌱"},"properties":{"name":"Plant"},"type_settings":{"api_key":"plant","layout":"basic","plural_name":"Plants","property_definitions":[{"property":"Location","format":"select"},{"property":"Watered","format":"date","section":"featured"}]}}`,
+		example: `{"kind":"object_type","icon":{"format":"emoji","emoji":"🌱"},"properties":{"name":"Plant"},"type_settings":{"api_key":"plant","layout":"basic","plural_name":"Plants","property_definitions":[{"property":"Stage","format":"select","section":"featured","options":[{"name":"Seedling","color":"lime"},{"name":"Growing","color":"teal"},{"name":"Flowering","color":"pink"},{"name":"Dormant","color":"grey"}]},{"property":"Planted","format":"date","section":"featured"},{"property":"Water every (days)","format":"number"},{"property":"Care guide","format":"url"},{"property":"Photo","format":"files"},{"property":"Planted by","format":"objects"}]}}`,
 	},
 	// the document schema unnarrowed: what POST /v2/validate checks, a
 	// document of any kind. The create kinds (object, template,
@@ -167,7 +190,7 @@ var v2SchemaKinds = map[string]v2SchemaKind{
 			`"filter":{"type":"string","maxLength":4096,"description":"compact filter string (grammar on kind filters); the endpoint also accepts a recursive structured filters array, kept out of this schema so it stays simple to decode; see kind filters"},` +
 			`"sorts":{"type":"array","maxItems":10,"items":{"type":"object","additionalProperties":false,"required":["property"],"properties":{` +
 			`"property":{"type":"string","maxLength":256},"direction":{"type":"string","enum":["asc","desc"]},"empty_placement":{"type":"string","enum":["start","end"]}}}},` +
-			`"views":{"type":"array","maxItems":10,"description":"the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All","items":{"type":"object","required":["name"],"properties":{` + v2ViewCreateFieldsDef() + `,` + v2ViewColumnsListDef + `}}}}}`,
+			`"views":{"type":"array","maxItems":10,"description":"the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here; and except groups: a kanban here takes its columns in option order, and update_view can set them), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All","items":{"type":"object","required":["name"],"properties":{` + v2ViewCreateFieldsDef() + `,` + v2ViewColumnsListDef + `}}}}}`,
 		example: `{"name":"Open tasks","type":"task","filter":"done = false","sorts":[{"property":"due_date","direction":"asc"}]}`,
 	},
 	"collection": {
@@ -305,11 +328,22 @@ func (s *Service) SchemaIndex() v2model.SchemaIndex {
 			Url:      "/v2/schemas/ops/" + op,
 		})
 	}
+	for _, kind := range guideKinds() {
+		index.Guides = append(index.Guides, v2model.SchemaGuideEntry{
+			Kind:        kind,
+			Description: v2Guides[kind].description,
+			Url:         "/v2/schemas/" + kind,
+		})
+	}
 	return index
 }
 
-// SchemaKind implements GET /v2/schemas/{kind}.
+// SchemaKind implements GET /v2/schemas/{kind}: a schema kind, or a guide
+// (guides.go).
 func (s *Service) SchemaKind(kind string) (v2model.SchemaEntry, error) {
+	if entry, ok := guideEntry(kind); ok {
+		return entry, nil
+	}
 	return schemaKind(kind)
 }
 
@@ -340,8 +374,13 @@ func schemaKind(kind string) (v2model.SchemaEntry, error) {
 			kinds = append(kinds, k)
 		}
 		sort.Strings(kinds)
+		var issues []v2model.Issue
+		if tip, ok := schemaKindTip(kind, append(slices.Clone(kinds), guideKinds()...)); ok {
+			issues = append(issues, tip)
+		}
 		return v2model.SchemaEntry{}, v2model.NotFound(
-			fmt.Sprintf("unknown schema kind %q — available kinds: %s", kind, strings.Join(kinds, ", ")))
+			fmt.Sprintf("unknown schema kind %q — available kinds: %s; guides: %s", kind, strings.Join(kinds, ", "), strings.Join(guideKinds(), ", ")),
+			issues...)
 	}
 	schema := json.RawMessage(entry.schema)
 	if entry.schema == "" {

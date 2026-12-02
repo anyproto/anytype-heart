@@ -22,7 +22,8 @@ package wrapper
 // agent-tuned tip — the server's C6 hints survive through ToolError, the
 // ops→tool vocabulary translation has already run, and this layer adds the
 // two tips only a process boundary can know (the API server is unreachable;
-// the key was rejected — both "ask the user", not "change the call").
+// the key was rejected — both "ask the user", not "change the call"). A
+// request that ended unanswered carries its own text (NoAnswerError).
 // Protocol-level errors (unknown tool, malformed JSON) are JSON-RPC errors,
 // per spec; the unknown-tool message still lists the tier's tools.
 
@@ -551,7 +552,9 @@ func (s *MCPServer) toolList() string {
 // the ops→tool translation); this layer adds the two conditions whose fix
 // is outside the model's reach — both must say "ask the user", or a small
 // model burns its retries re-sending variants of a call that can never
-// succeed.
+// succeed. A request that ended unanswered already says what that means
+// (client.do classifies it where it failed), inside whatever the tool knows
+// about the rest of the call.
 func (s *MCPServer) errorText(err error) string {
 	var te *ToolError
 	if errors.As(err, &te) {
@@ -559,6 +562,10 @@ func (s *MCPServer) errorText(err error) string {
 			return te.Text + "\nfix: the API key was rejected — ask the user to check ANYTYPE_API_KEY (Anytype app → Settings → API keys); no change to the call will help"
 		}
 		return te.Text
+	}
+	var na *NoAnswerError
+	if errors.As(err, &na) {
+		return err.Error()
 	}
 	// not a ToolError: the request never reached the API server (transport)
 	// or failed wrapper-side; transport failures name the base URL so the

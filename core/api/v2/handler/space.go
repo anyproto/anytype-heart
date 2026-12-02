@@ -23,7 +23,7 @@ const maxSpaceRequestBody = 1 << 20 // 1 MiB
 // GetSpaceHandler reads one space
 //
 //	@Summary		Get a space
-//	@Description	Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.
+//	@Description	The Anytype app calls a space a channel. Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.
 //	@Id				get_space
 //	@Tags			Spaces
 //	@Produce		json
@@ -47,7 +47,7 @@ func GetSpaceHandler(s *v2service.Service) gin.HandlerFunc {
 // CreateSpaceHandler creates a space
 //
 //	@Summary		Create a space
-//	@Description	A retry the server already handled makes a second space unless it carries the same idempotency key. A dry run validates the body and stops there; creating a space cannot be simulated.
+//	@Description	The Anytype app calls a space a channel: create one when the user asks for a new channel. A retry with the same Idempotency-Key and body replays the first reply; the same key with another body gets 409 idempotency_conflict. A tool call has no key, so check list_spaces before repeating one whose outcome is unknown. A dry run validates the body and stops there; creating a space cannot be simulated.
 //	@Id				create_space
 //	@Tags			Spaces
 //	@Accept			json
@@ -83,7 +83,7 @@ func CreateSpaceHandler(s *v2service.Service) gin.HandlerFunc {
 // UpdateSpaceHandler updates a space
 //
 //	@Summary		Update a space
-//	@Description	At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.
+//	@Description	The Anytype app calls a space a channel. At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.
 //	@Id				update_space
 //	@Tags			Spaces
 //	@Accept			json

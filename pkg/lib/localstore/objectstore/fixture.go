@@ -21,6 +21,14 @@ type StoreFixture struct {
 	FullText ftsearch.FTSearch
 }
 
+// WrapFullText puts wrap(engine) in front of the full-text engine the store
+// itself queries (FulltextNameHits, the cross-space full-text read), so a
+// test can shape what the index answers; space indexes opened earlier keep
+// the engine they were opened with.
+func (fx *StoreFixture) WrapFullText(wrap func(ftsearch.FTSearch) ftsearch.FTSearch) {
+	fx.fts = wrap(fx.fts)
+}
+
 // func (fx *StoreFixture) TechSpaceId() string {
 // 	return fx.techSpaceIdProvider.TechSpaceId()
 // }

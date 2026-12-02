@@ -293,7 +293,7 @@ func TestUpdateViewOp(t *testing.T) {
 		fx.expectMutate(editRead(t, editSetDoc))
 
 		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
-			patchBody(`{"op":"update_view","set":{"groups":[]}}`), "", false, true)
+			patchBody(`{"op":"update_view","set":{"object_orders":[]}}`), "", false, true)
 
 		apiErr := v2Err(t, err)
 		assert.Contains(t, apiErr.Issues[0].Message, "output-only")
@@ -684,7 +684,7 @@ func TestUpdateViewSchema(t *testing.T) {
 func TestViewFamilyOps(t *testing.T) {
 	ctx := CtxWithFullIds(context.Background())
 
-	t.Run("bare insert_view appends a usable view: every property visible, latest first", func(t *testing.T) {
+	t.Run("bare insert_view appends a usable view: the name and own fields visible, latest first", func(t *testing.T) {
 		// given: the create-defaults decision — NOT the native CreateView
 		// default, which hides every column but name (the GO-5969 disease)
 		fx := newV2Fixture(t)

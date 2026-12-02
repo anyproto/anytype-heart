@@ -12,6 +12,7 @@ package v2service
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
@@ -361,15 +362,5 @@ func ambiguousInputIssue(what, input, path string, candidates []string) v2model.
 }
 
 func joinAnd(parts []string) string {
-	switch len(parts) {
-	case 0:
-		return ""
-	case 1:
-		return parts[0]
-	}
-	out := parts[0]
-	for _, p := range parts[1:] {
-		out += " and " + p
-	}
-	return out
+	return strings.Join(parts, " and ")
 }

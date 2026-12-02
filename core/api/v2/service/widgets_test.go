@@ -1594,3 +1594,185 @@ func TestWidgetArchivedTargetRepairKeepsThePreview(t *testing.T) {
 		assert.Equal(t, []v2model.Ref{want}, e.Issues[0].SeeAlso, "dryRun=%v", dryRun)
 	}
 }
+
+// TestV2SpaceSidebarRefusalIsWordedPerOperation: a member who cannot change
+// a sidebar is told, per operation and per scope, what applies. A create the
+// space sidebar refuses names how a personal pin differs — no resend body is
+// composed; an update or a delete is told only who can change the widget's
+// own root; a refusal under the lock names the root it met.
+func TestV2SpaceSidebarRefusalIsWordedPerOperation(t *testing.T) {
+	ctx := context.Background()
+	writer := func(t *testing.T) *v2Fixture {
+		fx := newV2Fixture(t)
+		fx.addWidgetTarget(t, "page1", model.ObjectType_basic)
+		fx.addWidgetTarget(t, "query1", model.ObjectType_set)
+		fx.allowWidgets(apicore.WidgetScopeSpace, false)
+		fx.allowWidgets(apicore.WidgetScopePersonal, true)
+		fx.holdWidgets(apicore.WidgetScopeSpace, widgetEntry("w1", "space", "page2", model.BlockContentWidget_Tree, 6))
+		fx.holdWidgets(apicore.WidgetScopePersonal)
+		return fx
+	}
+	forbidden := func(t *testing.T, err error) string {
+		t.Helper()
+		e := v2Err(t, err)
+		require.Equal(t, http.StatusForbidden, e.Status)
+		assert.Equal(t, v2model.CodeForbidden, e.Code)
+		return e.Message
+	}
+
+	t.Run("a create names how a personal pin differs", func(t *testing.T) {
+		fx := writer(t)
+
+		_, err := fx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "query1", Scope: "space", Layout: strPtr("view"), ViewId: "v1", Before: strPtr("w1")}, false)
+
+		message := forbidden(t, err)
+		assert.Contains(t, message, "only by the space owner or an admin")
+		assert.Contains(t, message, "scope personal")
+		assert.Contains(t, message, "can write in the space")
+		assert.Contains(t, message, "no view_id")
+		assert.Contains(t, message, "after or before must name a widget of the personal sidebar")
+		assert.NotContains(t, message, "same body", "no resend body is composed")
+	})
+
+	t.Run("each clause is one the personal sidebar enforces", func(t *testing.T) {
+		fx := writer(t)
+
+		_, err := fx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "query1", Scope: "personal", Layout: strPtr("view"), ViewId: "v1"}, true)
+		assert.Equal(t, "/view_id", v2Err(t, err).Issues[0].Path)
+
+		_, err = fx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "page1", Scope: "personal", Before: strPtr("w1")}, true)
+		assert.Equal(t, "/before", v2Err(t, err).Issues[0].Path)
+
+		got, err := fx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "query1", Scope: "personal", Layout: strPtr("view")}, true)
+		require.NoError(t, err, "with those rules followed, the personal pin is accepted")
+		assert.Equal(t, "personal", got.Scope)
+	})
+
+	t.Run("an update or a delete of a space widget names who can, and no other scope", func(t *testing.T) {
+		fx := writer(t)
+
+		_, err := fx.UpdateWidget(ctx, testSpaceId, "w1", "", v2model.UpdateWidgetRequest{Limit: intPtr(10)}, false)
+		message := forbidden(t, err)
+		assert.Contains(t, message, "only by the space owner or an admin")
+		assert.NotContains(t, message, "personal")
+
+		_, err = fx.DeleteWidget(ctx, testSpaceId, "w1", "", false)
+		message = forbidden(t, err)
+		assert.Contains(t, message, "only by the space owner or an admin")
+		assert.NotContains(t, message, "personal")
+	})
+
+	t.Run("under the lock: a space create keeps its instruction", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.addWidgetTarget(t, "page1", model.ObjectType_basic)
+		fx.allowWidgets(apicore.WidgetScopeSpace, true)
+		fx.holdWidgets(apicore.WidgetScopeSpace)
+		fx.widgetsMock.EXPECT().CreateWidget(mock.Anything, testSpaceId, apicore.WidgetScopeSpace, mock.Anything).
+			Return(apicore.WidgetEntry{}, restriction.ErrRestricted)
+
+		_, err := fx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "page1", Scope: "space"}, false)
+
+		message := forbidden(t, err)
+		assert.Contains(t, message, "create widget: ")
+		assert.Contains(t, message, "scope personal")
+	})
+
+	t.Run("under the lock: a space update or delete names who can", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.allowWidgets(apicore.WidgetScopeSpace, true)
+		fx.holdWidgets(apicore.WidgetScopeSpace, widgetEntry("w1", "space", "page2", model.BlockContentWidget_Tree, 6))
+		fx.holdWidgets(apicore.WidgetScopePersonal)
+		fx.widgetsMock.EXPECT().UpdateWidget(mock.Anything, testSpaceId, apicore.WidgetScopeSpace, "w1", mock.Anything).
+			Return(apicore.WidgetEntry{}, restriction.ErrRestricted)
+		fx.widgetsMock.EXPECT().DeleteWidget(mock.Anything, testSpaceId, apicore.WidgetScopeSpace, "w1", mock.Anything).
+			Return(apicore.WidgetEntry{}, restriction.ErrRestricted)
+
+		_, err := fx.UpdateWidget(ctx, testSpaceId, "w1", "", v2model.UpdateWidgetRequest{Limit: intPtr(10)}, false)
+		message := forbidden(t, err)
+		assert.Contains(t, message, "update widget: ")
+		assert.Contains(t, message, "only by the space owner or an admin")
+		assert.NotContains(t, message, "personal")
+
+		_, err = fx.DeleteWidget(ctx, testSpaceId, "w1", "", false)
+		message = forbidden(t, err)
+		assert.Contains(t, message, "delete widget: ")
+		assert.NotContains(t, message, "personal")
+	})
+
+	t.Run("under the lock: a personal write names the personal requirement", func(t *testing.T) {
+		// an editor who became a viewer between the gate and the write
+		newFx := func(t *testing.T) *v2Fixture {
+			fx := newV2Fixture(t)
+			fx.addWidgetTarget(t, "page1", model.ObjectType_basic)
+			fx.allowWidgets(apicore.WidgetScopePersonal, true)
+			fx.holdWidgets(apicore.WidgetScopeSpace)
+			fx.holdWidgets(apicore.WidgetScopePersonal, widgetEntry("p1", "personal", "page3", model.BlockContentWidget_Tree, 6))
+			return fx
+		}
+		personal := func(t *testing.T, err error, op string) {
+			message := forbidden(t, err)
+			assert.Contains(t, message, op+": ")
+			assert.Contains(t, message, "cannot write in the space")
+			assert.NotContains(t, message, "space sidebar")
+		}
+
+		fx := newFx(t)
+		fx.widgetsMock.EXPECT().CreateWidget(mock.Anything, testSpaceId, apicore.WidgetScopePersonal, mock.Anything).
+			Return(apicore.WidgetEntry{}, restriction.ErrRestricted)
+		_, err := fx.CreateWidget(ctx, testSpaceId, v2model.CreateWidgetRequest{Target: "page1", Scope: "personal"}, false)
+		personal(t, err, "create widget")
+
+		fx = newFx(t)
+		fx.widgetsMock.EXPECT().UpdateWidget(mock.Anything, testSpaceId, apicore.WidgetScopePersonal, "p1", mock.Anything).
+			Return(apicore.WidgetEntry{}, restriction.ErrRestricted)
+		_, err = fx.UpdateWidget(ctx, testSpaceId, "p1", "", v2model.UpdateWidgetRequest{Limit: intPtr(10)}, false)
+		personal(t, err, "update widget")
+
+		fx = newFx(t)
+		fx.widgetsMock.EXPECT().DeleteWidget(mock.Anything, testSpaceId, apicore.WidgetScopePersonal, "p1", mock.Anything).
+			Return(apicore.WidgetEntry{}, restriction.ErrRestricted)
+		_, err = fx.DeleteWidget(ctx, testSpaceId, "p1", "", false)
+		personal(t, err, "delete widget")
+	})
+}
+
+// TestWidgetLayoutTipIsOneTheTargetTakes: a misspelled layout's did-you-mean
+// is built from the layouts the TARGET takes. "veiw" on a page used to tip
+// "view", which the page cannot render: following the tip was accepted and
+// silently replaced by the tree fallback, a different widget than asked for.
+func TestWidgetLayoutTipIsOneTheTargetTakes(t *testing.T) {
+	create := func(t *testing.T, layout model.ObjectTypeLayout, sent string) *v2model.Error {
+		fx := newV2Fixture(t)
+		fx.addWidgetTarget(t, "target1", layout)
+		fx.allowWidgets(apicore.WidgetScopePersonal, true)
+		fx.holdWidgets(apicore.WidgetScopePersonal)
+		_, err := fx.CreateWidget(context.Background(), testSpaceId,
+			v2model.CreateWidgetRequest{Target: "target1", Scope: "personal", Layout: strPtr(sent)}, true)
+		return v2Err(t, err)
+	}
+
+	t.Run("a page target: no tip toward a layout it cannot render", func(t *testing.T) {
+		apiErr := create(t, model.ObjectType_basic, "veiw")
+
+		require.Len(t, apiErr.Issues, 1)
+		issue := apiErr.Issues[0]
+		assert.Equal(t, "/layout", issue.Path)
+		assert.NotContains(t, issue.Message, `"view"`)
+		assert.Contains(t, issue.Message, "this target takes tree, link")
+	})
+
+	t.Run("a page target: a tip toward a layout it takes", func(t *testing.T) {
+		apiErr := create(t, model.ObjectType_basic, "tre")
+
+		require.Len(t, apiErr.Issues, 1)
+		assert.Contains(t, apiErr.Issues[0].Message, `did you mean "tree"`)
+		assert.Equal(t, "allowed: tree, link", apiErr.Issues[0].Hint)
+	})
+
+	t.Run("a query target: view is a layout it takes, so it is tipped", func(t *testing.T) {
+		apiErr := create(t, model.ObjectType_set, "veiw")
+
+		require.Len(t, apiErr.Issues, 1)
+		assert.Contains(t, apiErr.Issues[0].Message, `did you mean "view"`)
+	})
+}

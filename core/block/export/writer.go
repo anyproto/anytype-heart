@@ -14,6 +14,8 @@ import (
 
 	"github.com/gosimple/slug"
 
+	"github.com/anyproto/anytype-heart/core/converter/md"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/mill"
 	"github.com/anyproto/anytype-heart/util/anyerror"
 )
@@ -241,15 +243,24 @@ type deepLinkNamer struct {
 	spaceId    string
 }
 
+// UnresolvedObjectLink links an object the export holds no details for by
+// its id, as Get links every object (md.UnresolvedObjectLinker): the link
+// needs nothing but the id, so an unsynced target still reads as a link.
+var _ md.UnresolvedObjectLinker = (*deepLinkNamer)(nil)
+
+func (fn *deepLinkNamer) UnresolvedObjectLink(objectId string) string {
+	return domain.ObjectDeepLink(fn.spaceId, objectId)
+}
+
 func (fn *deepLinkNamer) Get(path, hash, title, ext string) (name string) {
 	if ext == ".md" {
 		// object links via deeplink to the app
-		return "anytype://object?objectId=" + hash + "&spaceId=" + fn.spaceId
+		return domain.ObjectDeepLink(fn.spaceId, hash)
 	}
 
 	// files links via gateway
 	if fn.gatewayUrl.Host == "" {
-		return "anytype://object?objectId=" + hash + "&spaceId=" + fn.spaceId
+		return domain.ObjectDeepLink(fn.spaceId, hash)
 	}
 	u := fn.gatewayUrl
 	if mill.IsImageExt(ext) {

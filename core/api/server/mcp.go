@@ -48,11 +48,22 @@ const (
 	// mcpMaxQueue bounds the calls waiting on one session's serialized
 	// runner; past it a call is refused with 429 instead of queueing.
 	mcpMaxQueue = 8
-	// mcpCallTimeout bounds one tool call end to end.
+	// mcpCallTimeout bounds one tool call end to end, from its arrival: the
+	// wait for a slot and the body's arrival count against it.
 	mcpCallTimeout = 60 * time.Second
 	// mcpMaxCallsPerKey bounds the calls one key has in flight across all
 	// tiers and sessions, taken before the body is read.
 	mcpMaxCallsPerKey = 8
+	// mcpAdmitWait bounds how long a call over mcpMaxCallsPerKey waits for
+	// one of the key's slots before it is refused with 429. Clients fire
+	// parallel read bursts (a read-back of every object they just made), and
+	// refusing the ninth call at once failed calls a moment's wait would
+	// have served.
+	mcpAdmitWait = 30 * time.Second
+	// mcpMaxWaitingPerKey bounds the calls one key may have waiting for a
+	// slot; past it a call is refused at once, so a runaway client cannot
+	// park an unbounded number of requests.
+	mcpMaxWaitingPerKey = 64
 )
 
 // mcpProtocolVersions are the revisions the HTTP delivery answers, oldest
@@ -78,37 +89,127 @@ type mcpSession struct {
 type mcpSessions struct {
 	mu        sync.Mutex
 	byId      map[string]*mcpSession
-	gates     map[string]chan struct{}
+	gates     map[string]*mcpKeyGate
 	now       func() time.Time
 	idle      time.Duration
 	maxTotal  int
 	maxPerKey int
 	callsPer  int
+	// admitWait and maxWaiting are mcpAdmitWait and mcpMaxWaitingPerKey,
+	// fields so a test can shorten the wait
+	admitWait  time.Duration
+	maxWaiting int
+	// granted, when set, runs as a call is granted a slot and before admit
+	// rechecks that the call is still live: a test seam, nil in production
+	granted func()
+}
+
+// mcpKeyGate is one key's call slots and the count of calls waiting for one.
+type mcpKeyGate struct {
+	slots   chan struct{}
+	waiting int // guarded by mcpSessions.mu
 }
 
 func newMCPSessions() *mcpSessions {
-	return &mcpSessions{byId: map[string]*mcpSession{}, gates: map[string]chan struct{}{}, now: time.Now,
-		idle: mcpSessionIdle, maxTotal: mcpMaxSessions, maxPerKey: mcpMaxSessionsPerKey, callsPer: mcpMaxCallsPerKey}
+	return &mcpSessions{byId: map[string]*mcpSession{}, gates: map[string]*mcpKeyGate{}, now: time.Now,
+		idle: mcpSessionIdle, maxTotal: mcpMaxSessions, maxPerKey: mcpMaxSessionsPerKey, callsPer: mcpMaxCallsPerKey,
+		admitWait: mcpAdmitWait, maxWaiting: mcpMaxWaitingPerKey}
 }
 
 var errMCPSessionCap = errors.New("too many MCP sessions")
 
-// admit takes one of the key's call slots without waiting, before anything
-// about the request is read; the returned release gives it back.
-func (m *mcpSessions) admit(key string) (func(), bool) {
+// mcpRefusal is why admit turned a call away, and the HTTP status that says it.
+type mcpRefusal struct {
+	status  int
+	message string
+}
+
+// admit takes one of the key's call slots before anything about the request
+// is read; the returned release gives it back. A key at its limit queues:
+// the call waits for a slot up to admitWait, and gives up early when its
+// request ends (ctx) or the server closes (closing, nil for never). It is
+// refused when the wait runs out, or at once when maxWaiting calls of the
+// key are already waiting; the refusal says which.
+//
+// A slot granted to a call that ended, or on a server that closed, while it
+// waited goes straight back: select picks among ready cases at random, so a
+// slot and the end of the request can arrive together, and a call nobody
+// will answer must not hold a slot the next waiter could use.
+func (m *mcpSessions) admit(ctx context.Context, closing <-chan struct{}, key string) (func(), *mcpRefusal) {
 	m.mu.Lock()
 	gate, ok := m.gates[key]
 	if !ok {
-		gate = make(chan struct{}, m.callsPer)
+		gate = &mcpKeyGate{slots: make(chan struct{}, m.callsPer)}
 		m.gates[key] = gate
 	}
 	m.mu.Unlock()
-	select {
-	case gate <- struct{}{}:
-		return func() { <-gate }, true
-	default:
-		return nil, false
+	release := func() { <-gate.slots }
+	busy := fmt.Sprintf("too many MCP calls in flight for this key: at most %d run at once", m.callsPer)
+	granted := func() (func(), *mcpRefusal) {
+		if m.granted != nil {
+			m.granted()
+		}
+		if refusal := mcpCallEnded(ctx, closing, busy); refusal != nil {
+			release()
+			return nil, refusal
+		}
+		return release, nil
 	}
+	select {
+	case gate.slots <- struct{}{}:
+		return granted()
+	default:
+	}
+	m.mu.Lock()
+	if gate.waiting >= m.maxWaiting {
+		m.mu.Unlock()
+		return nil, &mcpRefusal{http.StatusTooManyRequests,
+			fmt.Sprintf("%s, and %d more are already waiting; retry once fewer calls are running", busy, m.maxWaiting)}
+	}
+	gate.waiting++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		gate.waiting--
+		m.mu.Unlock()
+	}()
+	timer := time.NewTimer(m.admitWait)
+	defer timer.Stop()
+	select {
+	case gate.slots <- struct{}{}:
+		return granted()
+	case <-timer.C:
+		return nil, &mcpRefusal{http.StatusTooManyRequests,
+			fmt.Sprintf("%s, and this call waited %s for one without getting it; retry once fewer calls are running", busy, m.admitWait)}
+	case <-ctx.Done():
+		return nil, mcpCallEnded(ctx, closing, busy)
+	case <-closing:
+		return nil, mcpCallEnded(ctx, closing, busy)
+	}
+}
+
+// mcpCallEnded is the refusal for a call that can no longer be served: the
+// server is closing, or the request ended. Nil while the call is live.
+func mcpCallEnded(ctx context.Context, closing <-chan struct{}, busy string) *mcpRefusal {
+	select {
+	case <-closing:
+		return &mcpRefusal{http.StatusServiceUnavailable, "the API server is shutting down; retry once it is back"}
+	default:
+	}
+	if ctx.Err() != nil {
+		return &mcpRefusal{http.StatusTooManyRequests, busy + ", and the request ended while it waited"}
+	}
+	return nil
+}
+
+// mcpClosing is the signal that this server is closing: every shutdown and
+// rebind of the API calls CloseStreams on the server it replaces, before
+// the HTTP server's own Shutdown, which neither cancels a request still
+// waiting for a slot nor answers it.
+func (srv *Server) mcpClosing() <-chan struct{} {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return srv.streamsClosingLocked()
 }
 
 // reserve admits a new session for key on tier, or refuses at a cap,
@@ -286,11 +387,13 @@ func mcpPreamble(c *gin.Context) (wrapper.Tier, bool) {
 // errBodyTimeout is a request body that did not arrive in time.
 var errBodyTimeout = errors.New("request body read timed out")
 
-// readBodyWithin reads at most limit bytes within d. The read deadline is
-// set on the connection where the server supports it; the timer is the
-// backstop that ends the wait regardless.
-func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error) {
-	_ = http.NewResponseController(c.Writer).SetReadDeadline(time.Now().Add(d))
+// readBodyBy reads at most limit bytes, and gives up at by. The read
+// deadline is set on the connection where the server supports it; the
+// timer is the backstop that ends the wait regardless.
+func readBodyBy(c *gin.Context, limit int64, by time.Time) ([]byte, error) {
+	if err := http.NewResponseController(c.Writer).SetReadDeadline(by); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return nil, fmt.Errorf("set the read deadline: %w", err)
+	}
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	type read struct {
 		data []byte
@@ -301,7 +404,7 @@ func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error
 		data, err := io.ReadAll(body)
 		done <- read{data, err}
 	}()
-	timer := time.NewTimer(d)
+	timer := time.NewTimer(time.Until(by))
 	defer timer.Stop()
 	select {
 	case r := <-done:
@@ -314,21 +417,40 @@ func readBodyWithin(c *gin.Context, limit int64, d time.Duration) ([]byte, error
 // mcpBodyTimeout bounds how long one message may take to arrive.
 var mcpBodyTimeout = 10 * time.Second
 
+// mcpBodyDeadline is when a call's body must have arrived: mcpBodyTimeout
+// from now, but never past the call's own deadline, so a slow body cannot
+// carry the call past it. callBound reports that the call's deadline is the
+// nearer one.
+func mcpBodyDeadline(now, call time.Time) (by time.Time, callBound bool) {
+	by = now.Add(mcpBodyTimeout)
+	if call.Before(by) {
+		return call, true
+	}
+	return by, false
+}
+
 // handleMCPPost serves one message. The order is the admission contract:
-// the key's call slot is taken before the body is read; the message is
-// classified before anything is built for it; a session is reserved
-// against the caps before its runner exists; and the slot is given back
-// only when every handler the call started has returned.
+// the key's call slot is taken before the body is read (a key at its limit
+// waits for one, boundedly); the message is classified before anything is
+// built for it; a session is reserved against the caps before its runner
+// exists; and the slot is given back only when every handler the call
+// started has returned.
+//
+// A call has one deadline, mcpCallTimeout from its arrival, fixed before it
+// is admitted. The wait for a slot, the body's arrival and the run all
+// count against it: the body read stops at it, and the handler runs under a
+// context that carries it, so a call that queued and then sent its body
+// slowly is answered by the same moment as one that did neither.
 func (srv *Server) handleMCPPost(c *gin.Context) {
+	deadline := time.Now().Add(mcpCallTimeout)
 	tier, ok := mcpPreamble(c)
 	if !ok {
 		return
 	}
 	bearer := bearerOf(c)
-	releaseKey, ok := srv.mcp.admit(bearer)
-	if !ok {
-		mcpRefuse(c, http.StatusTooManyRequests,
-			fmt.Sprintf("too many MCP calls in flight for this key (at most %d) — wait for one to finish", srv.mcp.callsPer))
+	releaseKey, refusal := srv.mcp.admit(c.Request.Context(), srv.mcpClosing(), bearer)
+	if refusal != nil {
+		mcpRefuse(c, refusal.status, refusal.message)
 		return
 	}
 	var releases []func()
@@ -340,12 +462,16 @@ func (srv *Server) handleMCPPost(c *gin.Context) {
 	})
 	defer lease.Done()
 
-	body, err := readBodyWithin(c, wrapper.MCPMaxMessageBytes, mcpBodyTimeout)
+	bodyBy, callBound := mcpBodyDeadline(time.Now(), deadline)
+	body, err := readBodyBy(c, wrapper.MCPMaxMessageBytes, bodyBy)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		switch {
 		case errors.As(err, &tooLarge):
 			mcpRefuse(c, http.StatusRequestEntityTooLarge, fmt.Sprintf("one MCP message may be at most %d bytes", wrapper.MCPMaxMessageBytes))
+		case errors.Is(err, errBodyTimeout) && callBound:
+			mcpRefuse(c, http.StatusRequestTimeout,
+				fmt.Sprintf("the message did not arrive within the call's %s limit, which counts the wait for a slot", mcpCallTimeout))
 		case errors.Is(err, errBodyTimeout):
 			mcpRefuse(c, http.StatusRequestTimeout, fmt.Sprintf("the message did not arrive within %s", mcpBodyTimeout))
 		default:
@@ -424,7 +550,7 @@ func (srv *Server) handleMCPPost(c *gin.Context) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(WithCallLease(c.Request.Context(), lease), mcpCallTimeout)
+	ctx, cancel := context.WithDeadline(WithCallLease(c.Request.Context(), lease), deadline)
 	defer cancel()
 	handled := server.HandleMessage(ctx, body)
 	if session != nil && handled.Kind == wrapper.MessageRequest && handled.Method == "initialize" {

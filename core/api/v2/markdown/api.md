@@ -119,6 +119,20 @@ key. Joining another space can make it ambiguous. Use `?ids=full` whenever a
 space reference will be stored outside the API. The spaces stream serves full
 ids only, for the same reason.
 
+Object, collection, query and template creates return `link`, the
+`anytype://` deep link that opens the new object in the Anytype app, and so
+does every object read. A dry run creates nothing and returns no `link`. It
+always carries full ids, so it is the form to store or give to a person.
+
+In new content, that is an object create or inserted blocks, a link of
+exactly the form `anytype://object?objectId=<id>&spaceId=<this space>`, with
+no other parameter such as `cid`, `key` or `messageId`, is stored as an
+object link, which counts toward the object's links and the target's
+backlinks. This includes a document copied from a read: its same-space links
+become object links, so the copy can link objects its source did not, and
+those objects gain backlinks. Edits of existing blocks keep links as they
+are.
+
 ## Read and search efficiently
 
 Object reads return the editable document by default. For a smaller read:
@@ -135,6 +149,14 @@ List and search rows are compact: `id`, `name`, `type`, and the properties
 you request. They do not embed a type object. Request the fields you need
 instead of reading every object separately. A search row also carries
 `discussion`, the chat id of the object's comment thread, when it has one.
+
+A search with a `query` and neither `type` nor filters also returns the types
+whose name or plural name matches, first, as rows with `kind: "type"`, the
+type `key` and its `plural_name` (empty when the type has none). Search the
+space with that key as `type` to list the type's objects, or create an object
+with it. These rows count toward `total`, `offset` and `limit` like any other
+row. Matching is full-text search over type names, not a listing: list a
+space's types to see them all.
 
 Lists use `offset` and `limit`, with 25 rows by default. Responses include
 `total` and `has_more`, plus a narrowing hint when truncated. Chat messages

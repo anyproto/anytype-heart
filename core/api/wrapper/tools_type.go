@@ -586,7 +586,7 @@ func (r *Runner) runCreateType(ctx context.Context, session *Session, args map[s
 			// model told only "the type was NOT created" has no way to know
 			// whether re-running duplicates them (it does not — a re-run
 			// reuses what is there)
-			return nil, suffixToolError(err, mintResidueNote(minted))
+			return nil, suffixToolError(err, residueNote(err, minted))
 		}
 		if key == "" {
 			// An empty stored slug is an authoritative server outcome, not a
@@ -611,7 +611,7 @@ func (r *Runner) runCreateType(ctx context.Context, session *Session, args map[s
 		// distinct from the pre-flight's failure, which leaves NOTHING: by
 		// here the mints above are permanent, and the two used to read
 		// identically
-		return nil, suffixToolError(createTypeNameRepair(name, err), mintResidueNote(minted))
+		return nil, suffixToolError(createTypeNameRepair(name, err), residueNote(err, minted))
 	}
 	return createTypeReceipt(name, plans, result, false), nil
 }
@@ -652,6 +652,16 @@ func (r *Runner) createTypeRequest(ctx context.Context, session *Session, spaceI
 		return nil, err
 	}
 	return &result, nil
+}
+
+// residueNote is mintResidueNote for a failed write: when that write got
+// no answer, its own text says it may yet be applied, so "nothing was
+// created" is no longer known.
+func residueNote(err error, minted []string) string {
+	if len(minted) == 0 && unconfirmedWrite(err) {
+		return ""
+	}
+	return mintResidueNote(minted)
 }
 
 // mintResidueNote names the properties this call created before it failed.

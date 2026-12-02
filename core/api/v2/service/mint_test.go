@@ -233,7 +233,7 @@ func TestV2TypeMintCollisionCheck(t *testing.T) {
 		apiErr := v2ErrWithIssue(t, err)
 		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
 		require.NotEmpty(t, apiErr.Issues)
-		assert.Contains(t, apiErr.Issues[0].Message, "bundled type")
+		assert.Contains(t, apiErr.Issues[0].Message, "the built-in type")
 	})
 
 	t.Run("type corpses vacate the namespace", func(t *testing.T) {

@@ -131,6 +131,11 @@ type FTSearch interface {
 	SearchChat(spaceId string, chatId string, query string, creators []string, limit int) (results []*DocumentMatch, err error)
 	// NamePrefixSearch special prefix case search
 	NamePrefixSearch(spaceId string, query string, limit int) (results []*DocumentMatch, err error)
+	// SearchNames runs Search, without highlights, over name and plural-name
+	// docs ("objectId/r/name", "objectId/r/pluralName") only, so names don't
+	// compete with body text for the limit and a hit's path is always one of
+	// the two. Empty spaceId searches all spaces.
+	SearchNames(spaceId string, query string, limit int) (results []*DocumentMatch, err error)
 	ListByIdPrefix(prefix string) (ids []string, err error)
 	// ListIdsBySpace returns up to limit document ids belonging to the space;
 	// callers that need the full set must pass a sufficient limit or
@@ -714,6 +719,20 @@ func (f *ftSearch) NamePrefixSearch(spaceId, query string, limit int) ([]*Docume
 	// the prefix search consumers don't use text fragments, so skip the
 	// expensive highlight generation entirely
 	return f.performSearch(spaceId, query, limit, false, f.buildObjectQuery)
+}
+
+func (f *ftSearch) SearchNames(spaceId, query string, limit int) ([]*DocumentMatch, error) {
+	return f.performSearch(spaceId, query, limit, false, func(qb *tantivy.QueryBuilder, query string) {
+		// the doc id tokenizes to its parts, so a relation doc carries its key
+		// as a term (as buildObjectQuery relies on); boost 0 keeps the
+		// restriction out of the score, which stays the detailed query's
+		qb.BooleanQuery(tantivy.Must, qb.NestedBuilder().
+			Query(tantivy.Should, fieldId, bundle.RelationKeyName.String(), tantivy.TermQuery, 0.0).
+			Query(tantivy.Should, fieldId, bundle.RelationKeyPluralName.String(), tantivy.TermQuery, 0.0),
+			0.0,
+		)
+		f.buildDetailedQuery(qb, query)
+	})
 }
 
 func (f *ftSearch) Search(spaceId, query string, limit int, withHighlights bool) ([]*DocumentMatch, error) {

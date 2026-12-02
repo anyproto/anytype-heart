@@ -352,11 +352,11 @@ func EtagMatches(ifMatch string, heads []string) bool {
 
 // envelopeKeyOrder is the canonical top-level key order of v2 response
 // envelopes: the AnyBlock document order (SPEC §2) with the v2 additions
-// (etag, discussion, outline, markdown, warnings) slotted in. Unknown keys append
+// (etag, link, discussion, outline, markdown, warnings) slotted in. Unknown keys append
 // alphabetically after these.
 var envelopeKeyOrder = []string{
 	"$schema", "formatVersion", "etag", "kind", "id", "type", "template_for", "key",
-	"discussion", "properties", "type_properties", "refs", "outline", "blocks", "items",
+	"link", "discussion", "properties", "type_properties", "refs", "outline", "blocks", "items",
 	"store", "root", "markdown", "warnings",
 }
 

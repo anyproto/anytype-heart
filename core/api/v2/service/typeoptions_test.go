@@ -52,17 +52,21 @@ func TestV2TypeDeclaredOptionsAreNotSilentlyDropped(t *testing.T) {
 			"the declared vocabulary must be reported as created, not dropped")
 	})
 
-	t.Run("without consent the request is refused, never silently accepted", func(t *testing.T) {
+	t.Run("without consent too: the vocabulary is the new property's definition", func(t *testing.T) {
 		// given
 		fx := newV2Fixture(t)
 
 		// when
-		_, err := fx.CreateType(context.Background(), testSpaceId, []byte(body), true, false)
+		result, err := fx.CreateType(context.Background(), testSpaceId, []byte(body), true, false)
 
-		// then
-		require.Error(t, err, "declared options with no create consent must refuse")
-		apiErr := v2Err(t, err)
-		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+		// then: still reported, never dropped
+		require.NoError(t, err)
+		require.NotNil(t, result.Created)
+		names := make([]string, 0, len(result.Created.Options))
+		for _, o := range result.Created.Options {
+			names = append(names, o.Name)
+		}
+		assert.Equal(t, []string{"Summer", "Autumn"}, names, "reported in the order declared")
 	})
 }
 
@@ -139,8 +143,11 @@ func TestV2CreateTypeNamesEveryMisplacedField(t *testing.T) {
 // the debris. The assertion is on the absence of the mint, not on the refusal:
 // a refusal that still writes is the bug.
 func TestV2CreateTypeRefusesBeforeMintingAnything(t *testing.T) {
-	// given: a type declaring a select vocabulary, with no consent to create it
+	// given: a type minting one property and declaring a new option on an
+	// existing one, with no consent to create it (the options of a property
+	// the request creates need none; a new name on one that exists does)
 	fx := newV2Fixture(t)
+	fx.addSelectProperty(t)
 	minted := 0
 	fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
 		RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
@@ -152,7 +159,8 @@ func TestV2CreateTypeRefusesBeforeMintingAnything(t *testing.T) {
 		}).Maybe()
 
 	body := []byte(`{"name":"Plant","property_definitions":[` +
-		`{"name":"Location","format":"select","options":[{"name":"Balcony"}]}]}`)
+		`{"name":"Location","format":"select"},` +
+		`{"property":"severity","format":"select","options":[{"name":"Balcony"}]}]}`)
 
 	// when: a real run, consent withheld (the documented default)
 	_, err := fx.CreateType(context.Background(), testSpaceId, body, false, false)
@@ -368,6 +376,25 @@ func TestV2UpdateTypeReportsDetachedProperties(t *testing.T) {
 		assert.Contains(t, result.Warnings[0].Message, "replaces the type's whole field list")
 		assert.Contains(t, result.Warnings[0].Message, "location")
 		assert.Equal(t, "/type_settings/property_definitions", result.Warnings[0].Path)
+	})
+
+	t.Run("the flat body's warning names the member the flat body sent", func(t *testing.T) {
+		// given
+		fx := newTypeFixture(t)
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "type-plant").
+			Return(apicore.ObjectRead{Heads: []string{"headX"}}, nil).Maybe()
+
+		// when: the same call in the flat body the create verb takes
+		result, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", []byte(`{"property_definitions":[{"property":"harvest_season","format":"select"}]}`),
+			true, true)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, result.Removed)
+		require.NotEmpty(t, result.Warnings)
+		assert.Contains(t, result.Warnings[0].Message, "replaces the type's whole field list")
+		assert.Equal(t, "/property_definitions", result.Warnings[0].Path, "a flat body has no type_settings member to point at")
 	})
 
 	t.Run("re-sending the complete list detaches nothing", func(t *testing.T) {
