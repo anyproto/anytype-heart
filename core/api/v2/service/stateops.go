@@ -1504,6 +1504,10 @@ func (a *v2StateApplier) propEntries() ([]propertyEntry, error) {
 	if !a.liveEntriesLoaded {
 		a.liveEntriesLoaded = true
 		a.liveEntries, a.liveEntriesErr = a.s.liveProperties(a.spaceId)
+		// a dry run's planned properties answer as the minted ones will
+		if a.liveEntriesErr == nil && a.resolvers != nil && a.resolvers.dryRun {
+			a.liveEntries = append(slices.Clip(a.liveEntries), a.resolvers.plannedEntries()...)
+		}
 	}
 	return a.liveEntries, a.liveEntriesErr
 }

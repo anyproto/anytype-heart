@@ -3,6 +3,7 @@ package v2service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -471,7 +472,7 @@ func TestV2ViewGroupsReadInNames(t *testing.T) {
 			{GroupId: "empty", Index: 1, BackgroundColor: "grey"},
 			{GroupId: "opt-gone", Index: 2},
 			{GroupId: "opt-upcoming", Index: 3},
-			{GroupId: "opt-upcoming-twin", Index: 4},
+			{GroupId: "opt-upcoming-twin", Index: 4, Hidden: true},
 			{GroupId: "opt-suggested", Index: 5},
 		}}},
 	}
@@ -487,7 +488,9 @@ func TestV2ViewGroupsReadInNames(t *testing.T) {
 		Groups json.RawMessage `json:"groups"`
 	}
 	require.NoError(t, json.Unmarshal(views[0], &view))
-	assert.JSONEq(t, `[{"name":"Watched","hidden":true},{"name":null,"background_color":"grey"},"Upcoming","Suggested"]`, string(view.Groups))
+	// the twins' shared name addresses neither, so each is served by id
+	assert.JSONEq(t, `[{"name":"Watched","hidden":true},{"name":null,"background_color":"grey"},`+
+		`{"id":"opt-upcoming"},{"id":"opt-upcoming-twin","hidden":true},"Suggested"]`, string(view.Groups))
 
 	t.Run("and what was read is accepted back", func(t *testing.T) {
 		fx := newV2Fixture(t)
@@ -507,6 +510,77 @@ func TestV2ViewGroupsReadInNames(t *testing.T) {
 		assert.Equal(t, []string{"opt-watched", "empty", "opt-upcoming", "opt-upcoming-twin", "opt-suggested"}, ids)
 		assert.Equal(t, true, byId["opt-watched"]["hidden"])
 		assert.Equal(t, "grey", byId["empty"]["background_color"])
+		assert.Equal(t, true, byId["opt-upcoming-twin"]["hidden"], "each twin keeps its own setting")
+		assert.NotContains(t, byId["opt-upcoming"], "hidden")
+	})
+}
+
+// TestV2ViewGroupsResolveIdsExactly: an explicit id is an id, never a name,
+// and a name two options share is refused with their ids.
+func TestV2ViewGroupsResolveIdsExactly(t *testing.T) {
+	newBoard := func(t *testing.T) (*v2Fixture, **state.State) {
+		fx := newV2Fixture(t)
+		fx.addSelectWithOptions(t, "stage",
+			testOption{"opt-empty", "empty", "a"},
+			testOption{"opt-done", "Done", "b"},
+			testOption{"opt-done-twin", "Done", "c"},
+		)
+		return fx, fx.expectMutate(editRead(t, boardDoc), "headB")
+	}
+
+	t.Run(`{"id":"empty"} is the no-value column, beside an option named "empty"`, func(t *testing.T) {
+		fx, captured := newBoard(t)
+
+		_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","view":"viewBoard2","set":{"groups":[{"id":"empty","hidden":true},"empty"]}}`), "", false, false)
+
+		require.NoError(t, err)
+		ids, byId := groupIdsOf(t, viewById(t, *captured, "viewBoard2"))
+		assert.Equal(t, []string{"empty", "opt-empty", "opt-done", "opt-done-twin"}, ids)
+		assert.Equal(t, true, byId["empty"]["hidden"])
+		assert.NotContains(t, byId["opt-empty"], "hidden", "the option named empty stays visible")
+	})
+
+	t.Run(`{"name":"empty"} names an option, never the no-value column`, func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.addSelectWithOptions(t, "stage", testOption{"opt-done", "Done", "b"})
+		fx.expectMutate(editRead(t, boardDoc), "headB")
+
+		_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","view":"viewBoard2","set":{"groups":[{"name":"empty","hidden":true}]}}`), "", false, false)
+
+		apiErr := v2Err(t, err)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, `"empty" is not an option of "stage"`)
+	})
+
+	t.Run("a name two options share is refused with their ids", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.addSelectWithOptions(t, "stage",
+			testOption{"opt-done", "Done", "b"},
+			testOption{"opt-done-twin", "Done", "c"},
+		)
+		fx.expectMutate(editRead(t, boardDoc), "headB")
+
+		_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","view":"viewBoard2","set":{"groups":[{"name":"Done","hidden":true}]}}`), "", false, false)
+
+		apiErr := v2Err(t, err)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, `"Done" names 2 options of "stage": opt-done, opt-done-twin`)
+		assert.Contains(t, apiErr.Issues[0].Hint, `{"id": "<one of those ids>"}`)
+	})
+
+	t.Run("the id form still addresses one of them", func(t *testing.T) {
+		fx, captured := newBoard(t)
+
+		_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+			patchBody(`{"op":"update_view","view":"viewBoard2","set":{"groups":[{"id":"opt-done-twin","hidden":true}]}}`), "", false, false)
+
+		require.NoError(t, err)
+		_, byId := groupIdsOf(t, viewById(t, *captured, "viewBoard2"))
+		assert.Equal(t, true, byId["opt-done-twin"]["hidden"])
+		assert.NotContains(t, byId["opt-done"], "hidden")
 	})
 }
 
@@ -692,4 +766,84 @@ func TestV2ViewGroupsCreateQueryBoard(t *testing.T) {
 	assert.Equal(t, "severity", dv.Views[0].GroupRelationKey)
 	assert.Empty(t, dv.GroupOrders)
 	assert.Equal(t, []string{"empty", "opt-low", "opt-medium", "opt-high"}, fx.boardColumns(t, "severity"))
+}
+
+// TestV2ViewGroupsUnknownNameHintIsCapped: a misspelled column on a property
+// with many options lists a capped selection of them, not every one.
+func TestV2ViewGroupsUnknownNameHintIsCapped(t *testing.T) {
+	fx := newV2Fixture(t)
+	options := make([]testOption, 0, 40)
+	for i := range 40 {
+		options = append(options, testOption{fmt.Sprintf("opt-%02d", i), fmt.Sprintf("Stage %02d", i), fmt.Sprintf("o%02d", i)})
+	}
+	fx.addSelectWithOptions(t, "stage", options...)
+	fx.expectMutate(editRead(t, boardDoc), "headB")
+
+	_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+		patchBody(`{"op":"update_view","view":"viewBoard2","set":{"groups":["Nothing like it"]}}`), "", false, false)
+
+	apiErr := v2Err(t, err)
+	require.NotEmpty(t, apiErr.Issues)
+	hint := apiErr.Issues[0].Hint
+	assert.Contains(t, hint, `"Stage 00"`)
+	assert.Contains(t, hint, "(40 total)")
+	assert.NotContains(t, hint, `"Stage 39"`)
+	assert.NotContains(t, apiErr.Issues[0].Message+hint, "—")
+}
+
+// TestV2ViewGroupsClearingSyncs: clearing a board's stored column order
+// (groups:null, or a new group_by) reaches another device. The change the
+// commit records is replayed on a copy of the board as it was, and that copy
+// must lose the old order too.
+func TestV2ViewGroupsClearingSyncs(t *testing.T) {
+	for name, set := range map[string]string{
+		"groups null":      `{"groups":null}`,
+		"a new group_by":   `{"group_by":"status"}`,
+		"Watched shown":    `{"groups":[{"name":"Watched","hidden":false}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// given: viewBoard3 stores an order with Watched hidden
+			fx := newV2Fixture(t)
+			fx.addSelectWithOptions(t, "stage")
+			fx.addSelectWithOptions(t, "status", testOption{"opt-open", "Open", "a"})
+			read := editRead(t, boardDoc)
+			var child *state.State
+			fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
+			fx.mutatorMock.EXPECT().MutateObject(mock.Anything, testSpaceId, "obj1", mock.Anything, mock.Anything).
+				RunAndReturn(func(ctx context.Context, spaceId, objectId string, needs apicore.EditNeeds, apply func(apicore.ObjectEdit) error) ([]string, error) {
+					doc, err := state.NewDocFromSnapshot(objectId, &pb.ChangeSnapshot{Data: read.Snapshot})
+					if err != nil {
+						return nil, err
+					}
+					child = doc.NewState()
+					if err := apply(apicore.ObjectEdit{SbType: read.SbType, Heads: read.Heads, State: child}); err != nil {
+						return nil, err
+					}
+					_, _, err = state.ApplyState(spaceId, child, false)
+					return []string{"headB"}, err
+				})
+
+			// when
+			_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+				patchBody(`{"op":"update_view","view":"viewBoard3","set":`+set+`}`), "", false, false)
+			require.NoError(t, err)
+
+			// then: another device at the prior board replays the change
+			replica, err := state.NewDocFromSnapshot("obj1", &pb.ChangeSnapshot{Data: read.Snapshot})
+			require.NoError(t, err)
+			require.NoError(t, replica.ApplyChange(child.GetChanges()...))
+			var replayed []string
+			for _, order := range replica.Pick(state.DataviewBlockID).Model().GetDataview().GroupOrders {
+				if order.ViewId != "viewBoard3" {
+					continue
+				}
+				for _, group := range order.ViewGroups {
+					if group.Hidden {
+						replayed = append(replayed, group.GroupId)
+					}
+				}
+			}
+			assert.NotContains(t, replayed, "opt-watched", "the replayed board still hides Watched")
+		})
+	}
 }

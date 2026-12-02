@@ -27,7 +27,7 @@
   - a table showing the useful fields;
   - a view filtered to what needs attention (due this week, follow-up passed, open);
   - a gallery when objects have images.
-- Use a query for a list across types or with a filter, and a collection for a hand-picked group (a theme, a shortlist).
+- A query lists the objects of one type, with a filter: make one query per type. A collection holds a hand-picked group, of any types (a theme, a shortlist). To find things across types, search instead.
 
 ## Content
 - Use what the person told you: their people, stages and items.
@@ -35,6 +35,6 @@
 - Give objects a body worth opening: a few sections under headings, with lists. When organising someone's notes, keep their original text.
 
 ## Finish
-- A home page with an icon that links the types, boards and key objects through object links.
-- Pin it for everyone: create_widget with scope space.
+- A home page with an icon that links the types, queries, collections and key objects through object links. A board is a view, not an object: link the type, query or collection that holds it.
+- Pin the home page with create_widget: scope personal, or scope space (everyone's sidebar) only when the user wants that and owns or admins the space (role from get_member_me).
 - Give the user the `link` the create or get_object result carries. Say in two or three sentences what you built and how to use it.

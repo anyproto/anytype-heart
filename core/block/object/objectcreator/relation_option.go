@@ -38,8 +38,13 @@ func (s *service) createRelationOption(ctx context.Context, space clientspace.Sp
 	object = details.Copy()
 	object.SetString(bundle.RelationKeyUniqueKey, uniqueKey.Marshal())
 	object.SetInt64(bundle.RelationKeyLayout, int64(model.ObjectType_relationOption))
-	if err = s.setOptionOrderId(object, space); err != nil {
-		log.With("spaceID", space.Id()).Errorf("failed to to set orderId to new relation option: %v", err)
+	// a caller that places the option itself (the API appending an option
+	// after the last one) sends its orderId; the apps send none, and a new
+	// option goes first, before the smallest orderId
+	if object.GetString(bundle.RelationKeyOrderId) == "" {
+		if err = s.setOptionOrderId(object, space); err != nil {
+			log.With("spaceID", space.Id()).Errorf("failed to to set orderId to new relation option: %v", err)
+		}
 	}
 
 	var objectKey string

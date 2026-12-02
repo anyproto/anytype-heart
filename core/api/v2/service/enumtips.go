@@ -35,7 +35,7 @@ const maxValueSuggestions = 3
 // matrix per candidate.
 const maxSuggestibleLen = 256
 
-// v2ValueTipTable is the one place a suggestion is not computed: colour names
+// v2ValueTipTable is the one place a suggestion is not computed: color names
 // models reach for that the option palette spells otherwise, and that are
 // too far from it for any distance rule. It feeds the tip ONLY — a value it
 // names is still refused — and a row applies only when its target is one of
@@ -49,7 +49,7 @@ var v2ValueTipTable = map[string]string{
 
 // v2EndTipTable names the ends of a list in the spelling each slot takes: a
 // position says first and last, a sort's empty_placement start and end, and
-// models carry one vocabulary into the other. Unlike the colour table it is
+// models carry one vocabulary into the other. Unlike the color table it is
 // not consulted for every enum — only by the slots whose values ARE list
 // ends (positionIssue, and the format's empty_placement verdict), so a
 // property or column named first or start is never offered for "start".
@@ -110,7 +110,7 @@ func closestValues(sent string, allowed []string) []string {
 }
 
 // closestValuesWith is closestValues with a slot's own synonym table, which
-// is consulted after the colour table and before the computed rules.
+// is consulted after the color table and before the computed rules.
 func closestValuesWith(sent string, allowed []string, synonyms map[string]string) []string {
 	if len(sent) > maxSuggestibleLen {
 		return nil
@@ -151,7 +151,7 @@ func closestValuesWith(sent string, allowed []string, synonyms map[string]string
 		cutoff = 1
 	}
 	best := cutoff + 1
-	var out []string
+	out := make([]string, 0, 2)
 	for _, value := range allowed {
 		candidate := normalizeEnumValue(value)
 		if diff := n - utf8.RuneCountInString(candidate); diff > cutoff || -diff > cutoff {
@@ -160,7 +160,7 @@ func closestValuesWith(sent string, allowed []string, synonyms map[string]string
 		d := optimalStringAlignment(in, candidate)
 		switch {
 		case d < best:
-			best, out = d, []string{value}
+			best, out = d, append(out[:0], value)
 		case d == best:
 			out = append(out, value)
 		}
@@ -265,7 +265,7 @@ func tippedIssue(path, sent, noun string, closest, allowed []string, fallback v2
 	}
 	tipped := fallback
 	tipped.Path = path
-	tipped.Message = fmt.Sprintf("%q is not %s — %s", sent, noun, tipWording(closest))
+	tipped.Message = fmt.Sprintf("%q is not %s: %s", sent, noun, tipWording(closest))
 	if tipped.Hint == "" {
 		tipped.Hint = "allowed: " + strings.Join(allowed, ", ")
 	}
@@ -422,7 +422,7 @@ func enumTipIssue(v v2model.Issue, doc validatedDoc) v2model.Issue {
 		if tip == "" {
 			return v
 		}
-		return withAllowedList(v, m[1]+" "+m[2]+" — "+tip, m[3])
+		return withAllowedList(v, m[1]+" "+m[2]+": "+tip, m[3])
 	}
 	m := formatEnumVerdict.FindStringSubmatch(v.Message)
 	if m == nil || doc == nil {
@@ -441,7 +441,7 @@ func enumTipIssue(v v2model.Issue, doc validatedDoc) v2model.Issue {
 	if tip == "" {
 		return v
 	}
-	return withAllowedList(v, fmt.Sprintf("%q is not %s — %s", sent, enumNoun(v.Path), tip), strings.Join(allowed, ", "))
+	return withAllowedList(v, fmt.Sprintf("%q is not %s: %s", sent, enumNoun(v.Path), tip), strings.Join(allowed, ", "))
 }
 
 // withAllowedList sets a tipped message and keeps the allowed list: as the
@@ -505,11 +505,11 @@ func endpointKindIssues(issues []v2model.Issue, doc validatedDoc, schemaKind str
 	allowed := strings.Join(narrowing.kinds, ", ")
 	issue := v2model.Issue{Path: "/kind", Hint: "allowed: " + allowed}
 	if tip := valueTip(sent, narrowing.kinds); tip != "" {
-		issue.Message = fmt.Sprintf("kind %q is not accepted here — %s", sent, tip)
+		issue.Message = fmt.Sprintf("kind %q is not accepted here: %s", sent, tip)
 	} else if repair, ok := endpointKindRepair[schemaKind]; ok {
-		issue.Message = fmt.Sprintf("kind %q is not accepted here — %s", sent, repair)
+		issue.Message = fmt.Sprintf("kind %q is not accepted here: %s", sent, repair)
 	} else {
-		issue.Message = fmt.Sprintf("kind %q is not accepted here — omit it, or use one of: %s", sent, allowed)
+		issue.Message = fmt.Sprintf("kind %q is not accepted here: omit it, or use one of %s", sent, allowed)
 	}
 	out := make([]v2model.Issue, 0, len(issues))
 	for i, other := range issues {

@@ -1735,3 +1735,44 @@ func TestV2SpaceSidebarRefusalIsWordedPerOperation(t *testing.T) {
 		personal(t, err, "delete widget")
 	})
 }
+
+// TestWidgetLayoutTipIsOneTheTargetTakes: a misspelled layout's did-you-mean
+// is built from the layouts the TARGET takes. "veiw" on a page used to tip
+// "view", which the page cannot render: following the tip was accepted and
+// silently replaced by the tree fallback, a different widget than asked for.
+func TestWidgetLayoutTipIsOneTheTargetTakes(t *testing.T) {
+	create := func(t *testing.T, layout model.ObjectTypeLayout, sent string) *v2model.Error {
+		fx := newV2Fixture(t)
+		fx.addWidgetTarget(t, "target1", layout)
+		fx.allowWidgets(apicore.WidgetScopePersonal, true)
+		fx.holdWidgets(apicore.WidgetScopePersonal)
+		_, err := fx.CreateWidget(context.Background(), testSpaceId,
+			v2model.CreateWidgetRequest{Target: "target1", Scope: "personal", Layout: strPtr(sent)}, true)
+		return v2Err(t, err)
+	}
+
+	t.Run("a page target: no tip toward a layout it cannot render", func(t *testing.T) {
+		apiErr := create(t, model.ObjectType_basic, "veiw")
+
+		require.Len(t, apiErr.Issues, 1)
+		issue := apiErr.Issues[0]
+		assert.Equal(t, "/layout", issue.Path)
+		assert.NotContains(t, issue.Message, `"view"`)
+		assert.Contains(t, issue.Message, "this target takes tree, link")
+	})
+
+	t.Run("a page target: a tip toward a layout it takes", func(t *testing.T) {
+		apiErr := create(t, model.ObjectType_basic, "tre")
+
+		require.Len(t, apiErr.Issues, 1)
+		assert.Contains(t, apiErr.Issues[0].Message, `did you mean "tree"`)
+		assert.Equal(t, "allowed: tree, link", apiErr.Issues[0].Hint)
+	})
+
+	t.Run("a query target: view is a layout it takes, so it is tipped", func(t *testing.T) {
+		apiErr := create(t, model.ObjectType_set, "veiw")
+
+		require.Len(t, apiErr.Issues, 1)
+		assert.Contains(t, apiErr.Issues[0].Message, `did you mean "view"`)
+	})
+}

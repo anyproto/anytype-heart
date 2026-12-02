@@ -4,7 +4,7 @@ package v2service
 // channel of insert_view and update_view.
 //
 // The app orders a board's columns by the dataview's group order for that
-// view (groupOrders: group id, index, hidden, background colour), which the
+// view (groupOrders: group id, index, hidden, background color), which the
 // AnyBlock form carries as the view's `groups` array in display order. For a
 // board grouped by a select property a group id is the option's object id,
 // and the column of objects with no value is the group "empty". Without a
@@ -35,6 +35,10 @@ import (
 // service's "empty" group).
 const noValueGroupId = "empty"
 
+// plannedGroupIdPrefix marks the column id a dry run gives an option the
+// batch would create: no option id or group id has it.
+const plannedGroupIdPrefix = "planned:"
+
 // maxV2ViewGroups bounds one groups array — the maxItems the served schema
 // advertises (M6: advertised = enforced). A board has one column per option
 // plus the no-value column.
@@ -55,6 +59,9 @@ type viewGroupEntry struct {
 	// byId marks the object form's id member: a term copied from the object
 	// document rather than written by hand
 	byId bool
+	// byName marks the object form's name member: resolved through the
+	// option names only, never as an id or the no-value column
+	byName bool
 	// hidden and color are set only when the entry's object form names them;
 	// a nil keeps what the stored order says for that column
 	hidden *bool
@@ -138,7 +145,7 @@ func decodeViewGroups(raw json.RawMessage, path string, issues *[]v2model.Issue)
 	}
 	if len(items) > maxV2ViewGroups {
 		*issues = append(*issues, v2model.Issue{Path: path,
-			Message: fmt.Sprintf("%d columns — the cap is %d (the advertised maxItems)", len(items), maxV2ViewGroups)})
+			Message: fmt.Sprintf("%d columns; the cap is %d (the advertised maxItems)", len(items), maxV2ViewGroups)})
 		return nil, false
 	}
 	entries := make([]viewGroupEntry, 0, len(items))
@@ -169,7 +176,7 @@ func decodeViewGroups(raw json.RawMessage, path string, issues *[]v2model.Issue)
 		entryOk := true
 		for _, field := range sortedKeys(fields) {
 			if !slices.Contains(v2ViewGroupEntryFields, field) {
-				bad(fmt.Sprintf("unknown column field %q — allowed: %s", field, strings.Join(v2ViewGroupEntryFields, ", ")))
+				bad(fmt.Sprintf("unknown column field %q (allowed: %s)", field, strings.Join(v2ViewGroupEntryFields, ", ")))
 				entryOk = false
 			}
 		}
@@ -187,6 +194,7 @@ func decodeViewGroups(raw json.RawMessage, path string, issues *[]v2model.Issue)
 				entryOk = false
 			} else {
 				entry.noValue = entry.term == ""
+				entry.byName = true
 			}
 		case hasId:
 			entry.byId = true
@@ -253,7 +261,7 @@ func (a *v2StateApplier) applyViewGroups(raw json.RawMessage, set map[string]jso
 	if !known {
 		if !setNames(set, "group_by") {
 			*issues = append(*issues, v2model.Issue{Path: path,
-				Message: fmt.Sprintf("the view groups by %q, which no property answers to — set group_by to a select property", groupBy)})
+				Message: fmt.Sprintf("the view groups by %q, which no property answers to; set group_by to a select property", groupBy)})
 		}
 		// an authored group_by that resolves to nothing is refused by name
 		// with the did-you-mean (validateViewKeys)
@@ -270,6 +278,14 @@ func (a *v2StateApplier) applyViewGroups(raw json.RawMessage, set map[string]jso
 	if err != nil {
 		return err
 	}
+	if a.resolvers != nil {
+		// the options this request created, which the index may not list yet
+		for _, created := range a.resolvers.createdOptionsOf(storedKey) {
+			if !slices.ContainsFunc(options, func(o *model.RelationOption) bool { return o.Id == created.Id }) {
+				options = append(options, created)
+			}
+		}
+	}
 	byName := map[string][]string{}
 	isOption := map[string]bool{}
 	var names []string
@@ -277,11 +293,17 @@ func (a *v2StateApplier) applyViewGroups(raw json.RawMessage, set map[string]jso
 		if _, seen := byName[option.Text]; !seen {
 			names = append(names, option.Text)
 		}
-		// a name two options share (twins) names both: the board shows one
-		// column per distinct name, and which twin carries it is the store's
-		// choice, so the position is given to every id the name has
 		byName[option.Text] = append(byName[option.Text], option.Id)
 		isOption[option.Id] = true
+	}
+	if a.resolvers != nil {
+		// a dry run's options for this property, named in a refusal's hint
+		// like the ones that exist
+		for _, name := range a.resolvers.plannedOptionNames(storedKey) {
+			if _, exists := byName[name]; !exists && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
 	}
 	stored, _ := storedViewGroups(view)
 	states := make(map[string]viewGroupState, len(options)+1)
@@ -292,50 +314,29 @@ func (a *v2StateApplier) applyViewGroups(raw json.RawMessage, set map[string]jso
 	var named []string
 	valid := true
 	for _, entry := range entries {
-		var ids []string
-		switch {
-		case entry.noValue:
-			ids = []string{noValueGroupId}
-		case len(byName[entry.term]) > 0:
-			ids = byName[entry.term]
-		case isOption[entry.term]:
-			ids = []string{entry.term} // an option id, as the document spells it
-		case entry.term == noValueGroupId:
-			ids = []string{noValueGroupId}
-		case a.pendingDryRunOption(storedKey, entry.term):
-			// a dry run's option an earlier op of this batch would create:
-			// accepted as the real run accepts it; nothing here is committed
-			ids = []string{entry.term}
-		case entry.byId:
-			// an id copied from the object document whose option is gone: the
-			// column shows nowhere, so it is left out rather than refused —
-			// a read sent back must not fail on a deleted option
-			a.warnings = append(a.warnings, v2model.Issue{Path: entry.path,
-				Message: fmt.Sprintf("%q is no option of %q (deleted?), so it has no column — left out", entry.term, groupBy)})
-			continue
-		default:
-			*issues = append(*issues, unknownGroupIssue(entry, groupBy, names))
+		id, refused := a.resolveGroupTerm(entry, byName, isOption, storedKey, groupBy, names, issues)
+		if refused {
 			valid = false
+		}
+		if id == "" {
 			continue
 		}
-		if placed[ids[0]] {
+		if placed[id] {
 			*issues = append(*issues, v2model.Issue{Path: entry.path,
 				Message: fmt.Sprintf("names a column an earlier entry already placed (%s)", describeGroupTerm(entry))})
 			valid = false
 			continue
 		}
-		for _, id := range ids {
-			placed[id] = true
-			state := states[id]
-			if entry.hidden != nil {
-				state.hidden = *entry.hidden
-			}
-			if entry.color != nil {
-				state.color = *entry.color
-			}
-			states[id] = state
-			named = append(named, id)
+		placed[id] = true
+		state := states[id]
+		if entry.hidden != nil {
+			state.hidden = *entry.hidden
 		}
+		if entry.color != nil {
+			state.color = *entry.color
+		}
+		states[id] = state
+		named = append(named, id)
 	}
 	if !valid {
 		return nil
@@ -362,6 +363,49 @@ func (a *v2StateApplier) applyViewGroups(raw json.RawMessage, set map[string]jso
 	return nil
 }
 
+// resolveGroupTerm resolves one authored column to its group id. An empty id
+// places nothing: the entry was refused (refused, with its issue appended)
+// or left out with a warning.
+func (a *v2StateApplier) resolveGroupTerm(entry viewGroupEntry, byName map[string][]string, isOption map[string]bool,
+	storedKey, groupBy string, names []string, issues *[]v2model.Issue) (id string, refused bool) {
+	switch {
+	case entry.noValue:
+		return noValueGroupId, false
+	case entry.byId:
+		// an explicit id is an id, never looked up as a name: {"id":"empty"}
+		// is the no-value column even beside an option named "empty"
+		if isOption[entry.term] || entry.term == noValueGroupId {
+			return entry.term, false
+		}
+		// an id copied from the object document whose option is gone: the
+		// column shows nowhere, so it is left out rather than refused, and a
+		// read sent back does not fail on a deleted option
+		a.warnings = append(a.warnings, v2model.Issue{Path: entry.path,
+			Message: fmt.Sprintf("%q is no option of %q (deleted?), so it has no column and is left out", entry.term, groupBy)})
+		return "", false
+	case len(byName[entry.term]) == 1:
+		return byName[entry.term][0], false
+	case len(byName[entry.term]) > 1:
+		// two options share the name (made elsewhere: this API refuses a
+		// duplicate), and a name cannot say which column is meant
+		*issues = append(*issues, v2model.Issue{Path: entry.path,
+			Message: fmt.Sprintf("%q names %d options of %q: %s", entry.term, len(byName[entry.term]), groupBy,
+				joinCapped(byName[entry.term])),
+			Hint: `name the column by its option id: {"id": "<one of those ids>"}`})
+		return "", true
+	case a.pendingDryRunOption(storedKey, entry.term):
+		// a dry run's option an earlier op of this batch would create:
+		// accepted as the real run accepts it, under an id of its own (a
+		// planned option named "empty" is not the no-value column); nothing
+		// here is committed
+		return plannedGroupIdPrefix + entry.term, false
+	case !entry.byName && (isOption[entry.term] || entry.term == noValueGroupId):
+		return entry.term, false // an id, as the document spells it
+	}
+	*issues = append(*issues, unknownGroupIssue(entry, groupBy, names))
+	return "", true
+}
+
 // pendingDryRunOption reports a name a dry run of this batch would create as
 // an option of the property — so a dry run agrees with the real run, where
 // the option exists by the time the view op resolves it.
@@ -385,7 +429,7 @@ func unknownGroupIssue(entry viewGroupEntry, groupBy string, names []string) v2m
 	}
 	options := "it has no options yet"
 	if len(listed) > 0 {
-		options = "its options: " + strings.Join(listed, ", ")
+		options = "its options: " + joinCapped(listed)
 	}
 	fallback := v2model.Plain(options + "; null names the no-value column")
 	return v2model.Issue{
@@ -420,8 +464,10 @@ func (a *v2StateApplier) settleViewGroups(set map[string]json.RawMessage, view m
 // option ids to the names a write takes, for boards grouped by a select
 // property: an option name, null for the no-value column, and the object
 // form {name, hidden, background_color} when either is set. A column whose
-// option no longer exists is dropped (it shows nowhere), and a name two
-// options share is listed once. Boards grouped otherwise keep their raw ids.
+// option no longer exists is dropped (it shows nowhere), and a column whose
+// name another option shares is served as {id, hidden, background_color},
+// the form a write resolves exactly. Boards grouped otherwise keep their raw
+// ids.
 func (s *Service) nameViewGroups(spaceId string, dv *model.BlockContentDataview, views []json.RawMessage) ([]json.RawMessage, error) {
 	groupKeys := make(map[string]string, len(dv.GetViews()))
 	for _, view := range dv.GetViews() {
@@ -445,7 +491,9 @@ func (s *Service) nameViewGroups(spaceId string, dv *model.BlockContentDataview,
 			continue
 		}
 		var id string
-		_ = json.Unmarshal(fields["id"], &id)
+		if err := json.Unmarshal(fields["id"], &id); err != nil {
+			continue
+		}
 		key := groupKeys[id]
 		if key == "" {
 			continue
@@ -466,8 +514,10 @@ func (s *Service) nameViewGroups(spaceId string, dv *model.BlockContentDataview,
 			return nil, err
 		}
 		nameOf := make(map[string]string, len(options))
+		shared := map[string]int{}
 		for _, option := range options {
 			nameOf[option.Id] = option.Text
+			shared[option.Text]++
 		}
 		named := make([]any, 0, len(groups))
 		listed := map[string]bool{}
@@ -480,6 +530,18 @@ func (s *Service) nameViewGroups(spaceId string, dv *model.BlockContentDataview,
 					continue
 				}
 				noValueListed = true
+			case isOption && shared[name0] > 1:
+				// a name two options share cannot address either column, so
+				// each is served by its id, which a write takes back exactly
+				entry := map[string]any{"id": group.Id}
+				if group.Hidden {
+					entry["hidden"] = true
+				}
+				if group.BackgroundColor != "" {
+					entry["background_color"] = group.BackgroundColor
+				}
+				named = append(named, entry)
+				continue
 			case isOption:
 				if listed[name0] {
 					continue

@@ -1244,9 +1244,11 @@
       "SchemaEntry": {
         "properties": {
           "endpoint": {
+            "description": "The route the schema's document is sent to; absent on a guide",
             "type": "string"
           },
           "example": {
+            "description": "One worked example the endpoint accepts; absent on a guide",
             "type": "object"
           },
           "example_body": {
@@ -1264,13 +1266,14 @@
             "uniqueItems": false
           },
           "guide": {
-            "description": "A guide kind's markdown text; schema, example and endpoint are then empty",
+            "description": "A guide kind's markdown text, served without endpoint, schema or example",
             "type": "string"
           },
           "kind": {
             "type": "string"
           },
           "schema": {
+            "description": "The strict generation schema; absent on a guide",
             "type": "object"
           }
         },
@@ -2907,7 +2910,7 @@
         ]
       },
       "post": {
-        "description": "The Anytype app calls a space a channel: create one when the user asks for a new channel. Every call creates a new space, so after a lost reply check list_spaces before calling again. A dry run validates the body and stops there; creating a space cannot be simulated.",
+        "description": "The Anytype app calls a space a channel: create one when the user asks for a new channel. A retry with the same Idempotency-Key and body replays the first reply; the same key with another body gets 409 idempotency_conflict. A tool call has no key, so check list_spaces before repeating one whose outcome is unknown. A dry run validates the body and stops there; creating a space cannot be simulated.",
         "operationId": "create_space",
         "parameters": [
           {
@@ -8633,7 +8636,7 @@
             }
           },
           {
-            "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+            "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
             "in": "query",
             "name": "create_missing_options",
             "schema": {
@@ -9161,7 +9164,7 @@
             }
           },
           {
-            "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+            "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
             "in": "query",
             "name": "create_missing_options",
             "schema": {

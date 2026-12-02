@@ -55,6 +55,20 @@ func TestV2FavoriteFlag(t *testing.T) {
 			"the local detail is written too, so a read that follows sees the flag before the home reconcile")
 	})
 
+	t.Run("the transition counts when the object's heads stay the same", func(t *testing.T) {
+		// is_favorite is a local detail plus a home-object RPC: the object's
+		// own heads do not move, and the receipt still reports the change
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editBaseDoc), "headA")
+		fx.mwMock.EXPECT().ObjectListSetIsFavorite(mock.Anything, mock.Anything).Return(favoriteOk).Once()
+
+		result, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","set":{"is_favorite":true}}`), "", false, true)
+
+		require.NoError(t, err)
+		assert.Equal(t, 1, result.DiffStats.PropertiesChanged)
+	})
+
 	t.Run("setting the flag an object already has, or clearing one it lacks, runs no RPC", func(t *testing.T) {
 		// the RPC removes a home link and fails on an absent one: the
 		// transition is checked against the object's current state first
