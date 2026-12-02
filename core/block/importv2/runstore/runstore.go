@@ -192,6 +192,17 @@ type Store struct {
 	// hold it through the unlink (C3).
 	closed   atomic.Bool
 	released atomic.Bool
+
+	writeMu sync.Mutex
+	writing bool
+	pending []*writeReq
+}
+
+const maxWriteBatch = 64
+
+type writeReq struct {
+	fn   func(txCtx context.Context) error
+	done chan error
 }
 
 // activeDirs is the process-global registry of run dirs currently held open
@@ -623,7 +634,8 @@ func migrateV1(ctx context.Context, path string) error {
 // sentinel dirty-detection for quick-check on reopen.
 func storeConfig() *anystore.Config {
 	return &anystore.Config{
-		ReadConcurrency: 1,
+		ReadConcurrency:     1,
+		AutoCheckpointAfter: 1000,
 		Durability: anystore.DurabilityConfig{
 			AutoFlush: true,
 			IdleAfter: 20 * time.Second,
@@ -715,6 +727,67 @@ func (s *Store) writeManifest(ctx context.Context, m Manifest) (Manifest, error)
 // 30s-Close signature is exactly what that wedge produces): explicit-path
 // rollback is not release discipline, this is.
 func (s *Store) withWriteTx(ctx context.Context, fn func(txCtx context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("write tx: %w", err)
+	}
+
+	req := &writeReq{fn: fn, done: make(chan error, 1)}
+
+	s.writeMu.Lock()
+	if s.writing {
+		s.pending = append(s.pending, req)
+		s.writeMu.Unlock()
+		select {
+		case err := <-req.done:
+			return err
+		case <-ctx.Done():
+			return fmt.Errorf("write tx: %w", ctx.Err())
+		}
+	}
+	s.writing = true
+	s.writeMu.Unlock()
+
+	panicked := true
+	defer func() {
+		if panicked {
+			s.writeMu.Lock()
+			s.writing = false
+			pending := s.pending
+			s.pending = nil
+			s.writeMu.Unlock()
+			if len(pending) > 0 {
+				go func() {
+					for _, r := range pending {
+						r.done <- s.withWriteTx(context.Background(), r.fn)
+					}
+				}()
+			}
+		}
+	}()
+
+	err := s.runSingleWriteTx(ctx, fn)
+	for {
+		s.writeMu.Lock()
+		if len(s.pending) == 0 {
+			s.writing = false
+			s.writeMu.Unlock()
+			panicked = false
+			return err
+		}
+		n := len(s.pending)
+		if n > maxWriteBatch {
+			n = maxWriteBatch
+		}
+		batch := make([]*writeReq, n)
+		copy(batch, s.pending[:n])
+		s.pending = s.pending[n:]
+		s.writeMu.Unlock()
+
+		s.runBatchWriteTx(batch)
+	}
+}
+
+func (s *Store) runSingleWriteTx(ctx context.Context, fn func(txCtx context.Context) error) error {
 	ctx, opDone := opCtx(ctx)
 	defer opDone()
 
@@ -733,6 +806,63 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(txCtx context.Context) 
 	}
 	finished = true
 	return tx.Commit()
+}
+
+func (s *Store) runBatchWriteTx(batch []*writeReq) {
+	ctx, opDone := opCtx(context.Background())
+	defer opDone()
+
+	tx, err := s.db.WriteTx(ctx)
+	if err != nil {
+		wrapped := fmt.Errorf("write tx: %w", err)
+		for _, r := range batch {
+			r.done <- wrapped
+		}
+		return
+	}
+
+	txCtx := tx.Context()
+	finished := false
+	defer func() {
+		if !finished {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var batchErr error
+	for _, r := range batch {
+		if err := r.fn(txCtx); err != nil {
+			batchErr = err
+			break
+		}
+	}
+	if batchErr == nil {
+		finished = true
+		batchErr = tx.Commit()
+	}
+
+	if batchErr == nil {
+		for _, r := range batch {
+			r.done <- nil
+		}
+		return
+	}
+
+	if len(batch) == 1 {
+		batch[0].done <- batchErr
+		return
+	}
+
+	// Isolate failures when a multi-item batch fails so one bad write never
+	// poisons unrelated concurrent callers. Release the batch transaction
+	// before opening per-item transactions.
+	if !finished {
+		_ = tx.Rollback()
+		finished = true
+	}
+	for _, r := range batch {
+		r.done <- s.runSingleWriteTx(context.Background(), r.fn)
+	}
 }
 
 // RecordCreated journals one run-created tree object: the

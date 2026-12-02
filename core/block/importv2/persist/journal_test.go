@@ -228,3 +228,37 @@ func TestCompensationBounded(t *testing.T) {
 		assert.Equal(t, 3, result.Leaked)
 	})
 }
+
+type retryLedger struct {
+	fakeLedger
+	failCount int
+	attempts  int
+}
+
+func (l *retryLedger) RecordCreated(ctx context.Context, sourceKey, objectId string) error {
+	l.attempts++
+	if l.attempts <= l.failCount {
+		return context.DeadlineExceeded
+	}
+	return l.fakeLedger.RecordCreated(ctx, sourceKey, objectId)
+}
+
+func TestJournal_RecordRetriesDeadlineExceeded(t *testing.T) {
+	t.Run("retries transient DeadlineExceeded and succeeds", func(t *testing.T) {
+		ledger := &retryLedger{failCount: 2}
+		journal := NewJournalWithLedger(ledger)
+
+		require.NoError(t, journal.CreatedObject("page-1", "obj-1"))
+		assert.Equal(t, 3, ledger.attempts)
+	})
+
+	t.Run("surfaces fatal storeError after retries are exhausted", func(t *testing.T) {
+		ledger := &retryLedger{failCount: 5}
+		journal := NewJournalWithLedger(ledger)
+
+		err := journal.CreatedObject("page-1", "obj-1")
+		require.Error(t, err)
+		assert.Equal(t, 3, ledger.attempts)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}

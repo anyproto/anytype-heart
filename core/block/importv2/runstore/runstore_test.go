@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -895,5 +896,78 @@ func TestOpCtxBudget(t *testing.T) {
 		deadline, ok := op.Deadline()
 		require.True(t, ok)
 		assert.LessOrEqual(t, time.Until(deadline), dbOpTimeout)
+	})
+}
+
+func TestWithWriteTx_GroupCommit(t *testing.T) {
+	t.Run("concurrent writers commit all entries cleanly", func(t *testing.T) {
+		ctx := context.Background()
+		store := createStore(t, filepath.Join(t.TempDir(), "run-group"))
+
+		const workers = 16
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				key := fmt.Sprintf("page-%d", idx)
+				id := fmt.Sprintf("obj-%d", idx)
+				errs <- store.RecordCreated(ctx, key, id)
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			require.NoError(t, err)
+		}
+		comp, err := store.CompensationInputs(ctx)
+		require.NoError(t, err)
+		assert.Len(t, comp.Created, workers)
+	})
+
+	t.Run("batch error isolation does not poison concurrent writers", func(t *testing.T) {
+		ctx := context.Background()
+		store := createStore(t, filepath.Join(t.TempDir(), "run-isolate"))
+
+		// Hold the leader slot briefly so followers queue into a single batch.
+		leaderEntered := make(chan struct{})
+		releaseLeader := make(chan struct{})
+		leaderDone := make(chan error, 1)
+		go func() {
+			leaderDone <- store.withWriteTx(ctx, func(txCtx context.Context) error {
+				close(leaderEntered)
+				<-releaseLeader
+				return nil
+			})
+		}()
+		<-leaderEntered
+
+		goodDone := make(chan error, 1)
+		badDone := make(chan error, 1)
+		var queued sync.WaitGroup
+		queued.Add(2)
+		go func() {
+			queued.Done()
+			goodDone <- store.RecordCreated(ctx, "page-ok", "obj-ok")
+		}()
+		go func() {
+			queued.Done()
+			badDone <- store.withWriteTx(ctx, func(txCtx context.Context) error {
+				return assert.AnError
+			})
+		}()
+		queued.Wait()
+		time.Sleep(10 * time.Millisecond)
+		close(releaseLeader)
+
+		require.NoError(t, <-leaderDone)
+		require.NoError(t, <-goodDone)
+		require.ErrorIs(t, <-badDone, assert.AnError)
+
+		comp, err := store.CompensationInputs(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"obj-ok"}, comp.Created)
 	})
 }
