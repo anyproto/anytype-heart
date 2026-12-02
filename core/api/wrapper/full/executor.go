@@ -16,6 +16,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -85,6 +86,12 @@ func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*
 	}
 	status, body, err := e.client.DoRaw(ctx, req)
 	if err != nil {
+		// a write the caller keyed itself is safe to repeat under its key,
+		// and that is the repair; any other unanswered write is checked first
+		var na *wrapper.NoAnswerError
+		if _, keyed := args[callerRetryKeyArg]; keyed && errors.As(err, &na) && na.Write {
+			na.RetryKey = req.IdempotencyKey
+		}
 		return nil, err
 	}
 	if status < 200 || status > 299 {
@@ -180,7 +187,7 @@ func topLevelMember(body []byte, name string) (int, int, bool) {
 
 // assemble places the arguments on the wire.
 func (e *Executor) assemble(tool Tool, args map[string]any) (wrapper.RawRequest, error) {
-	req := wrapper.RawRequest{Method: tool.Method, Path: tool.Path, Query: url.Values{}, Headers: http.Header{}}
+	req := wrapper.RawRequest{Method: tool.Method, Path: tool.Path, Query: url.Values{}, Headers: http.Header{}, ReadOnly: tool.ReadOnly}
 	body := map[string]any{}
 	for name, value := range args {
 		arg, known := tool.Arg(name)

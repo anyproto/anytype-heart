@@ -36,6 +36,32 @@ type stubResponse struct {
 	body   string
 }
 
+// stubCutReply as a stub's status loses the reply on its way back: the
+// request is handled, its 200 status line and the start of its body arrive,
+// and the connection closes before the rest.
+const stubCutReply = -1
+
+// stubDropReply as a stub's status handles the request and closes the
+// connection without a reply.
+const stubDropReply = -2
+
+// stubTruncatedReceipt as a stub's status answers 200 with a receipt
+// delimited by the connection's close, which comes halfway through it: the
+// body reads without error and does not decode.
+const stubTruncatedReceipt = -3
+
+// stubCutFailure as a stub's status answers 500, and the connection closes
+// before its explanation arrives.
+const stubCutFailure = -4
+
+// cutReplies is what each lost-reply stub writes before it closes.
+var cutReplies = map[int]string{
+	stubCutReply:         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"diff_stats\"",
+	stubDropReply:        "",
+	stubTruncatedReceipt: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"diff_stats\":{",
+	stubCutFailure:       "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"status\":500",
+}
+
 type fixture struct {
 	*Runner
 	t        *testing.T
@@ -80,6 +106,17 @@ func newFixture(t *testing.T) *fixture {
 			fx.mu.Lock()
 			fx.stubs[key] = queue[1:]
 			fx.mu.Unlock()
+		}
+		if cut, ok := cutReplies[resp.status]; ok {
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack the connection: %v", err)
+				return
+			}
+			fmt.Fprint(buf, cut)
+			_ = buf.Flush()
+			_ = conn.Close()
+			return
 		}
 		w.WriteHeader(resp.status)
 		fmt.Fprint(w, resp.body)

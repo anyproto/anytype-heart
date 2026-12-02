@@ -97,13 +97,13 @@ func (r *Runner) Run(ctx context.Context, tool string, args map[string]any) (*Re
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("run %s: %w", tool, err)
+		return nil, fmt.Errorf("run %s: %w", tool, &NoAnswerError{Err: err})
 	}
 	select {
 	case r.turn <- struct{}{}:
 		defer func() { <-r.turn }()
 	case <-ctx.Done():
-		return nil, fmt.Errorf("run %s: waiting for the previous call: %w", tool, ctx.Err())
+		return nil, fmt.Errorf("run %s: waiting for the previous call: %w", tool, &NoAnswerError{Err: ctx.Err()})
 	}
 	session, err := r.store.Load()
 	if err != nil {

@@ -346,6 +346,38 @@ result budget on this delivery (same as stdio; `DefaultResultChars` = 0).
 - **Errors are in-band** (`isError: true`) carrying the C6 envelope's
   message, issues and hints. Transport failure of the in-process call (no
   account running) renders the "ask the user" tip `mcp.go` already has.
+  A tool call whose reply is lost does not pass the bare context error
+  through. One cancelled while it waits in the per-key admission queue
+  (§3.1) gets HTTP 429 before `HandleMessage` runs; one whose context ends
+  after admission but before dispatch gets the JSON-RPC error of §3.2.
+  After dispatch the handler may continue once the caller stops waiting.
+  A write follows one rule, erring on the safe side: once an attempt may
+  have reached a handler (it sent bytes, or nothing proves it did not),
+  the write is unconfirmed unless a later attempt brings back a whole 2xx
+  receipt, the write's own or its idempotent replay. A later refusal
+  (403, 429, 503), a dial failure or the call ending does not settle it.
+  A server failure (a 5xx but 503) may have applied part of it, and a 2xx
+  whose receipt is cut off or does not decode was applied, so both are
+  unconfirmed too. "Not written", "deleted nothing" and "nothing was
+  created" are said only from a decoded receipt, or from a refusal of the
+  first send with nothing sent before it; a curated batch marks an
+  unconfirmed target "got no answer". The model is told the write may
+  have been applied or may still finish, so it waits, then checks, and
+  if the check does not settle it, stops and tells the user rather than
+  calling again. A toggle the caller keyed itself is repeated identically
+  under that key, which replays the result only while the replay store
+  holds it (in memory, lost on restart, evicted after 1,024 keys), so
+  after a restart the reaction is checked first. A read or a dry run says
+  to call again. When nothing was sent, what was said is reported as
+  said: a 429 or 503 refusal, a refusal whose status arrived without its
+  body (with a fallback message), or a connection that could not be had,
+  a deadline included. The rule is deliberately coarse: some writes that
+  never ran read as unconfirmed. Go's socket transport resends a keyed
+  request by itself when a reused connection breaks, and counts a send
+  of zero bytes, or a followed redirect, the same as one that arrived;
+  the in-process transport answers a deadline with the context's error
+  even when a refusal is already buffered. Each costs the model a check,
+  never a duplicate.
 - **Hint rendering by lookup, no regex table**: each issue's `SeeAlso` ref
   renders as the tool name plus bound arguments; the ref's REST spelling
   (`Ref.String()`, which the prose contains verbatim by contract) is

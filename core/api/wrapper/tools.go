@@ -147,8 +147,9 @@ func (r *Runner) runFind(ctx context.Context, session *Session, args map[string]
 	var resp v2model.ListResponse[v2model.ObjectRow]
 	search := func() error {
 		return r.client.decode(ctx, apiRequest{
-			method: "POST",
-			path:   "/v2/spaces/" + seg(space) + "/search",
+			method:   "POST",
+			readOnly: true,
+			path:     "/v2/spaces/" + seg(space) + "/search",
 			// keys=name: a refused filter or type is refused in the name
 			// vocabulary this surface teaches (§4.3) — the rows themselves
 			// are unaffected (their `type` stays the key)
@@ -653,6 +654,10 @@ func setBatchError(err error, targets []setTarget, failed int) error {
 	}
 	var te *ToolError
 	if !errors.As(err, &te) {
+		if unconfirmedWrite(err) {
+			// no answer: this one object may yet be written, the rest is known
+			return fmt.Errorf("%s — %s got no answer%s: %w", prefix, targets[failed].label, tail, err)
+		}
 		return fmt.Errorf("%s — %s was not written%s: %w", prefix, targets[failed].label, tail, err)
 	}
 	te.Text = fmt.Sprintf("%s — %s was not written%s: %s", prefix, targets[failed].label, tail, te.Text)
@@ -900,6 +905,10 @@ func deleteBatchError(err error, refs []string) error {
 	}
 	var te *ToolError
 	if !errors.As(err, &te) {
+		if unconfirmedWrite(err) {
+			// no answer: the batch may yet be applied, as a whole
+			return fmt.Errorf("the %d deletes apply together or not at all: %w", len(refs), err)
+		}
 		return fmt.Errorf("deleted nothing — the %d deletes apply together or not at all: %w", len(refs), err)
 	}
 	pos := ""
