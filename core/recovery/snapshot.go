@@ -34,6 +34,9 @@ func (t *Tracker) buildSnapshotLocked() *pb.EventAccountRecoverySnapshot {
 	sort.Strings(peerIds)
 	for _, id := range peerIds {
 		p := t.net.peers[id]
+		if p.deviceId != "" {
+			id = p.deviceId
+		}
 		snap.Peers = append(snap.Peers, &pb.EventAccountRecoverySnapshotPeer{
 			PeerId:            id,
 			Kind:              p.kind,

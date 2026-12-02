@@ -202,7 +202,7 @@ func TestManger(t *testing.T) {
 		task, ok := fx.getNextTask()
 		require.True(t, ok)
 
-		assert.Equal(t, want, task)
+		assert.Equal(t, want, task.task)
 	})
 
 	t.Run("wait for task", func(t *testing.T) {
@@ -220,7 +220,7 @@ func TestManger(t *testing.T) {
 				defer wg.Done()
 				task, ok := fx.getNextTask()
 				require.True(t, ok)
-				gotTasksCh <- task
+				gotTasksCh <- task.task
 			}()
 		}
 

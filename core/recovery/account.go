@@ -50,6 +50,9 @@ func (t *Tracker) ObservePullEvent(ev commonspace.PullEvent) {
 		t.account.fetchPeer = ""
 		t.markLocked(t.accountFetchStartedLocked(ev.SpaceId, ""), nil)
 	case commonspace.PullEventAttempt:
+		if obs, ok := any(ev).(interface{ TransportScheme() string }); ok && obs.TransportScheme() == "iroh" {
+			t.account.siblingAttempt = true
+		}
 		t.account.fetchPeer = ev.PeerId
 		t.markLocked(t.accountFetchStartedLocked(ev.SpaceId, ev.PeerId), nil)
 	case commonspace.PullEventResult:

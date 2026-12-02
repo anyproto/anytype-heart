@@ -46,6 +46,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
 const CName = "core.files.filedownloader"
@@ -79,6 +80,7 @@ type service struct {
 	// cacheWarmer, where those transitions happen.
 	skippedFiles atomic.Int64
 
+	routes      *peerstore.AccountRoutes
 	lock        sync.Mutex
 	isEnabled   bool
 	wifiOnly    bool
@@ -107,6 +109,21 @@ func (s *service) Init(a *app.App) error {
 	s.config = app.MustComponent[*config.Config](a)
 	s.networkState = app.MustComponent[device.NetworkState](a)
 	s.networkState.RegisterHook(s.networkStateChanged)
+	if s.config.GlobalP2PConfig().Enabled {
+		s.routes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+	}
+	if s.routes != nil {
+		s.routes.Subscribe(func(string) {
+			s.lock.Lock()
+			defer s.lock.Unlock()
+			if d := s.downloader; d != nil {
+				select {
+				case d.wake <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}
 
 	s.cacheWarmer = newCacheWarmer(s.ctx, 10, 20, 2*time.Minute, s.DownloadToLocalStore)
 
@@ -168,13 +185,16 @@ func (s *service) setDownloadState(enabled bool, wifiOnly bool, sizeLimitMb int6
 	oldLimit := s.sizeLimitMb
 	s.sizeLimitMb = sizeLimitMb
 
-	sizeLimitBytes := sizeLimitMb * 1024 * 1024
-
+	onWifi := !wifiOnly || s.networkState != nil && s.networkState.GetNetworkState() == model.DeviceNetworkType_WIFI
+	s.applyDownloadStateLocked(enabled && onWifi, oldLimit != sizeLimitMb)
+}
+func (s *service) applyDownloadStateLocked(enabled, limitChanged bool) {
+	sizeLimitBytes := s.sizeLimitMb * 1024 * 1024
 	if enabled {
 		if s.downloader == nil {
 			s.downloader = s.newDownloader(sizeLimitBytes)
 			s.downloader.start()
-		} else if oldLimit != sizeLimitMb {
+		} else if limitChanged {
 			// Size limit changed: restart downloader to update subscription filters
 			s.downloader.stop()
 			s.downloader = s.newDownloader(sizeLimitBytes)
@@ -251,26 +271,12 @@ func (s *service) CancelFileCaching(fileId domain.FileId) {
 
 func (s *service) networkStateChanged(networkState model.DeviceNetworkType) {
 	s.lock.Lock()
-	isEnabled := s.isEnabled
-	wifiOnly := s.wifiOnly
-	sizeLimitMb := s.sizeLimitMb
-	s.lock.Unlock()
-
-	if isEnabled {
-		if wifiOnly {
-			if networkState == model.DeviceNetworkType_WIFI {
-				s.setDownloadState(true, wifiOnly, sizeLimitMb)
-			} else {
-				s.setDownloadState(false, wifiOnly, sizeLimitMb)
-			}
-		} else {
-			s.setDownloadState(true, wifiOnly, sizeLimitMb)
-		}
-	}
+	defer s.lock.Unlock()
+	s.applyDownloadStateLocked(s.isEnabled && (!s.wifiOnly || networkState == model.DeviceNetworkType_WIFI), false)
 }
 
 func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int) error {
-	ctx = rpcstore.ContextWithWaitAvailable(ctx)
+	ctx = rpcstore.WithAccountReads(rpcstore.ContextWithWaitAvailable(ctx))
 
 	dagService := s.dagServiceForSpace(spaceId)
 
@@ -301,7 +307,7 @@ func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, file
 	if errors.Is(err, ipld.EndOfDag) {
 		return nil
 	}
-	return nil
+	return err
 }
 
 func (s *service) dagServiceForSpace(spaceID string) ipld.DAGService {

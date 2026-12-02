@@ -10,9 +10,9 @@ import (
 
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerservice"
-	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/net/transport/iroh"
 )
@@ -20,12 +20,14 @@ import (
 const CName = "net.accountp2p"
 
 type irohDialer interface {
+	SetIrohAccepter(func(peer.Peer) error)
 	DialIroh(context.Context, string) (peer.Peer, error)
 }
 
 // SpacePeerObserver consumes the exact authenticated connection. The peer ID
 // alone may also name a LAN connection in the shared pool.
 type SpacePeerObserver interface {
+	AccountPeerAdmitted(peer.Peer)
 	AccountPeerConnected(context.Context, peer.Peer)
 	AccountPeerDisconnected(peer.Peer)
 }
@@ -36,11 +38,11 @@ type retry struct {
 }
 
 type Service struct {
+	stats       debugstat.StatService
 	transport   *Transport
 	layer       *accountLayer
 	peerService peerservice.PeerService
 	dialer      irohDialer
-	pool        pool.Pool
 	observer    SpacePeerObserver
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -63,13 +65,15 @@ type Service struct {
 
 type demand struct{ skip map[string]bool }
 
+var newTransport = iroh.New
+
 func New() (*Transport, *Service) {
 	s := &Service{
 		lan: map[string][]string{}, tickets: map[string]string{}, pending: map[string]time.Time{},
 		live: map[string]peer.Peer{}, outbound: map[string]bool{}, retry: map[string]retry{}, demands: map[*demand]struct{}{},
 		wake: make(chan struct{}, 1), resolve: make(chan struct{}, 1), changed: make(chan struct{}),
 	}
-	s.transport = &Transport{inner: iroh.New(), isKnown: s.known, onAuthenticated: s.pendingInbound}
+	s.transport = &Transport{inner: newTransport(), isKnown: s.known, onAuthenticated: s.pendingInbound}
 	return s.transport, s
 }
 
@@ -83,15 +87,24 @@ func (s *Service) Init(a *app.App) error {
 	if !g.Enabled || !s.transport.cfg.Enabled {
 		return nil
 	}
-	s.dialer, _ = s.peerService.(irohDialer)
+	var ok bool
+	s.dialer, ok = s.peerService.(irohDialer)
+	if !ok {
+		return errors.New("account device connector requires iroh peer ownership")
+	}
 	keys := app.MustComponent[accountservice.Service](a).Account()
 	var err error
 	s.layer, err = newAccountLayer(keys.SignKey, keys.PeerId, g, cfg.NetworkId(), cfg.GetRepoPath(), s.transport.inner.Ticket, s.setTickets)
 	if err != nil {
 		return err
 	}
-	s.pool = app.MustComponent[pool.Service](a)
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.dialer.SetIrohAccepter(func(p peer.Peer) error { return s.track(s.ctx, p, false) })
 	s.observer, _ = app.GetComponent[SpacePeerObserver](a)
+	s.stats, _ = app.GetComponent[debugstat.StatService](a)
+	if s.stats != nil {
+		s.stats.AddProvider(s)
+	}
 	if nc, err := app.GetComponent[interface{ RegisterConnectivityHook(func(bool)) }](a); err == nil {
 		nc.RegisterConnectivityHook(func(online bool) {
 			if online {
@@ -106,7 +119,6 @@ func (s *Service) Run(ctx context.Context) error {
 	if s.layer == nil {
 		return nil
 	}
-	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.wg.Add(3)
 	go func() { defer s.wg.Done(); s.layer.run(s.ctx, s.resolve) }()
 	go func() {
@@ -125,6 +137,9 @@ func (s *Service) Run(ctx context.Context) error {
 }
 
 func (s *Service) Close(context.Context) error {
+	if s.stats != nil {
+		s.stats.RemoveProvider(s)
+	}
 	s.mu.Lock()
 	s.closed = true
 	s.broadcastLocked()
@@ -207,7 +222,6 @@ func (s *Service) setTickets(tickets map[string]string) {
 
 func (s *Service) connectLoop(ctx context.Context) {
 	for ctx.Err() == nil {
-		s.collectIncoming(ctx)
 		id, delay := s.nextDial()
 		if id != "" {
 			s.dial(ctx, id)
@@ -220,18 +234,6 @@ func (s *Service) connectLoop(ctx context.Context) {
 		case <-t.C:
 		}
 		t.Stop()
-	}
-}
-
-func (s *Service) collectIncoming(ctx context.Context) {
-	s.mu.Lock()
-	ids := slices.Collect(maps.Keys(s.pending))
-	s.mu.Unlock()
-	for _, id := range ids {
-		p, err := s.pool.Pick(ctx, id)
-		if err == nil && isIroh(p) && !p.IsClosed() {
-			s.track(ctx, p, false)
-		}
 	}
 }
 
@@ -283,16 +285,8 @@ func (s *Service) dial(ctx context.Context, id string) {
 	defer cancel()
 	p, err := s.dialer.DialIroh(dctx, id)
 	if err == nil {
-		s.mu.Lock()
-		inbound := s.pending[id].After(time.Now()) || s.live[id] != nil
-		s.mu.Unlock()
-		if inbound || ctx.Err() != nil {
-			_ = p.Close()
-			return
-		}
-		err = s.pool.AddPeer(dctx, p)
+		err = s.track(ctx, p, true)
 		if err == nil {
-			s.track(ctx, p, true)
 			return
 		}
 		_ = p.Close()
@@ -310,13 +304,22 @@ func (s *Service) dial(ctx context.Context, id string) {
 	s.broadcastLocked()
 }
 
-func (s *Service) track(ctx context.Context, p peer.Peer, out bool) {
+func (s *Service) track(ctx context.Context, p peer.Peer, out bool) error {
 	s.mu.Lock()
 	id := p.Id()
 	delete(s.pending, id)
-	if s.closed || s.live[id] == p {
+	old := s.live[id]
+	if s.closed || ctx.Err() != nil {
 		s.mu.Unlock()
-		return
+		return context.Canceled
+	}
+	if old == p {
+		s.mu.Unlock()
+		return nil
+	}
+	if old != nil && !old.IsClosed() && (s.outbound[id] == out || out != (s.layer.self < id)) {
+		s.mu.Unlock()
+		return errors.New("already connected to account device")
 	}
 	s.live[id] = p
 	if out {
@@ -327,7 +330,13 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out bool) {
 	delete(s.retry, id)
 	s.broadcastLocked()
 	s.wg.Add(1)
+	if s.observer != nil {
+		s.observer.AccountPeerAdmitted(p)
+	}
 	s.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 	go func() {
 		defer s.wg.Done()
 		pctx, cancel := context.WithCancel(ctx)
@@ -344,6 +353,7 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out bool) {
 			s.observer.AccountPeerConnected(pctx, p)
 		}
 		<-pctx.Done()
+		_ = p.Close()
 		cancel()
 		<-done
 		s.mu.Lock()
@@ -358,6 +368,7 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out bool) {
 		}
 		signal(s.wake)
 	}()
+	return nil
 }
 
 var ErrNoSibling = errors.New("no other account device available")
@@ -406,3 +417,23 @@ func (a *accountLayer) unresolved() bool {
 	defer a.mu.RUnlock()
 	return a.resolved.IsZero()
 }
+
+func (s *Service) ProvideStat() any {
+	s.mu.Lock()
+	live := len(s.live)
+	s.mu.Unlock()
+	a := s.layer
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return struct {
+		RelayConnected            bool
+		KnownDevices, LiveDevices int
+		LastResolve, LastPublish  time.Time
+	}{s.transport.inner.RelayConnected(), a.known, live, a.resolved, a.published}
+}
+
+func (s *Service) StatId() string   { return CName }
+func (s *Service) StatType() string { return CName }

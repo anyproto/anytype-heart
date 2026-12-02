@@ -3,7 +3,6 @@ package accountp2p
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -140,8 +139,4 @@ func (t *Transport) Close(_ context.Context) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return t.inner.Close(ctx)
-}
-
-func isIroh(p peer.Peer) bool {
-	return strings.HasPrefix(peer.CtxPeerAddr(p.Context()), transport.Iroh+"://")
 }

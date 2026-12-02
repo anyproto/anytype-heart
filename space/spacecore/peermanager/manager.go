@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -733,33 +732,35 @@ func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[stri
 	if !n.AccountSourcesEnabled() || n.p.accounts == nil {
 		return nil, nil
 	}
-	skip := maps.Clone(tried)
-	if skip == nil {
-		skip = make(map[string]bool)
+	n.Lock()
+	var ready []peer.Peer
+	for _, p := range n.responsiblePeers {
+		if !p.IsClosed() && !tried[p.Id()] {
+			ready = append(ready, p)
+		}
 	}
-	for ctx.Err() == nil {
-		eligible, _ := n.p.accounts.Peers(n.spaceId, pull)
-		eligible = slices.DeleteFunc(eligible, func(p peer.Peer) bool { return tried[p.Id()] })
-		if len(eligible) > 0 {
-			return eligible, nil
-		}
-		p, err := n.p.connector.Demand(ctx, skip)
-		if err != nil {
-			return nil, err
-		}
-		for {
-			done, changed := n.p.accounts.ProbeStatus(p)
-			if done || p.IsClosed() {
-				break
-			}
-			select {
-			case <-changed:
-			case <-p.CloseChan():
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		skip[p.Id()] = true
+	n.Unlock()
+	if len(ready) > 0 {
+		return ready, nil
 	}
-	return nil, ctx.Err()
+	skip := make(map[string]bool)
+	for key := range tried {
+		if id, ok := strings.CutPrefix(key, "iroh://"); ok {
+			skip[id] = true
+		}
+	}
+	return n.p.accounts.More(ctx, n.spaceId, skip, pull, n.p.connector)
+}
+
+func (n *clientPeerManager) AccountReadPeer(id string) peer.Peer {
+	if n.p == nil || n.p.accounts == nil {
+		return nil
+	}
+	peers, _ := n.p.accounts.Peers(n.spaceId, false)
+	for _, p := range peers {
+		if p.Id() == id {
+			return p
+		}
+	}
+	return nil
 }

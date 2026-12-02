@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/miolini/datacounter"
@@ -41,8 +42,8 @@ func (s *Service) DownloadFile(ctx context.Context, req *pb.RpcFileDownloadReque
 	}
 
 	progress.SetProgressMessage("saving file")
-	var countReader *datacounter.ReaderCounter
-	ctx, cancel := context.WithCancel(context.Background())
+	var activeReader atomic.Pointer[datacounter.ReaderCounter]
+	ctx, cancel := context.WithCancel(rpcstore.WithAccountReads(ctx))
 	defer cancel()
 	go func() {
 		for {
@@ -52,7 +53,7 @@ func (s *Service) DownloadFile(ctx context.Context, req *pb.RpcFileDownloadReque
 			case <-progress.Canceled():
 				cancel()
 			case <-time.After(time.Second):
-				if countReader != nil {
+				if countReader := activeReader.Load(); countReader != nil {
 					progress.SetDone(int64(countReader.Count()))
 				}
 			}
@@ -70,7 +71,8 @@ func (s *Service) DownloadFile(ctx context.Context, req *pb.RpcFileDownloadReque
 	if err != nil {
 		return "", fmt.Errorf("get file reader: %w", err)
 	}
-	countReader = datacounter.NewReaderCounter(r)
+	countReader := datacounter.NewReaderCounter(r)
+	activeReader.Store(countReader)
 	fileName := f.Meta().Name
 	if fileName == "" {
 		fileName = f.Name()

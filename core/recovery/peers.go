@@ -152,6 +152,19 @@ func (t *Tracker) peerLocked(id string) *peerState {
 	return p
 }
 
+func (t *Tracker) transportPeerLocked(ev peerobserver.Event) *peerState {
+	if ev.Scheme != "iroh" {
+		return t.peerLocked(ev.PeerId)
+	}
+	key := ev.PeerId + "\x00iroh"
+	if p := t.net.peers[key]; p != nil {
+		return p
+	}
+	p := &peerState{deviceId: ev.PeerId, kind: pb.EventAccountRecovery_GlobalPeer}
+	t.net.peers[key] = p
+	return p
+}
+
 func (t *Tracker) recountLocked() {
 	total, nodes := 0, 0
 	for _, p := range t.net.peers {
@@ -164,11 +177,11 @@ func (t *Tracker) recountLocked() {
 }
 
 func (t *Tracker) dialStartedLocked(ev peerobserver.Event) {
-	p := t.peerLocked(ev.PeerId)
+	p := t.transportPeerLocked(ev)
 	t.net.dialsStarted = true
 	var key *coalesceKey
 	if p.dialAttempts > 0 {
-		key = &coalesceKey{kind: "dialStarted", id: ev.PeerId}
+		key = &coalesceKey{kind: "dialStarted", id: ev.PeerId + ev.Scheme}
 	}
 	t.markLocked(&pb.EventAccountRecoveryUpdatePayloadOfDialStarted{DialStarted: &pb.EventAccountRecoveryDialStarted{
 		PeerId:     ev.PeerId,
@@ -179,10 +192,13 @@ func (t *Tracker) dialStartedLocked(ev peerobserver.Event) {
 }
 
 func (t *Tracker) connectedLocked(ev peerobserver.Event) {
-	p := t.peerLocked(ev.PeerId)
+	p := t.transportPeerLocked(ev)
 	p.open++
 	p.dialAttempts = 0
 	p.lastError = nil
+	if ev.Scheme == "iroh" {
+		ev.Addr = ""
+	}
 	p.lastTransport = ev.Scheme
 	p.lastProto = ev.ProtoVersion
 	t.recountLocked()
@@ -210,7 +226,7 @@ func (t *Tracker) connectedLocked(ev peerobserver.Event) {
 }
 
 func (t *Tracker) dialFailedLocked(ev peerobserver.Event) {
-	p := t.peerLocked(ev.PeerId)
+	p := t.transportPeerLocked(ev)
 	p.dialAttempts++
 	p.lastError = classify(ev.Err)
 	if errors.Is(ev.Err, handshake.ErrIncompatibleVersion) {
@@ -224,7 +240,7 @@ func (t *Tracker) dialFailedLocked(ev peerobserver.Event) {
 	}
 	var key *coalesceKey
 	if p.dialAttempts > 1 {
-		key = &coalesceKey{kind: "dialFailed", id: ev.PeerId}
+		key = &coalesceKey{kind: "dialFailed", id: ev.PeerId + ev.Scheme}
 	}
 	t.markLocked(&pb.EventAccountRecoveryUpdatePayloadOfDialFailed{DialFailed: &pb.EventAccountRecoveryDialFailed{
 		PeerId:     ev.PeerId,
@@ -238,7 +254,7 @@ func (t *Tracker) dialFailedLocked(ev peerobserver.Event) {
 }
 
 func (t *Tracker) closedLocked(ev peerobserver.Event) {
-	p := t.peerLocked(ev.PeerId)
+	p := t.transportPeerLocked(ev)
 	if p.open > 0 {
 		p.open--
 	}
@@ -248,7 +264,7 @@ func (t *Tracker) closedLocked(ev peerobserver.Event) {
 		Kind:            p.kind,
 		NodeTypes:       p.nodeTypes,
 		OpenConnections: int32(p.open),
-	}}, &coalesceKey{kind: "disconnected", id: ev.PeerId})
+	}}, &coalesceKey{kind: "disconnected", id: ev.PeerId + ev.Scheme})
 }
 
 // evaluateWaitingLocked applies the WaitingForNetwork rule: zero open

@@ -38,8 +38,10 @@ Migration Flow (legacy files):
 
 import (
 	"context"
+
 	"errors"
 	"fmt"
+	"github.com/anyproto/any-sync/net/peer"
 	"sort"
 	"sync"
 	"time"
@@ -614,7 +616,7 @@ func (s *service) DoFileWaitLoad(ctx context.Context, objectId string, proc func
 	if err != nil {
 		return fmt.Errorf("get space: %w", err)
 	}
-	return spc.Do(objectId, func(sb smartblock.SmartBlock) error {
+	return spc.DoCtx(peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers), objectId, func(sb smartblock.SmartBlock) error {
 		fileObj, ok := sb.(fileobject.FileObject)
 		if !ok {
 			return fmt.Errorf("object is not a fileobject")

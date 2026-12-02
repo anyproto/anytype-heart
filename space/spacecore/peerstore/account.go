@@ -1,6 +1,10 @@
 package peerstore
 
 import (
+	"context"
+	"errors"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -20,11 +24,12 @@ type AccountRoutes struct {
 	observers []func(string)
 }
 type accountRoute struct {
-	peer   peer.Peer
-	probed bool
-	tech   bool
-	proven []string
-	pulled map[string]bool
+	peer     peer.Peer
+	probed   bool
+	tech     bool
+	proven   []string
+	pulled   map[string]bool
+	lastHint []string
 }
 
 func NewAccountRoutes() *AccountRoutes {
@@ -35,20 +40,55 @@ func (r *AccountRoutes) Init(*app.App) error { return nil }
 
 func (r *AccountRoutes) Track(p peer.Peer) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if old := r.byID[p.Id()]; old != nil && old.peer == p {
+	old := r.byID[p.Id()]
+	if old != nil && old.peer == p {
+		r.mu.Unlock()
 		return
 	}
 	r.byID[p.Id()] = &accountRoute{peer: p, pulled: make(map[string]bool)}
 	r.notifyLocked()
+	notify := slices.Clone(r.observers)
+	r.mu.Unlock()
+	notifyRouteChanges(old, nil, notify)
 }
-
 func (r *AccountRoutes) Remove(p peer.Peer) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if old := r.byID[p.Id()]; old != nil && old.peer == p {
-		delete(r.byID, p.Id())
-		r.notifyLocked()
+	old := r.byID[p.Id()]
+	if old == nil || old.peer != p {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.byID, p.Id())
+	r.notifyLocked()
+	notify := slices.Clone(r.observers)
+	r.mu.Unlock()
+	notifyRouteChanges(old, nil, notify)
+}
+func routeSpaces(route *accountRoute) map[string]bool {
+	spaces := map[string]bool{}
+	if route != nil {
+		for _, id := range route.proven {
+			spaces[id] = true
+		}
+		maps.Copy(spaces, route.pulled)
+	}
+	return spaces
+}
+func notifyRouteChanges(old *accountRoute, next map[string]bool, observers []func(string)) {
+	before := routeSpaces(old)
+	for id := range before {
+		if !next[id] {
+			for _, fn := range observers {
+				fn(id)
+			}
+		}
+	}
+	for id := range next {
+		if !before[id] {
+			for _, fn := range observers {
+				fn(id)
+			}
+		}
 	}
 }
 
@@ -77,19 +117,14 @@ func (r *AccountRoutes) Proof(p peer.Peer, spaces []string, tech string) {
 		return
 	}
 	known.probed = true
-	old := known.proven
+	old := &accountRoute{proven: known.proven, pulled: maps.Clone(known.pulled)}
 	known.proven = slices.Clone(spaces)
 	known.tech = tech != "" && slices.Contains(spaces, tech)
+	next := routeSpaces(known)
 	obs := slices.Clone(r.observers)
 	r.notifyLocked()
 	r.mu.Unlock()
-	for _, id := range spaces {
-		if !slices.Contains(old, id) {
-			for _, fn := range obs {
-				fn(id)
-			}
-		}
-	}
+	notifyRouteChanges(old, next, obs)
 }
 
 func (r *AccountRoutes) Pulled(p peer.Peer, space string) {
@@ -158,4 +193,75 @@ func (r *AccountRoutes) ProbeStatus(p peer.Peer) (bool, <-chan struct{}) {
 	defer r.mu.Unlock()
 	known := r.byID[p.Id()]
 	return known != nil && known.peer == p && known.probed, r.changed
+}
+
+type AccountConnector interface {
+	Demand(context.Context, map[string]bool) (peer.Peer, error)
+	Enabled() bool
+}
+
+// More waits for an untried device to complete its outbound holdings proof.
+func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string]bool, pull bool, connector AccountConnector) ([]peer.Peer, error) {
+	skip := maps.Clone(tried)
+	if skip == nil {
+		skip = make(map[string]bool)
+	}
+	for ctx.Err() == nil {
+		eligible, _ := r.Peers(space, pull)
+		eligible = slices.DeleteFunc(eligible, func(p peer.Peer) bool { return tried[p.Id()] })
+		if len(eligible) > 0 {
+			return eligible, nil
+		}
+		p, err := connector.Demand(ctx, skip)
+		if errors.Is(err, accountp2p.ErrNoSibling) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		for {
+			done, changed := r.ProbeStatus(p)
+			if done || p.IsClosed() {
+				break
+			}
+			select {
+			case <-changed:
+			case <-p.CloseChan():
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		skip[p.Id()] = true
+	}
+	return nil, ctx.Err()
+}
+
+func (r *AccountRoutes) Has(space string, p peer.Peer) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	known := r.byID[p.Id()]
+	return known != nil && known.peer == p && !p.IsClosed() && (known.pulled[space] || slices.Contains(known.proven, space))
+}
+
+// NeedsProof asks for a reciprocal exchange when a known device announces a
+// previously unproven Space. Only the outbound response establishes holdings.
+func (r *AccountRoutes) NeedsProof(id string, advertised []string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rt := r.byID[id]
+	if rt == nil || rt.peer.IsClosed() {
+		return false
+	}
+	var missing []string
+	for _, space := range advertised {
+		if !rt.pulled[space] && !slices.Contains(rt.proven, space) {
+			missing = append(missing, space)
+		}
+	}
+	slices.Sort(missing)
+	if slices.Equal(rt.lastHint, missing) {
+		return false
+	}
+	rt.lastHint = missing
+	return len(missing) > 0
 }

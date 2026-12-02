@@ -339,7 +339,12 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 	cancel()
 	// this crazy logic is needed if the person is restoring the old account locally with no connection and no tech space
 	// nolint:nestif
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) && s.config != nil && s.config.GlobalP2PConfig().Enabled {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err = s.loadTechSpace(ctx)
+	} else if errors.Is(err, context.DeadlineExceeded) {
 		var personalExists bool
 		// checking if personal space exists locally
 		personalExists, err = s.spaceCore.StorageExistsLocally(ctx, s.personalSpaceId)

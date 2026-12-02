@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
 )
@@ -110,6 +111,7 @@ type treeSyncer struct {
 	syncDetailsUpdater SyncDetailsUpdater
 	priority           PriorityProvider
 	headSync           HeadSyncObserver
+	accountRoutes      *peerstore.AccountRoutes
 }
 
 func NewTreeSyncer(spaceId string) treesyncer.TreeSyncer {
@@ -149,6 +151,7 @@ func (t *treeSyncer) Init(a *app.App) (err error) {
 	// optional: the recovery status tracker's tech-space completeness gate
 	if observer, err := app.GetComponent[HeadSyncObserver](a); err == nil {
 		t.headSync = observer
+		t.accountRoutes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
 	}
 	return nil
 }
@@ -222,7 +225,13 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 	if t.headSync != nil {
 		// before the lock: the observer is fast and lock-free, and a status
 		// surface must never sit inside a head-sync round's critical section
-		t.headSync.OnHeadSync(t.spaceId, peerId, missing, isResponsible)
+		if obs, ok := t.headSync.(interface {
+			OnAccountHeadSync(string, string, []string)
+		}); ok && t.accountRoutes != nil && t.accountRoutes.Has(t.spaceId, p) {
+			obs.OnAccountHeadSync(t.spaceId, peerId, missing)
+		} else {
+			t.headSync.OnHeadSync(t.spaceId, peerId, missing, isResponsible)
+		}
 	}
 	t.Lock()
 	defer t.Unlock()
@@ -293,27 +302,32 @@ func (t *treeSyncer) RefreshTrees(ids []string) error {
 			log.Warn("no responsible peers found for tree refresh", zap.Strings("treeIds", ids), zap.String("spaceId", t.spaceId))
 			return
 		}
-		p := peers[0]
-		t.Lock()
-		headExec, exists := t.headPools[p.Id()]
-		if !exists {
-			headExec = newExecutor(1, 0)
-			if t.isRunning {
-				headExec.run()
-			}
-			t.headPools[p.Id()] = headExec
-		}
-		t.Unlock()
-		for _, id := range ids {
-			err := headExec.tryAdd(id, func() {
-				t.updateTree(p, id)
-			})
-			if err != nil {
-				log.Debug("failed to add to head queue", zap.Error(err))
-			}
+		for _, p := range peers {
+			t.queueRefresh(p, ids)
 		}
 	})
 	return nil
+}
+
+func (t *treeSyncer) queueRefresh(p peer.Peer, ids []string) {
+	t.Lock()
+	headExec, exists := t.headPools[p.Id()]
+	if !exists {
+		headExec = newExecutor(1, 0)
+		if t.isRunning {
+			headExec.run()
+		}
+		t.headPools[p.Id()] = headExec
+	}
+	t.Unlock()
+	for _, id := range ids {
+		err := headExec.tryAdd(id, func() {
+			t.updateTree(p, id)
+		})
+		if err != nil {
+			log.Debug("failed to add to head queue", zap.Error(err))
+		}
+	}
 }
 
 func (t *treeSyncer) requestTree(p peer.Peer, id string) {

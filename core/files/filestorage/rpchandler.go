@@ -7,6 +7,7 @@ import (
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/ipfs/go-cid"
+	format "github.com/ipfs/go-ipld-format"
 
 	"github.com/anyproto/anytype-heart/space/spacecore/storage"
 )
@@ -69,6 +70,9 @@ func (r *rpcHandler) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 		return nil, err
 	}
 	b, err := r.store.Get(fileblockstore.CtxWithSpaceId(ctx, req.SpaceId), c)
+	if format.IsNotFound(err) {
+		return nil, fileprotoerr.ErrCIDNotFound
+	}
 	if err != nil {
 		return nil, err
 	} else {

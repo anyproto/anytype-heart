@@ -59,10 +59,14 @@ func (m *clientModel) peer(id string, kind pb.EventAccountRecoveryPeerKind, node
 	if m.peers == nil {
 		m.peers = map[string]*pb.EventAccountRecoverySnapshotPeer{}
 	}
-	p, ok := m.peers[id]
+	key := id
+	if kind == pb.EventAccountRecovery_GlobalPeer {
+		key += "\x00iroh"
+	}
+	p, ok := m.peers[key]
 	if !ok {
 		p = &pb.EventAccountRecoverySnapshotPeer{PeerId: id}
-		m.peers[id] = p
+		m.peers[key] = p
 	}
 	p.Kind, p.NodeTypes = kind, nodeTypes
 	return p
@@ -171,7 +175,11 @@ func (m *clientModel) assertMatches(t *testing.T, snap *pb.EventAccountRecoveryS
 	if len(snap.Peers) > 0 {
 		want.peers = map[string]*pb.EventAccountRecoverySnapshotPeer{}
 		for _, p := range snap.Peers {
-			want.peers[p.PeerId] = p
+			key := p.PeerId
+			if p.Kind == pb.EventAccountRecovery_GlobalPeer {
+				key += "\x00iroh"
+			}
+			want.peers[key] = p
 		}
 	}
 	want.localPeers = snap.LocalPeers

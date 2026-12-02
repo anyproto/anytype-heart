@@ -145,7 +145,11 @@ func (r *rpcHandler) SpaceExchangeV2(ctx context.Context, request *clientspacepr
 	shared, respTokens := respondTokens(allIds, keys, request.SpaceTokens, request.Nonce, callerPeerId, selfPeerId)
 	// a request without LocalServer is a plain probe: answer the proofs but
 	// record nothing
-	if request.LocalServer != nil && !isIrohContext(ctx) {
+	if isIrohContext(ctx) {
+		if r.s.accountRoutes != nil && r.s.reexchange != nil && r.s.accountRoutes.NeedsProof(callerPeerId, shared) {
+			r.s.reexchange.trigger()
+		}
+	} else if request.LocalServer != nil {
 		r.s.recordLocalPeer(ctx, callerPeerId, request.LocalServer, shared, true)
 	}
 	log.Debug("space exchange v2 received", zap.String("peerId", callerPeerId), zap.Int("shared", len(shared)))

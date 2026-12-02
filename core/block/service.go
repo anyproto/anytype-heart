@@ -34,6 +34,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/globalsign/mgo/bson"
 	"github.com/hashicorp/go-multierror"
@@ -267,15 +268,18 @@ func (s *Service) ObjectRefresh(ctx context.Context, id domain.FullID) (err erro
 	return sp.RefreshObjects([]string{id.ObjectID})
 }
 
-func (s *Service) OpenBlock(sctx session.Context, id domain.FullID, includeRelationsAsDependentObjects bool) (obj *model.ObjectView, err error) {
+func (s *Service) OpenBlock(ctx context.Context, sctx session.Context, id domain.FullID, includeRelationsAsDependentObjects bool) (obj *model.ObjectView, err error) {
 	id = s.resolveFullId(id)
 
-	spc, err := s.spaceService.Wait(s.componentCtx, id.SpaceID)
+	ctx, cancel := context.WithCancel(peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers))
+	stop := context.AfterFunc(s.componentCtx, cancel)
+	defer func() { stop(); cancel() }()
+	spc, err := s.spaceService.Wait(ctx, id.SpaceID)
 	if err != nil {
 		return nil, fmt.Errorf("wait space: %w", err)
 	}
 
-	err = spc.Do(id.ObjectID, func(ob smartblock.SmartBlock) error {
+	err = spc.DoCtx(ctx, id.ObjectID, func(ob smartblock.SmartBlock) error {
 		if includeRelationsAsDependentObjects {
 			ob.EnabledRelationAsDependentObjects()
 		}

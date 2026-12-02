@@ -96,6 +96,7 @@ type p2pStatus struct {
 	contextCancel context.CancelFunc
 	ctx           context.Context
 	peerStore     peerstore.PeerStore
+	accounts      *peerstore.AccountRoutes
 
 	sync.Mutex
 	p2pLastState   localdiscovery.DiscoveryPossibility
@@ -128,6 +129,10 @@ func (p *p2pStatus) Init(a *app.App) (err error) {
 	// we need to update status for all spaces that were either added or removed to some local peer
 	// because we start this observer on init we can be sure that the spaceIdsBefore is empty on the first run for peer
 	go p.worker()
+	p.accounts, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+	if p.accounts != nil {
+		p.accounts.Subscribe(func(id string) { _ = p.refreshSpaces([]string{id}) })
+	}
 	p.peerStore.AddObserver(func(peerId string, spaceIdsBefore, spaceIdsAfter []string, peerRemoved bool) {
 		removed, added := lo.Difference(spaceIdsBefore, spaceIdsAfter)
 		err := p.refreshSpaces(lo.Union(removed, added))
@@ -279,7 +284,18 @@ func (p *p2pStatus) getResultStatus(state localdiscovery.DiscoveryPossibility, c
 
 func (p *p2pStatus) countOpenConnections(spaceId string) int64 {
 	peerIds := p.peerStore.LocalPeerIds(spaceId)
-	return int64(len(peerIds))
+	if p.accounts == nil {
+		return int64(len(peerIds))
+	}
+	ids := map[string]struct{}{}
+	for _, id := range peerIds {
+		ids[id] = struct{}{}
+	}
+	peers, _ := p.accounts.Peers(spaceId, false)
+	for _, device := range peers {
+		ids[device.Id()] = struct{}{}
+	}
+	return int64(len(ids))
 }
 
 // sendEvent sends event to session with sessionToken or broadcast to all sessions if sessionToken is empty

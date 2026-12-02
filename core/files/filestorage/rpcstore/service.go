@@ -16,6 +16,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/net/pool"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -33,12 +34,16 @@ type Service interface {
 }
 
 type service struct {
+	accounts  *peerstore.AccountRoutes
+	connector peerstore.AccountConnector
 	pool      pool.Pool
 	peerStore peerstore.PeerStore
 }
 
 func (s *service) Init(a *app.App) (err error) {
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
+	s.accounts, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+	s.connector, _ = a.Component(accountp2p.CName).(peerstore.AccountConnector)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	return
 }
@@ -48,5 +53,7 @@ func (s *service) Name() (name string) {
 }
 
 func (s *service) NewStore() RpcStore {
-	return newStore(s.pool, s.peerStore)
+	store := newStore(s.pool, s.peerStore)
+	store.accounts, store.connector = s.accounts, s.connector
+	return store
 }

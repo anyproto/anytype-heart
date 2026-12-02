@@ -421,7 +421,11 @@ func (c *plainConn) Invoke(ctx context.Context, _ string, _ drpc.Encoding, in, o
 		case <-scriptCtx.Done():
 		}
 	}()
-	data, err := c.script(scriptCtx)
+	id, err := cid.Cast(req.Cid)
+	if err != nil {
+		return err
+	}
+	data, err := c.script(context.WithValue(scriptCtx, requestedTestBlock{}, id))
 	if isConnClosed(c) && ctx.Err() == nil {
 		return drpc.ClosedError.New("connection closed")
 	}
@@ -546,8 +550,8 @@ type localFixture struct {
 
 func newLocalFixture(t *testing.T, localIds ...string) *localFixture {
 	t.Helper()
-	nodeData := []byte("from-node")
-	fx := &localFixture{nodeData: nodeData, nodeScript: answer(nodeData)}
+	nodeData := []byte("a")
+	fx := &localFixture{nodeData: nodeData, nodeScript: serveRequestedBlock}
 	// one conn per lease, like a real node peer under concurrent GetMany
 	// workers
 	fx.node = newFakePeer(testNodeId, func(context.Context) (drpc.Conn, error) {
@@ -630,8 +634,22 @@ func runBounded(t *testing.T, limit time.Duration, fn func() ([]byte, error)) fe
 	}
 }
 
+type requestedTestBlock struct{}
+
+var testBlocks sync.Map
+
 func testCid(s string) cid.Cid {
-	return blocks.NewBlock([]byte(s)).Cid()
+	id := blocks.NewBlock([]byte(s)).Cid()
+	testBlocks.Store(id.KeyString(), s)
+	return id
+}
+func serveRequestedBlock(ctx context.Context) ([]byte, error) {
+	id := ctx.Value(requestedTestBlock{}).(cid.Cid)
+	data, ok := testBlocks.Load(id.KeyString())
+	if !ok {
+		return nil, fmt.Errorf("unknown fixture block %s", id)
+	}
+	return []byte(data.(string)), nil
 }
 
 // ---- fetch-phase tests ----
@@ -648,7 +666,7 @@ func TestLocalPeer_SlowButProgressingFetchCompletes(t *testing.T) {
 		fx.pool.gets[testLocalA] = func(context.Context) (peer.Peer, error) { return local, nil }
 
 		got := runBounded(t, 45*time.Second, func() ([]byte, error) {
-			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 		})
 
 		require.NoError(t, got.err)
@@ -659,7 +677,7 @@ func TestLocalPeer_SlowButProgressingFetchCompletes(t *testing.T) {
 		assert.Greater(t, conn.polls.Load(), int32(1), "watchdog must poll the counter")
 		reqs := conn.requestsSeen()
 		require.Len(t, reqs, 1)
-		assert.Equal(t, &fileproto.BlockGetRequest{SpaceId: testSpaceId, Cid: testCid("a").Bytes()}, reqs[0])
+		assert.Equal(t, &fileproto.BlockGetRequest{SpaceId: testSpaceId, Cid: testCid(string(want)).Bytes()}, reqs[0])
 		_, releases := local.stats()
 		require.Len(t, releases, 1)
 		assert.NoError(t, releases[0].err, "Release must see a live ctx so the conn is re-pooled")
@@ -860,7 +878,7 @@ func TestLocalPeer_SuccessResetsStrikes(t *testing.T) {
 		fx.pool.gets[testLocalA] = func(context.Context) (peer.Peer, error) { return local, nil }
 
 		got := runBounded(t, time.Second, func() ([]byte, error) {
-			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("ok"))
 		})
 
 		require.NoError(t, got.err)
@@ -893,7 +911,7 @@ func TestLocalPeer_ConnectDialTimeoutStrikesOnlyTheSlowPeer(t *testing.T) {
 		start := time.Now()
 
 		got := runBounded(t, 7*time.Second, func() ([]byte, error) {
-			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 		})
 
 		require.NoError(t, got.err)
@@ -952,7 +970,7 @@ func TestLocalPeer_ConnectScanPrefersConnectedPeerWithoutWaiting(t *testing.T) {
 		start := time.Now()
 
 		got := runBounded(t, 7*time.Second, func() ([]byte, error) {
-			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 		})
 
 		require.NoError(t, got.err)
@@ -1050,7 +1068,7 @@ func TestLocalPeer_ConnectFailureClassification(t *testing.T) {
 				}
 
 				got := runBounded(t, 7*time.Second, func() ([]byte, error) {
-					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 				})
 
 				if c.wantErr != nil {
@@ -1099,7 +1117,7 @@ func TestLocalPeer_ConnectDialAndAcquireShareOneBudget(t *testing.T) {
 		start := time.Now()
 
 		got := runBounded(t, 10*time.Second, func() ([]byte, error) {
-			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 		})
 
 		require.NoError(t, got.err)
@@ -1121,7 +1139,7 @@ func TestLocalPeer_CallerDeadlineDuringDialDoesNotStrike(t *testing.T) {
 		defer cancel()
 
 		got := runBounded(t, 3*time.Second, func() ([]byte, error) {
-			_, _, err := fx.connectLocalPeer(ctx, []string{testLocalA})
+			_, err := fx.tryLocalPeers(ctx, []string{testLocalA}, nil)
 			return nil, err
 		})
 
@@ -1168,7 +1186,7 @@ func TestLocalPeer_EachSlowCandidateGetsAFreshConnectBudget(t *testing.T) {
 		start := time.Now()
 
 		got := runBounded(t, 12*time.Second, func() ([]byte, error) {
-			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 		})
 
 		require.NoError(t, got.err)
@@ -1393,7 +1411,7 @@ func TestLocalPeer_GetManyFourWorkersStallTogether(t *testing.T) {
 func TestLocalPeer_GetManyOnlyTheStalledConnIsCancelled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fx := newLocalFixture(t, testLocalA)
-		want := []byte("from-local")
+
 		factory := &connFactory{}
 		factory.make = func(i int) *progressConn {
 			c := newProgressConn(0)
@@ -1401,7 +1419,13 @@ func TestLocalPeer_GetManyOnlyTheStalledConnIsCancelled(t *testing.T) {
 				c.script = silent()
 			} else {
 				// keeps progressing well past the silent conn's stall window
-				c.script = progressing(c, 8*time.Second, 500*time.Millisecond, 4096, want)
+				delay := progressing(c, 8*time.Second, 500*time.Millisecond, 4096, nil)
+				c.script = func(ctx context.Context) ([]byte, error) {
+					if _, err := delay(ctx); err != nil {
+						return nil, err
+					}
+					return serveRequestedBlock(ctx)
+				}
 			}
 			return c
 		}
@@ -1439,18 +1463,15 @@ func TestLocalPeer_GetManyOnlyTheStalledConnIsCancelled(t *testing.T) {
 		got := collect(t, ch, 15*time.Second)
 
 		require.Len(t, got, 8)
-		var fromLocal int
 		for _, b := range got {
-			if string(b.RawData()) == string(want) {
-				fromLocal++
-			}
+			require.Equal(t, blocks.NewBlock(b.RawData()).Cid(), b.Cid())
 		}
 		for i, c := range factory.all()[1:] {
 			assert.Empty(t, c.cancellations(), "healthy transfer %d must complete", i+1)
 		}
 		// the stall struck the peer: the three healthy transfers complete, the
 		// stalled block and the four not yet started go to the node
-		assert.Equal(t, getManyWorkers-1, fromLocal)
+		assert.Len(t, factory.all()[1:], getManyWorkers-1)
 		assert.Equal(t, 8-(getManyWorkers-1), fx.pool.nodeCalls())
 		acquires, releases := local.stats()
 		assert.Equal(t, acquires, len(releases))
@@ -1737,9 +1758,9 @@ func TestLocalPeer_ConnReuse(t *testing.T) {
 			local := newFakePeer(testLocalA, factory.acquire)
 			fx.pool.gets[testLocalA] = immediateGet(local)
 
-			for _, k := range []string{"a", "b"} {
+			for range 2 {
 				got := runBounded(t, time.Second, func() ([]byte, error) {
-					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(k))
+					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 				})
 				require.NoError(t, got.err)
 				assert.Equal(t, want, got.data)
@@ -1795,12 +1816,12 @@ func TestLocalPeer_ConnReuse(t *testing.T) {
 				defer cancel()
 
 				got := runBounded(t, 7*time.Second, func() ([]byte, error) {
-					return fx.getFromLocalPeers(ctx, testSpaceId, testCid("a"))
+					return fx.getFromLocalPeers(ctx, testSpaceId, testCid(string(want)))
 				})
 				require.Error(t, got.err)
 				fx.resetLocalPeer(testLocalA) // lift a stall ban for the second fetch
 				got = runBounded(t, time.Second, func() ([]byte, error) {
-					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("b"))
+					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 				})
 
 				require.NoError(t, got.err)
@@ -1868,7 +1889,7 @@ func TestLocalPeer_AcquireFailureOfAClosedPeer(t *testing.T) {
 				fx.pool.gets[testLocalB] = immediateGet(peerWithConn(testLocalB, connB))
 
 				got := runBounded(t, 7*time.Second, func() ([]byte, error) {
-					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+					return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 				})
 
 				require.NoError(t, got.err)
@@ -1950,7 +1971,7 @@ func TestLocalPeer_SuccessfulFetchWithoutCounterStopsTheFallbackTimer(t *testing
 		start := time.Now()
 
 		got := runBounded(t, time.Second, func() ([]byte, error) {
-			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+			return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 		})
 
 		require.NoError(t, got.err)
@@ -2047,7 +2068,7 @@ func TestLocalPeer_NodeFallbackIsNotBoundedByLocalBudgets(t *testing.T) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(nodeLatency):
-				return fx.nodeData, nil
+				return serveRequestedBlock(ctx)
 			}
 		})
 		return fx
@@ -2083,7 +2104,7 @@ func TestLocalPeer_NodeFallbackIsNotBoundedByLocalBudgets(t *testing.T) {
 
 			require.Len(t, got, len(cids))
 			for _, b := range got {
-				assert.Equal(t, fx.nodeData, b.RawData())
+				assert.Equal(t, blocks.NewBlock(b.RawData()).Cid(), b.Cid())
 			}
 		})
 	})
@@ -2130,7 +2151,7 @@ func TestLocalPeer_CandidateOrderIsShuffled(t *testing.T) {
 			fx.pool.gets[testLocalB] = immediateGet(peerWithConn(testLocalB, connB))
 
 			got := runBounded(t, time.Second, func() ([]byte, error) {
-				return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid("a"))
+				return fx.getFromLocalPeers(fx.ctx(), testSpaceId, testCid(string(want)))
 			})
 
 			require.NoError(t, got.err)
@@ -2184,7 +2205,7 @@ func TestLocalPeer_WaitWhenAvailable(t *testing.T) {
 			ctx := ContextWithWaitAvailable(fx.ctx())
 
 			got := runBounded(t, time.Second, func() ([]byte, error) {
-				b, err := fx.Get(ctx, testCid("a"))
+				b, err := fx.Get(ctx, testCid(string(want)))
 				if err != nil {
 					return nil, err
 				}

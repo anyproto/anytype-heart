@@ -77,7 +77,7 @@ func (c *proxyStore) Get(ctx context.Context, k cid.Cid) (b blocks.Block, err er
 
 	if dontCache, ok := ctx.Value(CtxDoNotCache).(bool); !ok || !dontCache {
 		if addErr := c.localStore.Add(ctx, []blocks.Block{b}); addErr != nil {
-			log.Error("block fetched from origin but got error for add to localStore", zap.Error(addErr))
+			return nil, fmt.Errorf("cache fetched block: %w", addErr)
 		}
 	}
 	return
@@ -90,7 +90,7 @@ func (c *proxyStore) GetMany(ctx context.Context, ks []cid.Cid) <-chan blocks.Bl
 		fromOrigin = ks
 	}
 	log.Debug("get many cids", zap.Int("cached", len(fromCache)), zap.Int("origin", len(fromOrigin)))
-	if len(fromOrigin) == 0 {
+	if len(fromOrigin) == 0 || ctx.Value(CtxKeyRemoteLoadDisabled) == true {
 		return c.localStore.GetMany(ctx, fromCache)
 	}
 	results := make(chan blocks.Block)
@@ -116,6 +116,7 @@ func (c *proxyStore) GetMany(ctx context.Context, ks []cid.Cid) <-chan blocks.Bl
 						}
 						if addErr := c.localStore.Add(ctx, []blocks.Block{b}); addErr != nil {
 							log.Error("add block to localStore error", zap.Error(addErr))
+							continue
 						}
 
 						select {

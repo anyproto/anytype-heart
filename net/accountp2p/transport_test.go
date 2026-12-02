@@ -30,6 +30,8 @@ import (
 
 type testDialSupport struct{}
 
+func (testDialSupport) SetIrohAccepter(func(peer.Peer) error) {}
+
 func (testDialSupport) Name() string        { return "test.irohdial" }
 func (testDialSupport) Init(*app.App) error { return nil }
 func (testDialSupport) DialIroh(context.Context, string) (peer.Peer, error) {

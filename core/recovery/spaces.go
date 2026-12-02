@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -314,6 +315,13 @@ func (t *Tracker) resolveViewLocked(spaceViewId string) {
 		return
 	}
 	t.views.seen[spaceViewId] = struct{}{}
+	for id, source := range t.views.siblings {
+		if _, ok := source.missing[spaceViewId]; ok {
+			delete(source.missing, spaceViewId)
+			source.stalled = 0
+			t.views.siblings[id] = source
+		}
+	}
 	delete(t.views.expected, spaceViewId)
 	if _, pending := t.views.unresolved[spaceViewId]; pending {
 		delete(t.views.unresolved, spaceViewId)
@@ -322,13 +330,50 @@ func (t *Tracker) resolveViewLocked(spaceViewId string) {
 	}
 }
 
+// OnAccountHeadSync records a Tech Space diff obtained through an
+// authenticated device that proved this Space on its live connection.
+func (t *Tracker) OnAccountHeadSync(spaceId, peerId string, missing []string) {
+	defer containTelemetry("account device head sync")
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.begun || t.terminalLocked() || spaceId == "" || spaceId != t.account.techSpaceId {
+		return
+	}
+	prev := t.views.siblings[peerId]
+	next := make(map[string]struct{}, len(missing))
+	for _, id := range missing {
+		if _, seen := t.views.seen[id]; !seen {
+			next[id] = struct{}{}
+		}
+	}
+	stalled := 0
+	if len(next) > 0 && maps.Equal(prev.missing, next) {
+		stalled = prev.stalled + 1
+	}
+	t.views.siblings[peerId] = siblingDiff{missing: next, stalled: stalled}
+	t.checkFinishedLocked()
+	t.armSettleLocked()
+	t.refreshPhaseLocked(false)
+}
+
 // gateLocked answers whether the SpaceView set may be considered complete,
 // and whether that was earned (confirmed against the network) or granted by
 // the stall bound. Both halves are required: the local views (the watcher's
 // first pass, fully delivered) and the network's (a responsible diff).
 func (t *Tracker) gateLocked() (open, confirmed bool) {
-	if !t.views.diffSeen || !t.views.initialDelivered || len(t.views.expected) > 0 {
+	if !t.views.initialDelivered || len(t.views.expected) > 0 {
 		return false, false
+	}
+	if !t.views.diffSeen {
+		if len(t.views.siblings) == 0 {
+			return false, false
+		}
+		for _, source := range t.views.siblings {
+			if len(source.missing) > 0 && source.stalled < viewGateStallBound {
+				return false, false
+			}
+		}
+		return true, false
 	}
 	confirmed = len(t.views.unresolved) == 0
 	return confirmed || t.views.stalledDiffs >= viewGateStallBound, confirmed

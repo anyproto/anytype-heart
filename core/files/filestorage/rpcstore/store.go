@@ -1,12 +1,14 @@
 package rpcstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	gonet "net"
+	"strings"
 	"sync"
 	"time"
 
@@ -134,6 +136,8 @@ type bytesReader interface {
 var reservedCallTimeout = 15 * time.Second
 
 type store struct {
+	accounts  *peerstore.AccountRoutes
+	connector peerstore.AccountConnector
 	pool      pool.Pool
 	peerStore peerstore.PeerStore
 
@@ -298,7 +302,7 @@ func (s *store) resetReservedConnLocked() {
 // Get retrieves a block, trying local peers first then falling back to the node peer.
 func (s *store) Get(ctx context.Context, k cid.Cid) (blocks.Block, error) {
 	spaceId := fileblockstore.CtxGetSpaceId(ctx)
-	data, err := s.getLocalThenNode(ctx, spaceId, k)
+	data, err := s.readBlock(ctx, spaceId, k)
 	if err != nil {
 		return nil, err
 	}
@@ -322,35 +326,31 @@ func (s *store) getLocalThenNode(ctx context.Context, spaceId string, k cid.Cid)
 // is bounded by a timeout; the fetch itself runs under the caller's ctx and
 // is cancelled by a watchdog when no bytes arrive for localPeerStallTimeout.
 // Failures that say something about the peer strike it (see
-// connectLocalPeer and isLocalPeerFetchFailure); a caller that ends the
+// tryLocalPeers and isLocalPeerFetchFailure); a caller that ends the
 // call never does.
 func (s *store) getFromLocalPeers(ctx context.Context, spaceId string, k cid.Cid) ([]byte, error) {
 	localPeerIds := s.filterBannedPeers(s.peerStore.LocalPeerIds(spaceId))
 	if len(localPeerIds) == 0 {
 		return nil, fmt.Errorf("get from local peers: %w", errNoLocalPeers)
 	}
-	p, conn, err := s.connectLocalPeer(ctx, localPeerIds)
-	if err != nil {
-		return nil, err
-	}
-	data, err := s.fetchBlockFromLocalPeer(ctx, p, conn, spaceId, k)
-	if err != nil {
-		if ctx.Err() == nil && isLocalPeerFetchFailure(err) {
+	return s.tryLocalPeers(ctx, localPeerIds, func(p peer.Peer, conn drpc.Conn) ([]byte, error) {
+		data, err := s.fetchBlockFromLocalPeer(ctx, p, conn, spaceId, k)
+		if err == nil {
+			s.resetLocalPeer(p.Id())
+		} else if ctx.Err() == nil && isLocalPeerFetchFailure(err) {
 			s.strikeLocalPeer(p.Id(), "fetch", err)
 		}
-		return nil, err
-	}
-	s.resetLocalPeer(p.Id())
-	return data, nil
+		return data, err
+	})
 }
 
-// connectLocalPeer returns a peer and an acquired sub-conn for one of ids.
+// tryLocalPeers tries each candidate once across both connection and fetch failures.
 // Already-connected peers are preferred through a non-blocking probe; then
 // every candidate gets one localPeerConnectTimeout budget for pool lookup/dial
 // plus sub-conn acquisition. Candidates whose failure is evidence against them
 // are struck; the caller's own ctx ending, the pool closing, another caller's
 // aborted shared dial and a peer closed locally are not.
-func (s *store) connectLocalPeer(ctx context.Context, ids []string) (peer.Peer, drpc.Conn, error) {
+func (s *store) tryLocalPeers(ctx context.Context, ids []string, fetch func(peer.Peer, drpc.Conn) ([]byte, error)) ([]byte, error) {
 	candidates := make([]string, len(ids))
 	copy(candidates, ids)
 	s.shuffleLocalPeers(candidates)
@@ -373,17 +373,24 @@ func (s *store) connectLocalPeer(ctx context.Context, ids []string) (peer.Peer, 
 	for _, id := range candidates {
 		p, conn, err := s.connectOneLocalPeer(ctx, id)
 		if err == nil {
-			return p, conn, nil
+			data, fetchErr := fetch(p, conn)
+			if fetchErr == nil {
+				return data, nil
+			}
+			if ctx.Err() != nil {
+				return nil, fetchErr
+			}
+			err = fetchErr
 		}
 		if ctx.Err() != nil {
-			return nil, nil, fmt.Errorf("connect local peer: %w", ctx.Err())
+			return nil, fmt.Errorf("connect local peer: %w", ctx.Err())
 		}
 		if errors.Is(err, ocache.ErrClosed) {
-			return nil, nil, fmt.Errorf("connect local peer: %w", err)
+			return nil, fmt.Errorf("connect local peer: %w", err)
 		}
 		lastErr = err
 	}
-	return nil, nil, fmt.Errorf("connect local peer: %w", errors.Join(net.ErrUnableToConnect, lastErr))
+	return nil, fmt.Errorf("connect local peer: %w", errors.Join(net.ErrUnableToConnect, lastErr))
 }
 
 // connectOneLocalPeer gets a peer and a sub-conn under one connect budget and
@@ -397,6 +404,9 @@ func (s *store) connectOneLocalPeer(ctx context.Context, id string) (peer.Peer, 
 			s.strikeLocalPeer(id, "dial", err)
 		}
 		return nil, nil, fmt.Errorf("dial local peer: %w", err)
+	}
+	if s.accounts != nil && strings.HasPrefix(peer.CtxPeerAddr(p.Context()), "iroh://") {
+		return nil, nil, errNoLocalPeers
 	}
 	conn, err := p.AcquireDrpcConn(connectCtx)
 	if err != nil {
@@ -486,7 +496,7 @@ func (s *store) fetchBlockFromLocalPeer(ctx context.Context, p peer.Peer, conn d
 		}
 		return nil, fmt.Errorf("local peer block get: %w", err)
 	}
-	return resp.Data, nil
+	return verifiedBlock(k, resp)
 }
 
 // watchFetchProgress cancels ctx with errLocalPeerStalled when conn stops
@@ -592,8 +602,8 @@ func (s *store) getBlock(ctx context.Context, p peer.Peer, spaceId string, k cid
 			}
 			return err
 		}
-		data = resp.Data
-		return nil
+		data, err = verifiedBlock(k, resp)
+		return err
 	})
 	return data, err
 }
@@ -625,7 +635,7 @@ func (s *store) GetMany(ctx context.Context, ks []cid.Cid) <-chan blocks.Block {
 					<-sem
 					wg.Done()
 				}()
-				data, err := s.getLocalThenNode(ctx, spaceId, k)
+				data, err := s.readBlock(ctx, spaceId, k)
 				if err != nil {
 					log.Info("get many: block error", zap.String("cid", k.String()), zap.Error(err))
 					return
@@ -841,4 +851,15 @@ func iterateSpaceFiles(ctx context.Context, client fileproto.DRPCFileClient, spa
 // Close is a no-op; the reserved connection is closed with the pool component.
 func (s *store) Close() error {
 	return nil
+}
+
+func verifiedBlock(want cid.Cid, resp *fileproto.BlockGetResponse) ([]byte, error) {
+	if resp == nil || !bytes.Equal(want.Bytes(), resp.Cid) {
+		return nil, fmt.Errorf("block response CID differs from request")
+	}
+	actual, err := want.Prefix().Sum(resp.Data)
+	if err != nil || !actual.Equals(want) {
+		return nil, fmt.Errorf("block data differs from requested CID")
+	}
+	return resp.Data, nil
 }

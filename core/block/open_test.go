@@ -54,7 +54,7 @@ func newOpenFixture(t *testing.T, spaceId, objectId string, readOnly bool) (*Ser
 	obj := &convertingSmartTest{SmartTest: smarttest.New(objectId)}
 	spc := mock_clientspace.NewMockSpace(t)
 	spc.EXPECT().IsReadOnly().Return(readOnly)
-	spc.EXPECT().Do(objectId, mock.Anything).RunAndReturn(func(_ string, apply func(smartblock.SmartBlock) error) error {
+	spc.EXPECT().DoCtx(mock.Anything, objectId, mock.Anything).RunAndReturn(func(_ context.Context, _ string, apply func(smartblock.SmartBlock) error) error {
 		return apply(obj)
 	})
 	spaceSvc := mock_space.NewMockService(t)
@@ -78,7 +78,7 @@ func TestService_OpenBlock_ConvertsLayoutBlocks(t *testing.T) {
 		want := []string{"convert:" + domain.ChangeTypeLayoutSync.String(), "register"}
 
 		// when
-		_, err := svc.OpenBlock(session.NewContext(), domain.FullID{SpaceID: spaceId, ObjectID: objectId}, false)
+		_, err := svc.OpenBlock(context.Background(), session.NewContext(), domain.FullID{SpaceID: spaceId, ObjectID: objectId}, false)
 
 		// then
 		require.NoError(t, err)
@@ -98,7 +98,7 @@ func TestService_OpenBlock_ConvertsLayoutBlocks(t *testing.T) {
 		want := []string{"register"}
 
 		// when
-		_, err := svc.OpenBlock(session.NewContext(), domain.FullID{SpaceID: spaceId, ObjectID: objectId}, false)
+		_, err := svc.OpenBlock(context.Background(), session.NewContext(), domain.FullID{SpaceID: spaceId, ObjectID: objectId}, false)
 
 		// then
 		require.NoError(t, err)

@@ -361,6 +361,7 @@ message Event {
       enum PeerKind {
         LocalPeer = 0;
         NetworkNode = 1;
+        GlobalPeer = 2;
       }
       enum Direction {
         Outbound = 0;

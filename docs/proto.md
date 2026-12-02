@@ -35365,6 +35365,7 @@ must not read as a cold recovery, the worse failure direction.
 | ---- | ------ | ----------- |
 | LocalPeer | 0 |  |
 | NetworkNode | 1 |  |
+| GlobalPeer | 2 |  |
 
 
 

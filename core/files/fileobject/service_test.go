@@ -240,7 +240,7 @@ func TestGetFileIdFromObjectWaitLoad(t *testing.T) {
 		fx.spaceIdResolver.EXPECT().ResolveSpaceIdWithRetry(mock.Anything, testFileObjectId).Return(spaceId, nil)
 
 		space := mock_clientspace.NewMockSpace(t)
-		space.EXPECT().Do(testFileObjectId, mock.Anything).RunAndReturn(func(_ string, apply func(smartblock.SmartBlock) error) error {
+		space.EXPECT().DoCtx(mock.Anything, testFileObjectId, mock.Anything).RunAndReturn(func(_ context.Context, _ string, apply func(smartblock.SmartBlock) error) error {
 			sb := smarttest.New(testFileObjectId)
 			sb.SetSpaceId(spaceId)
 

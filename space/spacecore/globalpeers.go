@@ -12,11 +12,16 @@ func isIrohContext(ctx context.Context) bool {
 	return strings.HasPrefix(peer.CtxPeerAddr(ctx), transport.Iroh+"://")
 }
 
+func (s *service) AccountPeerAdmitted(p peer.Peer) {
+	if s.accountRoutes != nil {
+		s.accountRoutes.Track(p)
+	}
+}
+
 func (s *service) AccountPeerConnected(ctx context.Context, p peer.Peer) {
 	if s.accountRoutes == nil || ctx.Err() != nil {
 		return
 	}
-	s.accountRoutes.Track(p)
 	s.probeAccountPeer(ctx, p)
 }
 func (s *service) probeAccountPeer(ctx context.Context, p peer.Peer) {

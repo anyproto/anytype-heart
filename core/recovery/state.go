@@ -25,6 +25,7 @@ type phaseState struct {
 }
 
 type peerState struct {
+	deviceId          string
 	kind              pb.EventAccountRecoveryPeerKind
 	nodeTypes         []string
 	open              int // open connections, clamped at zero; never a latched bool
@@ -55,13 +56,14 @@ type netState struct {
 }
 
 type accountState struct {
-	techSpaceId  string
-	fetchStarted bool
-	fetchPeer    string
-	attempt      int
-	lastError    *errInfo
-	ready        bool
-	readyAt      time.Time
+	techSpaceId    string
+	fetchStarted   bool
+	siblingAttempt bool
+	fetchPeer      string
+	attempt        int
+	lastError      *errInfo
+	ready          bool
+	readyAt        time.Time
 }
 
 type spaceState struct {
@@ -82,7 +84,13 @@ type spaceState struct {
 // latest responsible diff's missing tree ids that no SpaceView has arrived
 // for, plus the stall bound that keeps one permanently stuck id from holding
 // the run open forever.
+type siblingDiff struct {
+	missing map[string]struct{}
+	stalled int
+}
+
 type viewGate struct {
+	siblings          map[string]siblingDiff
 	diffSeen          bool
 	unresolved        map[string]struct{} // missing per the latest diff, not yet arrived
 	seen              map[string]struct{} // every SpaceView id the subscription delivered
@@ -109,7 +117,7 @@ func (t *Tracker) wirePhaseLocked() pb.EventAccountRecoveryPhase {
 		return pb.EventAccountRecovery_WaitingForNetwork
 	case t.account.ready:
 		return pb.EventAccountRecovery_LoadingSpaces
-	case t.account.fetchStarted && t.net.openNodes > 0:
+	case t.account.fetchStarted && (t.net.openNodes > 0 || t.account.siblingAttempt):
 		return pb.EventAccountRecovery_FetchingAccount
 	case t.net.dialsStarted:
 		return pb.EventAccountRecovery_Connecting

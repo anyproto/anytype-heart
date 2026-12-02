@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -80,7 +81,7 @@ type AccountObject interface {
 
 type TechSpace interface {
 	app.Component
-	Run(techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) (err error)
+	Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) (err error)
 	Close(ctx context.Context) (err error)
 
 	TechSpaceId() string
@@ -157,19 +158,19 @@ func (s *techSpace) Name() (name string) {
 	return CName
 }
 
-func (s *techSpace) Run(techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) (err error) {
+func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) (err error) {
 	s.techCore = techCoreSpace
 	s.objectCache = objectCache
 	needCreateAccount := create
 	if !create {
-		exists, err := s.accountObjectExists(s.ctx)
+		exists, err := s.accountObjectExists(ctx)
 		if err != nil {
 			return err
 		}
 		needCreateAccount = !exists
 	}
 	if needCreateAccount {
-		if err = s.accountObjectCreate(s.ctx); err != nil {
+		if err = s.accountObjectCreate(ctx); err != nil {
 			return err
 		}
 	}
@@ -239,7 +240,10 @@ func (s *techSpace) accountObjectExists(ctx context.Context) (exists bool, err e
 	defer cancel()
 	ctx = peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers)
 	_, getErr := s.objectCache.GetObject(ctx, objId)
-	return getErr == nil, nil
+	if errors.Is(getErr, treechangeproto.ErrGetTree) {
+		return false, nil
+	}
+	return getErr == nil, getErr
 }
 
 func (s *techSpace) GetSpaceView(ctx context.Context, spaceId string) (SpaceView, error) {

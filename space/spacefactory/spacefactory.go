@@ -159,13 +159,13 @@ func (s *spaceFactory) CreateAndSetTechSpace(ctx context.Context) (*clientspace.
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
 
-	s.techSpace = ts
-	s.app = s.app.ChildApp()
-	s.app.Register(s.techSpace)
-	err = ts.Run(techCoreSpace, ts.Cache, true)
+	err = ts.Run(ctx, techCoreSpace, ts.Cache, true)
 	if err != nil {
 		return nil, fmt.Errorf("run tech space: %w", err)
 	}
+	s.techSpace = ts
+	s.app = s.app.ChildApp()
+	s.app.Register(s.techSpace)
 	return ts, nil
 }
 
@@ -194,10 +194,7 @@ func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.Te
 	if err != nil {
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
-	s.techSpace = ts
-	s.app = s.app.ChildApp()
-	s.app.Register(s.techSpace)
-	err = ts.Run(techCoreSpace, ts.Cache, false)
+	err = ts.Run(ctx, techCoreSpace, ts.Cache, false)
 	if err != nil {
 		return nil, fmt.Errorf("run tech space: %w", err)
 	}
@@ -205,6 +202,9 @@ func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.Te
 	if err != nil {
 		return nil, fmt.Errorf("reindex tech space: %w", err)
 	}
+	s.techSpace = ts
+	s.app = s.app.ChildApp()
+	s.app.Register(s.techSpace)
 	return ts, nil
 }
 
