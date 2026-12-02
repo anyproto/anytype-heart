@@ -69,6 +69,9 @@ func (r *rpcHandler) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 	if err != nil {
 		return nil, err
 	}
+	if err := beforeBlockRead(ctx); err != nil {
+		return nil, err
+	}
 	b, err := r.store.Get(fileblockstore.CtxWithSpaceId(ctx, req.SpaceId), c)
 	if format.IsNotFound(err) {
 		return nil, fileprotoerr.ErrCIDNotFound

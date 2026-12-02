@@ -1,10 +1,12 @@
 package recovery
 
 import (
-	"github.com/anyproto/any-sync/net/peerobserver"
-	"github.com/anyproto/anytype-heart/pb"
-	"github.com/stretchr/testify/require"
 	"testing"
+
+	"github.com/anyproto/any-sync/net/peerobserver"
+	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/anytype-heart/pb"
 )
 
 func TestGlobalAccountRoutes(t *testing.T) {

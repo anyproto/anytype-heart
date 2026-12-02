@@ -11,3 +11,7 @@ import (
 func UseIntegrationEndpoint(relayOnly bool, observe func(*goiroh.Conn)) {
 	newTransport = func() iroh.Iroh { return iroh.NewIntegrationEndpoint(relayOnly, observe) }
 }
+
+// IntegrationHomeRelay reports readiness for the foreign-account admission
+// fixture. The test constructs a relay-only ticket for a second, known device.
+func (t *Transport) IntegrationHomeRelay() string { return homeRelay(t.inner.Ticket()) }
