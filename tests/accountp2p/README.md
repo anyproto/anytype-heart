@@ -42,3 +42,14 @@ The cold Space workload times the SpacePull response and checks the requested he
 The missing-source scenarios ask the real selected server for an absent ID or CID. The partial-file case requests an absent final CID after transferring the preceding payload. The stalled-node case suspends the local standalone process after its DRPC connection is established and resumes it after the attempt times out. Test-only candidate orders are independent of the client routing policy.
 
 The test output records path mode, workload, condition, candidate order, successes, serving route, median and tail milliseconds, bytes in the completed response, total source attempts and the three individual microsecond samples. These are localhost measurements. WAN latency, relay geography, mobile radio transitions and device power use require separate measurements.
+
+All 3,780 trials completed across five independent invocations. The table shows median / 95th-percentile milliseconds with all sources available. The first candidate served all fifteen requests in each cell. The three orders shown are node/LAN/iroh, LAN/iroh/node and iroh/node/LAN. With fifteen samples, the nearest-rank 95th percentile equals the slowest sample. [Full results for all 252 comparisons](source-order-results.csv)
+
+| iroh path | Read | Node first | LAN first | iroh first |
+| --- | --- | ---: | ---: | ---: |
+| Direct | Space | 1.65 / 9.87 | 1.43 / 31.09 | 0.97 / 10.77 |
+| Direct | Object | 13.49 / 129.20 | 13.05 / 53.42 | 12.37 / 68.35 |
+| Direct | File | 17.33 / 118.65 | 10.92 / 31.41 | 19.67 / 41.33 |
+| Relay only | Space | 1.06 / 3.38 | 1.07 / 20.52 | 1.14 / 16.80 |
+| Relay only | Object | 18.39 / 214.71 | 13.38 / 171.24 | 12.16 / 209.68 |
+| Relay only | File | 13.90 / 53.81 | 9.09 / 21.35 | 20.37 / 91.70 |
