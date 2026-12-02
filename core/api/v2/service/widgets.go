@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/anyproto/any-block/codec/anyblockjson"
@@ -417,19 +418,21 @@ func normalizeWidgetLayout(target widgetTarget, requested string, warnings *[]v2
 	if requested == "" {
 		return def, nil
 	}
-	layout, ok := parseWidgetLayout(requested)
-	if !ok {
-		return 0, v2model.ValidationFailed(fmt.Sprintf("unknown layout %q", requested),
-			enumIssue("/layout", requested, "a widget layout",
-				[]string{v2model.WidgetLayoutLink, v2model.WidgetLayoutTree, v2model.WidgetLayoutList, v2model.WidgetLayoutCompactList, v2model.WidgetLayoutView},
-				v2model.Issue{Path: "/layout", Message: "layout is one of link, tree, list, compact_list, view"}))
-	}
 	names := make([]string, len(allowed))
 	for i, l := range allowed {
 		names[i] = widgetLayoutName(l)
-		if l == layout {
-			return layout, nil
-		}
+	}
+	layout, ok := parseWidgetLayout(requested)
+	if !ok {
+		// the tip comes from the layouts THIS target takes: a tip toward a
+		// layout it cannot render would be accepted and then replaced by the
+		// fallback below, so following it would make another widget
+		return 0, v2model.ValidationFailed(fmt.Sprintf("unknown layout %q", requested),
+			enumIssue("/layout", requested, "a layout this target takes", names,
+				v2model.Issue{Path: "/layout", Message: fmt.Sprintf("layout is one of link, tree, list, compact_list, view; this target takes %s", strings.Join(names, ", "))}))
+	}
+	if slices.Contains(allowed, layout) {
+		return layout, nil
 	}
 	*warnings = append(*warnings, v2model.Issue{Path: "/layout",
 		Message: fmt.Sprintf("this target renders as %s, not %s; the widget gets %s, the same fallback the app shows. It takes %s", names[0], requested, names[0], strings.Join(names, ", "))})

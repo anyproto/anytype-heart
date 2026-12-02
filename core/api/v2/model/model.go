@@ -715,15 +715,18 @@ type TypeChange struct {
 // one concept, one discovery slot (§5), the artifact the GBNF
 // conversion consumes.
 type SchemaEntry struct {
-	Kind     string          `json:"kind"`
-	Endpoint string          `json:"endpoint"`
-	Schema   json.RawMessage `json:"schema" swaggertype:"object"`
-	Example  json.RawMessage `json:"example" swaggertype:"object"`
+	Kind string `json:"kind"`
+	// The route the schema's document is sent to; absent on a guide
+	Endpoint string `json:"endpoint,omitempty"`
+	// The strict generation schema; absent on a guide
+	Schema json.RawMessage `json:"schema,omitempty" swaggertype:"object"`
+	// One worked example the endpoint accepts; absent on a guide
+	Example json.RawMessage `json:"example,omitempty" swaggertype:"object"`
 	// An op schema's example wrapped as the request body it is sent in
 	ExampleBody     json.RawMessage `json:"example_body,omitempty" swaggertype:"object"`
 	Grammar         string          `json:"grammar,omitempty"`
 	GrammarExamples []string        `json:"grammar_examples,omitempty"`
-	// A guide kind's markdown text; schema, example and endpoint are then empty
+	// A guide kind's markdown text, served without endpoint, schema or example
 	Guide string `json:"guide,omitempty"`
 }
 

@@ -1119,8 +1119,8 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 			columns := sortedKeys(preKnown)
 			if tip := valueTip(use.key, columns); tip != "" {
 				*issues = append(*issues, v2model.Issue{Path: use.path,
-					Message: fmt.Sprintf("%q is neither a column of this dataview nor a property of the space — %s", use.key, tip),
-					Hint:    "this dataview's columns: " + strings.Join(columns, ", ")})
+					Message: fmt.Sprintf("%q is neither a column of this dataview nor a property of the space: %s", use.key, tip),
+					Hint:    "this dataview's columns: " + joinCapped(columns)})
 				continue
 			}
 		}

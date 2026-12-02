@@ -88,6 +88,13 @@ citation is one nothing in the tree pins yet.
   requests with the same key block on the in-flight reservation and then
   replay rather than double-executing. The store is an in-process bounded
   LRU with no persistence across restart.
+- **A lost reply on the MCP full tier.** The full tier mints a fresh key for
+  every tool call; only its own transport retries reuse it. A tool call
+  repeated after a lost reply is therefore a new request, and repeating a
+  create makes a second object or space. Its instructions say to check
+  (list or get) before repeating a write whose reply was lost, and
+  `create_space` states both rules: a keyed retry replays, any other call
+  creates another space.
 - **Multipart carve-out.** For a streamed multipart body the identity is a
   bounded **64 KiB prefix plus the declared `Content-Length`**, with the
   remainder streaming straight through to the handler, so a keyed upload
@@ -2194,6 +2201,11 @@ Per-op fetch keeps the smallest consumers at the smallest schema surface
 secondary "multiple ops in one request" illustration. All generation-facing
 schemas follow C13.
 
+- **Guides ride the same lookup.** `GET /v2/schemas/guide` (the `get_schema`
+  tool, kind `guide`) serves a markdown building guide in `guide`, and the
+  index lists guides under `guides`. A guide response has no `endpoint`,
+  `schema` or `example`: those members are absent, never `null` or `""`,
+  so the published response schema holds for both shapes.
 - **The compact filter-string grammar is served on the `filters` kind** (one
   concept, one slot, C2): that kind's response carries the structured-array
   schema AND the string grammar (EBNF + examples), the same artifact the §7

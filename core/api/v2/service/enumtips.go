@@ -182,7 +182,7 @@ func enumIssue(path, sent, noun string, allowed []string, fallback v2model.Issue
 	}
 	tipped := fallback
 	tipped.Path = path
-	tipped.Message = fmt.Sprintf("%q is not %s — %s", sent, noun, tip)
+	tipped.Message = fmt.Sprintf("%q is not %s: %s", sent, noun, tip)
 	if tipped.Hint == "" {
 		tipped.Hint = "allowed: " + strings.Join(allowed, ", ")
 	}
@@ -335,7 +335,7 @@ func enumTipIssue(v v2model.Issue, doc validatedDoc) v2model.Issue {
 		if tip == "" {
 			return v
 		}
-		return withAllowedList(v, m[1]+" "+m[2]+" — "+tip, m[3])
+		return withAllowedList(v, m[1]+" "+m[2]+": "+tip, m[3])
 	}
 	m := formatEnumVerdict.FindStringSubmatch(v.Message)
 	if m == nil || doc == nil {
@@ -354,7 +354,7 @@ func enumTipIssue(v v2model.Issue, doc validatedDoc) v2model.Issue {
 	if tip == "" {
 		return v
 	}
-	return withAllowedList(v, fmt.Sprintf("%q is not %s — %s", sent, enumNoun(v.Path), tip), strings.Join(allowed, ", "))
+	return withAllowedList(v, fmt.Sprintf("%q is not %s: %s", sent, enumNoun(v.Path), tip), strings.Join(allowed, ", "))
 }
 
 // withAllowedList sets a tipped message and keeps the allowed list: as the
@@ -418,11 +418,11 @@ func endpointKindIssues(issues []v2model.Issue, doc validatedDoc, schemaKind str
 	allowed := strings.Join(narrowing.kinds, ", ")
 	issue := v2model.Issue{Path: "/kind", Hint: "allowed: " + allowed}
 	if tip := valueTip(sent, narrowing.kinds); tip != "" {
-		issue.Message = fmt.Sprintf("kind %q is not accepted here — %s", sent, tip)
+		issue.Message = fmt.Sprintf("kind %q is not accepted here: %s", sent, tip)
 	} else if repair, ok := endpointKindRepair[schemaKind]; ok {
-		issue.Message = fmt.Sprintf("kind %q is not accepted here — %s", sent, repair)
+		issue.Message = fmt.Sprintf("kind %q is not accepted here: %s", sent, repair)
 	} else {
-		issue.Message = fmt.Sprintf("kind %q is not accepted here — omit it, or use one of: %s", sent, allowed)
+		issue.Message = fmt.Sprintf("kind %q is not accepted here: omit it, or use one of %s", sent, allowed)
 	}
 	out := make([]v2model.Issue, 0, len(issues))
 	for i, other := range issues {

@@ -29,7 +29,7 @@ func TestCreateObjectKindIsJudgedByWhatTheEndpointTakes(t *testing.T) {
 		require.Len(t, apiErr.Issues, 1, "the width verdict that only followed from the unknown kind is dropped")
 		issue := apiErr.Issues[0]
 		assert.Equal(t, "/kind", issue.Path)
-		assert.Equal(t, `kind "object" is not accepted here — omit kind for an ordinary object, or use "page"`, issue.Message)
+		assert.Equal(t, `kind "object" is not accepted here: omit kind for an ordinary object, or use "page"`, issue.Message)
 		assert.Equal(t, "allowed: page, template", issue.Hint)
 		assert.NotContains(t, issue.Message+issue.Hint, "object_type")
 		assert.NotContains(t, issue.Message+issue.Hint, "tech_space")
@@ -44,7 +44,7 @@ func TestCreateObjectKindIsJudgedByWhatTheEndpointTakes(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.NotEmpty(t, apiErr.Issues)
 		assert.Equal(t, "/kind", apiErr.Issues[0].Path)
-		assert.Equal(t, `kind "templte" is not accepted here — did you mean "template"?`, apiErr.Issues[0].Message)
+		assert.Equal(t, `kind "templte" is not accepted here: did you mean "template"?`, apiErr.Issues[0].Message)
 	})
 
 	t.Run("other verdicts in the same document stay", func(t *testing.T) {

@@ -63,7 +63,8 @@ const Instructions = "Anytype tools over the local API, one per operation. " +
 	"Each op's members are listed in the tool's description; get_op_schema with the op name serves their value shapes and a worked example. " +
 	"get_schema serves a full document kind's schema with a worked example (object, type_document, template, document); the shortcut bodies need no lookup. " +
 	"dry_run: true previews any write and reports what it would change. " +
-	"Every error says how to fix the call — follow it and retry once. " +
+	"Every error says how to fix the call: follow it and retry once. " +
+	"A write that got no reply may still have happened: check (list or get) before repeating it. " +
 	"The Anytype app calls a space a channel. " +
 	"Before you build something new for someone, read the building guide: get_schema with kind guide. " +
 	"If the request is short and leaves out who is involved, the stages, how often, or where it should live, " +
@@ -71,7 +72,8 @@ const Instructions = "Anytype tools over the local API, one per operation. " +
 	"Model richly: a type per kind of thing with typed fields, people and recurring things as linked objects, " +
 	"a status select in life-cycle order with a kanban, and a table of the useful fields. " +
 	"Use what the person told you; add labeled examples only when they gave nothing real. " +
-	"Pin what you made for everyone (create_widget scope space). Links you give the user need full ids (ids: full)."
+	"Pin what you made with create_widget: scope personal, or scope space for everyone only when the user wants that " +
+	"and owns or admins the space (get_member_me role). Links you give the user need full ids (ids: full)."
 
 // Run executes one tool call.
 func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*wrapper.Result, error) {

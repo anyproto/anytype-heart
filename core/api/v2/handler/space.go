@@ -47,7 +47,7 @@ func GetSpaceHandler(s *v2service.Service) gin.HandlerFunc {
 // CreateSpaceHandler creates a space
 //
 //	@Summary		Create a space
-//	@Description	The Anytype app calls a space a channel: create one when the user asks for a new channel. Every call creates a new space, so after a lost reply check list_spaces before calling again. A dry run validates the body and stops there; creating a space cannot be simulated.
+//	@Description	The Anytype app calls a space a channel: create one when the user asks for a new channel. A retry replays the first reply only with the same idempotency key and body; otherwise it creates another space, so after a lost reply check list_spaces first. A dry run validates the body and stops there; creating a space cannot be simulated.
 //	@Id				create_space
 //	@Tags			Spaces
 //	@Accept			json
