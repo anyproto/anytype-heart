@@ -20,6 +20,8 @@ The four original reviewers rechecked their fixes. The coordinator verified the 
 | 5 | `TestPendingFifthDeviceRetriesAtBackoffExpiry` reaches the fifth holder after its first failed dial and the ordinary backoff with no intervening connectivity or ticket event. |
 | 6 | `TestAccountP2PModesAndAdmission` reselects an unchanged custom profile, rejects an invalid edit while the original instance is running, and disables the old relay profile at the same path. |
 
+The coordinator’s follow-up on the two-device path found a pending read remembered the donor ID across authenticated connections. `TestPendingNodeReadUsesReconnectedDonor` keeps the file node waiting, refreshes the failed connection’s proof and then replaces it with a newly authenticated connection from the same donor. The original read receives the block and sends only one request on the failed connection.
+
 The process fixture and its local dependency and node prerequisites are documented in the acceptance package. [Reproduction instructions](../../../tests/accountp2p/README.md)
 
 The existing fixes for same-account LAN ACL retrieval, mixed-version Object absence, file and image HTTP entry points, mobile Wi-Fi reporting, account isolation, discovery cache and long progressing transfers should stay covered. Complete changed-package races and no-skip process checks on the final pins. The coordinator owns the external Suite and two-machine validation, all reviewer correspondence, and the final determination.
