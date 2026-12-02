@@ -58,13 +58,41 @@ func TestConnectorDemandBudgets(t *testing.T) {
 
 func TestDemandCancellationAndUnresolvedRelays(t *testing.T) {
 	_, s := New()
-	s.layer = &accountLayer{fullyResolved: true}
+	s.layer = &accountLayer{}
+	s.discoveryComplete = true
 	_, err := s.Demand(t.Context(), nil)
 	require.ErrorIs(t, err, ErrNoSibling)
-	s.layer.fullyResolved = false
+	s.discoveryComplete = false
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err = s.Demand(ctx, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, s.demands)
+}
+
+func TestConnectivityRecoveryClearsOldBackoff(t *testing.T) {
+	_, s := New()
+	s.tickets["sibling"] = "ticket"
+	s.retry["sibling"] = retry{next: time.Now().Add(20 * time.Minute), delay: 20 * time.Minute}
+	now := time.Now()
+	s.attempts = []time.Time{now}
+	s.connectivityChanged(false)
+	require.NotEmpty(t, s.retry)
+	s.connectivityChanged(true)
+	require.Empty(t, s.retry)
+	require.Equal(t, []time.Time{now}, s.attempts)
+	id, _, _ := s.nextDial()
+	require.Equal(t, "sibling", id)
+}
+
+func TestKnownOfflineSiblingIsUncertain(t *testing.T) {
+	_, s := New()
+	s.layer = &accountLayer{}
+	s.discoveryComplete = true
+	s.tickets["unreachable"] = "ticket"
+	s.retry["unreachable"] = retry{next: time.Now().Add(time.Minute)}
+	_, err := s.Demand(t.Context(), nil)
+	require.ErrorIs(t, err, ErrSiblingUnavailable)
+	_, err = s.Demand(t.Context(), map[string]bool{"unreachable": true})
+	require.ErrorIs(t, err, ErrNoSibling)
 }

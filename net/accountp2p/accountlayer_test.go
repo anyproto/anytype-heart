@@ -38,7 +38,7 @@ func testLayer(t *testing.T, identity crypto.PrivKey, repo string, urls ...strin
 	t.Helper()
 	d := &testDevice{id: deviceID(t)}
 	cfg := config.GlobalP2P{Enabled: true, RelayURLs: []string{testRelay}, PkarrRelayURLs: urls}
-	a, err := newAccountLayer(identity, d.id, cfg, "isolated", repo, func() string { return d.ticket }, func(p map[string]string) { d.peers = p })
+	a, err := newAccountLayer(identity, d.id, cfg, "isolated", repo, func() string { return d.ticket }, func(p map[string]string, _ bool) { d.peers = p })
 	require.NoError(t, err)
 	d.accountLayer = a
 	return d

@@ -27,6 +27,7 @@ type irohDialer interface {
 // SpacePeerObserver consumes the exact authenticated connection. The peer ID
 // alone may also name a LAN connection in the shared pool.
 type SpacePeerObserver interface {
+	AccountNetworkRestored()
 	AccountPeerAdmitted(peer.Peer)
 	AccountPeerConnected(context.Context, peer.Peer)
 	AccountPeerDisconnected(peer.Peer)
@@ -48,22 +49,23 @@ type Service struct {
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
 
-	admissionMu    sync.Mutex
-	mu             sync.Mutex
-	closed         bool
-	lan            map[string][]string
-	tickets        map[string]string
-	pending        map[string]time.Time
-	live           map[string]peer.Peer
-	outbound       map[string]bool
-	retry          map[string]retry
-	attempts       []time.Time
-	demandAttempts []time.Time
-	extra          map[string]bool
-	demands        map[*demand]struct{}
-	changed        chan struct{}
-	wake           chan struct{}
-	resolve        chan struct{}
+	admissionMu       sync.Mutex
+	mu                sync.Mutex
+	closed            bool
+	discoveryComplete bool
+	lan               map[string][]string
+	tickets           map[string]string
+	pending           map[string]time.Time
+	live              map[string]peer.Peer
+	outbound          map[string]bool
+	retry             map[string]retry
+	attempts          []time.Time
+	demandAttempts    []time.Time
+	extra             map[string]bool
+	demands           map[*demand]struct{}
+	changed           chan struct{}
+	wake              chan struct{}
+	resolve           chan struct{}
 }
 
 type demand struct{ skip map[string]bool }
@@ -109,11 +111,7 @@ func (s *Service) Init(a *app.App) error {
 		s.stats.AddProvider(s)
 	}
 	if nc, err := app.GetComponent[interface{ RegisterConnectivityHook(func(bool)) }](a); err == nil {
-		nc.RegisterConnectivityHook(func(online bool) {
-			if online {
-				s.Wake()
-			}
-		})
+		nc.RegisterConnectivityHook(s.connectivityChanged)
 	}
 	return nil
 }
@@ -160,6 +158,26 @@ func signal(ch chan struct{}) {
 	default:
 	}
 }
+
+// A failed dial belongs to the old network. Retain the rolling attempt budget
+// and immediately reconsider routes after the device recovery worker's flush.
+func (s *Service) connectivityChanged(online bool) {
+	if !online {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	clear(s.retry)
+	s.broadcastLocked()
+	s.mu.Unlock()
+	s.Wake()
+	if s.observer != nil {
+		s.observer.AccountNetworkRestored()
+	}
+}
 func (s *Service) Wake()            { signal(s.resolve); signal(s.wake) }
 func (s *Service) broadcastLocked() { close(s.changed); s.changed = make(chan struct{}) }
 
@@ -200,7 +218,7 @@ func (s *Service) installLocked(id string) {
 	s.peerService.SetPeerAddrs(id, addrs)
 }
 
-func (s *Service) setTickets(tickets map[string]string) {
+func (s *Service) setTickets(tickets map[string]string, complete bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -208,6 +226,7 @@ func (s *Service) setTickets(tickets map[string]string) {
 	}
 	old := s.tickets
 	s.tickets = tickets
+	s.discoveryComplete = complete
 	for id, t := range old {
 		if t != tickets[id] {
 			s.installLocked(id)
@@ -248,6 +267,7 @@ func (s *Service) nextDial() (string, bool, time.Duration) {
 	for id, until := range s.pending {
 		if now.After(until) {
 			delete(s.pending, id)
+			s.broadcastLocked()
 		} else {
 			delay = min(delay, 100*time.Millisecond)
 		}
@@ -400,7 +420,10 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) er
 	return nil
 }
 
-var ErrNoSibling = errors.New("no other account device available")
+var (
+	ErrNoSibling          = errors.New("no other account device available")
+	ErrSiblingUnavailable = errors.New("an untried account device is currently unavailable")
+)
 
 // Demand asks the single connector to bring up an additional sibling after
 // a missing Space, Object or block. Concurrent consumers share attempts.
@@ -410,6 +433,9 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 	s.demands[d] = struct{}{}
 	defer func() { delete(s.demands, d); s.mu.Unlock() }()
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if s.closed || s.layer == nil {
 			return nil, ErrNoSibling
 		}
@@ -418,17 +444,27 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 				return p, nil
 			}
 		}
-		if len(s.outbound)-len(s.extra) >= 4 && len(s.live)+len(s.pending) >= 8 {
-			return nil, ErrNoSibling
+		var known, haveCandidate bool
+		for id, until := range s.pending {
+			if !skip[id] && until.After(time.Now()) {
+				known, haveCandidate = true, true
+				break
+			}
 		}
-		haveCandidate := false
 		for id := range s.tickets {
-			if !skip[id] && !s.retry[id].next.After(time.Now()) {
+			if skip[id] {
+				continue
+			}
+			known = true
+			if !s.retry[id].next.After(time.Now()) {
 				haveCandidate = true
 				break
 			}
 		}
-		if !haveCandidate && !s.layer.unresolved() {
+		if known && (!haveCandidate || len(s.outbound)-len(s.extra) >= 4 && len(s.live)+len(s.pending) >= 8) {
+			return nil, ErrSiblingUnavailable
+		}
+		if !known && s.discoveryComplete {
 			return nil, ErrNoSibling
 		}
 		signal(s.wake)
@@ -444,12 +480,6 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 		}
 	}
 }
-func (a *accountLayer) unresolved() bool {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return !a.fullyResolved
-}
-
 func (s *Service) ProvideStat() any {
 	s.mu.Lock()
 	live := len(s.live)

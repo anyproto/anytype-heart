@@ -3,7 +3,6 @@ package peerstore
 import (
 	"context"
 	"errors"
-	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"maps"
 	"slices"
 	"sort"
@@ -11,6 +10,8 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/net/peer"
+
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 )
 
 // AccountRoutes tracks only authenticated global connections. A Tech Space
@@ -24,12 +25,13 @@ type AccountRoutes struct {
 	observers []func(string)
 }
 type accountRoute struct {
-	peer     peer.Peer
-	probed   bool
-	tech     bool
-	proven   []string
-	pulled   map[string]bool
-	lastHint []string
+	peer        peer.Peer
+	probed      bool
+	proofFailed bool
+	tech        bool
+	proven      []string
+	pulled      map[string]bool
+	lastHint    []string
 }
 
 func NewAccountRoutes() *AccountRoutes {
@@ -117,6 +119,7 @@ func (r *AccountRoutes) Proof(p peer.Peer, spaces []string, tech string) {
 		return
 	}
 	known.probed = true
+	known.proofFailed = false
 	old := &accountRoute{proven: known.proven, pulled: maps.Clone(known.pulled)}
 	known.proven = slices.Clone(spaces)
 	known.tech = tech != "" && slices.Contains(spaces, tech)
@@ -184,15 +187,19 @@ func (r *AccountRoutes) ProbeFinished(p peer.Peer) {
 	defer r.mu.Unlock()
 	if route := r.byID[p.Id()]; route != nil && route.peer == p && !route.probed {
 		route.probed = true
+		route.proofFailed = true
 		r.notifyLocked()
 	}
 }
 
-func (r *AccountRoutes) ProbeStatus(p peer.Peer) (bool, <-chan struct{}) {
+func (r *AccountRoutes) probeStatus(p peer.Peer) (done, failed bool, changed <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	known := r.byID[p.Id()]
-	return known != nil && known.peer == p && known.probed, r.changed
+	if known == nil || known.peer != p {
+		return true, true, r.changed
+	}
+	return known.probed, known.proofFailed, r.changed
 }
 
 type AccountConnector interface {
@@ -206,22 +213,44 @@ func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string
 	if skip == nil {
 		skip = make(map[string]bool)
 	}
+	var uncertain []peer.Peer
 	for ctx.Err() == nil {
-		eligible, _ := r.Peers(space, pull)
+		eligible, changed := r.Peers(space, pull)
 		eligible = slices.DeleteFunc(eligible, func(p peer.Peer) bool { return tried[p.Id()] })
 		if len(eligible) > 0 {
 			return eligible, nil
 		}
 		p, err := connector.Demand(ctx, skip)
 		if errors.Is(err, accountp2p.ErrNoSibling) {
-			return nil, nil
+			pending := false
+			for _, candidate := range uncertain {
+				if candidate.IsClosed() {
+					return nil, accountp2p.ErrSiblingUnavailable
+				}
+				done, failed, _ := r.probeStatus(candidate)
+				pending = pending || !done || failed
+			}
+			if !pending {
+				return nil, nil
+			}
+			// A failed V2 request supplies no evidence about holdings. Wait
+			// for its retry, or return the caller's transient timeout.
+			select {
+			case <-changed:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		if err != nil {
 			return nil, err
 		}
 		for {
-			done, changed := r.ProbeStatus(p)
+			done, failed, changed := r.probeStatus(p)
 			if done || p.IsClosed() {
+				if failed || p.IsClosed() {
+					uncertain = append(uncertain, p)
+				}
 				break
 			}
 			select {

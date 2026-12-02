@@ -524,8 +524,7 @@ func TestQueueSchedule(t *testing.T) {
 			go func() {
 				time.Sleep(10 * time.Minute)
 				// Release without update
-				err = q.Release("obj1")
-				require.NoError(t, err)
+				assert.NoError(t, q.Release("obj1"))
 			}()
 
 			next, err := q.GetNextScheduled(ctx, getNextScheduledRequestUploading())

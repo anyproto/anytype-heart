@@ -41,7 +41,7 @@ type accountLayer struct {
 	cachePath string
 	self      string
 	ticket    func() string
-	onChange  func(map[string]string)
+	onChange  func(map[string]string, bool)
 	now       func() time.Time
 
 	// cycle and cache are owned by the account worker.
@@ -49,11 +49,10 @@ type accountLayer struct {
 	readAt              time.Time
 	mu                  sync.RWMutex
 	resolved, published time.Time
-	fullyResolved       bool
 	known               int
 }
 
-func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, networkID, repo string, ticket func() string, onChange func(map[string]string)) (*accountLayer, error) {
+func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, networkID, repo string, ticket func() string, onChange func(map[string]string, bool)) (*accountLayer, error) {
 	sign, enc, err := crypto.DeriveDiscoveryKeys(signKey)
 	if err != nil {
 		return nil, err
@@ -95,7 +94,7 @@ func (a *accountLayer) run(ctx context.Context, wake <-chan struct{}) {
 	a.loadCache()
 	if a.last != nil {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
-			a.expose(rec, a.now())
+			a.expose(rec, a.now(), false)
 		}
 	}
 	delay := accountRetry
@@ -180,16 +179,15 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		writable[i] = true
 	}
 	a.mu.Lock()
-	a.fullyResolved = reachable == len(results) && reachable > 0
 	if reachable > 0 {
 		a.resolved = now
 	}
 	a.mu.Unlock()
+	merged := a.merge(devices, now)
+	a.expose(merged, now, reachable > 0 && reachable == len(results))
 	if reachable == 0 {
 		return errors.Join(failures...)
 	}
-	merged := a.merge(devices, now)
-	a.expose(merged, now)
 	if future != nil {
 		// Never downgrade even when a stale-write retry or cached packet
 		// reveals a version none of the other responding relays knows.
@@ -296,7 +294,7 @@ func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Re
 	return account.Record{Version: account.RecordVersion, Devices: out}
 }
 
-func (a *accountLayer) expose(rec account.Record, now time.Time) {
+func (a *accountLayer) expose(rec account.Record, now time.Time, complete bool) {
 	tickets := make(map[string]string)
 	for _, d := range a.merge(rec.Devices, now).Devices {
 		if d.PeerId == a.self {
@@ -311,7 +309,7 @@ func (a *accountLayer) expose(rec account.Record, now time.Time) {
 	a.mu.Lock()
 	a.known = len(tickets)
 	a.mu.Unlock()
-	a.onChange(tickets)
+	a.onChange(tickets, complete)
 }
 
 type recordCache struct {
