@@ -315,12 +315,13 @@ func TestV2MixedIdPopulationsRoundTrip(t *testing.T) {
 
 	// the default read: minted ids relabel, the others serve verbatim — and
 	// the served document stays schema-valid net of the v2 envelope
-	// additions every write path strips (etag/warnings — normalizeCreateBody)
+	// additions every write path strips (etag/warnings/link — normalizeCreateBody)
 	body, _, err := fx.GetObject(context.Background(), testSpaceId, "obj1", ObjectQuery{})
 	require.NoError(t, err)
 	stripped := decodeBody(t, body)
 	delete(stripped, "etag")
 	delete(stripped, "warnings")
+	delete(stripped, "link")
 	strippedJSON, err := json.Marshal(stripped)
 	require.NoError(t, err)
 	require.NoError(t, anyblockjson.Validate(strippedJSON), "the served default shape must validate")

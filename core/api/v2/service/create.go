@@ -883,7 +883,7 @@ func rebaseMarkdownCreateError(err error, dropped int) error {
 }
 
 // normalizeCreateBody strips the v2 read-envelope additions (etag,
-// warnings, discussion) so "read a document, create a copy" works from every GET shape,
+// warnings, discussion, link) so "read a document, create a copy" works from every GET shape,
 // and refuses the partial ?block= subtree marker — a subtree is not a
 // document.
 func normalizeCreateBody(body []byte) ([]byte, error) {
@@ -920,16 +920,18 @@ func stripReadEnvelope(fields map[string]json.RawMessage, members []string) (boo
 
 // readEnvelopeMembers are the read-only members a pasted read carries:
 // etag (C7: concurrency lives in headers, never in create bodies), the
-// read's own warnings, and discussion, a live fact about the source object.
-var readEnvelopeMembers = []string{"etag", "warnings", "discussion"}
+// read's own warnings, discussion, a live fact about the source object, and
+// link, the source's deep link (a copy gets its own).
+var readEnvelopeMembers = []string{"etag", "warnings", "discussion", "link"}
 
 // formlessReadMembers are the read envelope members neither form's schema
-// declares. POST /objects drops them before it chooses a form, so they pick
+// declares as authorable (link is output-only). POST /objects drops them
+// before it chooses a form, so they pick
 // neither: the shortcut tolerates them as the document form always has, and
 // a mixed body's repair is not one the shortcut then refuses at /etag.
 // discussion is the document's own member and keeps picking that form,
 // whose normalization drops it.
-var formlessReadMembers = []string{"etag", "warnings"}
+var formlessReadMembers = []string{"etag", "warnings", "link"}
 
 // withCurrentFormat supplies the current format for an unversioned request.
 // The codec validates both explicit markers, including the legacy numeric version.
@@ -1178,6 +1180,24 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 			return nil, err
 		}
 	}
+	// the document is the caller's new content: a deep link into this space
+	// becomes the Object mark that feeds links and backlinks. That holds for
+	// a read posted back as well, which then gains the links its source's
+	// URL marks never made (APIV2.md §1.4)
+	links := s.newSpaceLinkExpander(ctx).within(spaceId, resolvers.Options())
+	// a link the document cannot store refuses the create BEFORE the import
+	// below can mint an option or a property: the links are checked first on
+	// a preview import whose resolvers only record what they would create.
+	// A dry run's own import is that preview already.
+	if !opts.dryRun && bytes.Contains(body, []byte("](")) {
+		preview := s.newCreatingResolvers(ctx, spaceId, true, opts.createMissingOptions)
+		preview.scope, preview.siteFor = resolvers.scope, resolvers.siteFor
+		if _, previewed, err := anyblockjson.Unmarshal(body, preview.Options()); err == nil {
+			if err := links.Blocks("/blocks", previewed.Blocks); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var widthWarnings []v2model.Issue
 	importOptions := resolvers.Options()
 	importOptions.OnWarning = collectWidthWarnings(&widthWarnings)
@@ -1193,8 +1213,9 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 	if err := resolvers.err(); err != nil {
 		return nil, fmt.Errorf("resolve document references: %w", err)
 	}
-	links := s.newSpaceLinkExpander(ctx)
-	links.Blocks(snapshot.Blocks)
+	if err := links.Blocks("/blocks", snapshot.Blocks); err != nil {
+		return nil, err
+	}
 
 	// The importer needs the stored type key, but every v2 response speaks the
 	// stable API vocabulary. In particular, a custom type slug is rewritten to
@@ -1287,6 +1308,9 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		return nil, fmt.Errorf("create object in space %s: %w", spaceId, err)
 	}
 	result.Id = created.Id
+	// the link a caller hands a person, or stores: full ids, whatever the
+	// request's ids shape or its spelling of the space (§1.4)
+	result.Link = objectDeepLink(spaceId, created.Id)
 	if result.Template != nil {
 		// what the template put in the object, which the caller did not send
 		// and would otherwise have to read the object back to see. A pointer

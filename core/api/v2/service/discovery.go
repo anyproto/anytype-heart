@@ -324,6 +324,7 @@ func (s *Service) GetType(ctx context.Context, spaceId, typeKey string, q Object
 	if err != nil {
 		return nil, "", err
 	}
+	q.noLink = true
 	return s.GetObject(ctx, spaceId, entry.Id, q)
 }
 

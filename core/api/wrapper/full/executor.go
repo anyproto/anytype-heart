@@ -72,7 +72,7 @@ const Instructions = "Anytype tools over the local API, one per operation. " +
 	"Model richly: a type per kind of thing with typed fields, people and recurring things as linked objects, " +
 	"a status select in life-cycle order with a kanban, and a table of the useful fields. " +
 	"Use what the person told you; add labelled examples only when they gave nothing real. " +
-	"Pin what you made for everyone (create_widget scope space). Links you give the user need full ids (ids: full)."
+	"Pin what you made for everyone (create_widget scope space). To link the user to an object, give the link its create or get_object result carries."
 
 // Run executes one tool call.
 func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*wrapper.Result, error) {
@@ -101,7 +101,7 @@ func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*
 		return &wrapper.Result{Text: "ok"}, nil
 	}
 	body = respellWarnings(body)
-	return &wrapper.Result{Text: string(body), JSON: json.RawMessage(body)}, nil
+	return &wrapper.Result{Text: modelText(body), JSON: json.RawMessage(body)}, nil
 }
 
 // respellWarnings re-spells the routes in a success body's top-level

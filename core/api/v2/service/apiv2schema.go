@@ -72,6 +72,12 @@ var apiV2AddedMembers = map[string]map[string]any{
 		"x-output-only": true,
 		"description":   "The id of this object's discussion (its comment thread), present when one exists. It is a chat: the chat operations take it as chat_id. Start one with create_discussion.",
 	},
+	"link": {
+		"type":          "string",
+		"maxLength":     maxCrossSpaceLinkDest,
+		"x-output-only": true,
+		"description":   "The anytype:// link that opens this object in the Anytype app, with full ids, to give to a person.",
+	},
 }
 
 // apiV2DocumentSchema is the format's document schema with the excluded
@@ -91,18 +97,73 @@ var apiV2DocumentSchema = sync.OnceValue(func() []byte {
 	if err != nil {
 		return widened
 	}
-	return optional
+	reworded, err := rewordSameSpaceLinks(optional)
+	if err != nil {
+		return optional
+	}
+	return reworded
 })
 
 // apiV2ValidateSchema is the format's own schema with formatVersion
-// optional, computed once; a failure serves it unchanged.
+// optional and the read members validate ignores declared
+// (apiV2ValidationIgnored), computed once; a failure serves it unchanged.
 var apiV2ValidateSchema = sync.OnceValue(func() []byte {
 	optional, err := formatVersionOptional(anyblockjson.SchemaJSON())
 	if err != nil {
 		return anyblockjson.SchemaJSON()
 	}
-	return optional
+	declared, err := addAPIMembers(optional, apiV2ValidationIgnored())
+	if err != nil {
+		return optional
+	}
+	reworded, err := rewordSameSpaceLinks(declared)
+	if err != nil {
+		return declared
+	}
+	return reworded
 })
+
+// codecTwoParameterLink and apiTwoParameterLink are the codec's line about
+// the two-parameter deep link in its block-text descriptions, and what the
+// API serves in its place. The codec only parses; this API stores a
+// two-parameter link into the request's own space as an object link
+// (spacelinks.go), so the codec's "another space" alone would undersell it.
+const (
+	codecTwoParameterLink = "`[text](anytype://object?objectId=<id>&spaceId=<space_id>)` links to an object in another space"
+	apiTwoParameterLink   = "`[text](anytype://object?objectId=<id>&spaceId=<space_id>)` links to an object in the space it names: another space, or this one, where it is stored as the link above"
+)
+
+// rewordSameSpaceLinks replaces codecTwoParameterLink in every description
+// of a served schema.
+func rewordSameSpaceLinks(raw []byte) ([]byte, error) {
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, fmt.Errorf("decode document schema: %w", err)
+	}
+	var walk func(node any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case map[string]any:
+			for k, v := range n {
+				if text, ok := v.(string); ok && k == "description" {
+					n[k] = strings.ReplaceAll(text, codecTwoParameterLink, apiTwoParameterLink)
+					continue
+				}
+				walk(v)
+			}
+		case []any:
+			for _, v := range n {
+				walk(v)
+			}
+		}
+	}
+	walk(root)
+	out, err := json.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("encode document schema: %w", err)
+	}
+	return out, nil
+}
 
 // formatVersionOptional takes formatVersion out of a document schema's
 // required list: every write assumes the current format when the member is

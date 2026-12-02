@@ -119,6 +119,20 @@ key. Joining another space can make it ambiguous. Use `?ids=full` whenever a
 space reference will be stored outside the API. The spaces stream serves full
 ids only, for the same reason.
 
+Object, collection, query and template creates return `link`, the
+`anytype://` deep link that opens the new object in the Anytype app, and so
+does every object read. A dry run creates nothing and returns no `link`. It
+always carries full ids, so it is the form to store or give to a person.
+
+In new content, that is an object create or inserted blocks, a link of
+exactly the form `anytype://object?objectId=<id>&spaceId=<this space>`, with
+no other parameter such as `cid`, `key` or `messageId`, is stored as an
+object link, which counts toward the object's links and the target's
+backlinks. This includes a document copied from a read: its same-space links
+become object links, so the copy can link objects its source did not, and
+those objects gain backlinks. Edits of existing blocks keep links as they
+are.
+
 ## Read and search efficiently
 
 Object reads return the editable document by default. For a smaller read:

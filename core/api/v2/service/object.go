@@ -49,6 +49,9 @@ type ObjectQuery struct {
 	Block   string
 	Ids     string // compact (default) = the edit shape | full = the export shape (C4)
 	Format  string // anyblock (default) | md
+	// noLink leaves the link member out: a type read (GetType) serves the
+	// type's schema, and the deep link is for object creates and reads
+	noLink bool
 }
 
 // objectReadPlan is the validated form of a ObjectQuery.
@@ -224,7 +227,7 @@ func (s *Service) GetObject(ctx context.Context, spaceId, objectId string, q Obj
 	}
 
 	if plan.markdown {
-		return s.markdownEnvelope(ctx, spaceId, objectId)
+		return s.markdownEnvelope(ctx, spaceId, objectId, !q.noLink)
 	}
 
 	read, err := s.readAddressed(ctx, spaceId, objectId)
@@ -349,6 +352,14 @@ func (s *Service) GetObject(ctx context.Context, spaceId, objectId string, q Obj
 	if err := setDiscussionMember(fields, read); err != nil {
 		return nil, "", fmt.Errorf("object %s: %w", objectId, err)
 	}
+	// the deep link that opens the object, on every shape like discussion,
+	// and always with full ids: compact ids are for editing through this
+	// API, the link is for a person and the app
+	if !q.noLink {
+		if err := setLinkMember(fields, spaceId, objectId); err != nil {
+			return nil, "", fmt.Errorf("object %s: %w", objectId, err)
+		}
+	}
 
 	// the etag rides the ETag header (handler/object.go), which is where a
 	// precondition is read from and what If-Match consumes. It is returned
@@ -443,7 +454,7 @@ func (s *Service) seedTombstonedTypeProperties(ctx context.Context, spaceId stri
 // warnings. TODO(GO-7383): surface C11 warnings for nodes the markdown export
 // drops once core/converter/md grows a loss channel (APIV2.md §3 build item
 // "md-export loss detector").
-func (s *Service) markdownEnvelope(ctx context.Context, spaceId, objectId string) ([]byte, string, error) {
+func (s *Service) markdownEnvelope(ctx context.Context, spaceId, objectId string, withLink bool) ([]byte, string, error) {
 	// the export loads the tree on its own and fails a deleted one as a
 	// plain string (found live: a 500), so the mark is read first
 	if err := s.ensureNotDeleted(ctx, spaceId, objectId); err != nil {
@@ -489,6 +500,11 @@ func (s *Service) markdownEnvelope(ctx context.Context, spaceId, objectId string
 	if err := setDiscussionMember(fields, read); err != nil {
 		return nil, "", fmt.Errorf("object %s: %w", objectId, err)
 	}
+	if withLink {
+		if err := setLinkMember(fields, spaceId, objectId); err != nil {
+			return nil, "", fmt.Errorf("object %s: %w", objectId, err)
+		}
+	}
 	if fields["markdown"], err = rawJSON(resp.Result); err != nil {
 		return nil, "", err
 	}
@@ -508,6 +524,19 @@ func setDiscussionMember(fields map[string]json.RawMessage, read apicore.ObjectR
 		return err
 	}
 	fields["discussion"] = raw
+	return nil
+}
+
+// setLinkMember adds the `link` envelope member: the app deep link to the
+// object, with the full space id the route resolved and the full object id.
+// Encoded like every REST string; the MCP full tier shows a model the
+// ampersand as itself (wrapper/full).
+func setLinkMember(fields map[string]json.RawMessage, spaceId, objectId string) error {
+	raw, err := rawJSON(objectDeepLink(spaceId, objectId))
+	if err != nil {
+		return err
+	}
+	fields["link"] = raw
 	return nil
 }
 

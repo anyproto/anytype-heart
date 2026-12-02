@@ -1006,8 +1006,10 @@ func rootTarget(doc *v2EditDoc, pos string, skipFrom, skipEnd int) (anchorId str
 }
 
 // fragmentBlocks converts a decoded payload run (relative indents, minted
-// ids) into model blocks via the fragment import.
-func (a *v2StateApplier) fragmentBlocks(base string, run []map[string]any) ([]*model.Block, []string, error) {
+// ids) into model blocks via the fragment import. newContent is an inserted
+// run, whose same-space deep links become object links (spacelinks.go);
+// replace_subtree rebuilds existing content and only expands them.
+func (a *v2StateApplier) fragmentBlocks(base string, run []map[string]any, newContent bool) ([]*model.Block, []string, error) {
 	// key slots resolve against the object's type (property blocks) and the
 	// queried type (dataviews) before the codec, which knows neither
 	if err := a.s.newBlockKeys(a.spaceId, a.resolvers.scope, a.viewScope()).rewriteMaps(run, base); err != nil {
@@ -1025,7 +1027,13 @@ func (a *v2StateApplier) fragmentBlocks(base string, run []map[string]any) ([]*m
 	if err != nil {
 		return nil, nil, invalidFragmentError(base, err, blocksDoc(raws...))
 	}
-	a.spaceLinks().Blocks(blocks)
+	if !newContent {
+		a.spaceLinks().ExpandBlocks(blocks)
+		return blocks, topIds, nil
+	}
+	if err := a.spaceLinks().Blocks(base, blocks); err != nil {
+		return nil, nil, err
+	}
 	return blocks, topIds, nil
 }
 
@@ -1660,7 +1668,13 @@ func (a *v2StateApplier) spaceLinks() *spaceLinkExpander {
 		if a.resolvers != nil {
 			ctx = a.resolvers.ctx
 		}
-		a.spaceLinkExp = a.s.newSpaceLinkExpander(ctx)
+		// the probe that resolves a converted link's target imports with the
+		// write's own options, minus its block-id minting (spacelinks.go)
+		opts := anyblockjson.Options{SpaceId: a.spaceId}
+		if a.resolvers != nil {
+			opts = a.resolvers.Options()
+		}
+		a.spaceLinkExp = a.s.newSpaceLinkExpander(ctx).within(a.spaceId, opts)
 	}
 	return a.spaceLinkExp
 }
@@ -1781,7 +1795,7 @@ func (a *v2StateApplier) applyUpdateBlock(op opUpdateBlock, opPath string) error
 		return invalidPayloadError(opPath+".set", "/blocks/0",
 			func(member string) bool { _, ok := op.Set[member]; return ok }, err, blocksDoc(raw))
 	}
-	a.spaceLinks().Blocks(blocks)
+	a.spaceLinks().ExpandBlocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".set" }); err != nil {
 		return err
 	}
@@ -1804,7 +1818,7 @@ func (a *v2StateApplier) applyReplaceSubtree(op opReplaceSubtree, opPath string)
 	}
 	oldId := blockId(doc.blocks[idx])
 	oldSubtree := collectSubtreeIds(a.st, oldId)
-	blocks, topIds, err := a.fragmentBlocks(opPath+".blocks", run)
+	blocks, topIds, err := a.fragmentBlocks(opPath+".blocks", run, false)
 	if err != nil {
 		return err
 	}
@@ -2140,7 +2154,7 @@ func (a *v2StateApplier) applyInsertBlocks(op opInsertBlocks, opPath string) err
 	if err != nil {
 		return err
 	}
-	blocks, topIds, err := a.fragmentBlocks(opPath+"."+field, run)
+	blocks, topIds, err := a.fragmentBlocks(opPath+"."+field, run, true)
 	if err != nil {
 		return err
 	}
@@ -2681,7 +2695,7 @@ func (a *v2StateApplier) applySetCell(op opSetCell, opPath string) error {
 		return invalidPayloadError(opPath+".value",
 			fmt.Sprintf("/blocks/0/rows/%d/cells/%d", ri, ci), nil, err, blocksDoc(raw))
 	}
-	a.spaceLinks().Blocks(blocks)
+	a.spaceLinks().ExpandBlocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".value" }); err != nil {
 		return err
 	}

@@ -467,6 +467,8 @@ type CreateResult struct {
 	Key    string `json:"key,omitempty"`  // identity key (types, properties)
 	Etag   string `json:"etag,omitempty"` // etag of the created object
 	DryRun bool   `json:"dry_run,omitempty"`
+	// The anytype:// link that opens the created object in the Anytype app, with full ids, to give to a person. Set by object, collection, query and template creates, not on a dry run.
+	Link string `json:"link,omitempty"`
 	// True when a delete removes the object for good instead of moving it to the Bin, or would on a dry run.
 	Permanent bool         `json:"permanent,omitempty"`
 	Created   *SideEffects `json:"created,omitempty"`

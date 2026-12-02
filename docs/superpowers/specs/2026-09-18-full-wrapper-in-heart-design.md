@@ -318,6 +318,13 @@ result budget on this delivery (same as stdio; `DefaultResultChars` = 0).
   `structuredContent`, byte for byte except the top-level `warnings`: a
   warning's message and hint are re-spelled through its `see_also` like an
   error's (below), so a success-path repair names a tool, not a route.
+  **The text content alone** also spells the HTML-safety escapes Go's JSON
+  encoder writes (`\u0026`, `\u003c`, `\u003e`) as the `&`, `<` and `>` they
+  stand for (decided 2026-12-01, eval trap T1): the same JSON value, but a
+  model copies text, and a served `link` with `\u0026` between its two
+  parameters, pasted into a reply, opens nothing. Every other escape, an
+  escaped backslash included, is kept; `structuredContent` and the REST
+  bytes are unchanged (`core/api/wrapper/full/modeltext.go`).
 - **Idempotency**: the executor mints an `Idempotency-Key` for every
   mutating call that does not carry its own. A minted key lives for that
   one call: the client's own transport retries within it reuse it, and a

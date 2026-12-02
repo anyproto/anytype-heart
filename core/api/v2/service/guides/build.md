@@ -37,4 +37,4 @@
 ## Finish
 - A home page with an icon that links the types, boards and key objects through object links.
 - Pin it for everyone: create_widget with scope space.
-- Give links with full ids (ids: full). Say in two or three sentences what you built and how to use it.
+- Give the user the `link` the create or get_object result carries. Say in two or three sentences what you built and how to use it.

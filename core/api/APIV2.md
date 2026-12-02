@@ -209,7 +209,69 @@ citation is one nothing in the tree pins yet.
   destination that expansion would push past what the renderer can write
   back. One expander serves a whole request, so a document with many links to
   one space reads the space census once
-  (`core/api/v2/service/spacelinks.go:96`).
+  (`core/api/v2/service/spacelinks.go:356`).
+- **A same-space deep link in new content is stored as an object link**
+  (decided 2026-12-01, eval trap T1). In new content, that is a create's
+  document (the document form and the shortcut's `markdown`) and an
+  `insert_blocks` run (`markdown` or `blocks`), a Link whose destination is
+  exactly `anytype://object?objectId=<id>&spaceId=<ref>`, in either order,
+  two non-empty parameters with one value each and nothing else (no `cid`,
+  `key` or `messageId`, no repeated or empty parameter, no fragment, a
+  destination that parses as a URL), with `<ref>` naming the request's own
+  space, short or full, by the request's one lookup, is stored as the
+  Object mark the editor makes when a person links text to an object. Only
+  Object and Mention marks feed the object's `links` and the target's
+  backlinks, and this is the link a `format=md` read and a desktop copy of a
+  private space's object spell, so storing it as a URL dropped the relation
+  the caller meant. It is not a guess: the codec refuses the second
+  parameter because it has bytes only, while the API has the space as a
+  resolved fact of the route; the codec's grammar is unchanged. The target
+  goes through the importer's own reference rebuilding, as a one-parameter
+  link does (`participant-<identity>`, `type-<key>`). Every link new content
+  keeps or converts must render back, judged by the codec's own checked
+  renderer: the Object mark when it renders and overlaps no other Object
+  mark (the codec merges or truncates two overlapping marks of a kind);
+  otherwise the Link, with a warning that names the backlink not made, when
+  the Link renders; otherwise the write is refused, before a create mints any
+  option or property. Every other shape stays a Link: another space, an
+  unresolved or ambiguous reference. **A document copied from a read
+  converts too** (decided with the user): a read that holds same-space
+  two-parameter URL marks, a desktop "paste as link" for instance, and is
+  posted back as a create stores them as object links, so the copy links
+  objects its source did not, and those objects gain backlinks. **Edits of
+  existing blocks do not convert** (`update_block`, `set_cell`,
+  `replace_subtree`, `replace_text`): they expand short space references and
+  keep every mark's kind, as before; the eval runs wrote these links only in
+  creates and inserted runs. Chat messages expand only. Existing URL marks
+  are not migrated. The API's `format=md` read builds every object link with
+  the one deep-link builder (`core/domain/deeplink.go`), links a target the
+  store does not hold by its id, so an unsynced target keeps its
+  destination, and places marks by their UTF-16 ranges
+  (`core/api/v2/service/spacelinks.go`, `core/converter/md/md.go`).
+- **Object creates and object reads serve `link`**, the deep link that opens
+  the object in the app: `anytype://object?objectId=<id>&spaceId=<id>`, both
+  ids FULL under every `?ids=` shape, since it is handed to a person or
+  another interface and a short reference opens nothing there. It is how a
+  caller meets the rule above without assembling a link by hand. The create
+  receipt of an object, collection, query or template carries it on a real
+  run; a dry run creates nothing and carries no `link` member at all.
+  `get_object` carries it on every shape, `format=md` included, as an
+  envelope member beside `discussion`, declared x-output-only in the served
+  schema. The read-only members (`link`, `discussion`) are dropped before a
+  create chooses its body form, and `validate` ignores them and a read's
+  `warnings` (its served schema declares all three), so an untouched read,
+  warnings included, writes back and validates; a body that names a root
+  member twice is validated as sent, so the duplicate is reported. `link`
+  and `discussion` are API envelope members outside the AnyBlock schema: a
+  client that validates a read against the closed schema its `$schema`
+  names rejects them, as it already rejected `discussion`. A type read, a type create and search rows
+  do not carry it. The member is a destination for another interface, not a
+  second spelling of `id`, which is why it does not break one concept, one
+  slot. REST encodes it like any JSON string; the MCP full tier shows the
+  model a body's HTML-safety escapes as the characters they stand for, so
+  the text a model copies spells its `&` as itself
+  (`core/api/v2/service/object.go`, `core/api/v2/service/create.go`,
+  `core/api/wrapper/full/modeltext.go`).
 
 ### 1.5 Authorization — key scope and space grants
 
