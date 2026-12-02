@@ -1223,13 +1223,13 @@ func withRuneRanges(text *model.BlockContentText) *model.BlockContentText {
 			runeAt = append(runeAt, int32(i))
 		}
 	}
-	runeAt = append(runeAt, int32(len(runes)))
+	runeAt = append(runeAt, int32(len(runes))) //nolint:gosec // a block's text, like its marks' int32 ranges, is far below 2^31 runes
 	toRune := func(u int32) int32 {
 		switch {
 		case u < 0:
 			return 0
 		case int(u) >= len(runeAt):
-			return int32(len(runes))
+			return int32(len(runes)) //nolint:gosec // as above
 		}
 		return runeAt[u]
 	}
