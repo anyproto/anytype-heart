@@ -248,8 +248,11 @@ func (i *indexer) ReindexSpace(space clientspace.Space) (err error) {
 	}
 
 	// Started after the chat and discussion reindexes above: they clear the stores they rebuild, which
-	// must not happen under a chat this pass has opened already.
-	go i.reindexInBackground(ctx, space, !flags.objects)
+	// must not happen under a chat this pass has opened already. Under the run context, unlike the
+	// passes above: what it does not finish is found again at the next start, while this pass saves
+	// the checksums below
+	backgroundCtx := objectcache.CacheOptsWithRemoteLoadDisabled(i.runCtx)
+	i.goBackground(func() { i.reindexInBackground(backgroundCtx, space, !flags.objects) })
 
 	if flags.messagesFulltext {
 		err = i.reindexChatMessagesFulltext(ctx, space)
@@ -272,8 +275,8 @@ func (i *indexer) ReindexSpace(space clientspace.Space) (err error) {
 		}
 	}
 
-	go i.addSyncDetails(space)
-	go i.reconcileLinkDerivedDetails(space)
+	i.goBackground(func() { i.addSyncDetails(space) })
+	i.goBackground(func() { i.reconcileLinkDerivedDetails(space) })
 
 	return i.saveLatestChecksums(space.Id())
 }
@@ -289,7 +292,7 @@ func (i *indexer) ReindexSpace(space clientspace.Space) (err error) {
 func (i *indexer) reconcileLinkDerivedDetails(space clientspace.Space) {
 	store := i.store.SpaceIndex(space.Id())
 	derivedIds := space.DerivedIDs()
-	ctx := objectcache.CacheOptsWithRemoteLoadDisabled(context.Background())
+	ctx := objectcache.CacheOptsWithRemoteLoadDisabled(i.runCtx)
 	for _, objectId := range []string{derivedIds.Home, derivedIds.Archive} {
 		if objectId == "" {
 			continue
@@ -321,7 +324,7 @@ func (i *indexer) reconcileLinkDerivedDetails(space clientspace.Space) {
 			l.Warn("link-derived details out of sync with object tree, reconciling")
 		}
 		// opening the object runs the editor reconcile, which rewrites the marker
-		if err = space.DoCtx(ctx, objectId, func(smartblock.SmartBlock) error { return nil }); err != nil {
+		if err = space.DoCtx(ctx, objectId, func(smartblock.SmartBlock) error { return nil }); err != nil && !errors.Is(err, context.Canceled) {
 			l.Errorf("reconcile link-derived details: open object: %v", err)
 		}
 	}
@@ -522,6 +525,9 @@ var addSyncDetailsBatchSize = 500
 //     txn.Context(), so ModifyObjectDetailsCtx reuses it via the savepoint
 //     path instead of a BEGIN IMMEDIATE per object.
 //
+// It checks the run context between batches instead: indexer Close waits for
+// this pass, which must not run on against the closed store.
+//
 // The not-in-cache check is done per batch via space.FilterNotExists, which
 // acquires and releases the object-cache mutex before that batch's write tx is
 // opened. It must NOT be done per-id inside the write tx (the old
@@ -554,6 +560,10 @@ func (i *indexer) addSyncDetails(space clientspace.Space) {
 	}
 
 	for start := 0; start < len(ids); start += addSyncDetailsBatchSize {
+		// the indexer is closing: the rest is written at the next start
+		if i.runCtx.Err() != nil {
+			return
+		}
 		end := start + addSyncDetailsBatchSize
 		if end > len(ids) {
 			end = len(ids)

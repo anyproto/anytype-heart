@@ -529,12 +529,12 @@ func (i *indexer) ftInit() error {
 			// after) drains the queue as it fills. Objects not yet in the
 			// store are indexed later via reindexOutdatedObjects or on
 			// receiving via any-sync.
-			go func() {
+			i.goBackground(func() {
 				enqErr := i.store.EnqueueAllForFulltextIndexing(i.runCtx)
 				if enqErr != nil && !errors.Is(enqErr, context.Canceled) {
 					log.Errorf("enqueue all for fulltext indexing: %v", enqErr)
 				}
-			}()
+			})
 		}
 	}
 	return nil
