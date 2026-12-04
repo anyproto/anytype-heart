@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -186,12 +187,11 @@ type Store struct {
 	// SetState/BeginResume.
 	materializeStarted atomic.Bool
 	incarnation        atomic.Int64
-	// closed makes Close idempotent, so each Store releases its active-dir
-	// registry hold exactly once whatever combination of Close/Drop/deferred
-	// release paths runs; released tracks the guard separately so Drop can
-	// hold it through the unlink (C3).
-	closed   atomic.Bool
-	released atomic.Bool
+	// Serialize Close and Drop through directory removal and guard release.
+	closeMu  sync.Mutex
+	closed   bool
+	released bool
+	dropped  bool
 }
 
 // activeDirs is the process-global registry of run dirs currently held open
@@ -234,6 +234,19 @@ func tryMarkExclusive(dir string) bool {
 func OpenExclusive(ctx context.Context, dir string) (*Store, error) {
 	if !tryMarkExclusive(dir) {
 		return nil, ErrActive
+	}
+	if pending, err := discardPending(dir); err != nil || pending {
+		defer markInactive(dir)
+		if err != nil {
+			return nil, err
+		}
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err = finishDiscard(dir); err != nil {
+			return nil, err
+		}
+		return nil, ErrDiscarded
 	}
 	s, err := open(ctx, dir)
 	if err != nil {
@@ -314,16 +327,19 @@ func RunsRoot(repoPath string) string {
 // transient. A dir whose run db is still an any-store v1 file is refused
 // too: migrating it is a write, left to the sweep's open.
 func OpenStatusReader(ctx context.Context, dir string) (*Store, error) {
+	if err := checkNotDiscarded(dir); err != nil {
+		return nil, err
+	}
 	dbPath := filepath.Join(dir, dbFileName)
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("no run db to read: %w", err)
 	}
-	db, err := anystore.Open(ctx, dbPath, &anystore.Config{ReadConcurrency: 1})
+	db, err := anystore.Open(ctx, dbPath, &anystore.Config{ReadConcurrency: 1, DisableCheckpointOnClose: true})
 	if err != nil {
 		return nil, fmt.Errorf("open run db (status): %w", err)
 	}
 	s := &Store{dir: dir, db: db, arenas: &anyenc.ArenaPool{}, readOnly: true}
-	s.released.Store(true) // no guard was taken; Close must not release one
+	s.released = true // no guard was taken; Close must not release one
 	for _, coll := range []struct {
 		name   string
 		target *anystore.Collection
@@ -358,19 +374,40 @@ func RunIdOfDir(dir string) string {
 // ListRunDirs enumerates run directories under root. A missing root is an
 // empty listing, not an error (no import has ever run).
 func ListRunDirs(root string) ([]string, error) {
-	dirEntries, err := os.ReadDir(root)
+	return listRunDirs(root, false)
+}
+
+// ListSweepDirs includes runs whose directory was already moved for disposal.
+func ListSweepDirs(root string) ([]string, error) {
+	return listRunDirs(root, true)
+}
+
+func listRunDirs(root string, sweep bool) ([]string, error) {
+	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read runs root: %w", err)
 	}
+	names := make(map[string]bool)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name, discarded := strings.CutPrefix(entry.Name(), discardPrefix)
+		if !filepath.IsLocal(name) || name == "." || strings.HasPrefix(name, discardPrefix) {
+			continue
+		}
+		names[name] = names[name] || discarded
+	}
 	var dirs []string
-	for _, dirEntry := range dirEntries {
-		if dirEntry.IsDir() {
-			dirs = append(dirs, filepath.Join(root, dirEntry.Name()))
+	for name, discarded := range names {
+		if sweep || !discarded {
+			dirs = append(dirs, filepath.Join(root, name))
 		}
 	}
+	sort.Strings(dirs)
 	return dirs, nil
 }
 
@@ -433,6 +470,10 @@ func Create(ctx context.Context, dir string, m Manifest) (*Store, error) {
 	// would unlink it under the creator, whose ledger writes would then
 	// land in an unlinked db).
 	markActive(dir)
+	if err := checkNotDiscarded(dir); err != nil {
+		markInactive(dir)
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Join(dir, spillDirName), 0o700); err != nil {
 		markInactive(dir)
 		return nil, fmt.Errorf("create run dir: %w", err)
@@ -453,7 +494,7 @@ func Create(ctx context.Context, dir string, m Manifest) (*Store, error) {
 	m.CreatedAt = now
 	m.UpdatedAt = now
 	if m, err = s.writeManifest(ctx, m); err != nil {
-		_ = s.closeDb()
+		_ = s.closeDb(false)
 		_ = os.RemoveAll(dir) // Create owns the dir; no garbage on failure
 		s.releaseGuard()
 		return nil, fmt.Errorf("write manifest: %w", err)
@@ -541,6 +582,10 @@ func (s *Store) currentIncarnation() int { return int(s.incarnation.Load()) }
 // (see IsCorrupted) or carries no manifest.
 func Open(ctx context.Context, dir string) (*Store, error) {
 	markActive(dir)
+	if err := checkNotDiscarded(dir); err != nil {
+		markInactive(dir)
+		return nil, err
+	}
 	s, err := open(ctx, dir)
 	if err != nil {
 		markInactive(dir)
@@ -612,7 +657,10 @@ func open(ctx context.Context, dir string) (*Store, error) {
 func migrateV1(ctx context.Context, path string) error {
 	unlock := anystoremigrate.LockPath(path)
 	defer unlock()
-	if _, err := anystoremigrate.New(anystoreprovider.MigrationOptions(storeConfig())).MigrateFile(ctx, path); err != nil {
+	// Migration publishes the main database file separately from its WAL.
+	cfg := storeConfig()
+	cfg.DisableCheckpointOnClose = false
+	if _, err := anystoremigrate.New(anystoreprovider.MigrationOptions(cfg)).MigrateFile(ctx, path); err != nil {
 		return fmt.Errorf("migrate %s: %w", filepath.Base(path), err)
 	}
 	return nil
@@ -623,7 +671,8 @@ func migrateV1(ctx context.Context, path string) error {
 // sentinel dirty-detection for quick-check on reopen.
 func storeConfig() *anystore.Config {
 	return &anystore.Config{
-		ReadConcurrency: 1,
+		ReadConcurrency:          1,
+		DisableCheckpointOnClose: true,
 		Durability: anystore.DurabilityConfig{
 			AutoFlush: true,
 			IdleAfter: 20 * time.Second,
@@ -1211,18 +1260,23 @@ func (s *Store) Flush(ctx context.Context) error {
 	return s.db.Flush(ctx, 0, anystore.FlushModeCheckpointPassive)
 }
 
-// closeDb closes the database exactly once; the guard release is separate
-// so Drop can keep the guard alive THROUGH the unlink (C3).
-func (s *Store) closeDb() error {
-	if !s.closed.CompareAndSwap(false, true) {
+// closeDb runs under closeMu once the store has been published.
+func (s *Store) closeDb(keep bool) error {
+	if s.closed {
 		return nil
 	}
-	return s.db.Close()
+	s.closed = true
+	var flushErr error
+	if keep && !s.readOnly {
+		flushErr = s.Flush(context.Background())
+	}
+	return errors.Join(flushErr, s.db.Close())
 }
 
 // releaseGuard releases this Store's registry hold exactly once.
 func (s *Store) releaseGuard() {
-	if s.released.CompareAndSwap(false, true) {
+	if !s.released {
+		s.released = true
 		markInactive(s.dir)
 	}
 }
@@ -1232,21 +1286,40 @@ func (s *Store) releaseGuard() {
 // The release is deferred so even a panicking db close cannot leak the
 // guard.
 func (s *Store) Close() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	defer s.releaseGuard()
-	return s.closeDb()
+	return s.closeDb(true)
 }
 
-// Drop closes the store and deletes the whole run dir — the disposal the
-// per-run-DB layout exists for: O(1), no tombstones, no vacuum. The
-// guard is released only AFTER the unlink: the dir must never be observable
-// as existing-but-unguarded (C3).
+// Drop records the decision outside the run directory before closing the ledger.
+// An interrupted deletion can then finish without opening the database.
 func (s *Store) Drop() error {
-	defer s.releaseGuard() // after RemoveAll (C3), panic-safe
-	err := s.closeDb()
-	if removeErr := os.RemoveAll(s.dir); removeErr != nil {
-		return errors.Join(err, fmt.Errorf("remove run dir: %w", removeErr))
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.dropped {
+		return nil
 	}
-	return err
+	if s.readOnly {
+		return errors.New("cannot drop an advisory run store")
+	}
+	if s.released {
+		if !tryMarkExclusive(s.dir) {
+			return ErrActive
+		}
+		s.released = false
+	}
+	defer s.releaseGuard()
+	pending, err := markDiscard(s.dir)
+	if err != nil {
+		return errors.Join(err, s.closeDb(true))
+	}
+	closeErr := s.closeDb(false)
+	if pending {
+		err = finishDiscard(s.dir)
+	}
+	s.dropped = err == nil
+	return errors.Join(closeErr, err)
 }
 
 func marshalManifest(arena *anyenc.Arena, m Manifest) *anyenc.Value {

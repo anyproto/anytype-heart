@@ -154,10 +154,9 @@ func (s *service) resumePrologueExit(ctx context.Context, store *runstore.Store,
 		if refundErr := refund(context.Background()); refundErr != nil {
 			log.Errorf("refund resume attempt: %s", refundErr)
 		}
-		if flushErr := store.Flush(context.Background()); flushErr != nil {
-			log.Errorf("flush after prologue suspend: %s", flushErr)
+		if closeErr := store.Close(); closeErr != nil {
+			log.Errorf("close after prologue suspend: %s", closeErr)
 		}
-		_ = store.Close()
 		log.With("dir", outcome.Dir).Warnf("resume interrupted by shutdown before it started: %s", err)
 		outcome.Action = sweepResumedSuspended
 		return outcome

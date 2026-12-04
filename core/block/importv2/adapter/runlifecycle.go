@@ -278,9 +278,6 @@ func (s *service) finishRun(lc *runLifecycle, result *importv2.Result) {
 		if err := lc.store.SetState(ctx, runstore.StateSuspended); err != nil {
 			log.Errorf("mark run suspended: %s", err)
 		}
-		if err := lc.store.Flush(ctx); err != nil {
-			log.Errorf("flush suspended run: %s", err)
-		}
 		if err := lc.store.Close(); err != nil {
 			log.Errorf("close suspended run: %s", err)
 		}
@@ -319,9 +316,6 @@ func (s *service) finishRun(lc *runLifecycle, result *importv2.Result) {
 		// rule must hold whatever path produced the leak.
 		if err := lc.store.SetState(context.Background(), runstore.StateCompensating); err != nil {
 			log.Errorf("mark leaked run compensating: %s", err)
-		}
-		if err := lc.store.Flush(context.Background()); err != nil {
-			log.Errorf("flush leaked run: %s", err)
 		}
 		if err := lc.store.Close(); err != nil {
 			log.Errorf("close leaked run: %s", err)
