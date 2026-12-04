@@ -101,6 +101,38 @@ func TestSweepRuns(t *testing.T) {
 		}
 	})
 
+	t.Run("interrupted drop finishes without opening the ledger or touching the space", func(t *testing.T) {
+		for _, stage := range []string{"marked", "moved", "partially-removed"} {
+			t.Run(stage, func(t *testing.T) {
+				root := t.TempDir()
+				dir := makeRun(t, root, "id", runstore.StateMaterializing, true)
+				marker := filepath.Join(root, ".discard-id")
+				require.NoError(t, os.Mkdir(marker, 0700))
+				if stage != "marked" {
+					require.NoError(t, os.Rename(dir, filepath.Join(marker, "run")))
+				}
+				if stage == "partially-removed" {
+					require.NoError(t, os.Remove(filepath.Join(marker, "run", "run.db")))
+				}
+				listed, err := runstore.ListRunDirs(root)
+				require.NoError(t, err)
+				require.Empty(t, listed)
+				deleter := &sweepDeleter{}
+				probe := func(context.Context, string) spaceStatus {
+					t.Fatal("sweep probed the space of a discarded run")
+					return spaceUnknown
+				}
+				outcomes := sweepRuns(ctx, root, deleter, probe, nil, nil)
+				require.Len(t, outcomes, 1)
+				require.NoError(t, outcomes[0].Err)
+				require.Equal(t, sweepDeletedTerminal, outcomes[0].Action)
+				require.Empty(t, deleter.deleted)
+				require.NoDirExists(t, dir)
+				require.NoDirExists(t, marker)
+			})
+		}
+	})
+
 	t.Run("crashed, suspended and cancelling runs are compensated newest-first and deleted", func(t *testing.T) {
 		for _, state := range []runstore.State{
 			runstore.StateRunning, runstore.StateSuspended,

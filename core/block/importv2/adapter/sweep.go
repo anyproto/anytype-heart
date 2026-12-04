@@ -71,7 +71,7 @@ type sweepOutcome struct {
 // registry — an active run is never touched. A dead ctx (the component is
 // closing) stops the walk: remaining dirs settle on the next start.
 func sweepRuns(ctx context.Context, root string, objects persist.ObjectAccess, probe spaceProbe, resume, crawlResume resumeFn) []sweepOutcome {
-	dirs, err := runstore.ListRunDirs(root)
+	dirs, err := runstore.ListSweepDirs(root)
 	if err != nil {
 		log.Errorf("sweep: list run dirs: %s", err)
 		return nil
@@ -153,6 +153,9 @@ func sweepOne(ctx context.Context, dir string, objects persist.ObjectAccess, pro
 	store, err := runstore.OpenExclusive(ctx, dir)
 	if err != nil {
 		switch {
+		case errors.Is(err, runstore.ErrDiscarded):
+			outcome.Action = sweepDeletedTerminal
+			return outcome
 		case errors.Is(err, runstore.ErrActive):
 			outcome.Action = sweepSkippedActive
 			return outcome
