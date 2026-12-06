@@ -47,6 +47,10 @@ func (s *service) createObjectType(ctx context.Context, space clientspace.Space,
 		return "", nil, fmt.Errorf("fill recommended relations: %w", err)
 	}
 	if !isAlreadyFilled {
+		keys, err = s.dropHeldRecommendedRelations(ctx, space, object, keys)
+		if err != nil {
+			return "", nil, fmt.Errorf("check recommended relations: %w", err)
+		}
 		err = s.installRecommendedRelations(ctx, space, keys)
 		if err != nil {
 			return "", nil, fmt.Errorf("install recommended relations: %w", err)

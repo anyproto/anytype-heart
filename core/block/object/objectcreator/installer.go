@@ -76,6 +76,13 @@ func (s *service) InstallBundledObjects(
 		return nil, nil, fmt.Errorf("get marketplace space: %w", err)
 	}
 
+	// the whole batch, with the properties its types bring, is checked before
+	// the first write (install_guard.go)
+	if err = s.guardBundledInstall(ctx, marketplaceSpace, space, sourceObjectIds); err != nil {
+		return nil, nil, fmt.Errorf("check bundled properties: %w", err)
+	}
+	ctx = withBundledInstallChecked(ctx)
+
 	ids, objects, err = s.reinstallBundledObjects(ctx, marketplaceSpace, space, sourceObjectIds)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reinstall bundled objects: %w", err)

@@ -52,6 +52,13 @@ func (s *service) createRelation(ctx context.Context, space clientspace.Space, d
 	if key == "" {
 		key = domain.RelationKey(bson.NewObjectId().Hex())
 	} else if bundle.HasRelation(key) {
+		// creating a property under a built-in key installs that built-in
+		// (install_guard.go)
+		if !skipBundledInstallGuard(ctx) {
+			if err := s.checkBundledPropertyKeysFree(space.Id(), []domain.RelationKey{key}); err != nil {
+				return "", nil, fmt.Errorf("check bundled property: %w", err)
+			}
+		}
 		object.SetString(bundle.RelationKeySourceObject, string(addr.BundledRelationURLPrefix+key))
 	}
 	uniqueKey, err := domain.NewUniqueKey(coresb.SmartBlockTypeRelation, string(key))

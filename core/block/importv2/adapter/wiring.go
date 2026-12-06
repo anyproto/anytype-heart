@@ -59,6 +59,9 @@ type installerAdapter struct {
 }
 
 func (i *installerAdapter) InstallBundledObjects(ctx context.Context, ids []string) error {
+	// an import reproduces the identities of its source: the built-ins it
+	// references are installed as they are
+	ctx = domain.WithBundledInstallPolicy(ctx, domain.KeepBundledIdentity)
 	_, _, err := i.installer.InstallBundledObjects(ctx, i.space, ids)
 	if err != nil {
 		return fmt.Errorf("install bundled objects: %w", err)
