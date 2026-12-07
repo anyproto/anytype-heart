@@ -406,6 +406,29 @@ func TestPropertyKeyCaseFold(t *testing.T) {
 			"the name resolved before the format lookup, so the date convenience fired")
 	})
 
+	t.Run("a unique display name that does not fold onto its key goes on the wire as sent", func(t *testing.T) {
+		// given: the space's own date property, renamed "Deadline", keeps the
+		// key due_date — the built-in Due date's spelling too. The name is
+		// the only spelling that means this property alone.
+		fx := newFixture(t)
+		fx.seedSession("space1", Handle{N: 1, Id: "bafyobj1"})
+		fx.stub("GET /v2/spaces/space1/properties", 200,
+			`{"data":[{"key":"due_date","name":"Deadline","format":"date"},{"key":"status","name":"Status","format":"select"}],"total":2,"offset":0,"limit":500,"has_more":false}`)
+		fx.stub("PATCH /v2/spaces/space1/objects/bafyobj1", 200, editOKBody)
+		want := map[string]any{"Deadline": "2026-08-07T00:00:00Z"}
+
+		// when
+		_, err := fx.Run(ctx, "set_properties", map[string]any{
+			"object": "1",
+			"set":    map[string]any{"Deadline": "friday"},
+		})
+
+		// then: the name as sent, and the date convenience still fired
+		require.NoError(t, err)
+		op := firstOp(t, fx.sent("PATCH /v2/spaces/space1/objects/bafyobj1")[0])
+		assert.Equal(t, want, op["set"])
+	})
+
 	t.Run("two properties sharing a fold class refuse naming both", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.seedSession("space1", Handle{N: 1, Id: "bafyobj1"})

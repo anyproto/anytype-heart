@@ -162,7 +162,7 @@ func Tools() []Tool {
 			// use, so the listing is how a caller learns what there is —
 			// including types that have no objects yet, which find cannot show
 			Name:        "list_types",
-			Description: "List the types a space has (name and key), including types with no objects yet. Run it before create, find or set_properties when unsure a type exists: only the types listed here can be used. Pass a name to describe for its properties.",
+			Description: "List the types a space has (name and key), including types with no objects yet. Run it before create, find or set_properties when unsure a type exists: only the types listed here can be used. Pass a type's key from the listing, not its name, as type to create, find, describe and set_properties.",
 			Args: []Arg{
 				{Name: "space", Type: ArgString, Required: true, MaxLen: maxKeyLen, Description: spaceIdArgDescription},
 				{Name: "offset", Type: ArgInteger, Min: 0, Description: "types to skip (default 0)"},

@@ -71,7 +71,8 @@ func TestListTypesTool(t *testing.T) {
 		assert.Contains(t, result.Text, "Page — page")
 		assert.Contains(t, result.Text, "Cookbook entry — cookbook_entry")
 		assert.Contains(t, result.Text, "2 types")
-		assert.Contains(t, result.Text, "these are the types this space has")
+		assert.Contains(t, result.Text, "these are the types this space has: pass a type's key (the word after the dash), not its name",
+			"a name can spell another type's key, so the listing steers by key as find does")
 		sent := fx.sent("GET /v2/spaces/space1/types")
 		require.Len(t, sent, 1)
 		assert.Equal(t, "50", sent[0].Query.Get("limit"), "default limit")

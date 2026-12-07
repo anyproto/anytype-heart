@@ -411,6 +411,21 @@ func propertyBlockSpellings(out map[string]string, nodes ...any) {
 	}
 }
 
+// cellRootProperty is the property a table cell's own block names, when the
+// cell is a property block: the cell is one block object, or a run whose
+// first element is the cell itself.
+func cellRootProperty(cell any) (string, bool) {
+	if run, ok := cell.([]any); ok && len(run) > 0 {
+		cell = run[0]
+	}
+	root, ok := cell.(map[string]any)
+	if !ok || root["type"] != "property" {
+		return "", false
+	}
+	prop, ok := root["property"].(string)
+	return prop, ok
+}
+
 // repointedPropertyBlocks are the ids of the property blocks a caller's
 // payload spells differently from the document as rendered: an explicit
 // change of the block's property. A block the payload sends back as it was

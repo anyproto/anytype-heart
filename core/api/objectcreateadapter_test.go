@@ -88,11 +88,21 @@ func TestCreateObjectFromSnapshotBuiltIns(t *testing.T) {
 			store:         store,
 		}
 	}
-	liveBuiltIn := func(id, sourceId string, layout model.ObjectTypeLayout) objectstore.TestObject {
+	// live rows as the index holds them: a type by its unique key, a
+	// property by its key. Neither carries sourceObject — a definition is
+	// live by what it is, not by where it was installed from.
+	liveType := func(id string, key domain.TypeKey) objectstore.TestObject {
 		return objectstore.TestObject{
 			bundle.RelationKeyId:             domain.String(id),
-			bundle.RelationKeySourceObject:   domain.String(sourceId),
-			bundle.RelationKeyResolvedLayout: domain.Int64(int64(layout)),
+			bundle.RelationKeyUniqueKey:      domain.String(key.URL()),
+			bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_objectType)),
+		}
+	}
+	liveProperty := func(id string, key domain.RelationKey) objectstore.TestObject {
+		return objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String(id),
+			bundle.RelationKeyRelationKey:    domain.String(key.String()),
+			bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relation)),
 		}
 	}
 	snapshotOf := func(typeKey string, details map[string]*types.Value) *model.SmartBlockSnapshotBase {
@@ -126,7 +136,7 @@ func TestCreateObjectFromSnapshotBuiltIns(t *testing.T) {
 		fx := strictFixture(t)
 		require.False(t, bundle.RelationKeepsApiSlug(bundle.RelationKeyAuthor))
 		fx.store.AddObjects(t, "space1", []objectstore.TestObject{
-			liveBuiltIn("type-book", bundle.TypeKeyBook.BundledURL(), model.ObjectType_objectType),
+			liveType("type-book", bundle.TypeKeyBook),
 		})
 		want := &apicore.BuiltInAbsentError{PropertyKey: bundle.RelationKeyAuthor}
 
@@ -143,13 +153,32 @@ func TestCreateObjectFromSnapshotBuiltIns(t *testing.T) {
 		fx.creator.AssertNotCalled(t, "CreateSmartBlockFromStateInSpace", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 
-	t.Run("live built-ins are used as they are, with no install", func(t *testing.T) {
+	t.Run("a removed type row is not live", func(t *testing.T) {
 		// given
 		fx := strictFixture(t)
+		removed := liveType("type-book", bundle.TypeKeyBook)
+		removed[bundle.RelationKeyIsUninstalled] = domain.Bool(true)
+		fx.store.AddObjects(t, "space1", []objectstore.TestObject{removed})
+		want := &apicore.BuiltInAbsentError{TypeKey: bundle.TypeKeyBook}
+
+		// when
+		_, err := fx.CreateObjectFromSnapshot(context.Background(), "space1", snapshotOf("book", map[string]*types.Value{}), "")
+
+		// then
+		var got *apicore.BuiltInAbsentError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("live definitions are used as they are, with no install, whether or not they name a source object", func(t *testing.T) {
+		// given: the rows carry no sourceObject, as a type made from a
+		// document under the key "book" does not. The service lists such a
+		// type as live and lets the dry run through; the commit must agree.
+		fx := strictFixture(t)
 		fx.store.AddObjects(t, "space1", []objectstore.TestObject{
-			liveBuiltIn("type-book", bundle.TypeKeyBook.BundledURL(), model.ObjectType_objectType),
-			liveBuiltIn("rel-author", bundle.RelationKeyAuthor.BundledURL(), model.ObjectType_relation),
-			liveBuiltIn("rel-origin", bundle.RelationKeyOrigin.BundledURL(), model.ObjectType_relation),
+			liveType("type-book", bundle.TypeKeyBook),
+			liveProperty("rel-author", bundle.RelationKeyAuthor),
+			liveProperty("rel-origin", bundle.RelationKeyOrigin),
 		})
 		fx.creator.EXPECT().CreateSmartBlockFromStateInSpace(mock.Anything, mock.Anything, []domain.TypeKey{bundle.TypeKeyBook}, mock.Anything).
 			Return("obj1", nil, nil).Once()

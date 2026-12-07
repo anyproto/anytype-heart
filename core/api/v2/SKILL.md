@@ -73,12 +73,16 @@ prompt with the user, or use a key the user created in **Settings → Local API*
   at 64). Unknown property keys are rejected with a did-you-mean.
 - **Built-ins are never added for you.** Anytype ships built-in types and
   properties (`task`, `book`, `due_date`, `author`), and a space has only
-  some. A write naming one the space lacks — create `type`, `set_type`, a
-  property key, a type's property list, a template target, a query source —
-  is a 400 `validation_failed`, nothing created or changed. Read
-  `GET …/types` / `GET …/properties` and use what is there, or create your
-  own (`POST …/types`, `POST …/properties`) and use the key it returns. Only
-  a built-in type's KEY is reserved on `POST …/types`, not its name. The
+  some. A write that needs an EXISTING one and names a built-in the space
+  lacks — create `type`, `set_type`, a property key in `properties` or
+  `set_properties`, a template target, a query source, a view column/
+  filter/sort — is a 400 `validation_failed`, nothing created or changed.
+  Read `GET …/types` / `GET …/properties` and use what is there, or create
+  your own (`POST …/types`, `POST …/properties`) and use the key it returns.
+  A type's `property_definitions` DECLARE: `{"property":"due_date",
+  "format":"date"}` in a space without Due date creates the space's own
+  date property under that key; the same entry without `format` is a 400.
+  Only a built-in type's KEY is reserved on `POST …/types`, not its name. The
   types and properties every space has (`page`, `collection`, `set`,
   `name`, `description`, …) always keep their keys.
 - **Blocks** are a FLAT array in pre-order with an integer `indent`
@@ -191,7 +195,10 @@ prompt with the user, or use a key the user created in **Settings → Local API*
   edited, the built-in value is kept as stored with a `warnings` entry, and
   is neither shown nor editable — clearing the space's property is then a
   400 (set another value instead). Type lists neither and the object holds
-  the built-in value → 400 `ambiguous_input` listing both addresses. List
+  the built-in value → 400 `ambiguous_input` listing both addresses (for a
+  built-in stored under the very key it is served under, like `genre`, only
+  the space's property has an address there — its stored key, named in the
+  refusal). List
   rows, search, streams and saved queries do NOT apply this yet: they can
   still show the built-in value.
 - **`update_block`** is THE block-field op (merge; explicit `null` clears a

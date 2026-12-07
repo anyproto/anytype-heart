@@ -432,6 +432,41 @@ func TestV2CreateTypeDefaultListsUseLivePropertiesOnly(t *testing.T) {
 			pbtypes.GetStringList(details, bundle.RelationKeyRecommendedHiddenRelations.String()))
 	})
 
+	t.Run("a pageCover value in the type's own properties lands on the space's property served as page_cover", func(t *testing.T) {
+		// given: pageCover is a word of a view's cover slot only; here it is
+		// an ordinary spelling of the space's own "Page cover"
+		const pageCoverKey = "6a8f2c1d9e4b7a3f5c2d8e45"
+		fx := newV2Fixture(t)
+		live(fx, t, system...)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-pagecover"),
+			bundle.RelationKeyRelationKey:    domain.String(pageCoverKey),
+			bundle.RelationKeyApiObjectKey:   domain.String("page_cover"),
+			bundle.RelationKeyName:           domain.String("Page cover"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_longtext)),
+		})
+		var sent *pb.RpcObjectCreateObjectTypeRequest
+		fx.mwMock.EXPECT().ObjectCreateObjectType(mock.Anything, mock.Anything).
+			RunAndReturn(func(_ context.Context, req *pb.RpcObjectCreateObjectTypeRequest) *pb.RpcObjectCreateObjectTypeResponse {
+				sent = req
+				return &pb.RpcObjectCreateObjectTypeResponse{
+					ObjectId: "type-new",
+					Error:    &pb.RpcObjectCreateObjectTypeResponseError{Code: pb.RpcObjectCreateObjectTypeResponseError_NULL},
+				}
+			}).Once()
+		fx.expectEtagRead("type-new")
+
+		// when
+		_, err := fx.CreateType(context.Background(), testSpaceId,
+			[]byte(`{"kind":"object_type","properties":{"name":"Album","pageCover":"Front"},"type_settings":{"api_key":"album","layout":"basic"}}`), false, true)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, sent)
+		assert.Equal(t, "Front", pbtypes.GetString(sent.Details, pageCoverKey))
+		assert.NotContains(t, sent.Details.GetFields(), "pageCover")
+	})
+
 	t.Run("a space without Tag gets the defaults without it, and no built-in id", func(t *testing.T) {
 		// given: Tag is not in this space
 		fx := newV2Fixture(t)
@@ -608,6 +643,60 @@ func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
 		requireAbsentBuiltIn(t, err, "/query_source/properties/0", `"author" is the built-in property "Author"`, v2model.RefCreateProperty(testSpaceId))
 	})
 
+	t.Run("a query document's source type named like an absent built-in's key is stored as the type the space has", func(t *testing.T) {
+		// given: the space's own type is NAMED "book" under a key of its
+		// own; the built-in Book is not here
+		fx := newV2Fixture(t)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:        domain.String("type-reading-log"),
+			bundle.RelationKeyUniqueKey: domain.String("ot-readinglog"),
+			bundle.RelationKeyName:      domain.String("book"),
+		})
+		captured := fx.expectCreate("set-new")
+		fx.expectEtagRead("set-new")
+		want := []string{"type-reading-log"}
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Reading"},"query_source":{"types":["book"]}}`), false, true)
+
+		// then: not the built-in key the name spells
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		assert.Equal(t, want, pbtypes.GetStringList((*captured).Details, bundle.RelationKeySetOf.String()))
+	})
+
+	t.Run("a query document's source property two properties answer to is refused before anything is written", func(t *testing.T) {
+		// given: two properties named "Stage", and a select the document
+		// would mint an option on. No create and no option expectation.
+		fx := newV2Fixture(t)
+		fx.addSelectProperty(t)
+		for _, stage := range []struct{ id, key, slug string }{
+			{"rel-stage-one", "6a8f2c1d9e4b7a3f5c2d8ef1", "stage_plan"},
+			{"rel-stage-two", "6a8f2c1d9e4b7a3f5c2d8ef2", "stage_build"},
+		} {
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String(stage.id),
+				bundle.RelationKeyRelationKey:    domain.String(stage.key),
+				bundle.RelationKeyApiObjectKey:   domain.String(stage.slug),
+				bundle.RelationKeyName:           domain.String("Stage"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_longtext)),
+			})
+		}
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"By stage","severity":"Brand new"},"query_source":{"properties":["Stage"]}}`), false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/query_source/properties/0", apiErr.Issues[0].Path)
+		fx.mwMock.AssertNotCalled(t, "ObjectCreateRelationOption", mock.Anything, mock.Anything)
+	})
+
 	t.Run("a property block in a new document on an absent built-in is refused", func(t *testing.T) {
 		// given
 		fx := newV2Fixture(t)
@@ -729,6 +818,35 @@ func TestV2AbsentBuiltInInLinkCardsAndCells(t *testing.T) {
 
 		// then
 		require.NoError(t, err)
+	})
+
+	t.Run("a cell sent back with the view column it already holds is written", func(t *testing.T) {
+		// given: the cell holds a dataview whose property list and view
+		// column name a built-in the space does not have (any more)
+		fx := newV2Fixture(t)
+		captured := fx.expectMutate(editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"page","blocks":[`+
+			`{"id":"tblOne1","type":"table","columns":[{"id":"colA"}],`+
+			`"rows":[{"id":"rowB","cells":[[{"type":"paragraph","text":"old"},`+
+			`{"id":"cellView1","indent":1,"type":"dataview","properties":[{"property":"dueDate","format":"date"}],`+
+			`"views":[{"id":"view1","name":"All","columns":[{"property":"dueDate"}],"sorts":[{"property":"dueDate","direction":"asc"}]}]}]]}]}]}`), "headB")
+
+		// when: only the view's name changes; the keys come back as served
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_cell","table_id":"tblOne1","row":"rowB","col":"colA","value":[{"type":"paragraph","text":"old"},`+
+				`{"id":"cellView1","indent":1,"type":"dataview","properties":[{"property":"due_date","format":"date"}],`+
+				`"views":[{"id":"view1","name":"Renamed","columns":[{"property":"due_date"}],"sorts":[{"property":"due_date","direction":"asc"}]}]}]}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+		var names []string
+		for _, block := range (*captured).Blocks() {
+			if dv := block.GetDataview(); dv != nil {
+				for _, view := range dv.Views {
+					names = append(names, view.Name)
+				}
+			}
+		}
+		assert.Equal(t, []string{"Renamed"}, names)
 	})
 
 	for name, value := range map[string]string{

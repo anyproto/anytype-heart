@@ -255,6 +255,24 @@ func TestInstallBundledObjects_RefusesHeldProperty(t *testing.T) {
 		f.assertNothingWritten(t)
 	})
 
+	t.Run("another object that carries the built-in's stored key is a holder, not the built-in", func(t *testing.T) {
+		// given: a property object made from a document that stated the key
+		// "author": it is not derived from that key, so its unique key is its own
+		f := newInstallGuardFixture(t)
+		impostor := ownProperty("ownId", bundle.RelationKeyAuthor.String(), "", "Author")
+		impostor[bundle.RelationKeyUniqueKey] = domain.String("rel-68b1c0aa4e1f0d0011223344")
+		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{impostor})
+
+		// when
+		_, _, err := f.creator.InstallBundledObjects(context.Background(), f.spc, []string{bundle.RelationKeyAuthor.BundledURL()})
+
+		// then
+		var held *domain.BundledPropertyKeyHeldError
+		require.ErrorAs(t, err, &held)
+		assert.Equal(t, "ownId", held.HolderId)
+		f.assertNothingWritten(t)
+	})
+
 	t.Run("an uninstalled built-in is not brought back over the holder", func(t *testing.T) {
 		// given: the built-in was removed, then the space's own took the key
 		f := newInstallGuardFixture(t)
@@ -292,6 +310,22 @@ func TestInstallBundledObjects_AllowedInstalls(t *testing.T) {
 			ownProperty("own", "68b1c0aa4e1f0d0011223344", "author", "Author"),
 			liveBundledProperty(bundle.RelationKeyAuthor),
 		})
+
+		// when
+		ids, _, err := f.creator.InstallBundledObjects(context.Background(), f.spc, []string{bundle.RelationKeyAuthor.BundledURL()})
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, ids)
+		f.assertNothingWritten(t)
+	})
+
+	t.Run("a live built-in known by its derived unique key is an idempotent success", func(t *testing.T) {
+		// given
+		f := newInstallGuardFixture(t)
+		builtIn := liveBundledProperty(bundle.RelationKeyAuthor)
+		builtIn[bundle.RelationKeyUniqueKey] = domain.String(bundle.RelationKeyAuthor.URL())
+		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{builtIn})
 
 		// when
 		ids, _, err := f.creator.InstallBundledObjects(context.Background(), f.spc, []string{bundle.RelationKeyAuthor.BundledURL()})

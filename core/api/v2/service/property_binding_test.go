@@ -1020,6 +1020,12 @@ func TestV2ReimportedPropertyBlocksKeepTheirKey(t *testing.T) {
 		table = `{"id":"tblOne1","type":"table","columns":[{"id":"colA"}],` +
 			`"rows":[{"id":"rowB","cells":[[{"type":"paragraph","text":"old"},{"id":"blockProp1","indent":1,"type":"property","property":"dueDate"}]]}]}`
 	)
+	// the cell itself is the property block, and states no id
+	const rootTable = `{"id":"tblOne1","type":"table","columns":[{"id":"colA"}],` +
+		`"rows":[{"id":"rowB","cells":[{"type":"property","property":"dueDate"}]}]}`
+	cellRoot := func(property string) string {
+		return `{"op":"set_cell","table_id":"tblOne1","row":"rowB","col":"colA","value":{"type":"property","property":"` + property + `"}}`
+	}
 	subtree := func(property string) string {
 		return `{"op":"replace_subtree","id":"blockWrap1","blocks":[{"id":"blockWrap1","type":"toggle","text":"Deadlines"},` +
 			`{"id":"blockProp1","relative_indent":1,"type":"property","property":"` + property + `"}]}`
@@ -1044,6 +1050,8 @@ func TestV2ReimportedPropertyBlocksKeepTheirKey(t *testing.T) {
 		{"replace_subtree naming the space's property by its key", flat, subtree(ownDueKey), ownDueKey},
 		{"set_cell echoing the served spelling", table, cell("due_date"), builtIn.String()},
 		{"set_cell naming the space's property by its key", table, cell(ownDueKey), ownDueKey},
+		{"set_cell echoing the served spelling on the cell's own block", rootTable, cellRoot("due_date"), builtIn.String()},
+		{"set_cell naming the space's property by its key on the cell's own block", rootTable, cellRoot(ownDueKey), ownDueKey},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
@@ -1163,4 +1171,36 @@ func TestV2ScopeLookupsFailClosed(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"objA", "objB"}, (*captured).CombinedDetails().GetStringList(domain.RelationKey(ownAssigneeKey)))
 	})
+}
+
+// A definition that spells a built-in's stored key while a property of the
+// space holds its served key cannot be created: a refusal the caller can act
+// on, not a server error.
+func TestV2TypeDefinitionUnderAHeldKeyIsRefused(t *testing.T) {
+	for member, definition := range map[string]string{
+		"internal_key": `{"internal_key":"dueDate","format":"date"}`,
+		"property":     `{"property":"dueDate","format":"date"}`,
+	} {
+		for _, dryRun := range []bool{true, false} {
+			t.Run(fmt.Sprintf("by %s, dryRun=%v", member, dryRun), func(t *testing.T) {
+				// given: the space's own Due date is served as due_date; no
+				// create expectation
+				fx := newBindingFixture(t)
+
+				// when
+				_, err := fx.CreateType(context.Background(), testSpaceId, []byte(
+					`{"kind":"object_type","properties":{"name":"Release"},"type_settings":{"api_key":"release","layout":"basic",`+
+						`"property_definitions":[`+definition+`]}}`), dryRun, true)
+
+				// then
+				apiErr := v2Err(t, err)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+				assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+				require.Len(t, apiErr.Issues, 1)
+				assert.Equal(t, "/type_settings/property_definitions/0/"+member, apiErr.Issues[0].Path)
+				assert.Contains(t, apiErr.Issues[0].Message, `"Due date"`)
+				assert.Contains(t, apiErr.Issues[0].Hint, `reference the existing property as "due_date"`)
+			})
+		}
+	}
 }

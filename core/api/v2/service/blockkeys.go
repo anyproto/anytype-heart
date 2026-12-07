@@ -211,6 +211,12 @@ func (b *blockKeys) carry(blocks ...any) error {
 					}
 				}
 			}
+			// a dataview's property list and its views' slots are
+			// references too, read in the scope the rewrite gives them
+			if node["type"] == "dataview" {
+				terms = dataviewKeyTerms(node)
+				kc.scope = b.dataviewScope(node)
+			}
 			for _, term := range terms {
 				if canonical, ambiguous := kc.canon(term); len(ambiguous) == 0 {
 					if kc.carried == nil {
@@ -219,6 +225,7 @@ func (b *blockKeys) carry(blocks ...any) error {
 					kc.carried[canonical] = true
 				}
 			}
+			kc.scope = b.objectScope
 			for _, member := range []string{"children", "rows", "cells"} {
 				walk(node[member])
 			}
@@ -228,6 +235,54 @@ func (b *blockKeys) carry(blocks ...any) error {
 		walk(block)
 	}
 	return nil
+}
+
+// dataviewKeyTerms lists the property spellings a dataview block states, in
+// the slots rewriteBlock and keyCanon.rewriteViews resolve: its property
+// list, and each view's group, cover and end slots, sorts, columns and
+// filters.
+func dataviewKeyTerms(block map[string]any) []string {
+	var terms []string
+	add := func(v any) {
+		if term, ok := v.(string); ok && term != "" {
+			terms = append(terms, term)
+		}
+	}
+	slotOf := func(list any) {
+		entries, _ := list.([]any)
+		for _, raw := range entries {
+			if entry, ok := raw.(map[string]any); ok {
+				add(entry["property"])
+			}
+		}
+	}
+	var filters func(list any)
+	filters = func(list any) {
+		nodes, _ := list.([]any)
+		for _, raw := range nodes {
+			if node, ok := raw.(map[string]any); ok {
+				add(node["property"])
+				filters(node["filters"])
+			}
+		}
+	}
+	slotOf(block["properties"])
+	views, _ := block["views"].([]any)
+	for _, raw := range views {
+		view, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		add(view["group_by"])
+		add(view["end_property"])
+		if cover, ok := view["cover_property"].(string); ok && cover != viewCoverFromObject {
+			add(cover)
+		}
+		slotOf(view["sorts"])
+		slotOf(view["columns"])
+		filters(view["filters"])
+	}
+	return terms
 }
 
 // rewriteCells walks a table's cells: a cell is a string, null, one block

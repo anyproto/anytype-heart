@@ -147,7 +147,9 @@ func (r *Runner) runListTypes(ctx context.Context, _ *Session, args map[string]a
 	default:
 		fmt.Fprintf(&b, "%d types", resp.Total)
 	}
-	b.WriteString("\nthese are the types this space has: pass a name as type to create, find, describe and set_properties")
+	// by key, as find's type rows steer: a name can spell another type's
+	// key (a type named "task" beside the built-in keyed `task`)
+	b.WriteString("\nthese are the types this space has: pass a type's key (the word after the dash), not its name, as type to create, find, describe and set_properties")
 	return &Result{
 		Text: b.String(),
 		JSON: listTypesResult{Types: resp.Data, Total: resp.Total, Offset: offset, HasMore: resp.HasMore},

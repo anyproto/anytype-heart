@@ -127,8 +127,25 @@ func (s *service) checkBundledPropertyKeysFree(spaceId string, keys []domain.Rel
 // included, since a built-in can be created under an api key of the
 // caller's.
 type propertyHolders struct {
-	live    map[string]struct{}          // stored keys of the live rows
+	live    map[string]struct{}          // keys of the built-ins that are live as themselves
 	answers map[string][]*domain.Details // key or api key -> rows answering to it
+}
+
+// isBuiltInRow reports whether a live property row is the built-in its
+// stored key names, by identity: a built-in is derived from its key, so its
+// unique key is rel-<key>. Another object can carry a built-in's stored key
+// (one made from a document that stated it), and that one is a holder of the
+// key, not the built-in. A row that has no unique key at all is the built-in
+// when it was installed from the built-in's library object.
+func isBuiltInRow(row *domain.Details) bool {
+	stored := row.GetString(bundle.RelationKeyRelationKey)
+	if stored == "" || !bundle.HasRelation(domain.RelationKey(stored)) {
+		return false
+	}
+	if uniqueKey := row.GetString(bundle.RelationKeyUniqueKey); uniqueKey != "" {
+		return uniqueKey == domain.RelationKey(stored).URL()
+	}
+	return row.GetString(bundle.RelationKeySourceObject) == domain.RelationKey(stored).BundledURL()
 }
 
 func (s *service) loadPropertyHolders(spaceId string) (*propertyHolders, error) {
@@ -145,7 +162,9 @@ func (s *service) loadPropertyHolders(spaceId string) (*propertyHolders, error) 
 		if stored == "" {
 			continue
 		}
-		h.live[stored] = struct{}{}
+		if isBuiltInRow(record.Details) {
+			h.live[stored] = struct{}{}
+		}
 		h.answers[stored] = append(h.answers[stored], record.Details)
 		if apiKey := record.Details.GetString(bundle.RelationKeyApiObjectKey); apiKey != "" && apiKey != stored {
 			h.answers[apiKey] = append(h.answers[apiKey], record.Details)
@@ -154,15 +173,15 @@ func (s *service) loadPropertyHolders(spaceId string) (*propertyHolders, error) 
 	return h, nil
 }
 
-// holderOf returns a live property other than key's own row that answers to
-// one of names.
+// holderOf returns a live property other than the built-in key itself that
+// answers to one of names.
 func (h *propertyHolders) holderOf(key domain.RelationKey, names ...string) *domain.Details {
 	for _, name := range names {
 		if name == "" {
 			continue
 		}
 		for _, row := range h.answers[name] {
-			if row.GetString(bundle.RelationKeyRelationKey) != key.String() {
+			if row.GetString(bundle.RelationKeyRelationKey) != key.String() || !isBuiltInRow(row) {
 				return row
 			}
 		}

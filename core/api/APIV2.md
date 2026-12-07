@@ -521,7 +521,11 @@ The rules around the table:
   object carries the built-in value, and the spelling sent names both, the
   write is a 400 `ambiguous_input` listing both addresses: the built-in's
   stored key for the carried value and the space's property's stored key.
-  Each of those two addresses works.
+  Each of those two addresses works. When the built-in's stored key IS the
+  refused spelling (`genre`), only the space's property has an address on
+  that object, its stored key, and the refusal says so instead of offering
+  the same spelling back; on a type that lists the space's `genre`, an
+  `add` or `set` under `genre` writes the space's property.
 - *PATCH fails closed.* An unreadable type scope fails the PATCH; a GET
   binds nothing and serves the object as stored.
 - *The warning is not a loss warning.* It rides `warnings` on the read and

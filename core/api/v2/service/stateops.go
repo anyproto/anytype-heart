@@ -32,6 +32,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/editor/state"
 	"github.com/anyproto/anytype-heart/core/block/editor/template"
 	"github.com/anyproto/anytype-heart/core/block/simple"
+	simpletable "github.com/anyproto/anytype-heart/core/block/simple/table"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/storeresolver"
@@ -2812,6 +2813,18 @@ func (a *v2StateApplier) applySetCell(op opSetCell, opPath string) error {
 	// refused before the table is re-imported — unless the cell already
 	// holds that reference, which sending the cell back does not introduce
 	repointed := repointedPropertyBlocks(doc.blocks, value)
+	// the cell's own block states no id in a document: its id is derived
+	// from its row and column, so it is compared with the cell it replaces
+	if sent, ok := cellRootProperty(value); ok {
+		if was, wasProperty := cellRootProperty(cells[ci]); !wasProperty || was != sent {
+			if repointed == nil {
+				repointed = map[string]bool{}
+			}
+			columns, _ := table["columns"].([]any)
+			column, _ := columns[ci].(map[string]any)
+			repointed[blockId(row)+simpletable.TableCellSeparator+blockId(column)] = true
+		}
+	}
 	cellKeys := a.s.newBlockKeys(a.spaceId, a.resolvers.scope, a.viewScope())
 	cellKeys.introduced = true
 	if err := cellKeys.carry(cells[ci]); err != nil {

@@ -290,6 +290,9 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 	if err := s.guardTypeValueKeys(spaceId, envelope.Properties, errKeysFor(ctx)); err != nil {
 		return nil, err
 	}
+	if body, err = s.bindCoverSentinelValueKey(spaceId, body, &envelope); err != nil {
+		return nil, err
+	}
 
 	// consent is decided BEFORE Unmarshal mints a single property: the gate
 	// used to fire after, so a refused request still left the properties it
@@ -554,6 +557,41 @@ func (s *Service) guardTypeValueKeys(spaceId string, props map[string]json.RawMe
 		return v2model.ValidationFailed("the type's properties name what this space does not have", issues...)
 	}
 	return nil
+}
+
+// bindCoverSentinelValueKey spells a `pageCover` member of a type's value
+// map as the stored key of the property it names. `pageCover` is a word of
+// a view's cover slot only, where the import keeps it verbatim
+// (apiKeyVocab.PropertyTermFacts); as a KEY of the value map it is an
+// ordinary spelling, and the import, asking the same vocabulary, would
+// store the value under the literal instead of the space's property served
+// as `page_cover`.
+func (s *Service) bindCoverSentinelValueKey(spaceId string, body []byte, envelope *docEnvelope) ([]byte, error) {
+	raw, ok := envelope.Properties[viewCoverFromObject]
+	if !ok {
+		return body, nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil, err
+	}
+	entry, resolved, ambiguous := s.resolvePropertyInput(viewCoverFromObject, entries)
+	if len(ambiguous) > 0 || !resolved || entry.Id == "" || entry.Key == viewCoverFromObject {
+		return body, nil // the import's own verdict
+	}
+	if _, taken := envelope.Properties[entry.Key]; taken {
+		return body, nil // two spellings of one property: refused below
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	delete(envelope.Properties, viewCoverFromObject)
+	envelope.Properties[entry.Key] = raw
+	if fields["properties"], err = rawJSON(envelope.Properties); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
 }
 
 // stringListValue reads a list-valued property as the import does: an array

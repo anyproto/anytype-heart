@@ -87,13 +87,22 @@ unknown spelling never creates a property implicitly.
 
 Anytype ships built-in types and properties, such as `task` or `due_date`,
 and a space has only some of them. The API never adds a built-in type or
-property to a space. A write that names one the space does not have returns
-`400` with code `validation_failed`, and nothing is created or changed. List
-the space's types or properties and use one of those, or create your own and
-use the key the create returns. Creating a type reserves only a built-in
-type's key, not its name: a type of your own can be named `Task` under
-another key. The types and properties every space has, such as `page` or
-`name`, always keep their keys.
+property to a space. A write that needs an existing type or property and
+names a built-in the space does not have returns `400` with code
+`validation_failed`, and nothing is created or changed. This covers an
+object's type and property values, a `set_type` target, a template's target,
+a query source, and view columns, filters, and sorts. List the space's types
+or properties and use one of those, or create your own and use the key the
+create returns.
+
+A type's property definitions are declarations, not references. A
+definition that names a built-in property the space does not have, with a
+`format`, creates a property of the space's own under that key. Without a
+`format` it is refused with `400`, because nothing says what to create.
+
+Creating a type reserves only a built-in type's key, not its name: a type of
+your own can be named `Task` under another key. The types and properties
+every space has, such as `page` or `name`, always keep their keys.
 
 Select options are addressed by their names. Object references remain full
 object ids and are included inline.
@@ -123,6 +132,17 @@ refused in an edit of that object.
 When the object's type lists neither property and the object holds the
 built-in value, a spelling that names both returns `400` with code
 `ambiguous_input` and an address for each.
+
+Some built-in properties are stored under the same key they are served
+under, for example `genre`. The space's own `genre` then shares both
+spellings with the built-in, and the two cases above read as follows:
+
+- On a type that lists the space's `genre`, an edit under `genre` writes the
+  space's property. A built-in value on the object stays as stored.
+- On a type that lists neither, while the object holds the built-in value,
+  `genre` is refused as ambiguous. The space's property is addressed by its
+  stored key, which the refusal names. The built-in value has no address of
+  its own on that object.
 
 Only object reads and edits apply this rule. List rows, search results,
 streams, and saved queries read the stored values, so they can still show the

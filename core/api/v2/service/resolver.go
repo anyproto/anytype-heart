@@ -1173,10 +1173,21 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 			if _, taken, amb := r.svc.resolvePropertyInput(slug, entries); len(amb) > 0 {
 				r.errs = append(r.errs, fmt.Errorf("create property %q: its key %q is ambiguous — held by %s", docKey, slug, strings.Join(amb, " and ")))
 				return "", false
-			} else if _, held := r.svc.propertySlugConflict(slug, entries); taken && held {
+			} else if holder, held := r.svc.propertySlugConflict(slug, entries); taken && held {
 				// (a built-in the space does not have holds nothing:
-				// propertySlugConflict)
-				r.errs = append(r.errs, fmt.Errorf("create property %q: its key %q is already taken — reference the existing property by that key, or use a different key", docKey, slug))
+				// propertySlugConflict). The request is at fault, not the
+				// server: a typed refusal at the definition that named it
+				path, ok := r.definitionPaths[docKey]
+				if !ok {
+					path = "/type_settings/property_definitions"
+				}
+				served := orDefault(holder.Served, slug)
+				r.errs = append(r.errs, v2model.ValidationFailed("property key already exists",
+					v2model.Issue{
+						Path:    path,
+						Message: fmt.Sprintf("%q would be created under the key %q, which %s %q of this space already holds", docKey, slug, holder.Kind, holder.Name),
+						Hint:    fmt.Sprintf("reference the existing property as %q, or declare the new one under a different key", served),
+					}))
 				return "", false
 			}
 		}

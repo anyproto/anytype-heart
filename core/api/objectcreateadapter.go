@@ -362,11 +362,22 @@ func snapshotRootId(snapshot *model.SmartBlockSnapshotBase) string {
 // *apicore.BuiltInAbsentError before anything is written: the API does not
 // add built-in types or properties to a space.
 func (a *objectCreateAdapter) ensureSystemBuiltIns(ctx context.Context, spc clientspace.Space, relationKeys []domain.RelationKey, typeKeys []domain.TypeKey) error {
-	ids := bundledSourceIds(relationKeys, typeKeys)
-	if len(ids) == 0 {
+	var builtInRelations []domain.RelationKey
+	for _, key := range relationKeys {
+		if bundle.HasRelation(key) {
+			builtInRelations = append(builtInRelations, key)
+		}
+	}
+	var builtInTypes []domain.TypeKey
+	for _, key := range typeKeys {
+		if bundle.HasObjectTypeByKey(key) {
+			builtInTypes = append(builtInTypes, key)
+		}
+	}
+	if len(builtInRelations)+len(builtInTypes) == 0 {
 		return nil
 	}
-	live, err := a.liveBuiltIns(spc.Id(), ids)
+	live, err := a.liveBuiltIns(spc.Id(), builtInRelations, builtInTypes)
 	if err != nil {
 		return fmt.Errorf("list live built-ins: %w", err)
 	}
@@ -401,45 +412,56 @@ func (a *objectCreateAdapter) ensureSystemBuiltIns(ctx context.Context, spc clie
 }
 
 // liveBuiltIns reports which of the built-in source ids the space has live,
-// by the query the installer itself decides with.
-func (a *objectCreateAdapter) liveBuiltIns(spaceId string, sourceIds []string) (map[string]bool, error) {
-	records, err := a.store.SpaceIndex(spaceId).Query(database.Query{
-		Filters: []database.FilterRequest{
-			{
-				RelationKey: bundle.RelationKeySourceObject,
-				Condition:   model.BlockContentDataviewFilter_In,
-				Value:       domain.StringList(sourceIds),
-			},
-			{
-				// a removed built-in is not live (the service's live sets
-				// exclude it the same way)
-				RelationKey: bundle.RelationKeyIsUninstalled,
-				Condition:   model.BlockContentDataviewFilter_NotEqual,
-				Value:       domain.Bool(true),
-			},
-			{
-				Operator: model.BlockContentDataviewFilter_Or,
-				NestedFilters: []database.FilterRequest{
-					{
-						RelationKey: bundle.RelationKeyResolvedLayout,
-						Condition:   model.BlockContentDataviewFilter_Equal,
-						Value:       domain.Int64(model.ObjectType_objectType),
-					},
-					{
-						RelationKey: bundle.RelationKeyResolvedLayout,
-						Condition:   model.BlockContentDataviewFilter_Equal,
-						Value:       domain.Int64(model.ObjectType_relation),
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("query built-ins of space %s: %w", spaceId, err)
+// by the criteria the v2 service resolves a document with (its live type and
+// property sets): a type is live when a type object that is not removed
+// stores its unique key, a property when a property object that is not
+// removed stores its key. Where the object came from is not asked: a type
+// the service lists as live, and so lets a dry run through, is live here.
+func (a *objectCreateAdapter) liveBuiltIns(spaceId string, relationKeys []domain.RelationKey, typeKeys []domain.TypeKey) (map[string]bool, error) {
+	live := map[string]bool{}
+	notRemoved := database.FilterRequest{
+		RelationKey: bundle.RelationKeyIsUninstalled,
+		Condition:   model.BlockContentDataviewFilter_NotEqual,
+		Value:       domain.Bool(true),
 	}
-	live := make(map[string]bool, len(records))
-	for _, record := range records {
-		live[record.Details.GetString(bundle.RelationKeySourceObject)] = true
+	index := a.store.SpaceIndex(spaceId)
+	if len(relationKeys) > 0 {
+		stored := make([]string, 0, len(relationKeys))
+		for _, key := range relationKeys {
+			stored = append(stored, key.String())
+		}
+		records, err := index.Query(database.Query{Filters: []database.FilterRequest{
+			{RelationKey: bundle.RelationKeyResolvedLayout, Condition: model.BlockContentDataviewFilter_Equal, Value: domain.Int64(model.ObjectType_relation)},
+			{RelationKey: bundle.RelationKeyRelationKey, Condition: model.BlockContentDataviewFilter_In, Value: domain.StringList(stored)},
+			notRemoved,
+		}})
+		if err != nil {
+			return nil, fmt.Errorf("query properties of space %s: %w", spaceId, err)
+		}
+		for _, record := range records {
+			live[domain.RelationKey(record.Details.GetString(bundle.RelationKeyRelationKey)).BundledURL()] = true
+		}
+	}
+	if len(typeKeys) > 0 {
+		byUniqueKey := make(map[string]domain.TypeKey, len(typeKeys))
+		uniqueKeys := make([]string, 0, len(typeKeys))
+		for _, key := range typeKeys {
+			byUniqueKey[key.URL()] = key
+			uniqueKeys = append(uniqueKeys, key.URL())
+		}
+		records, err := index.Query(database.Query{Filters: []database.FilterRequest{
+			{RelationKey: bundle.RelationKeyResolvedLayout, Condition: model.BlockContentDataviewFilter_Equal, Value: domain.Int64(model.ObjectType_objectType)},
+			{RelationKey: bundle.RelationKeyUniqueKey, Condition: model.BlockContentDataviewFilter_In, Value: domain.StringList(uniqueKeys)},
+			notRemoved,
+		}})
+		if err != nil {
+			return nil, fmt.Errorf("query types of space %s: %w", spaceId, err)
+		}
+		for _, record := range records {
+			if key, ok := byUniqueKey[record.Details.GetString(bundle.RelationKeyUniqueKey)]; ok {
+				live[key.BundledURL()] = true
+			}
+		}
 	}
 	return live, nil
 }

@@ -127,8 +127,13 @@ func TestV2MintShadowingClosed(t *testing.T) {
 		_, err := fx.CreateType(context.Background(), testSpaceId,
 			[]byte(`{"kind":"object_type","properties":{"name":"Gizmo 2"},"type_settings":{"api_key":"gizmo2","property_definitions":[{"property":"My_Key!","name":"My_Key!","format":"text"}]}}`), false, true)
 
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), `"my_key" is already taken`)
+		// a typed refusal at the definition, not a server error
+		apiErr := v2Err(t, err)
+		assert.Equal(t, 400, apiErr.Status)
+		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/type_settings/property_definitions/0/property", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `would be created under the key "my_key"`)
 	})
 
 	t.Run("two spellings of one key in one request are refused, not twin-minted", func(t *testing.T) {

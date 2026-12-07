@@ -1661,7 +1661,10 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 			v2model.Issue{Path: "/collection_items", Message: fmt.Sprintf("collection_items requires type \"collection\", got %q", sentType)}.Hintf("create a collection with %s", v2model.RefCreateCollection(spaceId)))
 	}
 
-	if err := s.validateQuerySource(ctx, spaceId, envelope.QuerySource, v); err != nil {
+	docScope := func() (map[string]bool, error) {
+		return s.createPropertyScope(spaceId, envelope.Kind, envelope.Type, envelope.TemplateFor)
+	}
+	if err := s.validateQuerySource(ctx, spaceId, envelope.QuerySource, docScope, v); err != nil {
 		return err
 	}
 
@@ -1725,8 +1728,14 @@ func (s *Service) canonicalizeOptionOwner(ctx context.Context, spaceId string, b
 // import: the same gates POST /queries applies. A source type that is a
 // built-in the space does not have (or removed) is refused, and a source
 // property is a lookup — it names a property the space has and never creates
-// one.
-func (s *Service) validateQuerySource(ctx context.Context, spaceId string, source *querySourceEnvelope, v errKeys) error {
+// one. Both lists leave here as the import will store them: a type or a
+// property the space has, matched by a spelling other than its stored key,
+// is written as that key, so the import cannot read the spelling as
+// something else (a type named "book" as the built-in key `book`). A
+// property spelling several properties answer to is settled by the
+// document's own type scope, docScope, or refused here, before the import
+// writes anything.
+func (s *Service) validateQuerySource(ctx context.Context, spaceId string, source *querySourceEnvelope, docScope func() (map[string]bool, error), v errKeys) error {
 	if source == nil {
 		return nil
 	}
@@ -1741,10 +1750,17 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 		}
 		for i, term := range source.Types {
 			path := fmt.Sprintf("/query_source/types/%d", i)
-			// a type the space has, named exactly, is what it says
-			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool {
-				return e.Id != "" && (e.Id == term || e.Key == term || e.Slug == term || e.Name == term)
-			}) {
+			// a type the space has, named exactly, is what it says: by id or
+			// stored key as it is, by served key or name as the stored key of
+			// the one type that spelling names
+			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == term || e.Key == term) }) {
+				continue
+			}
+			if key, matched := liveTypeKeyBySpelling(typeEntries, term); matched {
+				if key != "" {
+					source.Types[i] = key
+					source.rewritten = true
+				}
 				continue
 			}
 			// the reference the import stores: the id forms name a key
@@ -1794,9 +1810,27 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 			entry, ok, ambiguous := s.resolvePropertyInput(term, entries)
 			path := fmt.Sprintf("/query_source/properties/%d", i)
 			if len(ambiguous) > 0 {
-				continue // settled by the document's type, in the import's own resolver
+				// the document's type decides, here: left to the import, the
+				// refusal would come after it had written for other members
+				scope, err := docScope()
+				if err != nil {
+					return err
+				}
+				scoped, settled, still := s.resolvePropertyInputIn(term, entries, scope)
+				if len(still) > 0 || !settled || scoped.Id == "" {
+					return ambiguousKeyError(v.propertyWord(), term, path, ambiguous)
+				}
+				source.Properties[i] = scoped.Key
+				source.rewritten = true
+				continue
 			}
 			if ok && !absentBuiltInProperty(entries, entry.Key) {
+				if entry.Id != "" && entry.Key != term {
+					// the import reads the stored key as it is, and cannot
+					// find the spelling ambiguous where this chain did not
+					source.Properties[i] = entry.Key
+					source.rewritten = true
+				}
 				continue
 			}
 			issues = append(issues, propertyRefusalIssue(entries, spaceId, term, path, v))
@@ -1806,6 +1840,34 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 		}
 	}
 	return nil
+}
+
+// liveTypeKeyBySpelling matches a query source's type term against the
+// served keys, then the names, of the space's live types. matched reports a
+// hit; key is the stored key of the one type hit, or empty when several
+// types share the spelling and the import's own resolution is left to say
+// so.
+func liveTypeKeyBySpelling(entries []typeEntry, term string) (key string, matched bool) {
+	for _, same := range []func(typeEntry) bool{
+		func(e typeEntry) bool { return e.Slug == term },
+		func(e typeEntry) bool { return e.Name == term },
+	} {
+		var keys []string
+		for _, e := range entries {
+			if e.Id != "" && same(e) {
+				keys = append(keys, e.Key)
+			}
+		}
+		switch len(keys) {
+		case 0:
+			continue
+		case 1:
+			return keys[0], true
+		default:
+			return "", true
+		}
+	}
+	return "", false
 }
 
 // derivedTypeIdPrefix is the format's derived type id, `type-<key>`: one of
