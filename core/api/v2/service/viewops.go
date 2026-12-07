@@ -655,7 +655,7 @@ func (a *v2StateApplier) applyViewSetField(field, kind string, raw json.RawMessa
 				Message: fmt.Sprintf("%d characters — the cap is %d (the advertised maxLength)", length, max)})
 			return nil
 		}
-		if kind == "propertyKey" {
+		if kind == "propertyKey" && !(field == "cover_property" && s == viewCoverFromObject) {
 			canonical, ambiguous := a.canonicalViewKey(s)
 			if len(ambiguous) > 0 {
 				*issues = append(*issues, v2model.Issue{Path: path,

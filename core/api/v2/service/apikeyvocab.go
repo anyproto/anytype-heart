@@ -398,6 +398,13 @@ func (v *apiKeyVocab) TypePropertyKeys(typeKey string) []string {
 }
 
 func (v *apiKeyVocab) PropertyTermFacts(term string) anyblockjson.KeyTermFacts {
+	if term == viewCoverFromObject {
+		// a view's cover slot holds this to mean each object's own cover. It
+		// is no property's spelling: the slot keeps it verbatim instead of
+		// folding it onto a property served as `page_cover`. Every other
+		// slot is resolved before the import and never asks.
+		return anyblockjson.KeyTermFacts{LiveStoredKey: true}
+	}
 	if bundle.HasRelation(domain.RelationKey(term)) && !v.yieldedBundled(term) {
 		// v2's chain resolves an exact bundled stored key in every space,
 		// installed or not (resolvePropertyInput step 3) — so `coverType`

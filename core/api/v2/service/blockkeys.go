@@ -141,10 +141,12 @@ func (b *blockKeys) rewriteBlock(block map[string]any, path string) error {
 	return b.rewriteCells(block, path)
 }
 
-// checkLinkProperties holds the properties a link card the caller is adding
-// shows to the same rule as its other key slots: a built-in property the
-// space does not have is refused. The list is left as written — the codec
-// resolves it, and it also carries card parts that are not properties.
+// checkLinkProperties resolves the properties a link card the caller is adding
+// shows, as its other key slots are: a built-in property the space does not
+// have is refused, and a spelling that names a property the space has is
+// written back as its stored key — left as written, the codec would read a
+// display name against the built-in table before the space's own property.
+// An entry that names no live property stays as it is.
 func (b *blockKeys) checkLinkProperties(block map[string]any, path string) error {
 	shown, ok := block["properties"].([]any)
 	if !ok || !b.introduced {
@@ -160,13 +162,70 @@ func (b *blockKeys) checkLinkProperties(block map[string]any, path string) error
 		if !ok || key == "" {
 			continue
 		}
-		canonical, ambiguous := kc.canon(key)
-		if len(ambiguous) > 0 || !absentBuiltInProperty(kc.entries, canonical) {
+		entry, resolved, ambiguous := b.s.resolvePropertyInputIn(key, kc.entries, kc.scope)
+		if len(ambiguous) > 0 || !resolved {
+			continue
+		}
+		if entry.Id != "" {
+			if entry.Key != key {
+				shown[j] = entry.Key
+				b.changed = true
+			}
+			continue
+		}
+		if kc.carried[entry.Key] || !absentBuiltInProperty(kc.entries, entry.Key) {
 			continue
 		}
 		v := errKeys{}
 		return v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
 			propertyRefusalIssue(kc.entries, b.spaceId, key, fmt.Sprintf("%s/properties/%d", path, j), v))
+	}
+	return nil
+}
+
+// carry exempts the property references blocks already hold from the
+// introduced-reference refusal: content the caller sends back unchanged is
+// not a new reference. Called before a rewrite of the content replacing them.
+func (b *blockKeys) carry(blocks ...any) error {
+	kc, err := b.canon()
+	if err != nil {
+		return err
+	}
+	kc.scope = b.objectScope
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case []any:
+			for _, child := range node {
+				walk(child)
+			}
+		case map[string]any:
+			var terms []string
+			if prop, ok := node["property"].(string); ok {
+				terms = append(terms, prop)
+			}
+			if shown, ok := node["properties"].([]any); ok && node["type"] == "link" {
+				for _, raw := range shown {
+					if term, ok := raw.(string); ok {
+						terms = append(terms, term)
+					}
+				}
+			}
+			for _, term := range terms {
+				if canonical, ambiguous := kc.canon(term); len(ambiguous) == 0 {
+					if kc.carried == nil {
+						kc.carried = map[string]bool{}
+					}
+					kc.carried[canonical] = true
+				}
+			}
+			for _, member := range []string{"children", "rows", "cells"} {
+				walk(node[member])
+			}
+		}
+	}
+	for _, block := range blocks {
+		walk(block)
 	}
 	return nil
 }

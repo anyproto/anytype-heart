@@ -522,7 +522,14 @@ func (s *Service) guardTypeValueKeys(spaceId string, props map[string]json.RawMe
 		if listKeys[entry.Key] {
 			ids, ok := stringListValue(props[key])
 			if !ok {
-				continue // the document validator owns a malformed list
+				// anything else reaches the middleware as no list at all,
+				// which fills the defaults and installs them
+				issues = append(issues, v2model.Issue{
+					Path:    propertiesPointer(key),
+					Message: "this list is a property id, or an array of property ids, as strings",
+					Hint:    "declare the type's properties in type_settings.property_definitions instead, which resolves and creates them",
+				})
+				continue
 			}
 			for _, id := range ids {
 				if !slices.ContainsFunc(entries, func(e propertyEntry) bool { return e.Id != "" && e.Id == id }) {

@@ -38,6 +38,9 @@ type keyCanon struct {
 	// an insert — and left off where a slot may be one the object already
 	// carries
 	refuseAbsent bool
+	// carried are stored keys exempt from refuseAbsent: references the
+	// content being replaced already holds (blockKeys.carry)
+	carried map[string]bool
 }
 
 func (s *Service) newKeyCanon(spaceId string) (*keyCanon, error) {
@@ -198,7 +201,7 @@ func (k *keyCanon) canonOrErr(input, path string) (string, error) {
 	if len(ambiguous) > 0 {
 		return "", ambiguousKeyError("property key", input, path, ambiguous)
 	}
-	if k.refuseAbsent && absentBuiltInProperty(k.entries, canonical) {
+	if k.refuseAbsent && !k.carried[canonical] && absentBuiltInProperty(k.entries, canonical) {
 		v := errKeys{}
 		return "", v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
 			propertyRefusalIssue(k.entries, k.spaceId, input, path, v))
@@ -275,7 +278,7 @@ func (k *keyCanon) rewriteViews(views []any, path string) error {
 		// a board's cover and a timeline's end are property slots too
 		for _, slot := range []string{"cover_property", "end_property"} {
 			prop, ok := view[slot].(string)
-			if !ok || prop == "" {
+			if !ok || prop == "" || (slot == "cover_property" && prop == viewCoverFromObject) {
 				continue
 			}
 			canonical, err := k.canonOrErr(prop, prefix+"/"+slot)

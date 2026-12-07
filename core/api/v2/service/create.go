@@ -1100,12 +1100,6 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		return nil, err
 	}
 
-	// 1'. an object document does not choose the stored identity it is
-	// created under
-	if err := rejectInternalKey(spaceId, body); err != nil {
-		return nil, err
-	}
-
 	// 1a. canonicalize addressing terms (§7.5a-5): api-key slugs in the
 	// envelope's type/templateFor and in the properties map resolve to
 	// their stored spellings before validation and import; the spelling map
@@ -1154,7 +1148,12 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		return nil, err
 	}
 
-	// 1c. a property object does not take a built-in property's stored key
+	// 1c. a type or property object does not choose the stored identity it
+	// is created under, and a property object does not take a built-in
+	// property's stored key
+	if err := rejectDefinitionInternalKey(spaceId, body, &envelope); err != nil {
+		return nil, err
+	}
 	if err := rejectBuiltInRelationKey(spaceId, &envelope); err != nil {
 		return nil, err
 	}
@@ -1492,15 +1491,19 @@ func rejectTypeInternalKey(body []byte) error {
 		})
 }
 
-// rejectInternalKey refuses the root `internal_key` on an object create.
+// rejectDefinitionInternalKey refuses the root `internal_key` on an object
+// created under the system types `object_type` and `relation`.
 //
-// The member is the stored key of a DEFINITION: on import it becomes the key
-// the new object's identity is derived from. On a type or property object it
-// would let a caller create under a built-in's reserved key — `book`,
-// `author` — which the type gate cannot see, since the document's type is the
-// system's `object_type` or `relation`. The definition endpoints mint keys;
-// this one never takes one.
-func rejectInternalKey(spaceId string, body []byte) error {
+// The member is the stored key the new object's identity is derived from. On
+// a type or property object it would let a caller create under a built-in's
+// reserved key — `book`, `author` — which the type gate cannot see, since the
+// document's type is the system's own. The definition endpoints mint keys.
+// Any other object keeps the member as an export wrote it, so a read body
+// still creates a copy.
+func rejectDefinitionInternalKey(spaceId string, body []byte, envelope *docEnvelope) error {
+	if envelope.Type != bundle.TypeKeyObjectType.String() && envelope.Type != bundle.TypeKeyRelation.String() {
+		return nil
+	}
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(body, &root); err != nil {
 		return nil // malformed JSON is the format validation's verdict to give
@@ -1732,26 +1735,39 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 		if err != nil {
 			return err
 		}
-		var propertyEntries []propertyEntry
+		propertyEntries, err := s.liveProperties(spaceId)
+		if err != nil {
+			return err
+		}
 		for i, term := range source.Types {
 			path := fmt.Sprintf("/query_source/types/%d", i)
-			// a property's id in the type list would be stored as the source
-			// verbatim: a query by a property this slot never resolved
-			if strings.HasPrefix(term, addr.RelationKeyToIdPrefix) || strings.HasPrefix(term, addr.BundledRelationURLPrefix) {
-				return queryTypeSlotHoldsProperty(term, path)
+			// a type the space has, named exactly, is what it says
+			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool {
+				return e.Id != "" && (e.Id == term || e.Key == term || e.Slug == term || e.Name == term)
+			}) {
+				continue
 			}
-			if propertyEntries == nil {
-				if propertyEntries, err = s.liveProperties(spaceId); err != nil {
-					return err
+			// the reference the import stores: the id forms name a key
+			ref := term
+			for _, prefix := range []string{derivedTypeIdPrefix, addr.ObjectTypeKeyToIdPrefix, addr.BundledObjectTypeURLPrefix} {
+				if bare, ok := strings.CutPrefix(term, prefix); ok && bare != "" {
+					ref = bare
+					break
 				}
 			}
-			if slices.ContainsFunc(propertyEntries, func(e propertyEntry) bool { return e.Id != "" && e.Id == term }) {
+			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == ref || e.Key == ref) }) {
+				continue
+			}
+			// a property in the type list would be stored as the source
+			// verbatim: a query by a property this slot never resolved
+			isProperty := func(id string) bool {
+				return strings.HasPrefix(id, addr.RelationKeyToIdPrefix) || strings.HasPrefix(id, addr.BundledRelationURLPrefix) ||
+					slices.ContainsFunc(propertyEntries, func(e propertyEntry) bool { return e.Id != "" && e.Id == id })
+			}
+			if isProperty(term) || isProperty(ref) {
 				return queryTypeSlotHoldsProperty(term, path)
 			}
-			// a source names a type by id, or by key in its `type-` or `ot-`
-			// spelling
-			bare := strings.TrimPrefix(strings.TrimPrefix(term, derivedTypeIdPrefix), addr.ObjectTypeKeyToIdPrefix)
-			key, named := bundledTypeNamed(bare)
+			key, named := bundledTypeNamed(ref)
 			if !named || !dormantBundledType(key, typeEntries) {
 				continue
 			}

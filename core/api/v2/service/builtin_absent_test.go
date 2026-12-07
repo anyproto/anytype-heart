@@ -513,7 +513,7 @@ func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("a query document's source type that is a built-in the space does not have is refused", func(t *testing.T) {
-		for _, spelling := range []string{"ot-book", "type-book", "book"} {
+		for _, spelling := range []string{"ot-book", "type-book", "_otbook", "book"} {
 			// given: no creator expectation
 			fx := newV2Fixture(t)
 
@@ -528,10 +528,19 @@ func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
 
 	t.Run("a property identifier in a query document's type list is refused", func(t *testing.T) {
 		// given: Severity is live under the id rel-severity; no creator expectation
-		for _, id := range []string{"rel-author", "_brauthor", "rel-severity"} {
+		// a property's object id is refused bare and inside a type id form:
+		// the import strips the prefix and would store the property's id
+		for _, id := range []string{"rel-author", "_brauthor", "rel-severity", "bafyprop1", "type-bafyprop1", "ot-bafyprop1", "_otbafyprop1"} {
 			for _, dryRun := range []bool{false, true} {
 				fx := newV2Fixture(t)
 				fx.addSelectProperty(t)
+				fx.addRelation(t, testSpaceId, objectstore.TestObject{
+					bundle.RelationKeyId:             domain.String("bafyprop1"),
+					bundle.RelationKeyRelationKey:    domain.String("6a8f2c1d9e4b7a3f5c2d8e33"),
+					bundle.RelationKeyApiObjectKey:   domain.String("stage"),
+					bundle.RelationKeyName:           domain.String("Stage"),
+					bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+				})
 
 				// when
 				_, err := fx.CreateObject(ctx, testSpaceId,
@@ -547,6 +556,25 @@ func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
 				assert.Contains(t, apiErr.Issues[0].Hint, "query_source.properties")
 			}
 		}
+	})
+
+	t.Run("a live type whose name looks like a property id is still a type", func(t *testing.T) {
+		// given: a type of the space's own named "rel-notes"
+		fx := newV2Fixture(t)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:           domain.String("type-relnotes"),
+			bundle.RelationKeyUniqueKey:    domain.String("ot-6a8f2c1d9e4b7a3f5c2d8e77"),
+			bundle.RelationKeyApiObjectKey: domain.String("rel_notes"),
+			bundle.RelationKeyName:         domain.String("rel-notes"),
+		})
+
+		// when
+		result, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Notes"},"query_source":{"types":["rel-notes"]}}`), true, true)
+
+		// then
+		require.NoError(t, err)
+		assert.True(t, result.DryRun)
 	})
 
 	t.Run("a query document's source property given by object id is stored as that property, and none is created", func(t *testing.T) {
@@ -657,6 +685,52 @@ func TestV2AbsentBuiltInInLinkCardsAndCells(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("a link card names the space's own property by its stored key, whatever spelling named it", func(t *testing.T) {
+		// given: the space's own property is served as `author`; the built-in
+		// Author, whose display name the codec knows, is not in the space
+		const writerKey = "6a8f2c1d9e4b7a3f5c2d8e55"
+		fx := newV2Fixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-writer"),
+			bundle.RelationKeyRelationKey:    domain.String(writerKey),
+			bundle.RelationKeyApiObjectKey:   domain.String("author"),
+			bundle.RelationKeyName:           domain.String("Writer"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_longtext)),
+		})
+		captured := fx.expectMutate(editRead(t, editBaseDoc), "headB")
+		want := []string{writerKey, "cover", "type"}
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"insert_blocks","blocks":[{"type":"link","object_id":"obj2","properties":["Author","cover","type"]}]}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+		var got []string
+		for _, block := range (*captured).Blocks() {
+			if link := block.GetLink(); link != nil {
+				got = link.Relations
+			}
+		}
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("a cell sent back with the reference it already holds is written", func(t *testing.T) {
+		// given: the cell holds a paragraph and a property block on a built-in
+		// the space does not have (any more)
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"page","blocks":[`+
+			`{"id":"tblOne1","type":"table","columns":[{"id":"colA"}],`+
+			`"rows":[{"id":"rowB","cells":[[{"type":"paragraph","text":"old"},{"indent":1,"type":"property","property":"dueDate"}]]}]}]}`), "headB")
+
+		// when: only the paragraph changes
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_cell","table_id":"tblOne1","row":"rowB","col":"colA","value":[{"type":"paragraph","text":"new"},{"indent":1,"type":"property","property":"due_date"}]}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+	})
+
 	for name, value := range map[string]string{
 		"one block":     `{"type":"property","property":"due_date"}`,
 		"a run":         `[{"type":"paragraph","text":"cell"},{"indent":1,"type":"property","property":"due_date"}]`,
@@ -738,6 +812,25 @@ func TestV2TypeDocumentValuesAndLists(t *testing.T) {
 				assert.Equal(t, "/properties/"+tc.list, apiErr.Issues[0].Path)
 				assert.Contains(t, apiErr.Issues[0].Message, `"`+tc.id+`" is not the id of a`)
 				assert.Contains(t, apiErr.Issues[0].Hint, "type_settings.property_definitions")
+			}
+		}
+	})
+
+	t.Run("a recommended list that is not strings is refused: the middleware would read it as empty and fill the defaults", func(t *testing.T) {
+		for _, list := range []string{"recommendedRelations", "recommendedFeaturedRelations", "recommendedHiddenRelations", "recommendedFileRelations"} {
+			for _, value := range []string{`["rel-severity",1]`, `[1]`, `7`, `{"id":"rel-severity"}`} {
+				// given: Severity is live; no middleware expectation
+				fx := newV2Fixture(t)
+				fx.addSelectProperty(t)
+
+				// when
+				_, err := fx.CreateType(ctx, testSpaceId,
+					[]byte(`{"kind":"object_type","properties":{"name":"Sprint","`+list+`":`+value+`}}`), false, true)
+
+				// then
+				apiErr := v2Err(t, err)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Status, list+value)
+				assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code, list+value)
 			}
 		}
 	})
@@ -840,9 +933,9 @@ func TestV2ObjectCreateDoesNotMintADefinitionIdentity(t *testing.T) {
 	ctx := context.Background()
 
 	for name, body := range map[string]string{
-		"a type object under a built-in type's key":   `{"formatVersion":"2.0","type":"object_type","internal_key":"book","properties":{"name":"Book"}}`,
-		"a page that states a stored key":             `{"formatVersion":"2.0","type":"page","internal_key":"anything","properties":{"name":"Doc"}}`,
-		"a property object stating a stored root key": `{"formatVersion":"2.0","type":"relation","internal_key":"author","properties":{"name":"Author"}}`,
+		"a type object under a built-in type's key":     `{"formatVersion":"2.0","type":"object_type","internal_key":"book","properties":{"name":"Book"}}`,
+		"a type object, the type spelled by stored key": `{"formatVersion":"2.0","type":"objectType","internal_key":"book","properties":{"name":"Book"}}`,
+		"a property object stating a stored root key":   `{"formatVersion":"2.0","type":"relation","internal_key":"author","properties":{"name":"Author"}}`,
 	} {
 		t.Run("internal_key is refused: "+name, func(t *testing.T) {
 			for _, dryRun := range []bool{false, true} {
@@ -863,6 +956,23 @@ func TestV2ObjectCreateDoesNotMintADefinitionIdentity(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a page read back with its internal_key still creates a copy", func(t *testing.T) {
+		// given: an export writes the member on an ordinary object that has one
+		fx := newV2Fixture(t)
+		captured := fx.expectCreate("copy1")
+		fx.expectEtagRead("copy1")
+		want := "oldprofile"
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"page","internal_key":"oldprofile","properties":{"name":"Doc"}}`), false, true)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		assert.Equal(t, want, (*captured).Key)
+	})
 
 	t.Run("a property object under a built-in property's key is refused", func(t *testing.T) {
 		for _, key := range []string{"author", "dueDate"} {

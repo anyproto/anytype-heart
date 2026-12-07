@@ -94,6 +94,36 @@ func TestV2CreateQuery(t *testing.T) {
 		}
 	})
 
+	t.Run("the cover sentinel stays itself beside a property served as page_cover", func(t *testing.T) {
+		// given: a property of the space's own that the sentinel folds onto
+		fx := setup(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-pagecover"),
+			bundle.RelationKeyRelationKey:    domain.String("6a8f2c1d9e4b7a3f5c2d8e44"),
+			bundle.RelationKeyApiObjectKey:   domain.String("page_cover"),
+			bundle.RelationKeyName:           domain.String("Page cover"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_file)),
+		})
+		captured := fx.expectCreate("newSet")
+		fx.expectEtagRead("newSet")
+		want := "pageCover"
+
+		// when
+		_, err := fx.CreateQuery(context.Background(), testSpaceId, v2model.CreateQueryRequest{
+			Name:  "Chore cards",
+			Type:  "chore",
+			Views: json.RawMessage(`[{"name":"Cards","type":"gallery","cover_property":"pageCover"}]`),
+		}, false, true)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		dv := (*captured).Blocks[1].GetDataview()
+		require.NotNil(t, dv)
+		require.Len(t, dv.Views, 1)
+		assert.Equal(t, want, dv.Views[0].CoverRelationKey)
+	})
+
 	t.Run("a view's cover that names a property the type lacks is still refused", func(t *testing.T) {
 		// given
 		fx := setup(t)
