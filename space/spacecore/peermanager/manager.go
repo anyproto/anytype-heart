@@ -19,6 +19,7 @@ import (
 	//nolint:misspell
 	"github.com/anyproto/any-sync/commonspace/headsync"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	syncnet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/transport"
 	"go.uber.org/zap"
@@ -102,7 +103,8 @@ type PeerToPeerStatus interface {
 }
 
 type clientPeerManager struct {
-	spaceId string
+	accountStreams accountStreamSender
+	spaceId        string
 
 	responsibleNodeIds        []string
 	responsibleNodeIdsUpdated atomic.Time
@@ -152,6 +154,10 @@ type clientPeerManager struct {
 	keepAliveMessage drpc.Message
 }
 
+type accountStreamSender interface {
+	SendAccountUpdate(context.Context, string, peer.Peer, drpc.Message) error
+}
+
 func (n *clientPeerManager) Init(a *app.App) (err error) {
 	n.responsibleNodeIds = n.peerStore.ResponsibleNodeIds(n.spaceId)
 	n.responsibleNodeIdsUpdated.Store(time.Now())
@@ -160,8 +166,14 @@ func (n *clientPeerManager) Init(a *app.App) (err error) {
 	n.nodeLookupDone = make(chan struct{}, 1)
 	n.watchingPeers = make(map[string]struct{})
 	n.availableResponsiblePeers = make(chan struct{})
+	if scoped, err := app.GetComponent[interface {
+		SetReadySpacePeers(string, func() []peer.Peer)
+	}](a); err == nil {
+		scoped.SetReadySpacePeers(n.spaceId, n.readySpacePeers)
+	}
 	n.nodeStatus = app.MustComponent[NodeStatus](a)
 	n.streamPool = app.MustComponent[streampool.StreamPool](a)
+	n.accountStreams, _ = app.GetComponent[accountStreamSender](a)
 	n.spaceSyncService = app.MustComponent[Updater](a)
 	n.peerToPeerStatus = app.MustComponent[PeerToPeerStatus](a)
 	// optional (absent in tests): used to kick an immediate diff round when the
@@ -232,7 +244,7 @@ func (n *clientPeerManager) BroadcastMessage(ctx context.Context, msg drpc.Messa
 	// bound the wait for peers: this getter runs inside a shared streampool
 	// dial worker and must not park it until reconnect
 	ctx = context.WithValue(ctx, ContextPeerFindDeadlineKey, time.Now().Add(broadcastPeerFindDeadline))
-	return n.streamPool.Send(ctx, msg, func(ctx context.Context) (peers []peer.Peer, err error) {
+	return n.sendUpdate(ctx, msg, func(ctx context.Context) (peers []peer.Peer, err error) {
 		return n.GetResponsiblePeers(ctx)
 	})
 }
@@ -241,8 +253,33 @@ func (n *clientPeerManager) SendMessage(ctx context.Context, peerId string, msg 
 	// the context which comes here should not be used. It can be cancelled and thus kill the stream,
 	// because the stream can be opened with this context
 	ctx = logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...)
-	return n.streamPool.Send(ctx, msg, func(ctx context.Context) (peers []peer.Peer, err error) {
+	return n.sendUpdate(ctx, msg, func(ctx context.Context) (peers []peer.Peer, err error) {
 		return n.getExactPeer(ctx, peerId)
+	})
+}
+
+// A stock stream pool reuses streams by device ID. Keep the existing shared
+// pool for local and node peers and send global updates on the selected connection.
+func (n *clientPeerManager) sendUpdate(ctx context.Context, msg drpc.Message, get streampool.PeerGetter) error {
+	if n.accountStreams == nil {
+		return n.streamPool.Send(ctx, msg, get)
+	}
+	return n.streamPool.Send(ctx, msg, func(ctx context.Context) ([]peer.Peer, error) {
+		peers, err := get(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var regular []peer.Peer
+		for _, p := range peers {
+			if strings.HasPrefix(peer.CtxPeerAddr(p.Context()), transport.Iroh+"://") {
+				if err := n.accountStreams.SendAccountUpdate(ctx, n.spaceId, p, msg); err != nil {
+					log.Debug("account update unavailable", zap.String("spaceId", n.spaceId), zap.Error(err))
+				}
+			} else {
+				regular = append(regular, p)
+			}
+		}
+		return regular, nil
 	})
 }
 
@@ -371,7 +408,24 @@ func (n *clientPeerManager) waitResponsiblePeers(ctx context.Context, ch, change
 	}
 }
 
+func (n *clientPeerManager) readySpacePeers() []peer.Peer {
+	n.Lock()
+	defer n.Unlock()
+	var ready []peer.Peer
+	for _, p := range n.responsiblePeers {
+		if !p.IsClosed() {
+			ready = append(ready, p)
+		}
+	}
+	return ready
+}
+
 func (n *clientPeerManager) getExactPeer(ctx context.Context, peerId string) (peers []peer.Peer, err error) {
+	for _, p := range n.readySpacePeers() {
+		if p.Id() == peerId {
+			return []peer.Peer{p}, nil
+		}
+	}
 	if n.p.accounts != nil {
 		peers, _ := n.p.accounts.Peers(n.spaceId, false)
 		for _, p := range peers {
@@ -807,6 +861,9 @@ func (n *clientPeerManager) MoreSpacePullPeers(ctx context.Context, tried map[st
 		if err == nil {
 			return []peer.Peer{p}, nil
 		}
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			err = syncnet.ErrUnableToConnect
+		}
 		dialErr = errors.Join(dialErr, err)
 	}
 	if !global {
@@ -818,6 +875,13 @@ func (n *clientPeerManager) MoreSpacePullPeers(ctx context.Context, tried map[st
 			skip[id] = true
 		}
 	}
-	peers, err := n.p.accounts.More(ctx, n.spaceId, skip, true, n.p.connector)
+	// Once a source answered, unfinished relay discovery is inconclusive.
+	// An initial cold wait for the first available donor still uses the caller's context.
+	call, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	peers, err := n.p.accounts.More(call, n.spaceId, skip, true, n.p.connector)
+	if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		err = syncnet.ErrUnableToConnect
+	}
 	return peers, errors.Join(err, dialErr)
 }

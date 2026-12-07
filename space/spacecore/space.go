@@ -3,13 +3,16 @@ package spacecore
 import (
 	"context"
 	"errors"
-	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
-	"github.com/anyproto/any-sync/net/peer"
-	"maps"
-	"slices"
+	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/net"
+	"github.com/anyproto/any-sync/net/peer"
+	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/space/spacecore/keyvalueobserver"
 )
@@ -22,7 +25,8 @@ type AnySpace struct {
 	commonspace.Space
 
 	keyValueObserver keyvalueobserver.Observer
-	accountCore      *service
+	profilePool      *spacePeerPool
+	accountSupplier  peer.Peer
 }
 
 func (s *AnySpace) KeyValueObserver() keyvalueobserver.Observer {
@@ -45,42 +49,108 @@ func (s *AnySpace) Close() (err error) {
 	return s.Space.Close()
 }
 
-type accountObjectRoute struct{}
+type profileAttemptKey struct{}
+type profileAttempt struct {
+	space             string
+	device            peer.Peer
+	preRequestFailure atomic.Bool
+}
+type profileReadPeer struct {
+	peer.Peer
+	attempt *profileAttempt
+}
 
-// RecoverAccountObject handles an ambiguous stock ErrGetTree while opening
-// the account profile. Existing replicas can disagree about its presence.
-// A transport or validation failure cannot establish a legacy account.
-func (s *AnySpace) RecoverAccountObject(ctx context.Context, firstErr error, open func(context.Context) error) error {
-	if s.accountCore == nil || !errors.Is(firstErr, treechangeproto.ErrGetTree) {
-		return firstErr
+func (p profileReadPeer) DoDrpc(ctx context.Context, do func(drpc.Conn) error) error {
+	acquire, cancel := context.WithTimeout(ctx, 5*time.Second)
+	conn, err := p.Peer.AcquireDrpcConn(acquire)
+	cancel()
+	if err != nil {
+		p.attempt.preRequestFailure.Store(true)
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return net.ErrUnableToConnect
+		}
+		return err
 	}
-	err := firstErr
-	try := func(call context.Context, id string) bool {
-		call, cancel := context.WithTimeout(call, 5*time.Second)
-		defer cancel()
-		err = open(peer.CtxWithPeerId(call, id))
-		return err == nil || !errors.Is(err, treechangeproto.ErrGetTree)
+	defer p.Peer.ReleaseDrpcConn(ctx, conn)
+	return do(conn)
+}
+
+func (s *AnySpace) OpenAccountProfile(ctx context.Context, id string, open func(context.Context) error) error {
+	if s.profilePool == nil {
+		return open(ctx)
 	}
-	// The initial stock read already made its normal selection. Look up the
-	// remaining profile copies by device ID without assigning a source class priority.
-	candidates := make(map[string]peer.Peer)
-	for _, id := range s.accountCore.nodeConf.NodeIds(s.Id()) {
-		candidates[id] = nil
+	_, err := s.Storage().TreeStorage(ctx, id)
+	if err == nil {
+		return open(ctx)
 	}
-	if routes := s.accountCore.accountRoutes; routes != nil {
-		devices, _ := routes.Peers(s.Id(), false)
-		for _, device := range devices {
-			candidates[device.Id()] = device
+	if !errors.Is(err, treestorage.ErrUnknownTreeId) {
+		return err
+	}
+	return s.fetchAccountProfile(ctx, open)
+}
+
+// Only the mandatory profile uses this fallback. A holder can be missing the
+// Object, or a connection can fail before the request. An in-flight error or
+// invalid response may have touched storage and must be returned to the caller.
+func (s *AnySpace) fetchAccountProfile(ctx context.Context, open func(context.Context) error) error {
+	ready := func() []peer.Peer {
+		var candidates []peer.Peer
+		if s.profilePool.ready != nil {
+			candidates = append(candidates, s.profilePool.ready()...)
+		}
+		if s.profilePool.routes != nil {
+			devices, _ := s.profilePool.routes.Peers(s.Id(), false)
+			candidates = append(candidates, devices...)
+		}
+		if s.profilePool.knownIDs != nil {
+			for _, id := range s.profilePool.knownIDs(s.Id()) {
+				p, err := s.profilePool.Service.Pick(ctx, id)
+				if err == nil && !p.IsClosed() && !isIrohContext(p.Context()) {
+					candidates = append(candidates, p)
+				}
+			}
+		}
+		return candidates
+	}
+	var candidates []peer.Peer
+	if s.accountSupplier != nil {
+		candidates = append(candidates, s.accountSupplier)
+	}
+	candidates = append(candidates, ready()...)
+	if len(candidates) == 0 {
+		// Wait for the first peer through stock selection.
+		candidates = append(candidates, nil)
+	}
+	seen := map[peer.Peer]bool{}
+	var last error
+	for len(candidates) > 0 {
+		candidate := candidates[0]
+		candidates = candidates[1:]
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if candidate != nil && reflect.ValueOf(candidate).Comparable() {
+			if seen[candidate] {
+				continue
+			}
+			seen[candidate] = true
+		}
+		id := peer.CtxResponsiblePeers
+		if candidate != nil {
+			id = candidate.Id()
+		}
+		attempt := &profileAttempt{space: s.Id(), device: candidate}
+		call := context.WithValue(peer.CtxWithPeerId(ctx, id), profileAttemptKey{}, attempt)
+		last = open(call)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if last == nil || !attempt.preRequestFailure.Load() && !errors.Is(last, treechangeproto.ErrGetTree) {
+			return last
+		}
+		if candidate == nil {
+			candidates = append(candidates, ready()...)
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(candidates)) {
-		call := ctx
-		if device := candidates[id]; device != nil {
-			call = context.WithValue(call, accountObjectRoute{}, device)
-		}
-		if try(call, id) {
-			return err
-		}
-	}
-	return err
+	return errors.Join(net.ErrUnableToConnect, last)
 }

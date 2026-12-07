@@ -224,6 +224,9 @@ func (r *rpcHandler) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncR
 }
 
 func (r *rpcHandler) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream) error {
+	if isIrohContext(stream.Context()) {
+		return r.s.readAccountStream(stream)
+	}
 	return r.s.streamPool.ReadStream(stream, 300)
 }
 

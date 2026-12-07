@@ -235,13 +235,12 @@ func (s *techSpace) openAccountObject(ctx context.Context) error {
 		_, err := s.objectCache.GetObject(call, objId)
 		return err
 	}
-	getErr := open(ctx)
 	if recovery, ok := s.techCore.(interface {
-		RecoverAccountObject(context.Context, error, func(context.Context) error) error
-	}); ok && getErr != nil {
-		getErr = recovery.RecoverAccountObject(ctx, getErr, open)
+		OpenAccountProfile(context.Context, string, func(context.Context) error) error
+	}); ok {
+		return recovery.OpenAccountProfile(ctx, objId, open)
 	}
-	return getErr
+	return open(ctx)
 }
 
 func (s *techSpace) GetSpaceView(ctx context.Context, spaceId string) (SpaceView, error) {

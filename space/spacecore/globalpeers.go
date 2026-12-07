@@ -16,6 +16,7 @@ func isIrohContext(ctx context.Context) bool {
 func (s *service) AccountPeerAdmitted(p peer.Peer) {
 	if s.accountRoutes != nil {
 		s.accountRoutes.Track(p)
+		s.openAccountStreams(p)
 	}
 }
 
@@ -64,5 +65,6 @@ func (s *service) probeAccountPeer(ctx context.Context, p peer.Peer) bool {
 func (s *service) AccountPeerDisconnected(p peer.Peer) {
 	if s.accountRoutes != nil {
 		s.accountRoutes.Remove(p)
+		s.closeAccountStreams(p)
 	}
 }

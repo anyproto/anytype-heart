@@ -78,7 +78,12 @@ func TestAccountP2PLiveNodeConvergence(t *testing.T) { runProcesses(t, scenario{
 
 func TestAccountP2PSourcePriority(t *testing.T) {
 	for _, path := range []string{"automatic", "relay"} {
-		t.Run(path, func(t *testing.T) { runProcesses(t, scenario{relayOnly: path == "relay", priority: true}) })
+		t.Run(path, func(t *testing.T) {
+			if path == "relay" && runtime.GOOS != "darwin" {
+				t.Skip("forced relay requires the Darwin UDP-denial profile")
+			}
+			runProcesses(t, scenario{relayOnly: path == "relay", priority: true})
+		})
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/anytype-heart/net/rpcwatch"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -210,7 +211,7 @@ func TestStore_LocalPeerStallOverRealDrpc(t *testing.T) {
 	require.Same(t, localPeer, p, "the fetch must use the registered peer")
 	conn, err := p.AcquireDrpcConn(ctx)
 	require.NoError(t, err)
-	_, hasCounter := conn.(bytesReader)
+	_, hasCounter := conn.(rpcwatch.ByteCounter)
 	p.ReleaseDrpcConn(ctx, conn)
 	require.True(t, hasCounter, "any-sync sub-conn must expose BytesRead")
 

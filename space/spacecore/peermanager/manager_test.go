@@ -13,10 +13,12 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	syncnet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/pool/mock_pool"
 	"github.com/anyproto/any-sync/net/streampool"
+	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
@@ -260,6 +262,27 @@ func TestOrdinarySpacePullDoesNotDialAdditionalNodeReplicas(t *testing.T) {
 	peers, err = f.cm.MoreSpacePullPeers(t.Context(), tried, true)
 	require.NoError(t, err)
 	require.Equal(t, []peer.Peer{other}, peers)
+}
+
+type unresolvedDiscovery struct{}
+
+func (unresolvedDiscovery) Enabled() bool { return true }
+func (unresolvedDiscovery) Demand(ctx context.Context, _ map[string]bool) (peer.Peer, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestSupplementalSpaceDiscoveryReturnsRetryableOnPublicContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixtureManager(t, "tech")
+		f.cm.responsibleNodeIds = []string{"answered"}
+		f.cm.responsibleNodeIdsUpdated.Store(time.Now())
+		f.cm.p.accounts = peerstore.NewAccountRoutes()
+		f.cm.p.connector = unresolvedDiscovery{}
+		_, err := f.cm.MoreSpacePullPeers(context.Background(), map[string]bool{"answered": true}, true)
+		require.ErrorIs(t, err, syncnet.ErrUnableToConnect)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+	})
 }
 
 func newTestPeer(id string) *testPeer {
@@ -1658,4 +1681,42 @@ func TestFirstReadDemandsBeyondFourEmptyDevices(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []peer.Peer{c.peers[4]}, peers)
 	}
+}
+
+type selectedUpdatePool struct {
+	streampool.StreamPool
+	peers []peer.Peer
+}
+
+func (p *selectedUpdatePool) Send(ctx context.Context, _ drpc.Message, get streampool.PeerGetter) error {
+	var err error
+	p.peers, err = get(ctx)
+	return err
+}
+
+type selectedAccountSender struct{ peers []peer.Peer }
+
+func (s *selectedAccountSender) SendAccountUpdate(_ context.Context, _ string, p peer.Peer, _ drpc.Message) error {
+	s.peers = append(s.peers, p)
+	return nil
+}
+
+func TestHeadUpdatePoolsKeepSimultaneousTransportsSeparate(t *testing.T) {
+	lan, global := newTestPeer("same"), newTestPeer("same")
+	lan.ctx = peer.CtxWithPeerAddr(t.Context(), transport.Yamux+"://local")
+	global.ctx = peer.CtxWithPeerAddr(t.Context(), transport.Iroh+"://remote")
+	regular, account := &selectedUpdatePool{}, &selectedAccountSender{}
+	n := &clientPeerManager{spaceId: "test", streamPool: regular, accountStreams: account}
+	send := func(p peer.Peer) {
+		require.NoError(t, n.sendUpdate(t.Context(), nil, func(context.Context) ([]peer.Peer, error) { return []peer.Peer{p}, nil }))
+	}
+	send(lan)
+	require.Equal(t, []peer.Peer{lan}, regular.peers)
+	require.Empty(t, account.peers)
+	send(global)
+	require.Empty(t, regular.peers)
+	require.Equal(t, []peer.Peer{global}, account.peers)
+	send(lan)
+	require.Equal(t, []peer.Peer{lan}, regular.peers)
+	require.Len(t, account.peers, 1)
 }

@@ -10,7 +10,10 @@ import (
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"time"
 
+	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerobserver"
+	"github.com/anyproto/any-sync/net/transport"
 	"github.com/stretchr/testify/require"
 )
 
@@ -193,4 +196,101 @@ func TestKnownOfflineSiblingIsUncertain(t *testing.T) {
 	require.ErrorIs(t, err, ErrSiblingUnavailable)
 	_, err = s.Demand(t.Context(), map[string]bool{"unreachable": true})
 	require.ErrorIs(t, err, ErrNoSibling)
+}
+
+type observerEvents chan peerobserver.Event
+
+func (events observerEvents) ObservePeerEvent(ev peerobserver.Event) { events <- ev }
+
+func TestAccountConnectionEventsPreserveHandshakeAndDialTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, outbound := range []bool{false, true} {
+			_, s := New()
+			s.layer = &accountLayer{self: "self"}
+			events := make(observerEvents, 8)
+			s.connections = peerobserver.FromApp(new(app.App).Register(peerobserver.New(events)))
+			ctx, cancel := context.WithCancel(t.Context())
+			p := &retryDevice{MockPeer: rpctest.MockPeer{Ctx: peer.CtxWithProtoVersion(t.Context(), 17)}, done: make(chan struct{})}
+			var want time.Duration
+			if outbound {
+				want = 2 * time.Second
+				s.dialPeer = func(context.Context, string, string) (peer.Peer, error) { time.Sleep(want); return p, nil }
+				s.dial(ctx, p.Id(), false)
+				require.Equal(t, peerobserver.KindDialStarted, (<-events).Kind)
+			} else {
+				require.NoError(t, s.track(ctx, p, false, false, 0))
+			}
+			ev := <-events
+			require.Equal(t, peerobserver.KindConnected, ev.Kind)
+			require.EqualValues(t, 17, ev.ProtoVersion)
+			require.Equal(t, want, ev.Dur)
+			require.Equal(t, !outbound, ev.Inbound)
+			require.Equal(t, transport.Iroh, ev.Scheme)
+			require.Empty(t, ev.Addr)
+			cancel()
+			s.wg.Wait()
+		}
+	})
+}
+
+type namedDevice struct {
+	retryDevice
+	id string
+}
+
+func (p *namedDevice) Id() string { return p.id }
+func TestIncomingAdmissionCanFillFinalOutgoingSlot(t *testing.T) {
+	for _, cap := range []int{8, 12} {
+		t.Run(fmt.Sprint(cap), func(t *testing.T) {
+			_, s := New()
+			s.layer = &accountLayer{self: "self"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer func() { cancel(); s.wg.Wait() }()
+			for i := range cap - 1 {
+				id := fmt.Sprint(i)
+				s.live[id] = &livePeer{}
+				if cap == 8 && i < 4 {
+					s.outbound[id] = true
+				}
+			}
+			s.tickets["outgoing"] = "ticket"
+			s.demands[&demand{}] = struct{}{}
+			id, extra, _ := s.nextDial()
+			require.Equal(t, "outgoing", id)
+			require.Equal(t, cap == 8, extra)
+			dialing, release := make(chan struct{}), make(chan struct{})
+			out := &namedDevice{retryDevice: retryDevice{done: make(chan struct{})}, id: id}
+			s.dialPeer = func(context.Context, string, string) (peer.Peer, error) { close(dialing); <-release; return out, nil }
+			done := make(chan struct{})
+			go func() { defer close(done); s.dial(ctx, id, extra) }()
+			<-dialing
+			in := &namedDevice{retryDevice: retryDevice{done: make(chan struct{})}, id: "incoming"}
+			require.True(t, s.pendingInbound(in.Id()))
+			require.NoError(t, s.track(ctx, in, false, false, 0))
+			close(release)
+			<-done
+			require.Len(t, s.live, cap)
+			require.Nil(t, s.live[id])
+			require.Empty(t, s.retry)
+			select {
+			case <-out.CloseChan():
+			default:
+				t.Fatal("overflow connection was not closed")
+			}
+		})
+	}
+}
+
+type contextConn struct {
+	transport.MultiConn
+	ctx context.Context
+}
+
+func (c contextConn) Context() context.Context { return c.ctx }
+func TestAccountConnectionTokenChangesOnReconnect(t *testing.T) {
+	raw := contextConn{ctx: peer.CtxWithPeerId(t.Context(), "same")}
+	first, next := withConnectionID(raw), withConnectionID(raw)
+	require.NotZero(t, ConnectionID(first.Context()))
+	require.NotEqual(t, ConnectionID(first.Context()), ConnectionID(next.Context()))
+	require.Zero(t, ConnectionID(raw.Context()))
 }

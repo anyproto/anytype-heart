@@ -29,7 +29,7 @@ func fetchGrantHistory(ctx context.Context, p peer.Peer, id string, res *spacesy
 	if err != nil {
 		return err
 	}
-	return p.DoDrpc(ctx, func(conn drpc.Conn) error {
+	return bootstrapRPC(ctx, p, func(ctx context.Context, conn drpc.Conn) error {
 		stream, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).ObjectSyncRequestStream(ctx, req.(*spacesyncproto.ObjectSyncMessage))
 		if err != nil {
 			return err

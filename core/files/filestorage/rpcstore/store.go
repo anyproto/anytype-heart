@@ -21,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/net/transport"
+	"github.com/anyproto/anytype-heart/net/rpcwatch"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
@@ -117,12 +118,6 @@ var (
 type localPeerBan struct {
 	until   time.Time
 	strikes int
-}
-
-// bytesReader is what any-sync's sub-conn (net/peer subConn, which embeds
-// connutil.LastUsageConn) exposes: raw bytes read from the sub-stream.
-type bytesReader interface {
-	BytesRead() int64
 }
 
 // reservedCallTimeout bounds a single doNodeReserved RPC. The reserved
@@ -508,75 +503,8 @@ func (s *store) fetchBlockFromLocalPeer(ctx context.Context, p peer.Peer, conn d
 // the progress stamp and the stall checks follow the tick cadence). Once stop
 // has begun no stall cancel can happen: a decision taken concurrently is
 // dropped. stop joins the goroutine and is safe to call more than once.
-func watchFetchProgress(ctx context.Context, conn drpc.Conn, cancel context.CancelCauseFunc) (stop func()) {
-	done := make(chan struct{})
-	exited := make(chan struct{})
-	var (
-		mu      sync.Mutex
-		stopped bool
-	)
-	stall := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		if !stopped {
-			cancel(errLocalPeerStalled)
-		}
-	}
-	counter, hasCounter := conn.(bytesReader)
-	go func() {
-		defer close(exited)
-		if !hasCounter {
-			timer := time.NewTimer(localPeerFetchFallbackTimeout)
-			defer timer.Stop()
-			select {
-			case <-done:
-			case <-ctx.Done():
-			case <-timer.C:
-				stall()
-			}
-			return
-		}
-		ticker := time.NewTicker(localPeerStallCheckInterval)
-		defer ticker.Stop()
-		last := counter.BytesRead()
-		lastProgress := time.Now()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				// Clock reads, not the tick's value: a ticker delivers the time
-				// the tick was scheduled, which after a suspension or starvation
-				// is in the past and would backdate the progress stamp.
-				// The stall check uses a time read BEFORE the counter: the count
-				// is no older than that, so a goroutine descheduled after the
-				// read cannot pair a stale count with a later time. Progress is
-				// stamped with a time read AFTER the counter: the bytes counted
-				// arrived no later than that, so the stamp can only postpone a
-				// stall, never bring one forward.
-				before := time.Now()
-				cur := counter.BytesRead()
-				if cur != last {
-					last, lastProgress = cur, time.Now()
-					continue
-				}
-				if before.Sub(lastProgress) >= localPeerStallTimeout {
-					stall()
-					return
-				}
-			}
-		}
-	}()
-	var once sync.Once
-	return func() {
-		mu.Lock()
-		stopped = true
-		mu.Unlock()
-		once.Do(func() { close(done) })
-		<-exited
-	}
+func watchFetchProgress(ctx context.Context, conn drpc.Conn, cancel context.CancelCauseFunc) func() {
+	return rpcwatch.Watch(ctx, conn, rpcwatch.Window{Idle: localPeerStallTimeout, Check: localPeerStallCheckInterval, Fallback: localPeerFetchFallbackTimeout}, func() { cancel(errLocalPeerStalled) })
 }
 
 func (s *store) getFromNodePeer(ctx context.Context, spaceId string, k cid.Cid) ([]byte, error) {

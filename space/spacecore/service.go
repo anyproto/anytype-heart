@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,6 +96,8 @@ type SpaceCoreService interface {
 }
 
 type service struct {
+	accountStreams       sync.Map // authenticated connection ID to *accountStreamPool
+	accountStreamConfig  streampool.StreamConfig
 	accountApp           *app.App
 	globalEnabled        bool
 	conf                 commonconfig.Config
@@ -169,6 +172,7 @@ func (s *service) Init(a *app.App) (err error) {
 	s.accountApp = a
 	s.globalEnabled = conf.GlobalP2PConfig().Enabled
 	s.conf = conf.GetSpace()
+	s.accountStreamConfig = conf.GetStreamConfig()
 	s.accountKeys = a.MustComponent(accountservice.CName).(accountservice.Service).Account()
 	s.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	s.commonSpace = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
@@ -435,14 +439,20 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 	factory := s.commonSpace
 	accountSpace := s.accountApp != nil && (ctx.Value(accountBootstrapKey{}) == true || id == s.techSpaceExchangeInfo().id)
 	accountBootstrap := s.accountApp != nil && (s.globalEnabled || accountSpace)
+	var bootstrap *accountSpaceStorage
+	var scopedPool *spacePeerPool
 	if accountBootstrap {
 		// The stock Space factory creates its own child from this per-Space registry.
 		// This parent only supplies lookups, so the shared pool keeps its original lifecycle.
 		local := s.accountApp.ChildApp()
-		if s.globalEnabled {
-			local.Register(&spacePeerPool{Service: app.MustComponent[pool.Service](s.accountApp), space: id, routes: s.accountRoutes})
+		scopedPool = &spacePeerPool{Service: app.MustComponent[pool.Service](s.accountApp), space: id, routes: s.accountRoutes}
+		if accountSpace {
+			scopedPool.knownIDs = func(space string) []string {
+				return append(slices.Clone(s.peerStore.LocalPeerIds(space)), s.nodeConf.NodeIds(space)...)
+			}
 		}
-		local.Register(&accountSpaceStorage{SpaceStorageProvider: s.spaceStorageProvider, service: s, deps: deps, checkReplicas: accountSpace})
+		bootstrap = &accountSpaceStorage{SpaceStorageProvider: s.spaceStorageProvider, service: s, deps: deps, checkReplicas: accountSpace}
+		local.Register(scopedPool).Register(bootstrap)
 		factory = commonspace.New()
 		if err = factory.Init(local); err != nil {
 			return nil, err
@@ -467,7 +477,8 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 		return
 	}
 	if accountSpace && id == s.techSpaceExchangeInfo().id {
-		ns.accountCore = s
+		ns.profilePool = scopedPool
+		ns.accountSupplier = bootstrap.supplier
 	}
 	if err = ns.Init(ctx); err != nil {
 		return

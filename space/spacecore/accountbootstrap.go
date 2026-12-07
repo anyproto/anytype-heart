@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 	"storj.io/drpc"
 
+	"github.com/anyproto/anytype-heart/net/rpcwatch"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/anyproto/anytype-heart/space/spacecore/storage"
 	"github.com/anyproto/anytype-heart/space/spacedomain"
@@ -40,26 +41,62 @@ func WithAccountBootstrap(ctx context.Context) context.Context {
 // proof for this Space. All other lookups retain the normal pool behavior.
 type spacePeerPool struct {
 	pool.Service
-	space  string
-	routes *peerstore.AccountRoutes
+	space    string
+	routes   *peerstore.AccountRoutes
+	ready    func() []peer.Peer
+	knownIDs func(string) []string
+}
+
+// The stock Space factory initializes its manager before its sync services.
+func (p *spacePeerPool) SetReadySpacePeers(space string, ready func() []peer.Peer) {
+	if p.space == space {
+		p.ready = ready
+	}
 }
 
 func (p *spacePeerPool) GetOneOf(ctx context.Context, ids []string) (peer.Peer, error) {
-	if len(ids) == 1 && p.routes != nil {
-		if selected, ok := ctx.Value(accountObjectRoute{}).(peer.Peer); ok && selected.Id() == ids[0] {
-			if p.routes.Has(p.space, selected) {
-				return selected, nil
-			}
+	if len(ids) != 1 {
+		return p.Service.GetOneOf(ctx, ids)
+	}
+	attempt, _ := ctx.Value(profileAttemptKey{}).(*profileAttempt)
+	if attempt != nil && attempt.space == p.space && attempt.device != nil && attempt.device.Id() == ids[0] {
+		candidate := attempt.device
+		if candidate.IsClosed() || isIrohContext(candidate.Context()) && (p.routes == nil || !p.routes.Has(p.space, candidate)) {
+			attempt.preRequestFailure.Store(true)
 			return nil, net.ErrUnableToConnect
 		}
-		devices, _ := p.routes.Peers(p.space, false)
-		for _, device := range devices {
-			if device.Id() == ids[0] {
-				return device, nil
+		return profileReadPeer{Peer: candidate, attempt: attempt}, nil
+	}
+	var selected peer.Peer
+	if p.ready != nil {
+		for _, candidate := range p.ready() {
+			if candidate.Id() == ids[0] {
+				selected = candidate
+				break
 			}
 		}
 	}
-	return p.Service.GetOneOf(ctx, ids)
+	if selected == nil && p.routes != nil {
+		devices, _ := p.routes.Peers(p.space, false)
+		for _, candidate := range devices {
+			if candidate.Id() == ids[0] {
+				selected = candidate
+				break
+			}
+		}
+	}
+	var err error
+	if selected == nil {
+		selected, err = p.Service.GetOneOf(ctx, ids)
+	}
+	if attempt != nil && attempt.space == p.space {
+		if err != nil {
+			attempt.preRequestFailure.Store(true)
+		} else {
+			selected = profileReadPeer{Peer: selected, attempt: attempt}
+		}
+	}
+	return selected, err
 }
 
 type accountSpaceStorage struct {
@@ -67,6 +104,7 @@ type accountSpaceStorage struct {
 	service       *service
 	deps          commonspace.Deps
 	checkReplicas bool
+	supplier      peer.Peer
 }
 
 func (b *accountSpaceStorage) WaitSpaceStorage(ctx context.Context, id string) (spacestorage.SpaceStorage, error) {
@@ -109,7 +147,7 @@ func (b *accountSpaceStorage) WaitSpaceStorage(ctx context.Context, id string) (
 	var installed spacestorage.SpaceStorage
 	err = b.service.readBootstrapSpace(ctx, id, b.checkReplicas, func(call context.Context, candidate peer.Peer) error {
 		var res *spacesyncproto.SpacePullResponse
-		err := candidate.DoDrpc(call, func(conn drpc.Conn) error {
+		err := bootstrapRPC(call, candidate, func(call context.Context, conn drpc.Conn) error {
 			var err error
 			res, err = spacesyncproto.NewDRPCSpaceSyncClient(conn).SpacePull(call, &spacesyncproto.SpacePullRequest{Id: id})
 			return err
@@ -142,12 +180,40 @@ func (b *accountSpaceStorage) WaitSpaceStorage(ctx context.Context, id string) (
 		} else {
 			installed, err = b.CreateSpaceStorage(ctx, payload)
 		}
+		if err == nil {
+			b.supplier = candidate
+		}
 		return err
 	})
 	if err != nil && st != nil {
 		_ = st.Close(context.Background())
 	}
 	return installed, err
+}
+
+// A connected SpacePull or ACL sync keeps its caller's budget as long as
+// bytes arrive. Only acquisition and an idle network transfer have local bounds.
+func bootstrapRPC(ctx context.Context, p peer.Peer, read func(context.Context, drpc.Conn) error) error {
+	acquire, cancelAcquire := context.WithTimeout(ctx, 10*time.Second)
+	conn, err := p.AcquireDrpcConn(acquire)
+	cancelAcquire()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return net.ErrUnableToConnect
+		}
+		return err
+	}
+	call, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer p.ReleaseDrpcConn(call, conn)
+	stop := rpcwatch.Watch(call, conn, rpcwatch.Window{Idle: 10 * time.Second, Check: time.Second, Fallback: 30 * time.Second}, func() { cancel(net.ErrUnableToConnect) })
+	defer stop()
+	err = read(call, conn)
+	stop()
+	if err != nil && context.Cause(call) != nil {
+		return context.Cause(call)
+	}
+	return err
 }
 
 type spacePullPeers interface {
@@ -201,14 +267,7 @@ func (s *service) readBootstrapSpace(ctx context.Context, id string, checkReplic
 			}
 			tried[key] = true
 			observe(commonspace.PullEventAttempt, pid, sibling, nil)
-			// SpacePull is unary. Leave the remaining caller budget for the next replica.
-			budget := 10 * time.Second
-			if deadline, ok := ctx.Deadline(); ok {
-				budget = min(budget, time.Until(deadline)/2)
-			}
-			call, cancel := context.WithTimeout(ctx, budget)
-			err = read(call, candidate)
-			cancel()
+			err = read(ctx, candidate)
 			observe(commonspace.PullEventResult, pid, sibling, err)
 			if err == nil {
 				sources.OnSpacePullSuccess(candidate)

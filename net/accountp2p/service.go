@@ -198,11 +198,11 @@ func (s *Service) pendingInbound(id string) bool {
 
 // Accept receives only inbound connections admitted by the stock iroh handshake.
 func (s *Service) Accept(mc transport.MultiConn) error {
-	p, err := peer.NewPeer(mc, s.server)
+	p, err := peer.NewPeer(withConnectionID(mc), s.server)
 	if err != nil {
 		return err
 	}
-	if err = s.track(s.ctx, p, false, false); err != nil {
+	if err = s.track(s.ctx, p, false, false, 0); err != nil {
 		_ = p.Close()
 	}
 	return err
@@ -213,7 +213,7 @@ func (s *Service) dialAuthenticated(ctx context.Context, id, ticket string) (pee
 	if err != nil {
 		return nil, err
 	}
-	p, err := peer.NewPeer(mc, s.server)
+	p, err := peer.NewPeer(withConnectionID(mc), s.server)
 	if err != nil {
 		_ = mc.Close()
 	}
@@ -319,7 +319,7 @@ func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
 	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindDialStarted, PeerId: id, Scheme: transport.Iroh, AddrCount: 1})
 	p, err := s.dialPeer(dctx, id, ticket)
 	if err == nil {
-		err = s.track(ctx, p, true, onDemand)
+		err = s.track(ctx, p, true, onDemand, time.Since(start))
 		if err == nil {
 			return
 		}
@@ -328,7 +328,7 @@ func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
 	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindDialFailed, PeerId: id, Scheme: transport.Iroh, Err: err, Dur: time.Since(start)})
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || generation != s.networkGeneration || s.tickets[id] != ticket {
+	if s.closed || errors.Is(err, errAdmissionCapacity) || generation != s.networkGeneration || s.tickets[id] != ticket {
 		return
 	}
 	r := s.retry[id]
@@ -342,7 +342,7 @@ func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
 	s.broadcastLocked()
 }
 
-func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) error {
+func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool, elapsed time.Duration) error {
 	s.admissionMu.Lock()
 	defer s.admissionMu.Unlock()
 	s.mu.Lock()
@@ -352,6 +352,11 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) er
 	if s.closed || ctx.Err() != nil {
 		s.mu.Unlock()
 		return context.Canceled
+	}
+	// Another inbound authentication can fill a slot while this dial is in flight.
+	if old == nil && (len(s.live)+len(s.pending) >= 12 || onDemand && len(s.live)+len(s.pending) >= 8) {
+		s.mu.Unlock()
+		return errAdmissionCapacity
 	}
 	if old == p {
 		s.mu.Unlock()
@@ -376,7 +381,8 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) er
 	s.broadcastLocked()
 	s.wg.Add(1)
 	s.mu.Unlock()
-	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, Inbound: !out})
+	version, _ := peer.CtxProtoVersion(p.Context())
+	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, Inbound: !out, ProtoVersion: version, Dur: elapsed})
 	if s.observer != nil {
 		s.observer.AccountPeerAdmitted(p)
 	}
@@ -428,6 +434,7 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) er
 }
 
 var (
+	errAdmissionCapacity  = errors.New("account connection capacity reached")
 	ErrNoSibling          = errors.New("no other account device available")
 	ErrSiblingUnavailable = errors.New("an untried account device is currently unavailable")
 )

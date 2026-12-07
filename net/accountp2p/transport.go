@@ -26,6 +26,27 @@ var (
 	log                  = logger.NewNamed("net.accountp2p")
 )
 
+type connectionKey struct{}
+
+var nextConnection atomic.Uint64
+
+// ConnectionID identifies one authenticated iroh connection across its DRPC streams.
+func ConnectionID(ctx context.Context) uint64 {
+	id, _ := ctx.Value(connectionKey{}).(uint64)
+	return id
+}
+
+type accountConnection struct {
+	transport.MultiConn
+	ctx context.Context
+}
+
+func (c accountConnection) Context() context.Context { return c.ctx }
+
+func withConnectionID(mc transport.MultiConn) transport.MultiConn {
+	return accountConnection{MultiConn: mc, ctx: context.WithValue(mc.Context(), connectionKey{}, nextConnection.Add(1))}
+}
+
 type globalConfig interface {
 	GlobalP2PConfig() config.GlobalP2P
 	GetNodeConf() nodeconf.Configuration
