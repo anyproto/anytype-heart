@@ -93,19 +93,6 @@ func (s *service) exchangeOutbound(ctx context.Context, peerId string, own *loca
 	if err != nil {
 		return nil, false, fmt.Errorf("get peer: %w", err)
 	}
-	// A pool lookup can return the device's existing iroh connection. LAN
-	// discovery must verify the advertised local route before announcing it.
-	if isIrohContext(unaryPeer.Context()) {
-		p, err := s.peerService.Dial(ctx, peerId)
-		if err != nil {
-			return nil, false, err
-		}
-		if err = s.poolManager.UnaryPeerPool().AddPeer(ctx, p); err != nil {
-			_ = p.Close()
-			return nil, false, err
-		}
-		unaryPeer = p
-	}
 	allIds, err := s.exchangeRequestIds()
 	if err != nil {
 		return nil, false, err
@@ -221,10 +208,6 @@ func (s *service) setLocalPeerAddrs(peerId string, hostPorts []string) {
 	s.peerIPs[peerId] = ips
 	s.ownMu.Unlock()
 	// addSchema pins the transport for local peers (yamux); see its comment
-	if s.deviceAddrs != nil {
-		s.deviceAddrs.SetLANAddrs(peerId, s.addSchema(hostPorts))
-		return
-	}
 	s.peerService.SetPeerAddrs(peerId, s.addSchema(hostPorts))
 }
 

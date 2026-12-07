@@ -168,7 +168,7 @@ func measureSources(t *testing.T, ctx context.Context, mw *core.Middleware, seed
 					return e
 				}
 				defer db.Close()
-				_, e = objecttree.ValidateRawTreeDefault(payload, objecttree.NewTemporaryTreeStorage(db), sp.CommonSpace().Acl())
+				e = objecttree.ValidateRawTree(payload, sp.CommonSpace().Acl(), db)
 				return e
 			case "file":
 				client := fileproto.NewDRPCFileClient(c)

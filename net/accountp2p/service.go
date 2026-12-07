@@ -12,17 +12,13 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/net/peer"
-	"github.com/anyproto/any-sync/net/peerservice"
+	"github.com/anyproto/any-sync/net/peerobserver"
+	"github.com/anyproto/any-sync/net/rpc/server"
 	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/net/transport/iroh"
 )
 
 const CName = "net.accountp2p"
-
-type irohDialer interface {
-	SetIrohAccepter(func(peer.Peer) error)
-	DialIroh(context.Context, string) (peer.Peer, error)
-}
 
 // SpacePeerObserver consumes the exact authenticated connection. The peer ID
 // alone may also name a LAN connection in the shared pool.
@@ -42,8 +38,9 @@ type Service struct {
 	stats       debugstat.StatService
 	transport   *Transport
 	layer       *accountLayer
-	peerService peerservice.PeerService
-	dialer      irohDialer
+	server      server.DRPCServer
+	connections peerobserver.Notifier
+	dialPeer    func(context.Context, string, string) (peer.Peer, error)
 	observer    SpacePeerObserver
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -54,7 +51,6 @@ type Service struct {
 	closed            bool
 	discoveryComplete bool
 	networkGeneration uint64
-	lan               map[string][]string
 	tickets           map[string]string
 	pending           map[string]time.Time
 	live              map[string]peer.Peer
@@ -71,15 +67,13 @@ type Service struct {
 
 type demand struct{ skip map[string]bool }
 
-var newTransport = iroh.New
-
 func New() (*Transport, *Service) {
 	s := &Service{
-		lan: map[string][]string{}, tickets: map[string]string{}, pending: map[string]time.Time{},
+		tickets: map[string]string{}, pending: map[string]time.Time{},
 		live: map[string]peer.Peer{}, outbound: map[string]bool{}, extra: map[string]bool{}, retry: map[string]retry{}, demands: map[*demand]struct{}{},
 		wake: make(chan struct{}, 1), resolve: make(chan struct{}, 1), changed: make(chan struct{}),
 	}
-	s.transport = &Transport{inner: newTransport(), isKnown: s.known, onAuthenticated: s.pendingInbound}
+	s.transport = &Transport{inner: iroh.New(), isKnown: s.known, onAuthenticated: s.pendingInbound}
 	return s.transport, s
 }
 
@@ -87,17 +81,14 @@ func (s *Service) Enabled() bool { return s.layer != nil }
 
 func (s *Service) Name() string { return CName }
 func (s *Service) Init(a *app.App) error {
-	s.peerService = app.MustComponent[peerservice.PeerService](a)
 	cfg := app.MustComponent[globalConfig](a)
 	g := cfg.GlobalP2PConfig()
 	if !g.Enabled || !s.transport.cfg.Enabled {
 		return nil
 	}
-	var ok bool
-	s.dialer, ok = s.peerService.(irohDialer)
-	if !ok {
-		return errors.New("account device connector requires iroh peer ownership")
-	}
+	s.server = app.MustComponent[server.DRPCServer](a)
+	s.connections = peerobserver.FromApp(a)
+	s.dialPeer = s.dialAuthenticated
 	keys := app.MustComponent[accountservice.Service](a).Account()
 	var err error
 	s.layer, err = newAccountLayer(keys.SignKey, keys.PeerId, g, cfg.GetNodeConf().NetworkId, cfg.GetRepoPath(), s.transport.inner.Ticket, s.setTickets)
@@ -105,7 +96,7 @@ func (s *Service) Init(a *app.App) error {
 		return err
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.dialer.SetIrohAccepter(func(p peer.Peer) error { return s.track(s.ctx, p, false, false) })
+	s.transport.SetAccepter(s)
 	s.observer, _ = app.GetComponent[SpacePeerObserver](a)
 	s.stats, _ = app.GetComponent[debugstat.StatService](a)
 	if s.stats != nil {
@@ -205,25 +196,28 @@ func (s *Service) pendingInbound(id string) bool {
 	return true
 }
 
-func (s *Service) SetLANAddrs(id string, addrs []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
+// Accept receives only inbound connections admitted by the stock iroh handshake.
+func (s *Service) Accept(mc transport.MultiConn) error {
+	p, err := peer.NewPeer(mc, s.server)
+	if err != nil {
+		return err
 	}
-	if len(addrs) > 0 {
-		s.lan[id] = slices.Clone(addrs)
-	} else {
-		delete(s.lan, id)
+	if err = s.track(s.ctx, p, false, false); err != nil {
+		_ = p.Close()
 	}
-	s.installLocked(id)
+	return err
 }
-func (s *Service) installLocked(id string) {
-	addrs := slices.Clone(s.lan[id])
-	if ticket := s.tickets[id]; ticket != "" {
-		addrs = append(addrs, transport.Iroh+"://"+ticket)
+
+func (s *Service) dialAuthenticated(ctx context.Context, id, ticket string) (peer.Peer, error) {
+	mc, err := s.transport.Dial(peer.CtxWithExpectedPeerId(ctx, id), ticket)
+	if err != nil {
+		return nil, err
 	}
-	s.peerService.SetPeerAddrs(id, addrs)
+	p, err := peer.NewPeer(mc, s.server)
+	if err != nil {
+		_ = mc.Close()
+	}
+	return p, err
 }
 
 func (s *Service) setTickets(tickets map[string]string, complete bool) {
@@ -237,13 +231,7 @@ func (s *Service) setTickets(tickets map[string]string, complete bool) {
 	s.discoveryComplete = complete
 	for id, t := range old {
 		if t != tickets[id] {
-			s.installLocked(id)
 			delete(s.retry, id)
-		}
-	}
-	for id := range tickets {
-		if old[id] == "" {
-			s.installLocked(id)
 		}
 	}
 	s.broadcastLocked()
@@ -327,7 +315,9 @@ func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
 	s.mu.Unlock()
 	dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	p, err := s.dialer.DialIroh(dctx, id)
+	start := time.Now()
+	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindDialStarted, PeerId: id, Scheme: transport.Iroh, AddrCount: 1})
+	p, err := s.dialPeer(dctx, id, ticket)
 	if err == nil {
 		err = s.track(ctx, p, true, onDemand)
 		if err == nil {
@@ -335,6 +325,7 @@ func (s *Service) dial(ctx context.Context, id string, onDemand bool) {
 		}
 		_ = p.Close()
 	}
+	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindDialFailed, PeerId: id, Scheme: transport.Iroh, Err: err, Dur: time.Since(start)})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || generation != s.networkGeneration || s.tickets[id] != ticket {
@@ -385,6 +376,7 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) er
 	s.broadcastLocked()
 	s.wg.Add(1)
 	s.mu.Unlock()
+	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, Inbound: !out})
 	if s.observer != nil {
 		s.observer.AccountPeerAdmitted(p)
 	}
@@ -429,6 +421,7 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool) er
 		if s.observer != nil {
 			s.observer.AccountPeerDisconnected(p)
 		}
+		s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: id, Scheme: transport.Iroh, Inbound: !out})
 		signal(s.wake)
 	}()
 	return nil

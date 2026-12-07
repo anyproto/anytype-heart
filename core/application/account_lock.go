@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/anyproto/anytype-heart/core/application/accountdirlock"
-	"github.com/anyproto/anytype-heart/space/spacecore/peermanager"
 	"github.com/anyproto/anytype-heart/util/vcs"
 )
 
@@ -66,16 +64,7 @@ func (s *Service) switchAccountLease(ctx context.Context, rootPath, accountID st
 }
 
 func newAccountLease(ctx context.Context, rootPath, accountID string) (*accountdirlock.Lease, error) {
-	lease, err := accountdirlock.Acquire(ctx, rootPath, accountID, vcs.GetVCSInfo().Version())
-	if err != nil {
-		return nil, err
-	}
-	// The account lease excludes every other writer to this repository. A hard
-	// exit can leave a staged tree, including its SQLite WAL, under this directory.
-	if err = os.RemoveAll(peermanager.AccountTreeStageDirectory(lease.AccountDir())); err != nil {
-		return nil, errors.Join(err, lease.Release())
-	}
-	return lease, nil
+	return accountdirlock.Acquire(ctx, rootPath, accountID, vcs.GetVCSInfo().Version())
 }
 
 func mapAccountLeaseError(err error) error {

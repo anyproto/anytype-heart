@@ -15,6 +15,7 @@ import (
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/go-sqlite"
@@ -476,6 +477,10 @@ func (s *storageService) SpaceExists(id string) bool {
 }
 
 func (s *storageService) CreateSpaceStorage(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) (spacestorage.SpaceStorage, error) {
+	return s.CreateSpaceStorageWithACL(ctx, payload, nil)
+}
+
+func (s *storageService) CreateSpaceStorageWithACL(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload, records []list.StorageRecord) (spacestorage.SpaceStorage, error) {
 	if err := validateSpaceType(payload.SpaceHeaderWithId); err != nil {
 		return nil, err
 	}
@@ -490,7 +495,7 @@ func (s *storageService) CreateSpaceStorage(ctx context.Context, payload spacest
 		err = fmt.Errorf("failed to create db: %w", err)
 		return nil, err
 	}
-	st, err := spacestorage.Create(ctx, db, payload)
+	st, err := createWithACL(ctx, db, payload, records)
 	if err != nil {
 		// the db outlives this call otherwise: an unclosed handle keeps its
 		// auto-flush goroutine and connections alive for the process lifetime,
@@ -506,6 +511,30 @@ func (s *storageService) CreateSpaceStorage(ctx context.Context, payload spacest
 		return nil, fmt.Errorf("new client storage: %w", err)
 	}
 	return cs, nil
+}
+
+// The Space root and its validated membership history become visible together.
+func createWithACL(ctx context.Context, db anystore.DB, payload spacestorage.SpaceStorageCreatePayload, records []list.StorageRecord) (spacestorage.SpaceStorage, error) {
+	if len(records) == 0 {
+		return spacestorage.Create(ctx, db, payload)
+	}
+	tx, err := db.WriteTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	st, err := spacestorage.Create(tx.Context(), db, payload)
+	if err != nil {
+		return nil, err
+	}
+	acl, err := st.AclStorage()
+	if err != nil {
+		return nil, err
+	}
+	if err = acl.AddAll(tx.Context(), records); err != nil {
+		return nil, err
+	}
+	return st, tx.Commit()
 }
 
 func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string) error {

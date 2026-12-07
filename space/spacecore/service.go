@@ -95,6 +95,8 @@ type SpaceCoreService interface {
 }
 
 type service struct {
+	accountApp           *app.App
+	globalEnabled        bool
 	conf                 commonconfig.Config
 	spaceCache           ocache.OCache
 	accountKeys          *accountdata.AccountKeys
@@ -107,7 +109,6 @@ type service struct {
 	peerStore            peerstore.PeerStore
 	accountRoutes        *peerstore.AccountRoutes
 	peerService          peerservice.PeerService
-	deviceAddrs          interface{ SetLANAddrs(string, []string) }
 	poolManager          PoolManager
 	discoveryKeys        *discoveryKeySource
 	// peerDiscoveryObserver is the recovery status tracker, when registered
@@ -165,6 +166,8 @@ func (s *service) Init(a *app.App) (err error) {
 	s.componentCtx, s.componentCtxCancel = context.WithCancel(context.Background())
 
 	conf := a.MustComponent(config.CName).(*config.Config)
+	s.accountApp = a
+	s.globalEnabled = conf.GlobalP2PConfig().Enabled
 	s.conf = conf.GetSpace()
 	s.accountKeys = a.MustComponent(accountservice.CName).(accountservice.Service).Account()
 	s.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
@@ -177,7 +180,6 @@ func (s *service) Init(a *app.App) (err error) {
 	s.accountRoutes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	s.peerService = a.MustComponent(peerservice.CName).(peerservice.PeerService)
-	s.deviceAddrs, _ = app.GetComponent[interface{ SetLANAddrs(string, []string) }](a)
 	localDiscovery := a.MustComponent(localdiscovery.CName).(localdiscovery.LocalDiscovery)
 	localDiscovery.SetNotifier(s)
 	s.peerDiscoveryObserver = lookupPeerDiscoveryObserver(a)
@@ -430,13 +432,23 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 		}
 		deps.AccountService = &customAccountService{acc}
 	}
-	storageCtx := ctx
-	if s.discoveryKeys != nil && id == s.techSpaceExchangeInfo().id {
-		// An incoming request may start this cache load before the account's own
-		// opener. Every Tech Space storage read must consult its responsible replicas.
-		storageCtx = peermanager.WithAllReplicas(ctx)
+	factory := s.commonSpace
+	accountSpace := s.accountApp != nil && (ctx.Value(accountBootstrapKey{}) == true || id == s.techSpaceExchangeInfo().id)
+	accountBootstrap := s.accountApp != nil && (s.globalEnabled || accountSpace)
+	if accountBootstrap {
+		// The stock Space factory creates its own child from this per-Space registry.
+		// This parent only supplies lookups, so the shared pool keeps its original lifecycle.
+		local := s.accountApp.ChildApp()
+		if s.globalEnabled {
+			local.Register(&spacePeerPool{Service: app.MustComponent[pool.Service](s.accountApp), space: id, routes: s.accountRoutes})
+		}
+		local.Register(&accountSpaceStorage{SpaceStorageProvider: s.spaceStorageProvider, service: s, deps: deps, checkReplicas: accountSpace})
+		factory = commonspace.New()
+		if err = factory.Init(local); err != nil {
+			return nil, err
+		}
 	}
-	cc, err := s.commonSpace.NewSpace(storageCtx, id, deps)
+	cc, err := factory.NewSpace(ctx, id, deps)
 
 	if err != nil {
 		return
@@ -453,6 +465,9 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 	ns, err := newAnySpace(cc, kvObserver)
 	if err != nil {
 		return
+	}
+	if accountSpace && id == s.techSpaceExchangeInfo().id {
+		ns.accountCore = s
 	}
 	if err = ns.Init(ctx); err != nil {
 		return

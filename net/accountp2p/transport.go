@@ -32,7 +32,7 @@ type globalConfig interface {
 	GetRepoPath() string
 }
 
-// Transport checks the account identity before peerservice can create a serving peer.
+// Transport verifies the selected account before handing a connection to the connector.
 type Transport struct {
 	inner           iroh.Iroh
 	cfg             config.GlobalP2P
@@ -45,18 +45,12 @@ type Transport struct {
 	wg              sync.WaitGroup
 }
 
-func (t *Transport) Name() string                     { return transport.IrohCName }
+func (t *Transport) Name() string                     { return CName + ".transport" }
 func (t *Transport) SetAccepter(a transport.Accepter) { t.inner.SetAccepter(a) }
 
 func (t *Transport) Init(a *app.App) error {
 	t.cfg = app.MustComponent[globalConfig](a).GlobalP2PConfig()
 	if !t.cfg.Enabled {
-		return nil
-	}
-	// The iroh-only dial capability was introduced alongside the relay
-	// origin restriction. Older pinned transports remain inert.
-	if _, err := app.GetComponent[irohDialer](a); err != nil {
-		t.cfg.Enabled = false
 		return nil
 	}
 	t.account = app.MustComponent[accountservice.Service](a).Account().SignKey.GetPublic()
@@ -102,8 +96,7 @@ func (t *Transport) Dial(ctx context.Context, ticket string) (transport.MultiCon
 	if !t.active.Load() {
 		return nil, iroh.ErrNotRunning
 	}
-	// Tickets in the address book are also an input boundary: cached/manual
-	// dials must obey the same relay allowlist as freshly resolved records.
+	// Check the relay allowlist again at dial time, including cached tickets.
 	if len(ticket) > 2048 {
 		return nil, errUnconfiguredRelay
 	}

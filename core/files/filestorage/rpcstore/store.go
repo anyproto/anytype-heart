@@ -405,7 +405,7 @@ func (s *store) connectOneLocalPeer(ctx context.Context, id string) (peer.Peer, 
 		}
 		return nil, nil, fmt.Errorf("dial local peer: %w", err)
 	}
-	if s.accounts != nil && strings.HasPrefix(peer.CtxPeerAddr(p.Context()), "iroh://") {
+	if s.accounts != nil && strings.HasPrefix(peer.CtxPeerAddr(p.Context()), transport.Iroh+"://") {
 		return nil, nil, errNoLocalPeers
 	}
 	conn, err := p.AcquireDrpcConn(connectCtx)

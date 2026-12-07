@@ -24,9 +24,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
-	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
-	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
@@ -162,18 +160,13 @@ func (s *techSpace) Name() (name string) {
 func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) (err error) {
 	s.techCore = techCoreSpace
 	s.objectCache = objectCache
-	needCreateAccount := create
-	if !create {
-		exists, err := s.accountObjectExists(ctx)
-		if err != nil {
-			return err
-		}
-		needCreateAccount = !exists
+	if create {
+		err = s.accountObjectCreate(ctx)
+	} else {
+		err = s.openAccountObject(ctx)
 	}
-	if needCreateAccount {
-		if err = s.accountObjectCreate(ctx); err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
 
 	go func() {
@@ -232,17 +225,23 @@ func (s *techSpace) SpaceViewExists(ctx context.Context, spaceId string) (exists
 	return getErr == nil, nil
 }
 
-func (s *techSpace) accountObjectExists(ctx context.Context) (exists bool, err error) {
+func (s *techSpace) openAccountObject(ctx context.Context) error {
 	objId, err := s.AccountObjectId()
 	if err != nil {
-		return
+		return err
 	}
-	ctx = peer.CtxWithPeerId(peermanager.WithAllReplicas(ctx), peer.CtxResponsiblePeers)
-	_, getErr := s.objectCache.GetObject(ctx, objId)
-	if errors.Is(getErr, treechangeproto.ErrTreeAbsent) {
-		return false, nil
+	ctx = peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers)
+	open := func(call context.Context) error {
+		_, err := s.objectCache.GetObject(call, objId)
+		return err
 	}
-	return getErr == nil, getErr
+	getErr := open(ctx)
+	if recovery, ok := s.techCore.(interface {
+		RecoverAccountObject(context.Context, error, func(context.Context) error) error
+	}); ok && getErr != nil {
+		getErr = recovery.RecoverAccountObject(ctx, getErr, open)
+	}
+	return getErr
 }
 
 func (s *techSpace) GetSpaceView(ctx context.Context, spaceId string) (SpaceView, error) {

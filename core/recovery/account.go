@@ -4,8 +4,8 @@ import (
 	"errors"
 
 	"github.com/anyproto/any-sync/commonspace"
-	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net"
 
 	"github.com/anyproto/anytype-heart/pb"
 )
@@ -33,6 +33,11 @@ func (t *Tracker) OnTechSpaceId(id string) {
 // is folded here: it is the account fetch. Regular spaces get their Pulling
 // state from the space state machine.
 func (t *Tracker) ObservePullEvent(ev commonspace.PullEvent) {
+	t.ObserveAccountSpacePull(ev, false)
+}
+
+// ObserveAccountSpacePull records a SpacePull on the exact authenticated account connection.
+func (t *Tracker) ObserveAccountSpacePull(ev commonspace.PullEvent, sibling bool) {
 	defer containTelemetry("pull event")
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -52,7 +57,7 @@ func (t *Tracker) ObservePullEvent(ev commonspace.PullEvent) {
 		t.account.fetchPeer = ""
 		t.markLocked(t.accountFetchStartedLocked(ev.SpaceId, ""), nil)
 	case commonspace.PullEventAttempt:
-		if obs, ok := any(ev).(interface{ TransportScheme() string }); ok && obs.TransportScheme() == "iroh" {
+		if sibling {
 			t.account.siblingAttempt = true
 		}
 		t.account.fetchPeer = ev.PeerId
@@ -66,7 +71,7 @@ func (t *Tracker) ObservePullEvent(ev commonspace.PullEvent) {
 		// Even an aggregate Tech Space miss can precede a valid pre-Tech migration.
 		// The account startup result owns the final verdict after that fallback.
 		if errors.Is(failure, spacesyncproto.ErrSpaceMissing) {
-			failure = peermanager.ErrSourcesUnavailable
+			failure = net.ErrUnableToConnect
 		}
 		info := classifyAccount(failure)
 		if info == nil {

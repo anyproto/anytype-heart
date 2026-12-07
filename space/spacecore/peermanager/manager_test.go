@@ -12,7 +12,6 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/ocache"
-	readmanager "github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
@@ -248,26 +247,19 @@ func TestFirstPullDemandsNewlyDiscoveredFifthDevice(t *testing.T) {
 	require.Equal(t, []peer.Peer{conn.fifth}, <-result)
 }
 
-func TestAccountObjectTriesAnotherResponsibleReplica(t *testing.T) {
-	for _, initialErr := range []error{fmt.Errorf("legacy ambiguous result"), fmt.Errorf("storage I/O")} {
-		f := newFixtureManager(t, "tech")
-		f.cm.responsibleNodeIds = []string{"first", "second"}
-		first, second := newTestPeer("first"), newTestPeer("second")
-		first.ctx, second.ctx = context.Background(), context.Background()
-		f.cm.responsiblePeers = []peer.Peer{first}
-		f.pool.EXPECT().Get(gomock.Any(), "second").Return(second, nil)
-		ctx := readmanager.WithAllReplicas(t.Context())
-		var seen []string
-		err := readmanager.ReadSources(ctx, f.cm, []peer.Peer{first}, false, fmt.Errorf("authoritative absence"), func(_ context.Context, p peer.Peer) error {
-			seen = append(seen, p.Id())
-			if p == first {
-				return initialErr
-			}
-			return nil
-		})
-		require.NoError(t, err)
-		require.Equal(t, []string{"first", "second"}, seen)
-	}
+func TestOrdinarySpacePullDoesNotDialAdditionalNodeReplicas(t *testing.T) {
+	f := newFixtureManager(t, "ordinary")
+	other := newTestPeer("second")
+	f.cm.responsibleNodeIds = []string{"first", other.Id()}
+	f.cm.responsibleNodeIdsUpdated.Store(time.Now())
+	tried := map[string]bool{"first": true}
+	peers, err := f.cm.MoreSpacePullPeers(t.Context(), tried, false)
+	require.NoError(t, err)
+	require.Empty(t, peers)
+	f.pool.EXPECT().Get(gomock.Any(), other.Id()).Return(other, nil)
+	peers, err = f.cm.MoreSpacePullPeers(t.Context(), tried, true)
+	require.NoError(t, err)
+	require.Equal(t, []peer.Peer{other}, peers)
 }
 
 func newTestPeer(id string) *testPeer {

@@ -31,7 +31,7 @@ import (
 
 	"errors"
 	"fmt"
-	syncpeers "github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -311,7 +311,7 @@ func (s *service) Run(ctx context.Context) (err error) {
 
 func (s *service) createTechSpaceForOldAccounts(ctx context.Context) (err error) {
 	// check if we have a personal space
-	_, err = s.spaceCore.Get(syncpeers.WithAllReplicas(ctx), s.personalSpaceId)
+	_, err = s.spaceCore.Get(spacecore.WithAccountBootstrap(ctx), s.personalSpaceId)
 	if err != nil {
 		// then we don't have a personal space, so we have nothing, sorry, there is no point in creating tech space
 		return fmt.Errorf("init tech space: %w", err)
@@ -392,7 +392,7 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 			return historyErr
 		}
 		if prior {
-			return fmt.Errorf("existing tech space unavailable: %w", syncpeers.ErrSourcesUnavailable)
+			return fmt.Errorf("existing tech space unavailable: %w", net.ErrUnableToConnect)
 		}
 		err = s.createTechSpaceForOldAccounts(ctx)
 		if err != nil {

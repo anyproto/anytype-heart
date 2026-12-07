@@ -20,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/headsync"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/transport"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
@@ -617,7 +618,7 @@ func (n *clientPeerManager) getLocalPeer(peerId string) (peer.Peer, error) {
 	defer cancel()
 	p, err := n.p.pool.Get(ctx, peerId)
 	if err == nil {
-		if n.p.accounts != nil && strings.HasPrefix(peer.CtxPeerAddr(p.Context()), "iroh://") {
+		if n.p.accounts != nil && strings.HasPrefix(peer.CtxPeerAddr(p.Context()), transport.Iroh+"://") {
 			return nil, errors.New("local route unavailable")
 		}
 		return p, nil
@@ -755,24 +756,14 @@ func (n *clientPeerManager) Close(ctx context.Context) (err error) {
 	return
 }
 
-func (n *clientPeerManager) TreeStageDirectory() string {
-	if n.p == nil {
-		return ""
-	}
-	return n.p.stageDirectory
-}
-
 func (n *clientPeerManager) AccountSourcesEnabled() bool {
 	return n.p != nil && n.p.AccountSourcesEnabled()
 }
 
-// MoreAccountPeers waits for the selected connection's outbound v2 result;
+// MoreSpacePullPeers waits for the selected connection's outbound v2 result;
 // identity authentication alone says nothing about the remote's holdings.
-func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[string]bool, pull bool) ([]peer.Peer, error) {
+func (n *clientPeerManager) MoreSpacePullPeers(ctx context.Context, tried map[string]bool, checkReplicas bool) ([]peer.Peer, error) {
 	global := n.AccountSourcesEnabled() && n.p.accounts != nil
-	if !global && !peermanager.RequiresAllReplicas(ctx) {
-		return nil, nil
-	}
 	n.Lock()
 	var ready []peer.Peer
 	for _, p := range n.responsiblePeers {
@@ -785,9 +776,9 @@ func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[stri
 		return ready, nil
 	}
 	if global {
-		current, _ := n.p.accounts.Peers(n.spaceId, pull)
+		current, _ := n.p.accounts.Peers(n.spaceId, true)
 		for _, p := range current {
-			if !tried["iroh://"+p.Id()] {
+			if !tried[transport.Iroh+"://"+p.Id()] {
 				ready = append(ready, p)
 			}
 		}
@@ -796,7 +787,10 @@ func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[stri
 		}
 	}
 	var dialErr error
-	ids := n.getNodeIds()
+	var ids []string
+	if checkReplicas {
+		ids = n.getNodeIds()
+	}
 	for _, id := range ids {
 		if tried[id] || tried["dial://"+id] {
 			continue
@@ -820,23 +814,10 @@ func (n *clientPeerManager) MoreAccountPeers(ctx context.Context, tried map[stri
 	}
 	skip := make(map[string]bool)
 	for key := range tried {
-		if id, ok := strings.CutPrefix(key, "iroh://"); ok {
+		if id, ok := strings.CutPrefix(key, transport.Iroh+"://"); ok {
 			skip[id] = true
 		}
 	}
-	peers, err := n.p.accounts.More(ctx, n.spaceId, skip, pull, n.p.connector)
+	peers, err := n.p.accounts.More(ctx, n.spaceId, skip, true, n.p.connector)
 	return peers, errors.Join(err, dialErr)
-}
-
-func (n *clientPeerManager) AccountReadPeer(id string) peer.Peer {
-	if n.p == nil || n.p.accounts == nil {
-		return nil
-	}
-	peers, _ := n.p.accounts.Peers(n.spaceId, false)
-	for _, p := range peers {
-		if p.Id() == id {
-			return p
-		}
-	}
-	return nil
 }

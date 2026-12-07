@@ -5,6 +5,7 @@ import (
 
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 
 	"github.com/anyproto/anytype-heart/space/spacecore/storage/anystorage"
@@ -32,6 +33,14 @@ type CorruptedBackup = anystorage.CorruptedBackup
 // storageService is a proxy for the actual storage implementation
 type storageService struct {
 	ClientStorage
+}
+
+type ACLStorageCreator interface {
+	CreateSpaceStorageWithACL(context.Context, spacestorage.SpaceStorageCreatePayload, []list.StorageRecord) (spacestorage.SpaceStorage, error)
+}
+
+func (s *storageService) CreateSpaceStorageWithACL(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload, records []list.StorageRecord) (spacestorage.SpaceStorage, error) {
+	return s.ClientStorage.(ACLStorageCreator).CreateSpaceStorageWithACL(ctx, payload, records)
 }
 
 func New() ClientStorage {

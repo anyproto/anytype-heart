@@ -3,7 +3,6 @@ package filestorage
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -37,16 +36,6 @@ import (
 	"go.uber.org/mock/gomock"
 	"storj.io/drpc"
 )
-
-type fileDialSupport struct{}
-
-func (fileDialSupport) SetIrohAccepter(func(peer.Peer) error) {}
-
-func (fileDialSupport) Name() string        { return "test.irohdial" }
-func (fileDialSupport) Init(*app.App) error { return nil }
-func (fileDialSupport) DialIroh(context.Context, string) (peer.Peer, error) {
-	return nil, errors.New("unused")
-}
 
 type fileSpaceList struct{ storage.ClientStorage }
 
@@ -89,7 +78,7 @@ func makeFileDevice(t *testing.T, relay string, account crypto.PrivKey, label st
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = flat.Close() })
 	require.NoError(t, flat.Add(ctx, []blocks.Block{d.block}))
-	a := new(app.App).Register(w).Register(cfg).Register(nodes).Register(fileDialSupport{}).Register(secureservice.New()).Register(d.server).Register(tr)
+	a := new(app.App).Register(w).Register(cfg).Register(nodes).Register(secureservice.New()).Register(d.server).Register(tr)
 	tr.SetAccepter(d.incoming)
 	require.NoError(t, a.Start(ctx))
 	t.Cleanup(func() { _ = a.Close(context.Background()) })

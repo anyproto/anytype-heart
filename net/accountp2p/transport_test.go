@@ -28,16 +28,6 @@ import (
 	"github.com/anyproto/anytype-heart/pb"
 )
 
-type testDialSupport struct{}
-
-func (testDialSupport) SetIrohAccepter(func(peer.Peer) error) {}
-
-func (testDialSupport) Name() string        { return "test.irohdial" }
-func (testDialSupport) Init(*app.App) error { return nil }
-func (testDialSupport) DialIroh(context.Context, string) (peer.Peer, error) {
-	return nil, errors.New("unused")
-}
-
 type incoming chan transport.MultiConn
 
 func (c incoming) Accept(mc transport.MultiConn) error { c <- mc; return nil }
@@ -70,7 +60,7 @@ func startEndpoint(t *testing.T, identity crypto.PrivKey, relay string, enabled 
 	n.EXPECT().Run(gomock.Any()).Return(nil)
 	n.EXPECT().Close(gomock.Any()).Return(nil)
 	n.EXPECT().NodeTypes(gomock.Any()).Return(nil).AnyTimes()
-	a := new(app.App).Register(w).Register(cfg).Register(n).Register(testDialSupport{}).Register(secureservice.New()).Register(tr)
+	a := new(app.App).Register(w).Register(cfg).Register(n).Register(secureservice.New()).Register(tr)
 	require.NoError(t, a.Start(context.Background()))
 	t.Cleanup(func() { require.NoError(t, a.Close(context.Background())) })
 	if enabled {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/secureservice/handshake"
+	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/nodeconf"
 
 	"github.com/anyproto/anytype-heart/pb"
@@ -166,7 +167,7 @@ func (t *Tracker) peerLocked(id string) *peerState {
 }
 
 func (t *Tracker) transportPeerLocked(ev peerobserver.Event) *peerState {
-	if ev.Scheme != "iroh" {
+	if ev.Scheme != transport.Iroh {
 		return t.peerLocked(ev.PeerId)
 	}
 	key := ev.PeerId + "\x00iroh"
@@ -209,7 +210,7 @@ func (t *Tracker) connectedLocked(ev peerobserver.Event) {
 	p.open++
 	p.dialAttempts = 0
 	p.lastError = nil
-	if ev.Scheme == "iroh" {
+	if ev.Scheme == transport.Iroh {
 		ev.Addr = ""
 	}
 	p.lastTransport = ev.Scheme

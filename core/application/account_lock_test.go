@@ -11,8 +11,6 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/application/accountdirlock"
 	"github.com/anyproto/anytype-heart/pb"
-	"github.com/anyproto/anytype-heart/space/spacecore/peermanager"
-	"github.com/stretchr/testify/require"
 )
 
 func randomAccountID(t *testing.T) string {
@@ -50,24 +48,6 @@ func TestSwitchAccountLeaseKeepsCurrentLeaseWhenTargetIsLocked(t *testing.T) {
 	if _, err = accountdirlock.Acquire(context.Background(), root, currentID, "contender"); !errors.Is(err, accountdirlock.ErrLocked) {
 		t.Fatalf("current account lease is no longer held: %v", err)
 	}
-}
-
-func TestAccountStageReclamationRequiresExclusiveLease(t *testing.T) {
-	root, id := t.TempDir(), randomAccountID(t)
-	owner, err := newAccountLease(t.Context(), root, id)
-	require.NoError(t, err)
-	dir := filepath.Join(peermanager.AccountTreeStageDirectory(owner.AccountDir()), "in-flight")
-	require.NoError(t, os.MkdirAll(dir, 0700))
-	wal := filepath.Join(dir, "tree.db-wal")
-	require.NoError(t, os.WriteFile(wal, []byte("partial"), 0600))
-	_, err = newAccountLease(t.Context(), root, id)
-	require.ErrorIs(t, err, accountdirlock.ErrLocked)
-	require.FileExists(t, wal)
-	require.NoError(t, owner.Release())
-	reopened, err := newAccountLease(t.Context(), root, id)
-	require.NoError(t, err)
-	defer reopened.Release()
-	require.NoDirExists(t, dir)
 }
 
 func TestStopReleasesAccountLease(t *testing.T) {

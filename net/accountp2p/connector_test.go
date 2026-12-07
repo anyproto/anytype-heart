@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
-	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,27 +90,22 @@ func TestConnectivityRecoveryClearsOldBackoff(t *testing.T) {
 }
 
 type heldDial struct {
-	irohDialer
 	entered, release chan struct{}
 }
 
-func (d heldDial) DialIroh(context.Context, string) (peer.Peer, error) {
+func (d heldDial) dial(context.Context, string, string) (peer.Peer, error) {
 	close(d.entered)
 	<-d.release
 	return nil, fmt.Errorf("previous path closed")
 }
 
-type addressSink struct{ peerservice.PeerService }
-
-func (addressSink) SetPeerAddrs(string, []string) {}
 func TestLateDialCannotBackOffCurrentRoute(t *testing.T) {
 	for _, event := range []string{"network", "ticket"} {
 		t.Run(event, func(t *testing.T) {
 			_, s := New()
-			s.peerService = addressSink{}
 			s.tickets["peer"] = "old"
 			d := heldDial{entered: make(chan struct{}), release: make(chan struct{})}
-			s.dialer = d
+			s.dialPeer = d.dial
 			id, demand, _ := s.nextDial()
 			done := make(chan struct{})
 			go func() { defer close(done); s.dial(t.Context(), id, demand) }()
@@ -148,12 +142,11 @@ func (p *retryDevice) Close() error {
 func (*retryDevice) IsClosed() bool { return false }
 
 type retryDial struct {
-	irohDialer
 	p     peer.Peer
 	calls []time.Time
 }
 
-func (d *retryDial) DialIroh(context.Context, string) (peer.Peer, error) {
+func (d *retryDial) dial(context.Context, string, string) (peer.Peer, error) {
 	d.calls = append(d.calls, time.Now())
 	if len(d.calls) == 1 {
 		return nil, errors.New("route briefly unavailable")
@@ -175,7 +168,7 @@ func TestPendingFifthDeviceRetriesAtBackoffExpiry(t *testing.T) {
 			skip[id] = true
 		}
 		d := &retryDial{p: &retryDevice{done: make(chan struct{})}}
-		s.dialer = d
+		s.dialPeer = d.dial
 		ctx, cancel := context.WithCancel(t.Context())
 		s.wg.Go(func() { s.connectLoop(ctx) })
 		start := time.Now()

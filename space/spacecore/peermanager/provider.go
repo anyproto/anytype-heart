@@ -19,9 +19,7 @@ Scope: global
 
 import (
 	"context"
-	"path/filepath"
 
-	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"slices"
 	"sync"
 
@@ -35,7 +33,6 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
-	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
 // DeviceNetworkStateCName mirrors core/device.CName; importing the package
@@ -60,14 +57,11 @@ type networkConnectivity interface {
 	IsOffline() bool
 }
 
-func AccountTreeStageDirectory(repo string) string { return filepath.Join(repo, ".tree-stages") }
-
 type provider struct {
-	stageDirectory string
-	pool           pool.Pool
-	peerStore      peerstore.PeerStore
-	accounts       *peerstore.AccountRoutes
-	connector      interface {
+	pool      pool.Pool
+	peerStore peerstore.PeerStore
+	accounts  *peerstore.AccountRoutes
+	connector interface {
 		Demand(context.Context, map[string]bool) (peer.Peer, error)
 		Enabled() bool
 	}
@@ -120,9 +114,6 @@ func (p *provider) StatId() string { return CName }
 func (p *provider) StatType() string { return CName }
 
 func (p *provider) Init(a *app.App) (err error) {
-	if conf, err := app.GetComponent[*config.Config](a); err == nil && conf.GetRepoPath() != "" {
-		p.stageDirectory = AccountTreeStageDirectory(conf.GetRepoPath())
-	}
 	p.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	poolService := a.MustComponent(pool.CName).(pool.Service)
 	p.pool = poolService
@@ -232,14 +223,4 @@ func (p *provider) StreamPeerPool() pool.Pool {
 	return p.pool
 }
 
-func (p *provider) ExpectedACLHead(ctx context.Context) string {
-	return spacedomain.ExpectedACLHead(ctx)
-}
 func (p *provider) AccountSourcesEnabled() bool { return p.connector != nil && p.connector.Enabled() }
-
-func (p *provider) PendingAccountPull(space string) func() {
-	if p.AccountSourcesEnabled() && p.accounts != nil {
-		return p.accounts.Pending(space)
-	}
-	return func() {}
-}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -41,6 +42,29 @@ func newCreatePayload(t *testing.T) spacestorage.SpaceStorageCreatePayload {
 	})
 	require.NoError(t, err)
 	return payload
+}
+
+func TestSpaceGrantAndRootShareOneCommit(t *testing.T) {
+	s := newTestService(t)
+	ctx := t.Context()
+	payload := newCreatePayload(t)
+	duplicate := list.StorageRecord{Id: payload.AclWithId.Id, Order: 2}
+	_, err := s.CreateSpaceStorageWithACL(ctx, payload, []list.StorageRecord{duplicate})
+	require.Error(t, err)
+	_, err = s.WaitSpaceStorage(ctx, payload.SpaceHeaderWithId.Id)
+	require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+	record := list.StorageRecord{Id: "granted", PrevId: payload.AclWithId.Id, Order: 2, RawRecord: []byte("validated history")}
+	st, err := s.CreateSpaceStorageWithACL(ctx, payload, []list.StorageRecord{record})
+	require.NoError(t, err)
+	require.NoError(t, st.Close(ctx))
+	st, err = s.WaitSpaceStorage(ctx, payload.SpaceHeaderWithId.Id)
+	require.NoError(t, err)
+	defer st.Close(ctx)
+	acl, err := st.AclStorage()
+	require.NoError(t, err)
+	head, err := acl.Head(ctx)
+	require.NoError(t, err)
+	require.Equal(t, record.Id, head)
 }
 
 // waitForFile busy-waits until path exists, so the reader lands inside the
