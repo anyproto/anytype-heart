@@ -68,6 +68,50 @@ func TestV2CreateQuery(t *testing.T) {
 		assert.Equal(t, model.BlockContentDataviewSort_Desc, view.Sorts[0].Type)
 	})
 
+	t.Run("a gallery view's cover may be each object's own cover, which names no property", func(t *testing.T) {
+		// given: `pageCover` is what the clients store for "the object's cover"
+		fx := setup(t)
+		captured := fx.expectCreate("newSet")
+		fx.expectEtagRead("newSet")
+		want := "pageCover"
+
+		// when
+		_, err := fx.CreateQuery(context.Background(), testSpaceId, v2model.CreateQueryRequest{
+			Name:  "Chore cards",
+			Type:  "chore",
+			Views: json.RawMessage(`[{"name":"Cards","type":"gallery","cover_property":"pageCover"}]`),
+		}, false, true)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		dv := (*captured).Blocks[1].GetDataview()
+		require.NotNil(t, dv)
+		require.Len(t, dv.Views, 1)
+		assert.Equal(t, want, dv.Views[0].CoverRelationKey)
+		for _, link := range dv.RelationLinks {
+			assert.NotEqual(t, want, link.Key, "the sentinel is not a column")
+		}
+	})
+
+	t.Run("a view's cover that names a property the type lacks is still refused", func(t *testing.T) {
+		// given
+		fx := setup(t)
+
+		// when
+		_, err := fx.CreateQuery(context.Background(), testSpaceId, v2model.CreateQueryRequest{
+			Name:  "Chore cards",
+			Type:  "chore",
+			Views: json.RawMessage(`[{"name":"Cards","type":"gallery","cover_property":"nonesuch"}]`),
+		}, false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Equal(t, "/views/0/cover_property", apiErr.Issues[0].Path)
+	})
+
 	t.Run("filter naming a property the type lacks lists the actual keys (R9)", func(t *testing.T) {
 		// given
 		fx := setup(t)

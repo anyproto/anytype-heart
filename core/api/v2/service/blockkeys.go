@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 )
 
@@ -90,6 +91,10 @@ func (b *blockKeys) rewriteBlock(block map[string]any, path string) error {
 			return err
 		}
 		b.set(block, "property", prop, canonical)
+	case "link":
+		if err := b.checkLinkProperties(block, path); err != nil {
+			return err
+		}
 	case "dataview":
 		kc, err := b.canon()
 		if err != nil {
@@ -134,6 +139,36 @@ func (b *blockKeys) rewriteBlock(block map[string]any, path string) error {
 		}
 	}
 	return b.rewriteCells(block, path)
+}
+
+// checkLinkProperties holds the properties a link card the caller is adding
+// shows to the same rule as its other key slots: a built-in property the
+// space does not have is refused. The list is left as written — the codec
+// resolves it, and it also carries card parts that are not properties.
+func (b *blockKeys) checkLinkProperties(block map[string]any, path string) error {
+	shown, ok := block["properties"].([]any)
+	if !ok || !b.introduced {
+		return nil
+	}
+	kc, err := b.canon()
+	if err != nil {
+		return err
+	}
+	kc.scope = b.objectScope
+	for j, raw := range shown {
+		key, ok := raw.(string)
+		if !ok || key == "" {
+			continue
+		}
+		canonical, ambiguous := kc.canon(key)
+		if len(ambiguous) > 0 || !absentBuiltInProperty(kc.entries, canonical) {
+			continue
+		}
+		v := errKeys{}
+		return v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
+			propertyRefusalIssue(kc.entries, b.spaceId, key, fmt.Sprintf("%s/properties/%d", path, j), v))
+	}
+	return nil
 }
 
 // rewriteCells walks a table's cells: a cell is a string, null, one block

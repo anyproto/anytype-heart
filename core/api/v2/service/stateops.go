@@ -2676,6 +2676,21 @@ func (a *v2StateApplier) applySetCell(op opSetCell, opPath string) error {
 	if err := a.resolveCellValueIds(vocab, value, opPath+".value"); err != nil {
 		return err
 	}
+	// the cell's blocks are the caller's new content: their key slots resolve
+	// as an insert's do, and a built-in property the space does not have is
+	// refused before the table is re-imported
+	cellKeys := a.s.newBlockKeys(a.spaceId, a.resolvers.scope, a.viewScope())
+	cellKeys.introduced = true
+	switch cell := value.(type) {
+	case map[string]any:
+		if err := cellKeys.rewriteBlock(cell, opPath+".value"); err != nil {
+			return err
+		}
+	case []any:
+		if err := cellKeys.rewrite(cell, opPath+".value"); err != nil {
+			return err
+		}
+	}
 
 	ci, err := resolveTablePart(table, "columns", op.Col, op.TableId, opPath+".col")
 	if err != nil {

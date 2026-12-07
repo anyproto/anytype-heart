@@ -384,14 +384,18 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 	// with an id of the space. The API never installs, so a type is not
 	// created until that holds: in a space whose system properties are not
 	// indexed yet the request is refused, to be retried.
-	if first := firstRecommendedId(details); first == "" || strings.HasPrefix(first, addr.BundledRelationURLPrefix) {
+	liveEntries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("load properties of space %s: %w", spaceId, err)
+	}
+	if !regularListStartsLocal(details, liveEntries) {
 		// the system's own bookkeeping properties are not indexed here yet.
 		// Their ids are a pure function of the space and the key, so the
 		// list can name them all the same: nothing is installed, and the
 		// rows fill in when they arrive.
 		s.seedRegularListWithDerivedIds(ctx, spaceId, details)
 	}
-	if first := firstRecommendedId(details); first == "" || strings.HasPrefix(first, addr.BundledRelationURLPrefix) {
+	if !regularListStartsLocal(details, liveEntries) {
 		return nil, v2model.NewError(http.StatusServiceUnavailable, v2model.CodeSpaceLoading,
 			fmt.Sprintf("space %q is not ready for a new type yet — retry", spaceId),
 			v2model.Issue{Message: "the space's own properties (created date, creator, links) are not indexed yet, and a type's default lists are built from them"})
@@ -516,8 +520,8 @@ func (s *Service) guardTypeValueKeys(spaceId string, props map[string]json.RawMe
 			continue // the import's own refusals
 		}
 		if listKeys[entry.Key] {
-			var ids []string
-			if err := json.Unmarshal(props[key], &ids); err != nil {
+			ids, ok := stringListValue(props[key])
+			if !ok {
 				continue // the document validator owns a malformed list
 			}
 			for _, id := range ids {
@@ -543,6 +547,38 @@ func (s *Service) guardTypeValueKeys(spaceId string, props map[string]json.RawMe
 		return v2model.ValidationFailed("the type's properties name what this space does not have", issues...)
 	}
 	return nil
+}
+
+// stringListValue reads a list-valued property as the import does: an array
+// of strings, or one string standing for a one-item list.
+func stringListValue(raw json.RawMessage) ([]string, bool) {
+	var ids []string
+	if err := json.Unmarshal(raw, &ids); err == nil {
+		return ids, true
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil {
+		return []string{one}, true
+	}
+	return nil, false
+}
+
+// regularListStartsLocal reports whether ObjectCreateObjectType will take the
+// recommended lists as already filled: it does unless the regular list is
+// empty or its first id parses as a built-in's (`_br<key>`, or `rel-<key>` —
+// bundle.RelationKeyFromID), in which case it fills the defaults and installs
+// them. A `rel-<key>` id the space has live is its own (a derived id of that
+// shape is not what the middleware derives, but a store may hold one).
+func regularListStartsLocal(details *types.Struct, entries []propertyEntry) bool {
+	first := firstRecommendedId(details)
+	if first == "" || strings.HasPrefix(first, addr.BundledRelationURLPrefix) {
+		return false
+	}
+	key, err := bundle.RelationKeyFromID(first)
+	if err != nil || !bundle.HasRelation(key) {
+		return true
+	}
+	return slices.ContainsFunc(entries, func(e propertyEntry) bool { return e.Id == first })
 }
 
 // fillDefaultRecommendedLists gives a type created without property

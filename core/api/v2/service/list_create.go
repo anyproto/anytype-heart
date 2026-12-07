@@ -426,6 +426,11 @@ type viewProbe struct {
 	Columns       []sortProbe       `json:"columns"` // columns carry `property` too
 }
 
+// viewCoverFromObject is the value of a view's cover slot that names no
+// property: each card shows its object's own cover. The clients write it, so
+// a view may state it and it is never checked as a property key.
+const viewCoverFromObject = "pageCover"
+
 // collectViewPropertyKeys gathers every property key the request's filters,
 // sorts and views address, each with its JSON path. req carries the caller's
 // own spellings and canon resolves each one to the stored key the validation
@@ -464,7 +469,7 @@ func collectViewPropertyKeys(req v2model.CreateQueryRequest, canon func(string) 
 				refs = append(refs, viewKeyRef{key: canon(view.GroupBy), spelled: view.GroupBy, path: prefix + "/group_by"})
 			}
 			// a board's cover and a timeline's end are property slots too
-			if view.CoverProperty != "" {
+			if view.CoverProperty != "" && view.CoverProperty != viewCoverFromObject {
 				refs = append(refs, viewKeyRef{key: canon(view.CoverProperty), spelled: view.CoverProperty, path: prefix + "/cover_property"})
 			}
 			if view.EndProperty != "" {

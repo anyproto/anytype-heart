@@ -340,9 +340,11 @@ func TestCreateType(t *testing.T) {
 		// given — a dozen everyday names (Recipe, Book, Movie, Project…) are
 		// reserved by bundled types whether or not the space has the type,
 		// and nothing adds a built-in type to a space
+		// the stub is the server's own refusal, hint included: it names
+		// type_settings.api_key, which this tool has no argument for
 		fx := newFixture(t)
 		fx.stub("POST /v2/spaces/space1/types", 400,
-			`{"status":400,"code":"validation_failed","message":"type key belongs to a built-in type","issues":[{"path":"/properties/name","message":"\"recipe\" is the key of the built-in type \"Recipe\", which this space does not have and the API does not add","hint":"choose another key and a name of its own"}]}`)
+			`{"status":400,"code":"validation_failed","message":"type key belongs to a built-in type","issues":[{"path":"/properties/name","message":"\"recipe\" is the key of the built-in type \"Recipe\", which this space does not have and the API does not add","hint":"give the type a key of its own (type_settings.api_key), or a name that derives a different key"}]}`)
 
 		// when
 		_, err := fx.Run(ctx, "create_type", map[string]any{"space": "space1", "name": "Recipe"})

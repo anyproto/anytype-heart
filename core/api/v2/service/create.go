@@ -57,6 +57,9 @@ type docEnvelope struct {
 type querySourceEnvelope struct {
 	Types      []string `json:"types"`
 	Properties []string `json:"properties"`
+	// rewritten is set when validateQuerySource replaced an entry with the
+	// spelling the import resolves, and the body has to carry it too
+	rewritten bool
 }
 
 // typeSettingsEnvelope is the slice of §2a's type_settings the API's own
@@ -1097,6 +1100,12 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		return nil, err
 	}
 
+	// 1'. an object document does not choose the stored identity it is
+	// created under
+	if err := rejectInternalKey(spaceId, body); err != nil {
+		return nil, err
+	}
+
 	// 1a. canonicalize addressing terms (§7.5a-5): api-key slugs in the
 	// envelope's type/templateFor and in the properties map resolve to
 	// their stored spellings before validation and import; the spelling map
@@ -1145,8 +1154,16 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		return nil, err
 	}
 
+	// 1c. a property object does not take a built-in property's stored key
+	if err := rejectBuiltInRelationKey(spaceId, &envelope); err != nil {
+		return nil, err
+	}
+
 	// 2. referential validation (R9) — reject before anything is created
 	if err := s.validateDocumentRefs(ctx, spaceId, &envelope, opts, spellings, sent); err != nil {
+		return nil, err
+	}
+	if body, err = withQuerySource(body, envelope.QuerySource); err != nil {
 		return nil, err
 	}
 
@@ -1475,6 +1492,53 @@ func rejectTypeInternalKey(body []byte) error {
 		})
 }
 
+// rejectInternalKey refuses the root `internal_key` on an object create.
+//
+// The member is the stored key of a DEFINITION: on import it becomes the key
+// the new object's identity is derived from. On a type or property object it
+// would let a caller create under a built-in's reserved key — `book`,
+// `author` — which the type gate cannot see, since the document's type is the
+// system's `object_type` or `relation`. The definition endpoints mint keys;
+// this one never takes one.
+func rejectInternalKey(spaceId string, body []byte) error {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil // malformed JSON is the format validation's verdict to give
+	}
+	if _, present := root["internal_key"]; !present {
+		return nil
+	}
+	return v2model.ValidationFailed("the document carries a stored key",
+		v2model.Issue{
+			Path:    "/internal_key",
+			Message: "internal_key is the stored key of a type or property definition, and an object create does not choose one",
+		}.Hintf("drop it; define a type with %s or a property with %s, which return the key to use",
+			v2model.RefCreateType(spaceId), v2model.RefCreateProperty(spaceId)))
+}
+
+// rejectBuiltInRelationKey refuses a property object created through the
+// generic route under a built-in property's stored key: the object would
+// answer to that key as if the space had the built-in, and nothing here
+// installs one. POST /properties creates a property and returns its key.
+func rejectBuiltInRelationKey(spaceId string, envelope *docEnvelope) error {
+	if envelope.Type != bundle.TypeKeyRelation.String() {
+		return nil
+	}
+	ownerKey := bundle.RelationKeyRelationKey.String()
+	var term string
+	if err := json.Unmarshal(envelope.Properties[ownerKey], &term); err != nil || term == "" {
+		return nil // absent, or the document validator's to refuse
+	}
+	if !bundle.HasRelation(domain.RelationKey(term)) {
+		return nil
+	}
+	return v2model.ValidationFailed("a property object cannot take a built-in property's key",
+		v2model.Issue{
+			Path:    propertiesPointer(bundle.ApiSlug(ownerKey)),
+			Message: fmt.Sprintf("%q is the stored key of a built-in property, and the API does not add built-in properties to a space", term),
+		}.Hintf("create a property of your own with %s and use the key it returns", v2model.RefCreateProperty(spaceId)))
+}
+
 // mapUnmarshalError converts anyblockjson validation errors into C6 errors.
 // mapUnmarshalError is the C6 shape of a format error. kind names the
 // schema that documents the whole document ("object", "type"), or is empty
@@ -1668,10 +1732,26 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 		if err != nil {
 			return err
 		}
+		var propertyEntries []propertyEntry
 		for i, term := range source.Types {
 			path := fmt.Sprintf("/query_source/types/%d", i)
-			// a source names a type by id, or by key in its `ot-` spelling
-			key, named := bundledTypeNamed(strings.TrimPrefix(term, addr.ObjectTypeKeyToIdPrefix))
+			// a property's id in the type list would be stored as the source
+			// verbatim: a query by a property this slot never resolved
+			if strings.HasPrefix(term, addr.RelationKeyToIdPrefix) || strings.HasPrefix(term, addr.BundledRelationURLPrefix) {
+				return queryTypeSlotHoldsProperty(term, path)
+			}
+			if propertyEntries == nil {
+				if propertyEntries, err = s.liveProperties(spaceId); err != nil {
+					return err
+				}
+			}
+			if slices.ContainsFunc(propertyEntries, func(e propertyEntry) bool { return e.Id != "" && e.Id == term }) {
+				return queryTypeSlotHoldsProperty(term, path)
+			}
+			// a source names a type by id, or by key in its `type-` or `ot-`
+			// spelling
+			bare := strings.TrimPrefix(strings.TrimPrefix(term, derivedTypeIdPrefix), addr.ObjectTypeKeyToIdPrefix)
+			key, named := bundledTypeNamed(bare)
 			if !named || !dormantBundledType(key, typeEntries) {
 				continue
 			}
@@ -1687,7 +1767,12 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 		}
 		var issues []v2model.Issue
 		for i, term := range source.Properties {
-			if slices.ContainsFunc(entries, func(e propertyEntry) bool { return e.Id == term }) {
+			// a property's object id: the import reads this slot as a KEY and
+			// would create a property named after an id it does not know, so
+			// the entry becomes the stored key of the property it names
+			if at := slices.IndexFunc(entries, func(e propertyEntry) bool { return e.Id != "" && e.Id == term }); at >= 0 {
+				source.Properties[i] = entries[at].Key
+				source.rewritten = true
 				continue
 			}
 			entry, ok, ambiguous := s.resolvePropertyInput(term, entries)
@@ -1705,6 +1790,44 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 		}
 	}
 	return nil
+}
+
+// derivedTypeIdPrefix is the format's derived type id, `type-<key>`: one of
+// the spellings a type-key slot is read in, beside the platform's `ot-<key>`.
+const derivedTypeIdPrefix = "type-"
+
+// queryTypeSlotHoldsProperty refuses a property identifier in a query
+// source's type list.
+func queryTypeSlotHoldsProperty(term, path string) error {
+	return v2model.ValidationFailed("a property in the query source's type list",
+		v2model.Issue{
+			Path:    path,
+			Message: fmt.Sprintf("%q is a property's id, and query_source.types lists types", term),
+			Hint:    "to query by a property, name it by its key in query_source.properties",
+		})
+}
+
+// withQuerySource writes a query source the validation rewrote back into the
+// body the import reads.
+func withQuerySource(body []byte, source *querySourceEnvelope) ([]byte, error) {
+	if source == nil || !source.rewritten {
+		return body, nil
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	group := map[string][]string{}
+	if len(source.Types) > 0 {
+		group["types"] = source.Types
+	}
+	if len(source.Properties) > 0 {
+		group["properties"] = source.Properties
+	}
+	if fields["query_source"], err = rawJSON(group); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
 }
 
 // documentOptionSites addresses an option refusal on a create body at the

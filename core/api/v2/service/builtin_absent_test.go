@@ -513,15 +513,59 @@ func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("a query document's source type that is a built-in the space does not have is refused", func(t *testing.T) {
-		// given: no creator expectation
+		for _, spelling := range []string{"ot-book", "type-book", "book"} {
+			// given: no creator expectation
+			fx := newV2Fixture(t)
+
+			// when
+			_, err := fx.CreateObject(ctx, testSpaceId,
+				[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Books"},"query_source":{"types":["`+spelling+`"]}}`), true, true)
+
+			// then
+			requireAbsentBuiltIn(t, err, "/query_source/types/0", `is the built-in type "Book"`, v2model.RefCreateType(testSpaceId))
+		}
+	})
+
+	t.Run("a property identifier in a query document's type list is refused", func(t *testing.T) {
+		// given: Severity is live under the id rel-severity; no creator expectation
+		for _, id := range []string{"rel-author", "_brauthor", "rel-severity"} {
+			for _, dryRun := range []bool{false, true} {
+				fx := newV2Fixture(t)
+				fx.addSelectProperty(t)
+
+				// when
+				_, err := fx.CreateObject(ctx, testSpaceId,
+					[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"By author"},"query_source":{"types":["`+id+`"]}}`), dryRun, true)
+
+				// then
+				apiErr := v2Err(t, err)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Status, id)
+				assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code, id)
+				require.Len(t, apiErr.Issues, 1, id)
+				assert.Equal(t, "/query_source/types/0", apiErr.Issues[0].Path, id)
+				assert.Contains(t, apiErr.Issues[0].Message, `"`+id+`" is a property's id`)
+				assert.Contains(t, apiErr.Issues[0].Hint, "query_source.properties")
+			}
+		}
+	})
+
+	t.Run("a query document's source property given by object id is stored as that property, and none is created", func(t *testing.T) {
+		// given: Severity is live; no relation-create expectation — a mint fails the test
 		fx := newV2Fixture(t)
+		fx.addSelectProperty(t)
+		captured := fx.expectCreate("set-new")
+		fx.expectEtagRead("set-new")
+		want := []string{severityId(t, fx)}
 
 		// when
 		_, err := fx.CreateObject(ctx, testSpaceId,
-			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Books"},"query_source":{"types":["ot-book"]}}`), true, true)
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"By severity"},"query_source":{"properties":["`+want[0]+`"]}}`), false, true)
 
 		// then
-		requireAbsentBuiltIn(t, err, "/query_source/types/0", `is the built-in type "Book"`, v2model.RefCreateType(testSpaceId))
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		assert.Equal(t, want, pbtypes.GetStringList((*captured).Details, bundle.RelationKeySetOf.String()))
+		fx.mwMock.AssertNotCalled(t, "ObjectCreateRelation", mock.Anything, mock.Anything)
 	})
 
 	t.Run("a query document's source property is a lookup: an absent built-in is refused, nothing is created", func(t *testing.T) {
@@ -565,6 +609,93 @@ func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
 	})
 }
 
+// A link card's shown properties and the blocks a set_cell writes into a
+// table are references the caller introduces, like an inserted property block.
+func TestV2AbsentBuiltInInLinkCardsAndCells(t *testing.T) {
+	ctx := context.Background()
+	says := `"due_date" is the built-in property "Due date", which this space does not have`
+
+	t.Run("a link card in a new document showing an absent built-in is refused", func(t *testing.T) {
+		// given: no creator expectation
+		fx := newV2Fixture(t)
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"page","properties":{"name":"Doc"},"blocks":[{"type":"link","object_id":"obj2","properties":["name","due_date"]}]}`), true, true)
+
+		// then
+		requireAbsentBuiltIn(t, err, "/blocks/0/properties/1", `"due_date" is the built-in property "Due date"`, v2model.RefCreateProperty(testSpaceId))
+	})
+
+	t.Run("an inserted link card showing an absent built-in is refused and nothing is written", func(t *testing.T) {
+		// given
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editBaseDoc))
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"insert_blocks","blocks":[{"type":"link","object_id":"obj2","properties":["due_date"]}]}`), "", false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, says)
+	})
+
+	t.Run("an inserted link card showing the space's own properties and card parts is written", func(t *testing.T) {
+		// given: `cover` is a card part, not a property
+		fx := newV2Fixture(t)
+		fx.addSelectProperty(t)
+		fx.expectMutate(editRead(t, editBaseDoc), "headB")
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"insert_blocks","blocks":[{"type":"link","object_id":"obj2","properties":["severity","cover","type"]}]}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+	})
+
+	for name, value := range map[string]string{
+		"one block":     `{"type":"property","property":"due_date"}`,
+		"a run":         `[{"type":"paragraph","text":"cell"},{"indent":1,"type":"property","property":"due_date"}]`,
+		"a link card":   `{"type":"link","object_id":"obj2","properties":["due_date"]}`,
+		"by stored key": `{"type":"property","property":"dueDate"}`,
+	} {
+		t.Run("set_cell content on an absent built-in is refused and nothing is written: "+name, func(t *testing.T) {
+			// given
+			fx := newV2Fixture(t)
+			fx.expectMutate(editRead(t, editTableDoc))
+
+			// when
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+				patchBody(`{"op":"set_cell","table_id":"tblOne1","row":"rowB","col":"colB","value":`+value+`}`), "", false, true)
+
+			// then
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+			assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+			require.NotEmpty(t, apiErr.Issues)
+			assert.Contains(t, apiErr.Issues[0].Message, `is the built-in property "Due date", which this space does not have`)
+		})
+	}
+
+	t.Run("set_cell content on a property the space has is written", func(t *testing.T) {
+		// given
+		fx := newV2Fixture(t)
+		fx.addSelectProperty(t)
+		fx.expectMutate(editRead(t, editTableDoc), "headB")
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_cell","table_id":"tblOne1","row":"rowB","col":"colB","value":{"type":"property","property":"severity"}}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+	})
+}
+
 func TestV2TypeDocumentValuesAndLists(t *testing.T) {
 	ctx := context.Background()
 
@@ -583,21 +714,55 @@ func TestV2TypeDocumentValuesAndLists(t *testing.T) {
 	})
 
 	t.Run("a raw recommended list takes live property ids of the space only", func(t *testing.T) {
-		for _, dryRun := range []bool{false, true} {
-			// given: no middleware expectation — the built-in id must not reach it
-			fx := newV2Fixture(t)
+		// a list arrives as an array or, as the import reads it, as one string
+		for _, tc := range []struct{ list, value, id string }{
+			{"recommendedRelations", `["_brauthor"]`, "_brauthor"},
+			{"recommendedRelations", `"rel-author"`, "rel-author"},
+			{"recommendedRelations", `["rel-author"]`, "rel-author"},
+			{"recommendedFeaturedRelations", `"_brauthor"`, "_brauthor"},
+			{"recommendedHiddenRelations", `"_brauthor"`, "_brauthor"},
+			{"recommendedFileRelations", `"_brauthor"`, "_brauthor"},
+		} {
+			for _, dryRun := range []bool{false, true} {
+				// given: no middleware expectation — the built-in id must not reach it
+				fx := newV2Fixture(t)
 
-			// when
-			_, err := fx.CreateType(ctx, testSpaceId,
-				[]byte(`{"kind":"object_type","properties":{"name":"Sprint","recommendedRelations":["_brauthor"]}}`), dryRun, true)
+				// when
+				_, err := fx.CreateType(ctx, testSpaceId,
+					[]byte(`{"kind":"object_type","properties":{"name":"Sprint","`+tc.list+`":`+tc.value+`}}`), dryRun, true)
 
-			// then
-			apiErr := v2Err(t, err)
-			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
-			require.Len(t, apiErr.Issues, 1)
-			assert.Equal(t, "/properties/recommendedRelations", apiErr.Issues[0].Path)
-			assert.Contains(t, apiErr.Issues[0].Message, `"_brauthor" is not the id of a`)
-			assert.Contains(t, apiErr.Issues[0].Hint, "type_settings.property_definitions")
+				// then
+				apiErr := v2Err(t, err)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Status, tc)
+				require.Len(t, apiErr.Issues, 1, tc)
+				assert.Equal(t, "/properties/"+tc.list, apiErr.Issues[0].Path)
+				assert.Contains(t, apiErr.Issues[0].Message, `"`+tc.id+`" is not the id of a`)
+				assert.Contains(t, apiErr.Issues[0].Hint, "type_settings.property_definitions")
+			}
+		}
+	})
+
+	t.Run("the middleware's own reading decides whether the regular list is filled", func(t *testing.T) {
+		live := []propertyEntry{{Id: "rel-author", Key: "author"}}
+		list := func(ids ...string) *types.Struct {
+			return &types.Struct{Fields: map[string]*types.Value{
+				bundle.RelationKeyRecommendedRelations.String(): pbtypes.StringList(ids),
+			}}
+		}
+		for _, tc := range []struct {
+			name    string
+			details *types.Struct
+			entries []propertyEntry
+			want    bool
+		}{
+			{"empty", list(), live, false},
+			{"a built-in url", list("_brauthor"), live, false},
+			{"a built-in's rel- id the space does not have", list("rel-author"), nil, false},
+			{"the same id, live in the space", list("rel-author"), live, true},
+			{"an id of the space", list("bafyreiabc"), nil, true},
+			{"a rel- id that names no built-in", list("rel-6a8f2c1d9e4b7a3f5c2d8e66"), nil, true},
+		} {
+			assert.Equal(t, tc.want, regularListStartsLocal(tc.details, tc.entries), tc.name)
 		}
 	})
 
@@ -665,5 +830,103 @@ func TestV2CarriedValueByStoredSpelling(t *testing.T) {
 			assert.NotEqual(t, before, details.GetInt64(bundle.RelationKeyDueDate))
 			assert.False(t, details.Has("due_date"))
 		})
+	}
+}
+
+// The generic object route creates under the system types `object_type` and
+// `relation`, which the type gate lets through: it must not also let the
+// caller choose the stored identity the definition is created under.
+func TestV2ObjectCreateDoesNotMintADefinitionIdentity(t *testing.T) {
+	ctx := context.Background()
+
+	for name, body := range map[string]string{
+		"a type object under a built-in type's key":   `{"formatVersion":"2.0","type":"object_type","internal_key":"book","properties":{"name":"Book"}}`,
+		"a page that states a stored key":             `{"formatVersion":"2.0","type":"page","internal_key":"anything","properties":{"name":"Doc"}}`,
+		"a property object stating a stored root key": `{"formatVersion":"2.0","type":"relation","internal_key":"author","properties":{"name":"Author"}}`,
+	} {
+		t.Run("internal_key is refused: "+name, func(t *testing.T) {
+			for _, dryRun := range []bool{false, true} {
+				// given: no creator expectation — a create fails the test
+				fx := newV2Fixture(t)
+
+				// when
+				_, err := fx.CreateObject(ctx, testSpaceId, []byte(body), dryRun, true)
+
+				// then
+				apiErr := v2Err(t, err)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+				assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+				require.Len(t, apiErr.Issues, 1)
+				assert.Equal(t, "/internal_key", apiErr.Issues[0].Path)
+				assert.Contains(t, apiErr.Issues[0].SeeAlso, v2model.RefCreateType(testSpaceId))
+				assert.Contains(t, apiErr.Issues[0].SeeAlso, v2model.RefCreateProperty(testSpaceId))
+			}
+		})
+	}
+
+	t.Run("a property object under a built-in property's key is refused", func(t *testing.T) {
+		for _, key := range []string{"author", "dueDate"} {
+			for _, dryRun := range []bool{false, true} {
+				// given: no creator expectation — a create fails the test
+				fx := newV2Fixture(t)
+
+				// when
+				_, err := fx.CreateObject(ctx, testSpaceId,
+					[]byte(`{"formatVersion":"2.0","type":"relation","properties":{"name":"Mine","relation_key":"`+key+`"}}`), dryRun, true)
+
+				// then
+				apiErr := v2Err(t, err)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Status, key)
+				assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code, key)
+				require.Len(t, apiErr.Issues, 1, key)
+				assert.Equal(t, "/properties/relation_key", apiErr.Issues[0].Path, key)
+				assert.Contains(t, apiErr.Issues[0].Message, `"`+key+`" is the stored key of a built-in property`)
+				assert.Contains(t, apiErr.Issues[0].SeeAlso, v2model.RefCreateProperty(testSpaceId))
+				assert.NotContains(t, apiErr.Issues[0].Message+apiErr.Issues[0].Hint, "install")
+			}
+		}
+	})
+}
+
+// severityId is the object id of the fixture's live Severity property.
+func severityId(t *testing.T, fx *v2Fixture) string {
+	t.Helper()
+	entries, err := fx.liveProperties(testSpaceId)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		if entry.Key == "severity" {
+			require.NotEmpty(t, entry.Id)
+			return entry.Id
+		}
+	}
+	t.Fatal("the fixture has no live severity property")
+	return ""
+}
+
+// A view-only type PATCH with option consent creates the option names its
+// filters carry BEFORE the view edit, so the edit is checked first: a view
+// that is refused must not leave an option behind.
+func TestV2TypeViewOpRefusedBeforeItsOptionsAreCreated(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		// given: Sun Needs is a live select with no option "Scorching"; the
+		// space does not have Due date. No option-create expectation — the
+		// middleware mock fails the test on any call it was not told of.
+		fx := newTypeOpsFixture(t)
+		committed := fx.expectTypeViewEdit(typeReadWithViews(viewWithColumns("v-a", "All", "name", "sun_needs")))
+
+		// when
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "",
+			opsBody(`{"op":"update_view","view":"v-a","set":{"filters":[`+
+				`{"property":"sun_needs","condition":"in","value":["Scorching"]},`+
+				`{"property":"due_date","condition":"not_empty"}]}}`), dryRun, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, `"due_date" is the built-in property "Due date", which this space does not have`)
+		assert.Nil(t, *committed, "the view edit was not committed")
+		fx.mwMock.AssertNotCalled(t, "ObjectCreateRelationOption", mock.Anything, mock.Anything)
 	}
 }
