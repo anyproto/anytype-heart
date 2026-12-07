@@ -155,6 +155,9 @@ type v2StateApplier struct {
 	// ignored date preset from an update_view filter edit);
 	// applyPatchOps surfaces them on the EditResult.
 	warnings []v2model.Issue
+	// preservedWarned are the bound properties whose untouched built-in
+	// value this PATCH has already said (warnPreserved)
+	preservedWarned map[string]bool
 	// spaceLinkExp expands the space reference of a cross-space object link
 	// in any text this PATCH imports. One per PATCH: its census read and its
 	// per-reference warnings are request-scoped (spacelinks.go).
@@ -1164,6 +1167,9 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 	}
 	var issues []v2model.Issue
 	var known []string
+	// the type's properties that stand for a built-in's value on this object
+	// (property_binding.go), by the type the object has at this op
+	bindings := a.bindings()
 
 	// checkKey is the shared key validation (envelope keys, output-only,
 	// unknown with did-you-mean); false = the key is unusable.
@@ -1190,6 +1196,12 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			entries, err := a.propEntries() // primed once per PATCH (§7.5a-2)
 			if err != nil {
 				issues = append(issues, v2model.Issue{Path: path, Message: err.Error()})
+				return false
+			}
+			// a built-in value the type's own property stands for, or is
+			// kept apart from, is not addressed by the built-in's key
+			if b, bound := boundFallback(bindings, key); bound {
+				issues = append(issues, boundFallbackIssue(b, spelling, path, a.boundSpelling(b)))
 				return false
 			}
 			// the document is served in the slug vocabulary, so a key on it
@@ -1307,6 +1319,10 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		if !claim(key, spelling, "unset", path) {
 			continue
 		}
+		if b, bound := boundFallback(bindings, key); bound {
+			issues = append(issues, boundFallbackIssue(b, spelling, path, a.boundSpelling(b)))
+			continue
+		}
 		if key == bundle.RelationKeyIsFavorite.String() {
 			off := false
 			a.favorite = &off // the detail is removed below like any other
@@ -1388,12 +1404,28 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		if err != nil {
 			return err
 		}
+		// a built-in value the type's property stands for: writing the
+		// value the object already shows rewrites nothing, and a new value
+		// takes the built-in one off in the same state change
+		if current, _, moved := a.boundValue(bindings, key); moved {
+			if value.Equal(current) {
+				continue
+			}
+			a.moveBound(bindings, key)
+		} else {
+			a.warnPreserved(bindings, key, opPath+".set."+spelling, spelling)
+		}
 		a.st.SetDetail(domain.RelationKey(key), value)
 		// a key new to the object needs its relation link, or the detail value
 		// is wiped on replay (review A1 in miniature; AddRelationLinks dedupes)
 		a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.propertyFormat(key)})
 	}
 	for key := range unset {
+		// a bound property's value may be the built-in's: unset takes that
+		if _, _, moved := a.boundValue(bindings, key); moved {
+			a.moveBound(bindings, key)
+			continue
+		}
 		// unsetting an absent key is a no-op; RemoveDetail takes the retired
 		// exact-integer sidecar with the key it belongs to
 		a.st.RemoveDetail(domain.RelationKey(key))
@@ -1405,8 +1437,9 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		// select holds ONE value: appending to a non-empty one would leave a
 		// two-valued single-select the UI renders arbitrarily. Steer to set
 		// rather than silently breaking the invariant (v0.3.5 review).
+		held, _, moved := a.boundValue(bindings, key)
 		if a.propertyFormat(key) == model.RelationFormat_status &&
-			len(a.st.CombinedDetails().Get(domain.RelationKey(key)).WrapToStringList()) > 0 {
+			len(held.WrapToStringList()) > 0 {
 			return v2model.ValidationFailed("add on a select property that already has a value",
 				v2model.Issue{
 					Path:    opPath + ".add." + spelling,
@@ -1423,7 +1456,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			return err
 		}
 		toAdd := value.WrapToStringList()
-		current := a.st.CombinedDetails().Get(domain.RelationKey(key)).WrapToStringList()
+		current := held.WrapToStringList()
 		present := make(map[string]bool, len(current)+len(toAdd))
 		merged := make([]string, 0, len(current)+len(toAdd))
 		for _, lst := range [][]string{current, toAdd} {
@@ -1433,6 +1466,16 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 					merged = append(merged, id)
 				}
 			}
+		}
+		if moved {
+			// the list starts from the built-in value the property stands
+			// for; an add that adds nothing leaves it where it is
+			if len(merged) == len(current) {
+				continue
+			}
+			a.moveBound(bindings, key)
+		} else {
+			a.warnPreserved(bindings, key, opPath+".add."+spelling, spelling)
 		}
 		a.st.SetDetail(domain.RelationKey(key), domain.StringList(merged))
 		a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.propertyFormat(key)})
@@ -1452,19 +1495,33 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		if err := a.resolvers.err(); err != nil {
 			return err
 		}
-		if !a.st.CombinedDetails().Has(domain.RelationKey(key)) {
+		held, has, moved := a.boundValue(bindings, key)
+		if !has {
 			continue // an absent key stays absent — remove never creates presence
 		}
 		drop := map[string]bool{}
 		for _, id := range value.WrapToStringList() {
 			drop[id] = true
 		}
-		current := a.st.CombinedDetails().Get(domain.RelationKey(key)).WrapToStringList()
+		current := held.WrapToStringList()
 		kept := make([]string, 0, len(current))
 		for _, id := range current {
 			if !drop[id] {
 				kept = append(kept, id)
 			}
+		}
+		if moved {
+			// a remove that takes nothing away leaves the built-in value
+			// the property stands for where it is
+			if len(kept) == len(current) {
+				continue
+			}
+			a.moveBound(bindings, key)
+			if len(kept) > 0 {
+				a.st.SetDetail(domain.RelationKey(key), domain.StringList(kept))
+				a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.propertyFormat(key)})
+			}
+			continue
 		}
 		if len(current) > 0 && len(kept) == 0 {
 			// Consuming the final entry has unset semantics. Preserve the
@@ -3058,6 +3115,9 @@ func (a *v2StateApplier) retarget() error {
 // does.
 func (a *v2StateApplier) renderSnapshot() *model.SmartBlockSnapshotBase {
 	snapshot := snapshotFromState(a.st)
+	// the document an edit addresses is the one a read serves: the type's
+	// property stands for the built-in value it is bound to
+	snapshot, _ = projectBoundProperties(snapshot, a.bindings())
 	if a.template {
 		return withTemplateTarget(snapshot, a.target)
 	}

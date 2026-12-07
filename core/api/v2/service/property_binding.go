@@ -1,0 +1,251 @@
+package v2service
+
+// property_binding.go — the object's type decides between two properties
+// that answer to one spelling, for an object read and an object edit.
+//
+// A space's own property may be served under the spelling of a built-in the
+// space does not have (`author`). An object of a type that lists that
+// property can still hold a value under the BUILT-IN's stored key: it was
+// written before the space's own property existed, or it arrived from
+// another device. Read and edit then treat the type's property as the one
+// the spelling names:
+//
+//   - only the built-in value, of the same format: the read shows it as the
+//     type's property, nothing is rewritten, and the first write that changes
+//     the value moves it under the type's property;
+//   - both values, or a built-in value of another format: the read shows the
+//     type's property, and the built-in value stays as stored, said in a
+//     warning and not editable here.
+//
+// Nothing here writes on a read. Search, list rows, streams and saved
+// queries do not apply this rule: they read the store as it is.
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/gogo/protobuf/types"
+
+	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
+	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+)
+
+// propertyBinding ties a property the object's type lists to the built-in
+// whose spelling it is served under.
+type propertyBinding struct {
+	propertyEntry
+	// fallback is the built-in's stored key, which the object may hold a
+	// value under
+	fallback string
+	// compatible: the built-in's format is the property's, so the built-in
+	// value reads as the property's
+	compatible bool
+}
+
+// propertyBindings are the bindings of a type whose lists are scope, keyed
+// by the stored key of the type's property. A property binds when it is the
+// space's own, the type lists it, and its served spelling is the api slug of
+// a built-in that keeps no claim on that slug and is not live in the space.
+// Two listed properties under one built-in's spelling bind neither.
+func propertyBindings(entries []propertyEntry, scope map[string]bool) map[string]propertyBinding {
+	if len(scope) == 0 {
+		return nil
+	}
+	holders := map[string][]propertyEntry{}
+	for _, e := range entries {
+		if e.Id == "" || !scope[e.Id] || e.Hidden || e.Slug == "" || bundle.HasRelation(domain.RelationKey(e.Key)) {
+			continue
+		}
+		key, ok := bundle.RelationKeyByApiSlug(e.Slug)
+		if !ok || bundle.RelationKeepsApiSlug(key) || propertyKeyInstalledIn(entries, key.String()) {
+			continue
+		}
+		holders[key.String()] = append(holders[key.String()], e)
+	}
+	var bindings map[string]propertyBinding
+	for fallback, bound := range holders {
+		if len(bound) != 1 {
+			continue
+		}
+		format, err := bundle.GetRelationFormat(domain.RelationKey(fallback))
+		if bindings == nil {
+			bindings = map[string]propertyBinding{}
+		}
+		bindings[bound[0].Key] = propertyBinding{
+			propertyEntry: bound[0],
+			fallback:      fallback,
+			compatible:    err == nil && format == bound[0].Format,
+		}
+	}
+	return bindings
+}
+
+// boundFallback is the binding whose built-in key is key.
+func boundFallback(bindings map[string]propertyBinding, key string) (propertyBinding, bool) {
+	for _, b := range bindings {
+		if b.fallback == key {
+			return b, true
+		}
+	}
+	return propertyBinding{}, false
+}
+
+// movable reports whether the object's built-in value stands in for the
+// type's property: it holds one, holds none under the property itself, and
+// the formats agree — the built-in's, the property's, and the one the object
+// recorded for the value when it has a link for it.
+func (b propertyBinding) movable(has func(key string) bool, links []*model.RelationLink) bool {
+	if !b.compatible || !has(b.fallback) || has(b.Key) {
+		return false
+	}
+	for _, link := range links {
+		if link.Key == b.fallback {
+			return link.Format == b.Format
+		}
+	}
+	return true
+}
+
+// projectBoundProperties is the snapshot an object read and an edit's
+// rendering marshal: a movable built-in value is shown under the type's
+// property, and a built-in value that is not movable is left out. preserved
+// lists the bindings whose built-in value was left out. The snapshot given
+// is never changed; with nothing to project it is returned as it is.
+func projectBoundProperties(snapshot *model.SmartBlockSnapshotBase, bindings map[string]propertyBinding) (*model.SmartBlockSnapshotBase, []propertyBinding) {
+	if snapshot == nil || len(bindings) == 0 {
+		return snapshot, nil
+	}
+	stored := snapshot.GetDetails().GetFields()
+	has := func(key string) bool { _, ok := stored[key]; return ok }
+	var (
+		out       *model.SmartBlockSnapshotBase
+		preserved []propertyBinding
+	)
+	for _, key := range sortedKeys(bindings) {
+		b := bindings[key]
+		value, held := stored[b.fallback]
+		if !held {
+			continue
+		}
+		if out == nil {
+			projected := *snapshot
+			projected.Details = &types.Struct{Fields: maps.Clone(stored)}
+			projected.RelationLinks = slices.Clone(snapshot.RelationLinks)
+			out = &projected
+		}
+		delete(out.Details.Fields, b.fallback)
+		out.RelationLinks = slices.DeleteFunc(out.RelationLinks, func(link *model.RelationLink) bool { return link.Key == b.fallback })
+		if !b.movable(has, snapshot.RelationLinks) {
+			preserved = append(preserved, b)
+			continue
+		}
+		out.Details.Fields[key] = value
+		if len(snapshot.RelationLinks) > 0 && !slices.ContainsFunc(out.RelationLinks, func(link *model.RelationLink) bool { return link.Key == key }) {
+			out.RelationLinks = append(out.RelationLinks, &model.RelationLink{Key: key, Format: b.Format})
+		}
+	}
+	if out == nil {
+		return snapshot, nil
+	}
+	return out, preserved
+}
+
+// preservedValueWarning says that the object holds a built-in value the
+// document does not show. spelled is the type's property as the document
+// spells it.
+func preservedValueWarning(b propertyBinding, path, spelled string) v2model.Issue {
+	name := b.fallback
+	if rel, err := bundle.GetRelation(domain.RelationKey(b.fallback)); err == nil && rel.Name != "" {
+		name = rel.Name
+	}
+	return v2model.Issue{
+		Path: path,
+		Message: fmt.Sprintf("this object also holds a value under the built-in property %q, which this space does not have: "+
+			"it is kept as stored, apart from %q, and is not shown or edited here", name, spelled),
+	}
+}
+
+// objectBindings are the bindings of the object a read returned: by its
+// type, or for a template by its target. A scope or property list that
+// cannot be read binds nothing, and the read serves the object as stored.
+func (s *Service) objectBindings(spaceId string, pc *patchContext) map[string]propertyBinding {
+	if pc == nil || len(pc.objectScope) == 0 {
+		return nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil
+	}
+	return propertyBindings(entries, pc.objectScope)
+}
+
+// bindings are the bindings of the type the object has NOW: a set_type or a
+// retarget earlier in the batch has moved the scope they are read from.
+func (a *v2StateApplier) bindings() map[string]propertyBinding {
+	if a.resolvers == nil || len(a.resolvers.scope) == 0 {
+		return nil
+	}
+	entries, err := a.propEntries()
+	if err != nil {
+		return nil
+	}
+	return propertyBindings(entries, a.resolvers.scope)
+}
+
+// boundValue is the value an edit of key starts from. For a bound property
+// whose built-in value is movable that is the built-in's, and moved is true:
+// a write that changes the value calls moveBound first.
+func (a *v2StateApplier) boundValue(bindings map[string]propertyBinding, key string) (value domain.Value, has, moved bool) {
+	details := a.st.CombinedDetails()
+	if b, ok := bindings[key]; ok && b.movable(func(k string) bool { return details.Has(domain.RelationKey(k)) }, a.st.PickRelationLinks()) {
+		return details.Get(domain.RelationKey(b.fallback)), true, true
+	}
+	return details.Get(domain.RelationKey(key)), details.Has(domain.RelationKey(key)), false
+}
+
+// moveBound takes the built-in value and its link off the object, in the
+// state change that writes the type's property.
+func (a *v2StateApplier) moveBound(bindings map[string]propertyBinding, key string) {
+	if b, ok := bindings[key]; ok {
+		a.st.RemoveRelation(domain.RelationKey(b.fallback))
+	}
+}
+
+// warnPreserved says, once per PATCH and property, that an edit of key left
+// a built-in value on the object untouched.
+func (a *v2StateApplier) warnPreserved(bindings map[string]propertyBinding, key, path, spelled string) {
+	b, ok := bindings[key]
+	if !ok || !a.st.CombinedDetails().Has(domain.RelationKey(b.fallback)) {
+		return
+	}
+	if a.preservedWarned == nil {
+		a.preservedWarned = map[string]bool{}
+	}
+	if a.preservedWarned[key] {
+		return
+	}
+	a.preservedWarned[key] = true
+	a.warnings = append(a.warnings, preservedValueWarning(b, path, spelled))
+}
+
+// boundSpelling is the type's property as this request's documents spell it.
+func (a *v2StateApplier) boundSpelling(b propertyBinding) string {
+	if a.v.names && b.Name != "" {
+		return b.Name
+	}
+	return b.Slug
+}
+
+// boundFallbackIssue refuses an edit that addresses a bound built-in value by
+// the built-in's own key: the type's property is the address.
+func boundFallbackIssue(b propertyBinding, spelling, path, property string) v2model.Issue {
+	return v2model.Issue{
+		Path: path,
+		Message: fmt.Sprintf("%q is a built-in property this space does not have, and this object's type has %q under that spelling: "+
+			"a value the object holds under the built-in is not edited by its key", spelling, property),
+		Hint: fmt.Sprintf("address the property as %q", property),
+	}
+}
