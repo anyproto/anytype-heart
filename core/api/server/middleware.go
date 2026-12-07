@@ -271,6 +271,12 @@ func (srv *Server) ensureAuthenticated(mw apicore.ClientCommands) gin.HandlerFun
 		ctx = domain.CtxWithIntegrationName(ctx, apiSession.AppName)
 		c.Request = c.Request.WithContext(ctx)
 		srv.emitKeyStatusSignals(c, apiSession)
+		// Every authenticated request counts as a use of its key, cached
+		// session or fresh mint alike: the cache serves most requests, so
+		// the mint alone would miss them.
+		if srv.keyUsed != nil && apiSession.KeyId != "" {
+			srv.keyUsed(apiSession.KeyId)
+		}
 		c.Next()
 	}
 }

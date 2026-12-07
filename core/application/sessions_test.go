@@ -391,9 +391,12 @@ func TestCreateSessionMnemonic(t *testing.T) {
 	})
 }
 
-// mockApiService is a stub for api.Service used in LinkLocalRevokeApp tests.
+// mockApiService is a stub for api.Service used in LinkLocalRevokeApp and
+// key-usage tests.
 type mockApiService struct {
 	revokedTokens []string
+	usedKeys      []string
+	lastUsed      map[string]int64
 }
 
 func (m *mockApiService) Name() string                  { return api.CName }
@@ -403,7 +406,109 @@ func (m *mockApiService) Close(_ context.Context) error { return nil }
 func (m *mockApiService) ReassignAddress(_ context.Context, _ string) (*pb.EventAccountJsonApiStatus, error) {
 	return nil, nil
 }
-func (m *mockApiService) RevokeToken(token string) { m.revokedTokens = append(m.revokedTokens, token) }
+func (m *mockApiService) RevokeToken(token string)         { m.revokedTokens = append(m.revokedTokens, token) }
+func (m *mockApiService) KeyUsed(appHash string)           { m.usedKeys = append(m.usedKeys, appHash) }
+func (m *mockApiService) KeyLastUsed(appHash string) int64 { return m.lastUsed[appHash] }
+
+func TestKeyLastUsed(t *testing.T) {
+	signingKey := []byte("test-signing-key-1234")
+
+	newRealWalletService := func(t *testing.T, apiService api.Service) (*Service, walletComp.Wallet) {
+		t.Helper()
+		s := New()
+		s.sessionSigningKey = signingKey
+		w := walletComp.NewWithRepoDirAndRandomKeys(t.TempDir())
+		require.NoError(t, w.Init(nil))
+		a := new(app.App)
+		a.Register(w)
+		if apiService != nil {
+			a.Register(apiService)
+		}
+		s.app = a
+		return s, w
+	}
+
+	createApp := func(t *testing.T, s *Service, name string) (appKey, appHash string) {
+		t.Helper()
+		appKey, err := s.LinkLocalCreateApp(&pb.RpcAccountLocalLinkCreateAppRequest{
+			App: &model.AccountAuthAppInfo{AppName: name, Scope: model.AccountAuth_JsonAPI},
+		})
+		require.NoError(t, err)
+		apps, err := s.LinkLocalListApps()
+		require.NoError(t, err)
+		for _, a := range apps {
+			if a.AppName == name {
+				return appKey, a.AppHash
+			}
+		}
+		t.Fatalf("app %q not listed", name)
+		return "", ""
+	}
+
+	lastUsedByName := func(t *testing.T, s *Service) map[string]int64 {
+		t.Helper()
+		apps, err := s.LinkLocalListApps()
+		require.NoError(t, err)
+		got := make(map[string]int64, len(apps))
+		for _, a := range apps {
+			got[a.AppName] = a.LastUsedAt
+		}
+		return got
+	}
+
+	t.Run("an app-key session counts as a use of the key", func(t *testing.T) {
+		// given
+		s, _ := newAppKeyService(t, signingKey, "appKey1")
+		apiMock := &mockApiService{}
+		s.app.Register(apiMock)
+
+		// when
+		_, err := s.CreateSession(appKeyRequest("appKey1"))
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, []string{testAppHash}, apiMock.usedKeys)
+	})
+
+	t.Run("list shows the newer of the saved and the in-memory time", func(t *testing.T) {
+		// given: one key saved later than its last in-memory use, one used
+		// in memory after its save, one never used
+		apiMock := &mockApiService{lastUsed: map[string]int64{}}
+		s, w := newRealWalletService(t, apiMock)
+		_, savedHash := createApp(t, s, "saved-newer")
+		_, memoryHash := createApp(t, s, "memory-newer")
+		createApp(t, s, "never-used")
+		require.NoError(t, w.UpdateAppLinkLastUsed(savedHash, 1_800_000_100))
+		require.NoError(t, w.UpdateAppLinkLastUsed(memoryHash, 1_800_000_100))
+		apiMock.lastUsed[savedHash] = 1_800_000_050
+		apiMock.lastUsed[memoryHash] = 1_800_000_200
+		want := map[string]int64{
+			"saved-newer":  1_800_000_100,
+			"memory-newer": 1_800_000_200,
+			"never-used":   0,
+		}
+
+		// when
+		got := lastUsedByName(t, s)
+
+		// then
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("list without the api service shows the saved time", func(t *testing.T) {
+		// given
+		s, w := newRealWalletService(t, nil)
+		_, appHash := createApp(t, s, "saved")
+		require.NoError(t, w.UpdateAppLinkLastUsed(appHash, 1_800_000_100))
+		want := map[string]int64{"saved": 1_800_000_100}
+
+		// when
+		got := lastUsedByName(t, s)
+
+		// then
+		assert.Equal(t, want, got)
+	})
+}
 
 func TestLinkLocalRevokeApp(t *testing.T) {
 	signingKey := []byte("test-signing-key-1234")
