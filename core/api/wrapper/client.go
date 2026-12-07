@@ -53,8 +53,10 @@ func NewClient(baseURL, apiKey string) *Client {
 		BaseURL: strings.TrimSuffix(baseURL, "/"),
 		APIKey:  apiKey,
 		HTTP:    &http.Client{Timeout: 60 * time.Second},
-		// 1s, 2s: the server's sustained write budget is 1 req/s, so a
-		// sub-second backoff would burn every retry inside one bucket
+		// 1s, 2s: the server's write limit already holds a write up to 1 s
+		// for its slot and refuses only a write whose slot is further away
+		// (Retry-After 2 s at its 5 writes per second per key), so a
+		// sub-second backoff would burn every retry before the slot comes
 		Backoff: func(attempt int) time.Duration { return time.Duration(attempt) * time.Second },
 	}
 }

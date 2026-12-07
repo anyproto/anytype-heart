@@ -2635,8 +2635,11 @@ write would silently ignore (`core/api/wrapper/describe.go:52`).
   failure, so a harness re-run replays instead of re-applying; after the window
   an identical request is presumed intentional and applies fresh. Transport
   errors and 429/502/503/504 resend the same body under the same key, at most
-  three attempts with 1s then 2s backoff (the server's sustained write budget
-  is one request per second), and an exhausted retryable status surfaces the
+  three attempts with 1s then 2s backoff. The server's write limit is per API
+  key, five writes a second after a burst of 60: a write over it waits up to
+  one second for its slot, and only a write whose slot is further away is
+  refused, with 429 and `Retry-After`, having applied nothing
+  (`core/api/server/ratelimit.go`). An exhausted retryable status surfaces the
   server's last error body rather than a bare status. The task tools never
   send `If-Match`; the CLI exposes it as an advanced flag for scripts
   (`core/api/wrapper/session.go:52`).

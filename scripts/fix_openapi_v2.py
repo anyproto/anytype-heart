@@ -258,7 +258,8 @@ def response_components() -> dict:
             "content": {"application/json": {"schema": v2_error}},
         },
         "RateLimited": {
-            "description": "Shared write rate limit; legacy error envelope",
+            "description": "Write rate limit of this API key; the write was not applied, retry it after Retry-After. Legacy error envelope",
+            "headers": {"Retry-After": {"description": "Seconds to wait before retrying", "schema": {"type": "integer"}}},
             "content": {"application/json": {"schema": {
                 "type": "object",
                 "properties": {
@@ -712,7 +713,12 @@ RESPONSES_YAML = """  responses:
                 example: 429
                 type: integer
             type: object
-      description: Shared write rate limit; legacy error envelope
+      description: Write rate limit of this API key; the write was not applied, retry it after Retry-After. Legacy error envelope
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
 """
 
 
