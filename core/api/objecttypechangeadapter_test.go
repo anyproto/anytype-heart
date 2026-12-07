@@ -109,6 +109,22 @@ func TestMutateObjectTypeChange(t *testing.T) {
 			"a set carries TypeChange but must still take property and block edits")
 	})
 
+	t.Run("the live read carries the formats the object recorded for its values", func(t *testing.T) {
+		// given: v2 judges a value by its link, the same on a read, a dry
+		// run and a commit
+		sb := newTypeChangingSb()
+		sb.Doc.(*state.State).AddRelationLinks(&model.RelationLink{Key: "dueDate", Format: model.RelationFormat_date})
+		want := &model.RelationLink{Key: "dueDate", Format: model.RelationFormat_date}
+
+		// when
+		read := readLiveState(sb)
+
+		// then: a copy, not the state's own slice
+		require.Contains(t, read.Snapshot.RelationLinks, want)
+		read.Snapshot.RelationLinks[0].Key = "changed"
+		assert.True(t, sb.Doc.(*state.State).PickRelationLinks().Has("dueDate"))
+	})
+
 	t.Run("the live read carries the type-change verdict", func(t *testing.T) {
 		sb := newTypeChangingSb()
 		sb.TestRestrictions = restriction.Restrictions{

@@ -603,6 +603,26 @@ func (a *v2StateApplier) viewFormatName() func(string) (string, bool) {
 	}
 }
 
+// scopedKeySlots is a sorts or filters array with every `property` slot
+// resolved in the view's scope, for the codec's vocabulary check: ok is false
+// when a slot stays ambiguous there, or the array does not decode.
+func (a *v2StateApplier) scopedKeySlots(raw json.RawMessage) (json.RawMessage, bool) {
+	var decoded []any
+	if err := decodeJSONUseNumber(raw, &decoded); err != nil {
+		return nil, false
+	}
+	var ambiguous []v2model.Issue
+	a.canonicalizeDecodedKeySlots(decoded, "", &ambiguous)
+	if len(ambiguous) > 0 {
+		return nil, false
+	}
+	scoped, err := json.Marshal(decoded)
+	if err != nil {
+		return nil, false
+	}
+	return scoped, true
+}
+
 // canonicalizeDecodedKeySlots rewrites every `property` slot in a decoded
 // sorts/filters/columns array to the document spelling, recursively through
 // filter groups. Ambiguous terms are left alone and reported.
@@ -739,8 +759,15 @@ func (a *v2StateApplier) applyViewSorts(raw json.RawMessage, view map[string]any
 	// missing-property rule) — resolution is READ-ONLY here; the actual
 	// import happens on the block re-import
 	if _, err := anyblockjson.UnmarshalSorts(raw, a.marshalOptions()); err != nil {
-		appendCodecIssues(issues, err, path, "/sorts", memberDoc("sorts", raw))
-		return nil
+		// as for filters: a shared spelling is the view scope's to settle
+		scoped, ok := a.scopedKeySlots(raw)
+		if ok {
+			_, err = anyblockjson.UnmarshalSorts(scoped, a.marshalOptions())
+		}
+		if err != nil {
+			appendCodecIssues(issues, err, path, "/sorts", memberDoc("sorts", raw))
+			return nil
+		}
 	}
 	var decoded []any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -787,8 +814,18 @@ func (a *v2StateApplier) applyViewFilters(raw json.RawMessage, view map[string]a
 		})
 	}
 	if _, err := anyblockjson.UnmarshalFilters(raw, opts); err != nil {
-		appendCodecIssues(issues, err, path, "/filters", memberDoc("filters", raw))
-		return nil
+		// the codec settles a spelling several properties share by the
+		// document's type, and a fragment has none: the view's own scope
+		// settles it (canonicalViewKey), so a refusal stands only if the
+		// form that scope resolves is refused too
+		scoped, ok := a.scopedKeySlots(raw)
+		if ok {
+			_, err = anyblockjson.UnmarshalFilters(scoped, opts)
+		}
+		if err != nil {
+			appendCodecIssues(issues, err, path, "/filters", memberDoc("filters", raw))
+			return nil
+		}
 	}
 	var decoded []any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -1642,6 +1679,11 @@ func (a *v2StateApplier) mintViewId(views []any) string {
 // when it queries exactly one (resolvePropertyInputIn).
 func (a *v2StateApplier) viewScope() map[string]bool {
 	setOf := a.st.Details().GetStringList(bundle.RelationKeySetOf)
+	if len(setOf) == 0 && a.resolvers != nil {
+		// no query source: the view sits on an object, and its slots name
+		// the properties of the type the object has at this op
+		return a.resolvers.scope
+	}
 	if len(setOf) != 1 {
 		return nil
 	}

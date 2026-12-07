@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gogo/protobuf/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -534,4 +535,399 @@ func TestV2SetTypeMovesTheScopeOfLaterOps(t *testing.T) {
 		assert.Equal(t, changedDue, details.GetInt64(domain.RelationKey(ownDueKey)))
 		assert.False(t, details.Has(bundle.RelationKeyDueDate))
 	})
+}
+
+// The review of the type-decides rule: each case failed before its fix.
+func TestV2TypeDecidesSafety(t *testing.T) {
+	ctx := context.Background()
+	builtIn := bundle.RelationKeyDueDate
+	own := domain.RelationKey(ownDueKey)
+
+	t.Run("a type whose list cannot be read refuses the PATCH before anything is created or written", func(t *testing.T) {
+		for _, op := range []string{
+			`{"op":"set_properties","unset":["dueDate"]}`,
+			`{"op":"set_properties","set":{"due_date":"2026-12-31"}}`,
+		} {
+			// given: both values; no mutator expectation — reaching it fails the test
+			fx := newBindingFixture(t)
+			fx.store = &faultyStore{ObjectStore: fx.objectStore, failDetailsId: "type-article"}
+			fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").
+				Return(bindingRead(t, "article", map[string]int64{ownDueKey: changedDue, builtIn.String(): storedDue}), nil).Maybe()
+
+			// when
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1", patchBody(op), "", false, true)
+
+			// then
+			require.ErrorIs(t, err, errStoreFault)
+			fx.mutatorMock.AssertNotCalled(t, "MutateObject", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		}
+	})
+
+	t.Run("option values never move: a built-in select value is kept apart, and writes reach the type's property only", func(t *testing.T) {
+		// given: the space's own Genre and the built-in each have an option
+		// "Jazz", under different ids; the object holds the built-in's
+		const ownGenreKey = "6a8f2c1d9e4b7a3f5c2d8eb6"
+		setup := func(t *testing.T) (*v2Fixture, apicore.ObjectRead) {
+			fx := newBindingFixture(t)
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String("rel-own-genre"),
+				bundle.RelationKeyRelationKey:    domain.String(ownGenreKey),
+				bundle.RelationKeyApiObjectKey:   domain.String("genre"),
+				bundle.RelationKeyName:           domain.String("Genre"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_tag)),
+			})
+			fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+				{
+					bundle.RelationKeyId:             domain.String("opt-own-jazz"),
+					bundle.RelationKeyRelationKey:    domain.String(ownGenreKey),
+					bundle.RelationKeyName:           domain.String("Jazz"),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
+				},
+				{
+					bundle.RelationKeyId:             domain.String("opt-builtin-jazz"),
+					bundle.RelationKeyRelationKey:    domain.String("genre"),
+					bundle.RelationKeyName:           domain.String("Jazz"),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
+				},
+			})
+			fx.addType(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:                   domain.String("type-record"),
+				bundle.RelationKeyUniqueKey:            domain.String("ot-record"),
+				bundle.RelationKeyName:                 domain.String("Record"),
+				bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-own-genre"}),
+			})
+			read := bindingRead(t, "record", nil)
+			read.Snapshot.Details.Fields[bundle.RelationKeyGenre.String()] = pbtypes.StringList([]string{"opt-builtin-jazz"})
+			return fx, read
+		}
+
+		// when: a read
+		fx, read := setup(t)
+		props, warnings := readProperties(t, fx, read)
+
+		// then: no foreign option id under the type's property
+		assert.NotContains(t, props, "genre")
+		require.Len(t, warnings, 1)
+
+		// when: an add by name
+		fx, read = setup(t)
+		captured := fx.expectMutate(read, "headB")
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","add":{"genre":["Jazz"]}}`), "", false, false)
+
+		// then: the type's own option, and the built-in value as it was
+		require.NoError(t, err)
+		details := (*captured).CombinedDetails()
+		assert.Equal(t, []string{"opt-own-jazz"}, details.GetStringList(domain.RelationKey(ownGenreKey)))
+		assert.Equal(t, []string{"opt-builtin-jazz"}, details.GetStringList(bundle.RelationKeyGenre))
+	})
+
+	t.Run("both: the type's property is changed, never cleared, so the kept value cannot become it", func(t *testing.T) {
+		both := map[string]int64{ownDueKey: changedDue, builtIn.String(): storedDue}
+		for name, ops := range map[string][]string{
+			"unset":              {`{"op":"set_properties","unset":["due_date"]}`},
+			"unset then set":     {`{"op":"set_properties","unset":["due_date"]}`, `{"op":"set_properties","set":{"due_date":"2030-01-01"}}`},
+			"a repeat of unset":  {`{"op":"set_properties","unset":["due_date"]}`, `{"op":"set_properties","unset":["due_date"]}`},
+			"unset beside a set": {`{"op":"set_properties","set":{"name":"X"},"unset":["due_date"]}`},
+		} {
+			// given
+			fx := newBindingFixture(t)
+			fx.expectMutate(bindingRead(t, "article", both))
+
+			// when
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1", patchBody(ops...), "", false, true)
+
+			// then
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status, name)
+			assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code, name)
+			require.NotEmpty(t, apiErr.Issues, name)
+			assert.Contains(t, apiErr.Issues[0].Message, `"due_date" cannot be cleared on this object`, name)
+			assert.Contains(t, apiErr.Issues[0].Message, `built-in property "Due date"`, name)
+		}
+	})
+
+	t.Run("both, a list: removing the last entry is refused, a partial remove says the kept value", func(t *testing.T) {
+		// given: the space's own Reviewers and the built-in Assignee, both objects
+		const ownAssigneeKey = "6a8f2c1d9e4b7a3f5c2d8eb7"
+		setup := func(t *testing.T) *v2Fixture {
+			fx := newBindingFixture(t)
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String("rel-own-assignee"),
+				bundle.RelationKeyRelationKey:    domain.String(ownAssigneeKey),
+				bundle.RelationKeyApiObjectKey:   domain.String("assignee"),
+				bundle.RelationKeyName:           domain.String("Assignee"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_object)),
+			})
+			fx.addType(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:                   domain.String("type-ticket"),
+				bundle.RelationKeyUniqueKey:            domain.String("ot-ticket"),
+				bundle.RelationKeyName:                 domain.String("Ticket"),
+				bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-own-assignee"}),
+			})
+			return fx
+		}
+		read := func(t *testing.T, own []string) apicore.ObjectRead {
+			r := bindingRead(t, "ticket", nil)
+			r.Snapshot.Details.Fields[ownAssigneeKey] = pbtypes.StringList(own)
+			r.Snapshot.Details.Fields[bundle.RelationKeyAssignee.String()] = pbtypes.StringList([]string{"objKept"})
+			return r
+		}
+
+		// when: the last entry
+		fx := setup(t)
+		fx.expectMutate(read(t, []string{"objA"}))
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","remove":{"assignee":["objA"]}}`), "", false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, "cannot be cleared on this object")
+
+		// when: one of two
+		fx = setup(t)
+		captured := fx.expectMutate(read(t, []string{"objA", "objB"}), "headB")
+		result, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","remove":{"assignee":["objA"]}}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+		details := (*captured).CombinedDetails()
+		assert.Equal(t, []string{"objB"}, details.GetStringList(domain.RelationKey(ownAssigneeKey)))
+		assert.Equal(t, []string{"objKept"}, details.GetStringList(bundle.RelationKeyAssignee))
+		assert.Len(t, preservedWarnings(result.Warnings), 1)
+	})
+
+	t.Run("a list value is compared as a list: echoing what a read served moves nothing, and an add of a new id is not lost to a duplicate", func(t *testing.T) {
+		const ownAssigneeKey = "6a8f2c1d9e4b7a3f5c2d8eb7"
+		setup := func(t *testing.T, held *types.Value) (*v2Fixture, **state.State) {
+			fx := newBindingFixture(t)
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String("rel-own-assignee"),
+				bundle.RelationKeyRelationKey:    domain.String(ownAssigneeKey),
+				bundle.RelationKeyApiObjectKey:   domain.String("assignee"),
+				bundle.RelationKeyName:           domain.String("Assignee"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_object)),
+			})
+			fx.addType(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:                   domain.String("type-ticket"),
+				bundle.RelationKeyUniqueKey:            domain.String("ot-ticket"),
+				bundle.RelationKeyName:                 domain.String("Ticket"),
+				bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-own-assignee"}),
+			})
+			fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+				{bundle.RelationKeyId: domain.String("objA"), bundle.RelationKeyName: domain.String("A")},
+				{bundle.RelationKeyId: domain.String("objB"), bundle.RelationKeyName: domain.String("B")},
+			})
+			r := bindingRead(t, "ticket", nil)
+			r.Snapshot.Details.Fields[bundle.RelationKeyAssignee.String()] = held
+			return fx, fx.expectMutate(r, "headB")
+		}
+
+		// when: a legacy scalar is echoed as the one-item list a read serves
+		fx, captured := setup(t, pbtypes.String("objA"))
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","set":{"assignee":["objA"]}}`), "", false, true)
+
+		// then: nothing moved
+		require.NoError(t, err)
+		details := (*captured).CombinedDetails()
+		assert.True(t, details.Has(bundle.RelationKeyAssignee))
+		assert.False(t, details.Has(domain.RelationKey(ownAssigneeKey)))
+
+		// when: a new id is added to a list that holds a duplicate
+		fx, captured = setup(t, pbtypes.StringList([]string{"objA", "objA"}))
+		_, err = fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","add":{"assignee":["objB"]}}`), "", false, true)
+
+		// then: the add lands, on the type's property
+		require.NoError(t, err)
+		details = (*captured).CombinedDetails()
+		assert.Equal(t, []string{"objA", "objB"}, details.GetStringList(domain.RelationKey(ownAssigneeKey)))
+		assert.False(t, details.Has(bundle.RelationKeyAssignee))
+	})
+
+	t.Run("a type that lists neither: the spelling names the carried value and the space's property, and nothing decides", func(t *testing.T) {
+		for field, op := range map[string]string{
+			"unset": `{"op":"set_properties","unset":["due_date"]}`,
+			"set":   `{"op":"set_properties","set":{"due_date":"2026-12-31"}}`,
+		} {
+			// given: a memo carries the built-in value; the read serves it as due_date
+			fx := newBindingFixture(t)
+			fx.expectMutate(bindingRead(t, "memo", map[string]int64{builtIn.String(): storedDue}))
+
+			// when
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1", patchBody(op), "", false, true)
+
+			// then
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status, field)
+			assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code, field)
+			require.Len(t, apiErr.Issues, 1, field)
+			assert.Contains(t, apiErr.Issues[0].Message, ownDueKey, field)
+		}
+
+		// and the space's property is still addressed by its stored key
+		fx := newBindingFixture(t)
+		captured := fx.expectMutate(bindingRead(t, "memo", map[string]int64{builtIn.String(): storedDue}), "headB")
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","set":{"`+ownDueKey+`":"2026-12-31"}}`), "", false, true)
+		require.NoError(t, err)
+		assert.Equal(t, changedDue, (*captured).CombinedDetails().GetInt64(own))
+		assert.Equal(t, storedDue, (*captured).CombinedDetails().GetInt64(builtIn))
+	})
+
+	t.Run("a move keeps the value's place in the header and in its property blocks", func(t *testing.T) {
+		// given: the built-in value is featured and shown by a property block
+		fx := newBindingFixture(t)
+		read := editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"article","properties":{"name":"Doc"},`+
+			`"blocks":[{"id":"blockProp1","type":"property","property":"dueDate"}]}`)
+		read.Snapshot.Details.Fields[bundle.RelationKeyType.String()] = pbtypes.String("type-article")
+		read.Snapshot.Details.Fields[builtIn.String()] = pbtypes.Int64(storedDue)
+		read.Snapshot.Details.Fields[bundle.RelationKeyFeaturedRelations.String()] = pbtypes.StringList([]string{"type", builtIn.String(), "backlinks"})
+		want := []string{"type", ownDueKey, "backlinks"}
+
+		// when: a read
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
+		body, _, err := fx.GetObject(ctx, testSpaceId, "obj1", ObjectQuery{})
+
+		// then: the block names the property the document serves the value under
+		require.NoError(t, err)
+		blocks, _ := decodeBody(t, body)["blocks"].([]any)
+		require.Len(t, blocks, 1)
+		block, _ := blocks[0].(map[string]any)
+		assert.Equal(t, "due_date", block["property"])
+
+		// when: the moving write
+		captured := fx.expectMutate(read, "headB")
+		_, err = fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","set":{"due_date":"2026-12-31"}}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+		st := *captured
+		assert.Equal(t, want, st.CombinedDetails().GetStringList(bundle.RelationKeyFeaturedRelations))
+		var shown []string
+		for _, b := range st.Blocks() {
+			if rel := b.GetRelation(); rel != nil {
+				shown = append(shown, rel.Key)
+			}
+		}
+		assert.Equal(t, []string{ownDueKey}, shown)
+	})
+}
+
+// Decision 7 for a view that has no query source: it sits on an object, and
+// its slots follow the type a set_type earlier in the batch gave the object.
+func TestV2SetTypeMovesTheScopeOfSourcelessViews(t *testing.T) {
+	ctx := context.Background()
+	const (
+		stageBacklogKey = "6a8f2c1d9e4b7a3f5c2d8ec1"
+		stageSprintKey  = "6a8f2c1d9e4b7a3f5c2d8ec2"
+	)
+	// two selects named "Stage": backlog lists one, sprint the other
+	setup := func(t *testing.T) *v2Fixture {
+		fx := newEffortFixture(t)
+		for _, stage := range []struct{ id, key, slug string }{
+			{"rel-stage-backlog", stageBacklogKey, "stage_backlog"},
+			{"rel-stage-sprint", stageSprintKey, "stage_sprint"},
+		} {
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String(stage.id),
+				bundle.RelationKeyRelationKey:    domain.String(stage.key),
+				bundle.RelationKeyApiObjectKey:   domain.String(stage.slug),
+				bundle.RelationKeyName:           domain.String("Stage"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+			})
+		}
+		fx.addSprintType(t, objectstore.TestObject{
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-effort-points", "rel-stage-sprint"}),
+		})
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                   domain.String("type-backlog"),
+			bundle.RelationKeyUniqueKey:            domain.String("ot-backlog"),
+			bundle.RelationKeyName:                 domain.String("Backlog"),
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-effort-hours", "rel-stage-backlog"}),
+		})
+		return fx
+	}
+	// a backlog page with an inline dataview and no query source
+	pageRead := func(t *testing.T) apicore.ObjectRead {
+		read := editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"backlog","properties":{"name":"Doc"},`+
+			`"blocks":[{"id":"dataview","type":"dataview","views":[{"id":"view1","name":"All"}]}]}`)
+		read.Snapshot.Details.Fields[bundle.RelationKeyType.String()] = pbtypes.String("type-backlog")
+		return read
+	}
+	batch := patchBody(
+		`{"op":"set_type","type":"sprint"}`,
+		`{"op":"update_view","block":"dataview","view":"view1","columns":{"Stage":{"width":120}},"set":{"filters":[{"property":"Stage","condition":"equal","value":["Ready"]}]}}`,
+	)
+
+	// given: the dry run has no mutator and no option RPC
+	dry := setup(t)
+	dry.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(pageRead(t), nil).Maybe()
+
+	real := setup(t)
+	var order []string
+	real.mwMock.EXPECT().ObjectCreateRelationOption(mock.Anything, mock.MatchedBy(func(req *pb.RpcObjectCreateRelationOptionRequest) bool {
+		return pbtypes.GetString(req.Details, bundle.RelationKeyRelationKey.String()) == stageSprintKey &&
+			pbtypes.GetString(req.Details, bundle.RelationKeyName.String()) == "Ready"
+	})).RunAndReturn(func(context.Context, *pb.RpcObjectCreateRelationOptionRequest) *pb.RpcObjectCreateRelationOptionResponse {
+		order = append(order, "option")
+		return &pb.RpcObjectCreateRelationOptionResponse{
+			ObjectId: "opt-ready",
+			Error:    &pb.RpcObjectCreateRelationOptionResponseError{Code: pb.RpcObjectCreateRelationOptionResponseError_NULL},
+		}
+	}).Once()
+	read := pageRead(t)
+	var committed *state.State
+	real.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
+	real.mutatorMock.EXPECT().MutateObject(mock.Anything, testSpaceId, "obj1", mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, _, objectId string, _ apicore.EditNeeds, apply func(apicore.ObjectEdit) error) ([]string, error) {
+			order = append(order, "mutate")
+			st, err := state.NewDocFromSnapshot(objectId, &pb.ChangeSnapshot{Data: read.Snapshot})
+			if err != nil {
+				return nil, err
+			}
+			edit := apicore.ObjectEdit{SbType: read.SbType, Heads: read.Heads, State: st,
+				SetObjectType: func(st *state.State, key domain.TypeKey) error {
+					st.SetObjectTypeKeys([]domain.TypeKey{key})
+					return nil
+				}}
+			if err := apply(edit); err != nil {
+				return nil, err
+			}
+			committed = st
+			return []string{"headB"}, nil
+		})
+
+	// when
+	preview, err := dry.PatchObject(ctx, testSpaceId, "obj1", batch, "", true, true)
+	require.NoError(t, err)
+	result, err := real.PatchObject(ctx, testSpaceId, "obj1", batch, "", false, true)
+	require.NoError(t, err)
+
+	// then: the option is created before the object is locked, the dry run
+	// says what the commit says, and the view names the new type's Stage
+	assert.Equal(t, []string{"option", "mutate"}, order)
+	assert.Equal(t, preview.Created, result.Created)
+	assert.Equal(t, preview.DiffStats, result.DiffStats)
+	assert.Equal(t, preview.TypeChanged, result.TypeChanged)
+	require.NotNil(t, result.Created)
+	assert.Equal(t, []v2model.CreatedOption{{Property: "stage_sprint", Name: "Ready"}}, result.Created.Options)
+	require.NotNil(t, committed)
+	dv := committed.Pick(state.DataviewBlockID).Model().GetDataview()
+	require.Len(t, dv.Views, 1)
+	require.Len(t, dv.Views[0].Filters, 1)
+	assert.Equal(t, stageSprintKey, dv.Views[0].Filters[0].RelationKey)
+	assert.Equal(t, []string{"opt-ready"}, pbtypes.GetStringListValue(dv.Views[0].Filters[0].Value))
+	var columns []string
+	for _, column := range dv.Views[0].Relations {
+		if column.Width == 120 {
+			columns = append(columns, column.Key)
+		}
+	}
+	assert.Equal(t, []string{stageSprintKey}, columns, "the column is the new type's Stage")
 }

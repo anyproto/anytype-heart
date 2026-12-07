@@ -200,6 +200,10 @@ func snapshotFromState(st *state.State) *model.SmartBlockSnapshotBase {
 		ObjectTypes: domain.MarshalTypeKeys(st.ObjectTypeKeys()),
 		Collections: st.Store(),
 		Key:         st.UniqueKeyInternal(),
+		// the formats the object recorded for its values: what decides
+		// whether a built-in value reads as the type's property, the same on
+		// a read, a dry run and a commit (property_binding.go)
+		RelationLinks: st.PickRelationLinks(),
 	}
 }
 
@@ -1170,6 +1174,9 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 	// the type's properties that stand for a built-in's value on this object
 	// (property_binding.go), by the type the object has at this op
 	bindings := a.bindings()
+	// collision is the first spelling that names both a built-in value the
+	// object holds and a property its type does not list (unlistedCollision)
+	var collision error
 
 	// checkKey is the shared key validation (envelope keys, output-only,
 	// unknown with did-you-mean); false = the key is unusable.
@@ -1202,6 +1209,12 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			// kept apart from, is not addressed by the built-in's key
 			if b, bound := boundFallback(bindings, key); bound {
 				issues = append(issues, boundFallbackIssue(b, spelling, path, a.boundSpelling(b)))
+				return false
+			}
+			if b, collides := a.unlistedCollision(bindings, entries, key); collides && spelling != key {
+				if collision == nil {
+					collision = unlistedCollisionError(b, spelling, path)
+				}
 				return false
 			}
 			// the document is served in the slug vocabulary, so a key on it
@@ -1323,6 +1336,20 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			issues = append(issues, boundFallbackIssue(b, spelling, path, a.boundSpelling(b)))
 			continue
 		}
+		if entries, err := a.propEntries(); err == nil {
+			if b, collides := a.unlistedCollision(bindings, entries, key); collides && spelling != key {
+				if collision == nil {
+					collision = unlistedCollisionError(b, spelling, path)
+				}
+				continue
+			}
+		}
+		// a property the object keeps a built-in value apart from is changed,
+		// never cleared: empty, it would read as the kept value
+		if b, kept := a.preserved(bindings, key); kept && a.st.CombinedDetails().Has(domain.RelationKey(key)) {
+			issues = append(issues, clearRefusedIssue(b, spelling, path))
+			continue
+		}
 		if key == bundle.RelationKeyIsFavorite.String() {
 			off := false
 			a.favorite = &off // the detail is removed below like any other
@@ -1358,6 +1385,9 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 	removeEntries := checkListField("remove", op.Remove)
 	if len(issues) > 0 {
 		return v2model.ValidationFailed("set_properties rejected", issues...)
+	}
+	if collision != nil {
+		return collision
 	}
 	if op.LayoutWidthPercent != nil {
 		if err := a.setLayoutWidth(op.LayoutWidthPercent, opPath); err != nil {
@@ -1400,7 +1430,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		// retired exact-integer sidecar a legacy object may still carry
 		// (State.removeExactJSONIntegerMetadata), so nothing mints or
 		// sweeps it here.
-		value, err := a.checkedPropertyValue(key, spelling, opPath+".set.", raw, a.resolvers.Options())
+		value, err := a.checkedPropertyValue(key, spelling, opPath+".set.", raw, boundFormats(a.resolvers.Options(), bindings))
 		if err != nil {
 			return err
 		}
@@ -1408,7 +1438,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		// value the object already shows rewrites nothing, and a new value
 		// takes the built-in one off in the same state change
 		if current, _, moved := a.boundValue(bindings, key); moved {
-			if value.Equal(current) {
+			if sameValue(a.valueFormat(bindings, key), value, current) {
 				continue
 			}
 			a.moveBound(bindings, key)
@@ -1418,7 +1448,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		a.st.SetDetail(domain.RelationKey(key), value)
 		// a key new to the object needs its relation link, or the detail value
 		// is wiped on replay (review A1 in miniature; AddRelationLinks dedupes)
-		a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.propertyFormat(key)})
+		a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.valueFormat(bindings, key)})
 	}
 	for key := range unset {
 		// a bound property's value may be the built-in's: unset takes that
@@ -1451,7 +1481,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		// cannot represent and returns the rest, so a list carrying one bad
 		// member landed as a 200 that added nothing — losing the good
 		// entries with it
-		value, err := a.checkedPropertyValue(key, spelling, opPath+".add.", addEntries[key], a.resolvers.Options())
+		value, err := a.checkedPropertyValue(key, spelling, opPath+".add.", addEntries[key], boundFormats(a.resolvers.Options(), bindings))
 		if err != nil {
 			return err
 		}
@@ -1459,18 +1489,20 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		current := held.WrapToStringList()
 		present := make(map[string]bool, len(current)+len(toAdd))
 		merged := make([]string, 0, len(current)+len(toAdd))
-		for _, lst := range [][]string{current, toAdd} {
+		appended := false
+		for n, lst := range [][]string{current, toAdd} {
 			for _, id := range lst {
 				if !present[id] {
 					present[id] = true
 					merged = append(merged, id)
+					appended = appended || n == 1
 				}
 			}
 		}
 		if moved {
 			// the list starts from the built-in value the property stands
 			// for; an add that adds nothing leaves it where it is
-			if len(merged) == len(current) {
+			if !appended {
 				continue
 			}
 			a.moveBound(bindings, key)
@@ -1478,7 +1510,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			a.warnPreserved(bindings, key, opPath+".add."+spelling, spelling)
 		}
 		a.st.SetDetail(domain.RelationKey(key), domain.StringList(merged))
-		a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.propertyFormat(key)})
+		a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.valueFormat(bindings, key)})
 	}
 	// remove deletes matching entries and is a no-op when absent. Entry
 	// resolution is READ-ONLY: a remove must never mint the very option it
@@ -1486,7 +1518,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 	// ambiguity-aware — duplicate labels cannot silently select the first
 	// store entry here while set/add reject the same bare name.
 	for _, key := range sortedKeys(removeEntries) {
-		opts := a.marshalOptions()
+		opts := boundFormats(a.marshalOptions(), bindings)
 		opts.ResolveOptions = ambiguityAwareReadOnlyOptionResolver{r: a.resolvers}
 		value, err := a.checkedPropertyValue(key, spelledIn("remove", key), opPath+".remove.", removeEntries[key], opts)
 		if err != nil {
@@ -1519,9 +1551,18 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			a.moveBound(bindings, key)
 			if len(kept) > 0 {
 				a.st.SetDetail(domain.RelationKey(key), domain.StringList(kept))
-				a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.propertyFormat(key)})
+				a.st.AddRelationLinks(&model.RelationLink{Key: key, Format: a.valueFormat(bindings, key)})
 			}
 			continue
+		}
+		if b, keptApart := a.preserved(bindings, key); keptApart && len(kept) < len(current) {
+			spelling := spelledIn("remove", key)
+			if len(kept) == 0 {
+				// taking the last entry clears the property (below)
+				return v2model.ValidationFailed("set_properties rejected",
+					clearRefusedIssue(b, spelling, opPath+".remove."+spelling))
+			}
+			a.warnPreserved(bindings, key, opPath+".remove."+spelling, spelling)
 		}
 		if len(current) > 0 && len(kept) == 0 {
 			// Consuming the final entry has unset semantics. Preserve the

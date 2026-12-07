@@ -651,7 +651,13 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 			// the live proto at commit and imported with a no-create resolver
 			// (viewops.go commitDataviewBlock), so this prewarm is exhaustive:
 			// a name it cannot see is a name the commit will not mint.
-			s.prewarmViewOptionValues(probe.Set, fmt.Sprintf("ops[%d].set", i), resolvers, viewScope)
+			scope := viewScope
+			if len(setOfIds) == 0 {
+				// no query source: the scope the object has at this op, as
+				// the apply reads it (v2StateApplier.viewScope)
+				scope = resolvers.scope
+			}
+			s.prewarmViewOptionValues(probe.Set, fmt.Sprintf("ops[%d].set", i), resolvers, scope)
 			continue
 		}
 		if probe.Op != "set_properties" {

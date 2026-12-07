@@ -29,6 +29,7 @@ import (
 
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
@@ -77,10 +78,17 @@ func propertyBindings(entries []propertyEntry, scope map[string]bool) map[string
 		bindings[bound[0].Key] = propertyBinding{
 			propertyEntry: bound[0],
 			fallback:      fallback,
-			compatible:    err == nil && format == bound[0].Format,
+			compatible:    err == nil && format == bound[0].Format && !optionBackedFormat(format),
 		}
 	}
 	return bindings
+}
+
+// optionBackedFormat reports a format whose values are option ids. An option
+// belongs to one property, so a built-in's value is never read or moved as
+// another property's: the ids would name options that property does not have.
+func optionBackedFormat(format model.RelationFormat) bool {
+	return format == model.RelationFormat_status || format == model.RelationFormat_tag
 }
 
 // boundFallback is the binding whose built-in key is key.
@@ -146,6 +154,20 @@ func projectBoundProperties(snapshot *model.SmartBlockSnapshotBase, bindings map
 		if len(snapshot.RelationLinks) > 0 && !slices.ContainsFunc(out.RelationLinks, func(link *model.RelationLink) bool { return link.Key == key }) {
 			out.RelationLinks = append(out.RelationLinks, &model.RelationLink{Key: key, Format: b.Format})
 		}
+		// a property block that shows the built-in value shows the type's
+		// property, as the details above do
+		for i, block := range out.Blocks {
+			rel := block.GetRelation()
+			if rel == nil || rel.Key != b.fallback {
+				continue
+			}
+			if &out.Blocks[0] == &snapshot.Blocks[0] {
+				out.Blocks = slices.Clone(snapshot.Blocks)
+			}
+			shown := *block
+			shown.Content = &model.BlockContentOfRelation{Relation: &model.BlockContentRelation{Key: key}}
+			out.Blocks[i] = &shown
+		}
 	}
 	if out == nil {
 		return snapshot, nil
@@ -209,9 +231,130 @@ func (a *v2StateApplier) boundValue(bindings map[string]propertyBinding, key str
 // moveBound takes the built-in value and its link off the object, in the
 // state change that writes the type's property.
 func (a *v2StateApplier) moveBound(bindings map[string]propertyBinding, key string) {
-	if b, ok := bindings[key]; ok {
-		a.st.RemoveRelation(domain.RelationKey(b.fallback))
+	b, ok := bindings[key]
+	if !ok {
+		return
 	}
+	// the value keeps its place in the object's header: the featured list
+	// names the type's property where it named the built-in
+	featured := a.st.Details().GetStringList(bundle.RelationKeyFeaturedRelations)
+	if at := slices.Index(featured, b.fallback); at >= 0 && !slices.Contains(featured, key) {
+		featured = slices.Clone(featured)
+		featured[at] = key
+		a.st.SetDetail(bundle.RelationKeyFeaturedRelations, domain.StringList(featured))
+	}
+	// and its property blocks show the type's property
+	for _, block := range a.st.Blocks() {
+		if rel := block.GetRelation(); rel != nil && rel.Key == b.fallback {
+			if live := a.st.Get(block.Id); live != nil {
+				if content := live.Model().GetRelation(); content != nil {
+					content.Key = key
+				}
+			}
+		}
+	}
+	a.st.RemoveRelation(domain.RelationKey(b.fallback))
+}
+
+// preserved reports a bound property whose built-in value the object keeps
+// apart: it holds one, and the property does not stand for it.
+func (a *v2StateApplier) preserved(bindings map[string]propertyBinding, key string) (propertyBinding, bool) {
+	b, ok := bindings[key]
+	if !ok {
+		return propertyBinding{}, false
+	}
+	details := a.st.CombinedDetails()
+	if !details.Has(domain.RelationKey(b.fallback)) {
+		return propertyBinding{}, false
+	}
+	if b.movable(func(k string) bool { return details.Has(domain.RelationKey(k)) }, a.st.PickRelationLinks()) {
+		return propertyBinding{}, false
+	}
+	return b, true
+}
+
+// clearRefusedIssue refuses clearing a property while the object keeps a
+// built-in value apart from it: with the property empty, the kept value
+// would read as the property's and the next clear would delete it.
+func clearRefusedIssue(b propertyBinding, spelling, path string) v2model.Issue {
+	name := b.fallback
+	if rel, err := bundle.GetRelation(domain.RelationKey(b.fallback)); err == nil && rel.Name != "" {
+		name = rel.Name
+	}
+	return v2model.Issue{
+		Path:    path,
+		Message: fmt.Sprintf("%q cannot be cleared on this object: it also holds a value under the built-in property %q, which the API keeps as stored", spelling, name),
+		Hint:    fmt.Sprintf("set %q to another value instead", spelling),
+	}
+}
+
+// valueFormat is the format a bound property's value is decoded and linked
+// with: the one its binding was read with, so a format read that fails later
+// cannot decode the same input another way.
+func (a *v2StateApplier) valueFormat(bindings map[string]propertyBinding, key string) model.RelationFormat {
+	if b, ok := bindings[key]; ok {
+		return b.Format
+	}
+	return a.propertyFormat(key)
+}
+
+// boundFormats answers a bound property's format from its binding.
+func boundFormats(opts anyblockjson.Options, bindings map[string]propertyBinding) anyblockjson.Options {
+	if len(bindings) == 0 {
+		return opts
+	}
+	inner := opts.ResolveFormat
+	opts.ResolveFormat = func(key domain.RelationKey) (model.RelationFormat, bool) {
+		if b, ok := bindings[string(key)]; ok {
+			return b.Format, true
+		}
+		if inner == nil {
+			return 0, false
+		}
+		return inner(key)
+	}
+	return opts
+}
+
+// sameValue compares a value written with the one the object shows. A
+// list-shaped property holds one id as a scalar or as a one-item list, and a
+// read serves both as a list: the two are one value.
+func sameValue(format model.RelationFormat, a, b domain.Value) bool {
+	if v2ListShapedFormats[format] {
+		return slices.Equal(a.WrapToStringList(), b.WrapToStringList())
+	}
+	return a.Equal(b)
+}
+
+// unlistedCollision reports the built-in whose value this object holds and
+// whose spelling a property of the space's own is served under, when the
+// object's type does not list that property: the spelling then names both,
+// and nothing decides.
+func (a *v2StateApplier) unlistedCollision(bindings map[string]propertyBinding, entries []propertyEntry, key string) (propertyBinding, bool) {
+	if _, bound := bindings[key]; bound {
+		return propertyBinding{}, false
+	}
+	at := slices.IndexFunc(entries, func(e propertyEntry) bool { return e.Key == key && e.Id != "" })
+	if at < 0 {
+		return propertyBinding{}, false
+	}
+	b, would := propertyBindings(entries, map[string]bool{entries[at].Id: true})[key]
+	if !would || !a.st.CombinedDetails().Has(domain.RelationKey(b.fallback)) {
+		return propertyBinding{}, false
+	}
+	return b, true
+}
+
+// unlistedCollisionError is the ambiguity refusal for unlistedCollision.
+func unlistedCollisionError(b propertyBinding, spelling, path string) error {
+	name := b.fallback
+	if rel, err := bundle.GetRelation(domain.RelationKey(b.fallback)); err == nil && rel.Name != "" {
+		name = rel.Name
+	}
+	return ambiguousKeyError("property key", spelling, path, []string{
+		fmt.Sprintf("the value this object holds under the built-in property %q", name),
+		fmt.Sprintf("this space's property %q (key %q), which this object's type does not list", b.Name, b.Key),
+	})
 }
 
 // warnPreserved says, once per PATCH and property, that an edit of key left

@@ -698,6 +698,15 @@ func (s *Service) newPatchContext(spaceId string, cur apicore.ObjectRead) (*patc
 		}
 		return pc, nil
 	}
-	pc.objectScope = s.typePropertyScope(spaceId, pbtypes.GetString(cur.Snapshot.Details, bundle.RelationKeyType.String()))
+	// a list that cannot be read is an error, not an empty scope: the scope
+	// decides which property a spelling names and which values an edit may
+	// not address (property_binding.go)
+	if typeId := pbtypes.GetString(cur.Snapshot.Details, bundle.RelationKeyType.String()); typeId != "" {
+		scope, err := s.typePropertyScopeOf(spaceId, typeId)
+		if err != nil {
+			return nil, fmt.Errorf("read the properties of type %s: %w", typeId, err)
+		}
+		pc.objectScope = scope
+	}
 	return pc, nil
 }
