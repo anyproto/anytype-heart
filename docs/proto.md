@@ -34760,7 +34760,9 @@ Removes document from subscription
 | ----- | ---- | ----- | ----------- |
 | spaceId | [string](#string) |  |  |
 | status | [Event.P2PStatus.Status](#anytype-Event-P2PStatus-Status) |  |  |
-| devicesCounter | [int64](#int64) |  |  |
+| devicesCounter | [int64](#int64) |  | Distinct devices across both peer lists. A device can use both routes. |
+| localDiscoveryPeerIds | [string](#string) | repeated | Peers available for this space through LAN discovery (mDNS). |
+| irohPeerIds | [string](#string) | repeated | Peers available for this space through authenticated iroh connections. |
 
 
 

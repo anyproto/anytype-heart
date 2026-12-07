@@ -12,8 +12,10 @@ import (
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/anytype-heart/core/event"
 	"github.com/anyproto/anytype-heart/core/event/mock_event"
 	"github.com/anyproto/anytype-heart/core/peerstatus/mock_peerstatus"
 	"github.com/anyproto/anytype-heart/core/session"
@@ -122,9 +124,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -149,9 +152,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -209,9 +213,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -240,9 +245,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -319,6 +325,70 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 	})
 }
 
+func TestP2PStatus_RouteChanges(t *testing.T) {
+	const space = "spaceId"
+	var updates []*pb.EventP2PStatusUpdate
+	local := peerstore.New()
+	routes := peerstore.NewAccountRoutes()
+	p := &p2pStatus{
+		spaceIds:  map[string]*spaceStatus{space: {}},
+		peerStore: local,
+		accounts:  routes,
+		eventSender: event.NewCallbackSender(func(ev *pb.Event) {
+			updates = append(updates, ev.Messages[0].GetP2PStatusUpdate())
+		}),
+	}
+	checkUpdate := func(count int64, local, iroh []string) {
+		t.Helper()
+		require.Len(t, updates, 1)
+		want := pb.EventP2PStatus_NotConnected
+		if count > 0 {
+			want = pb.EventP2PStatus_Connected
+		}
+		require.Equal(t, &pb.EventP2PStatusUpdate{
+			SpaceId: space, Status: want, DevicesCounter: count,
+			LocalDiscoveryPeerIds: local, IrohPeerIds: iroh,
+		}, updates[0])
+		updates = nil
+	}
+
+	peer := mock_peer.NewMockPeer(gomock.NewController(t))
+	peer.EXPECT().Id().Return("b").AnyTimes()
+	peer.EXPECT().IsClosed().Return(false).AnyTimes()
+	routes.Track(peer)
+	routes.Proof(peer, []string{"unregistered"}, "")
+	p.processSpaceStatusUpdate("unregistered")
+	p.processSpaceStatusUpdate(space)
+	checkUpdate(0, nil, nil)
+
+	local.UpdateLocalPeer("b", []string{space})
+	p.processSpaceStatusUpdate(space)
+	checkUpdate(1, []string{"b"}, nil)
+
+	routes.Proof(peer, []string{space}, "")
+	p.processSpaceStatusUpdate(space)
+	checkUpdate(1, []string{"b"}, []string{"b"})
+
+	local.UpdateLocalPeer("a", []string{space})
+	p.processSpaceStatusUpdate(space)
+	checkUpdate(2, []string{"a", "b"}, []string{"b"})
+	p.processSpaceStatusUpdate(space)
+	require.Empty(t, updates)
+
+	local.RemoveLocalPeer("b")
+	p.processSpaceStatusUpdate(space)
+	checkUpdate(2, []string{"a"}, []string{"b"})
+	local.RemoveLocalPeer("a")
+	p.processSpaceStatusUpdate(space)
+	checkUpdate(1, nil, []string{"b"})
+	require.NoError(t, p.sendStatusForNewSession(session.NewContext(session.WithSession("new"))))
+	checkUpdate(1, nil, []string{"b"})
+
+	routes.Remove(peer)
+	p.processSpaceStatusUpdate(space)
+	checkUpdate(0, nil, nil)
+}
+
 func TestP2pStatus_SendToNewSession(t *testing.T) {
 	t.Run("send event only to new session", func(t *testing.T) {
 		// given
@@ -331,9 +401,10 @@ func TestP2pStatus_SendToNewSession(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -349,9 +420,10 @@ func TestP2pStatus_SendToNewSession(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -454,14 +526,19 @@ func newFixture(t *testing.T, spaceId string, initialStatus pb.EventP2PStatusSta
 			},
 		},
 	}).Maybe()
+	var localPeerIds []string
+	if initialStatus == pb.EventP2PStatus_Connected {
+		localPeerIds = []string{"peerId"}
+	}
 	sender.EXPECT().Broadcast(&pb.Event{
 		Messages: []*pb.EventMessage{
 			{
 				Value: &pb.EventMessageValueOfP2PStatusUpdate{
 					P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-						SpaceId:        spaceId,
-						Status:         initialStatus,
-						DevicesCounter: int64(deviceCount),
+						SpaceId:               spaceId,
+						Status:                initialStatus,
+						DevicesCounter:        int64(deviceCount),
+						LocalDiscoveryPeerIds: localPeerIds,
 					},
 				},
 			},

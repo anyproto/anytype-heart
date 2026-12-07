@@ -19,12 +19,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -45,7 +47,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type seed struct{ Mnemonic, Account, Space, File string }
+type seed struct{ Mnemonic, Account, Space, File, DonorPeerID string }
 
 var responseAttachment = bytes.Repeat([]byte("Another device made this file with its own encryption keys.\n"), 23000)
 
@@ -366,8 +368,12 @@ func device(t *testing.T, role string, sc scenario) {
 	ctx, stop := context.WithTimeout(context.Background(), 220*time.Second)
 	defer stop()
 	mw := core.New()
+	var peerStatus sync.Map // Space ID to the latest p2pStatusUpdate
 	mw.SetEventSender(event.NewCallbackSender(func(ev *pb.Event) {
 		for _, msg := range ev.Messages {
+			if status := msg.GetP2PStatusUpdate(); status != nil {
+				peerStatus.Store(status.SpaceId, status)
+			}
 			update := msg.GetAccountRecoveryUpdate()
 			if role == "interrupted" && update.GetAccountFetchStarted() != nil {
 				_ = os.WriteFile(filepath.Join(dir, "interrupted-account-fetch"), nil, 0600)
@@ -542,7 +548,10 @@ func device(t *testing.T, role string, sc scenario) {
 			off := mw.AccountSelect(ctx, &pb.RpcAccountSelectRequest{Id: a.Account.Id, RootPath: repo, GlobalP2P: pb.RpcAccount_GlobalP2PDisabled})
 			require.Equal(t, pb.RpcAccountSelectResponseError_NULL, off.GetError().GetCode(), off.GetError().GetDescription())
 		}
-		state := seed{w.Mnemonic, a.Account.Id, spaceID, file.ObjectId}
+		state := seed{
+			Mnemonic: w.Mnemonic, Account: a.Account.Id, Space: spaceID, File: file.ObjectId,
+			DonorPeerID: app.MustComponent[accountservice.Service](mw.GetApp()).Account().PeerId,
+		}
 		data, err := json.Marshal(state)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "seed.tmp"), data, 0600))
@@ -674,6 +683,23 @@ func device(t *testing.T, role string, sc scenario) {
 			require.Eventually(t, available, 25*time.Second, 100*time.Millisecond)
 		}
 		checkDownload(t, ctx, mw, state.Space, state.File, attachment)
+		if sc == (scenario{}) || localOnly {
+			var local, iroh []string
+			if localOnly {
+				local = []string{state.DonorPeerID}
+			} else {
+				iroh = []string{state.DonorPeerID}
+			}
+			require.Eventually(t, func() bool {
+				value, ok := peerStatus.Load(state.Space)
+				if !ok {
+					return false
+				}
+				status := value.(*pb.EventP2PStatusUpdate)
+				return status.Status == pb.EventP2PStatus_Connected && status.DevicesCounter == 1 &&
+					slices.Equal(status.LocalDiscoveryPeerIds, local) && slices.Equal(status.IrohPeerIds, iroh)
+			}, 10*time.Second, 100*time.Millisecond, "expected the donor's route in the public P2P status event")
+		}
 		if sc.emptyFirst {
 			// All three devices participate through restoration of the original bytes.
 			// The reverse Object is new and has only one holder when this leg starts.

@@ -9,7 +9,7 @@ Scope: global
 ## Responsibility
 - Tracks and broadcasts P2P connection status per registered space
 - Reacts to local peer discovery possibility changes (no interfaces, restricted, possible)
-- Counts active local peer connections per space via peerstore
+- Reports distinct devices and their local discovery and iroh routes per space
 
 ## Background Tasks
 - worker: processes space status refresh requests from channel, updates and broadcasts status changes
@@ -22,12 +22,13 @@ Status transitions per space:
 - Any -> NotPossible (when no network interfaces available)
 - Any -> Restricted (when local network access restricted, iOS-specific)
 
-Events broadcast on status change; new sessions receive current status immediately via session hook.
+Events broadcast when the status or available peers change; new sessions receive current status immediately via session hook.
 */
 
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/anyproto/any-sync/app"
@@ -86,8 +87,10 @@ type PeerToPeerStatus interface {
 }
 
 type spaceStatus struct {
-	status           Status
-	connectionsCount int64
+	status                Status
+	devicesCounter        int64
+	localDiscoveryPeerIds []string
+	irohPeerIds           []string
 }
 
 type p2pStatus struct {
@@ -149,7 +152,7 @@ func (p *p2pStatus) sendStatusForNewSession(ctx session.Context) error {
 	p.Lock()
 	defer p.Unlock()
 	for spaceId, space := range p.spaceIds {
-		p.sendEvent(ctx.ID(), spaceId, space.status.ToPb(), space.connectionsCount)
+		p.sendEvent(ctx.ID(), spaceId, space)
 	}
 	return nil
 }
@@ -258,14 +261,14 @@ func (p *p2pStatus) processSpaceStatusUpdate(spaceId string) {
 	if !ok {
 		return
 	}
-	connectionCount := p.countOpenConnections(spaceId)
-	newStatus := p.getResultStatus(p.p2pLastState, connectionCount)
-
-	if currentStatus.status != newStatus || currentStatus.connectionsCount != connectionCount {
-		p.sendEvent("", spaceId, newStatus.ToPb(), connectionCount)
-		currentStatus.status = newStatus
-		currentStatus.connectionsCount = connectionCount
+	next := p.statusForSpace(spaceId)
+	if currentStatus.status == next.status &&
+		slices.Equal(currentStatus.localDiscoveryPeerIds, next.localDiscoveryPeerIds) &&
+		slices.Equal(currentStatus.irohPeerIds, next.irohPeerIds) {
+		return
 	}
+	p.spaceIds[spaceId] = next
+	p.sendEvent("", spaceId, next)
 }
 
 func (p *p2pStatus) getResultStatus(state localdiscovery.DiscoveryPossibility, connectionCount int64) Status {
@@ -282,29 +285,35 @@ func (p *p2pStatus) getResultStatus(state localdiscovery.DiscoveryPossibility, c
 	return Connected
 }
 
-func (p *p2pStatus) countOpenConnections(spaceId string) int64 {
-	peerIds := p.peerStore.LocalPeerIds(spaceId)
-	if p.accounts == nil {
-		return int64(len(peerIds))
+func (p *p2pStatus) statusForSpace(spaceId string) *spaceStatus {
+	local := p.peerStore.LocalPeerIds(spaceId)
+	slices.Sort(local)
+	local = slices.Compact(local)
+	next := &spaceStatus{localDiscoveryPeerIds: local, devicesCounter: int64(len(local))}
+	if p.accounts != nil {
+		// AccountRoutes.Peers returns live, space-proven iroh peers in peer ID order.
+		peers, _ := p.accounts.Peers(spaceId, false)
+		for _, device := range peers {
+			id := device.Id()
+			next.irohPeerIds = append(next.irohPeerIds, id)
+			if _, onLAN := slices.BinarySearch(local, id); !onLAN {
+				next.devicesCounter++
+			}
+		}
 	}
-	ids := map[string]struct{}{}
-	for _, id := range peerIds {
-		ids[id] = struct{}{}
-	}
-	peers, _ := p.accounts.Peers(spaceId, false)
-	for _, device := range peers {
-		ids[device.Id()] = struct{}{}
-	}
-	return int64(len(ids))
+	next.status = p.getResultStatus(p.p2pLastState, next.devicesCounter)
+	return next
 }
 
 // sendEvent sends event to session with sessionToken or broadcast to all sessions if sessionToken is empty
-func (p *p2pStatus) sendEvent(sessionToken string, spaceId string, status pb.EventP2PStatusStatus, count int64) {
+func (p *p2pStatus) sendEvent(sessionToken string, spaceId string, space *spaceStatus) {
 	ev := event.NewEventSingleMessage("", &pb.EventMessageValueOfP2PStatusUpdate{
 		P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-			SpaceId:        spaceId,
-			Status:         status,
-			DevicesCounter: count,
+			SpaceId:               spaceId,
+			Status:                space.status.ToPb(),
+			DevicesCounter:        space.devicesCounter,
+			LocalDiscoveryPeerIds: slices.Clone(space.localDiscoveryPeerIds),
+			IrohPeerIds:           slices.Clone(space.irohPeerIds),
 		},
 	})
 	if sessionToken != "" {

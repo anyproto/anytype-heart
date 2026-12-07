@@ -1455,7 +1455,12 @@ message Event {
     message Update {
       string spaceId = 1;
       Status status = 2;
+      // Distinct devices across both peer lists. A device can use both routes.
       int64 devicesCounter = 3;
+      // Peers available for this space through LAN discovery (mDNS).
+      repeated string localDiscoveryPeerIds = 4;
+      // Peers available for this space through authenticated iroh connections.
+      repeated string irohPeerIds = 5;
     }
 
     enum Status {
