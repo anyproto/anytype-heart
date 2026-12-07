@@ -669,44 +669,6 @@ type patchContext struct {
 	// object's query source names (v2StateApplier.viewScope, read off the
 	// same detail), never the object's own type
 	viewScope map[string]bool
-	// blockViewScope is, for each dataview block that names its own source
-	// (a type, or a query object it shows), the scope of that source: it
-	// decides the block's view slots before the host's does. A block with a
-	// source that resolves to no single type is present with a nil scope.
-	blockViewScope map[string]map[string]bool
-	// dataviews are the ids of the object's dataview blocks, in order
-	dataviews []string
-}
-
-// viewScopeFor is the scope the view op on block resolves its slots in: the
-// block's own source when it has one, else host. block is the op's
-// reference, which may be a compact id, or empty when the object has one
-// dataview.
-func (pc *patchContext) viewScopeFor(block string, host map[string]bool) map[string]bool {
-	if pc == nil || len(pc.blockViewScope) == 0 {
-		return host
-	}
-	id := ""
-	switch {
-	case block == "" && len(pc.dataviews) == 1:
-		id = pc.dataviews[0]
-	case slices.Contains(pc.dataviews, block):
-		id = block
-	default:
-		var matches []string
-		for _, candidate := range pc.dataviews {
-			if block != "" && strings.HasSuffix(candidate, block) {
-				matches = append(matches, candidate)
-			}
-		}
-		if len(matches) == 1 {
-			id = matches[0]
-		}
-	}
-	if scope, own := pc.blockViewScope[id]; own {
-		return scope
-	}
-	return host
 }
 
 // newPatchContext reads an object's template target and property scope: the
@@ -721,35 +683,6 @@ func (s *Service) newPatchContext(spaceId string, cur apicore.ObjectRead) (*patc
 	}
 	if setOf := pbtypes.GetStringList(cur.Snapshot.GetDetails(), bundle.RelationKeySetOf.String()); len(setOf) == 1 {
 		pc.viewScope = s.typePropertyScope(spaceId, setOf[0])
-	}
-	for _, block := range cur.Snapshot.GetBlocks() {
-		dv := block.GetDataview()
-		if dv == nil {
-			continue
-		}
-		pc.dataviews = append(pc.dataviews, block.Id)
-		var source []string
-		switch {
-		case len(dv.Source) > 0:
-			source = dv.Source
-		case dv.TargetObjectId != "":
-			details, err := s.store.SpaceIndex(spaceId).GetDetails(dv.TargetObjectId)
-			if err == nil && details != nil {
-				source = details.GetStringList(bundle.RelationKeySetOf)
-			}
-			if source == nil {
-				source = []string{}
-			}
-		default:
-			continue
-		}
-		if pc.blockViewScope == nil {
-			pc.blockViewScope = map[string]map[string]bool{}
-		}
-		pc.blockViewScope[block.Id] = nil
-		if len(source) == 1 {
-			pc.blockViewScope[block.Id] = s.typePropertyScope(spaceId, source[0])
-		}
 	}
 	pc.typeKeys = readTypeKeys(cur.Snapshot.GetObjectTypes())
 	pc.details = cur.Snapshot.GetDetails()

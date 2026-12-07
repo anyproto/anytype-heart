@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/relationutils"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/database"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore/spaceindex"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
@@ -1759,6 +1761,10 @@ type faultyStore struct {
 	failUniqueKey     string
 	failRelationReads bool
 	failDetailsId     string
+	// failTypeListingFrom fails the live-type listing from its n-th read on
+	// (1 is the first); 0 never fails it
+	failTypeListingFrom int
+	typeListings        int
 }
 
 func (f *faultyStore) SpaceIndex(spaceId string) spaceindex.Store {
@@ -1775,6 +1781,16 @@ func (i *faultyIndex) GetObjectByUniqueKey(uk domain.UniqueKey) (*domain.Details
 		return nil, errStoreFault
 	}
 	return i.Store.GetObjectByUniqueKey(uk)
+}
+
+func (i *faultyIndex) Query(q database.Query) ([]database.Record, error) {
+	if i.f.failTypeListingFrom > 0 && reflect.DeepEqual(q.Filters, liveTypeFilters()) {
+		i.f.typeListings++
+		if i.f.typeListings >= i.f.failTypeListingFrom {
+			return nil, errStoreFault
+		}
+	}
+	return i.Store.Query(q)
 }
 
 func (i *faultyIndex) GetDetails(id string) (*domain.Details, error) {

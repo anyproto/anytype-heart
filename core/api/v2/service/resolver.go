@@ -617,10 +617,9 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 	}
 	for i, raw := range ops {
 		var probe struct {
-			Op    string                     `json:"op"`
-			Type  string                     `json:"type"`
-			Block string                     `json:"block"`
-			Set   map[string]json.RawMessage `json:"set"`
+			Op   string                     `json:"op"`
+			Type string                     `json:"type"`
+			Set  map[string]json.RawMessage `json:"set"`
 			// add resolves option names with the same create-missing
 			// semantics as set (v0.3.5), so it prewarms too — otherwise
 			// option creation moves back inside the object lock
@@ -633,8 +632,15 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 		}
 		if probe.Op == "set_type" {
 			if !typeEntriesLoaded {
+				entries, err := s.liveTypes(resolvers.spaceId)
+				if err != nil {
+					// the type the object moves to is unknown, and so is
+					// the scope of every op after this one
+					resolvers.errs = append(resolvers.errs, fmt.Errorf("ops[%d]: list the space's types: %w", i, err))
+					return
+				}
 				typeEntriesLoaded = true
-				typeEntries = s.prewarmTypes(resolvers.spaceId)
+				typeEntries = entries
 			}
 			props, err := resolvers.liveProps()
 			if err != nil {
@@ -660,15 +666,7 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 			// the live proto at commit and imported with a no-create resolver
 			// (viewops.go commitDataviewBlock), so this prewarm is exhaustive:
 			// a name it cannot see is a name the commit will not mint.
-			scope := viewScope
-			if len(setOfIds) == 0 {
-				// no query source: the scope the object has at this op, as
-				// the apply reads it (v2StateApplier.viewScope)
-				scope = resolvers.scope
-			}
-			// a dataview that names its own source resolves in it
-			scope = resolvers.patch.viewScopeFor(probe.Block, scope)
-			s.prewarmViewOptionValues(probe.Set, fmt.Sprintf("ops[%d].set", i), resolvers, scope)
+			s.prewarmViewOptionValues(probe.Set, fmt.Sprintf("ops[%d].set", i), resolvers, viewScope)
 			continue
 		}
 		if probe.Op != "set_properties" {
@@ -764,17 +762,6 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 // or an option the prewarm did not mint. The caller retries against the
 // object as it is now (PatchObject answers with the etag mismatch).
 var errPlanDrift = errors.New("the object changed after this request read it")
-
-// prewarmTypes is the live type set the prewarm follows a set_type with.
-// Lenient: an unread set keeps the scope it had, and the apply reads the
-// types again and fails closed on the same error.
-func (s *Service) prewarmTypes(spaceId string) []typeEntry {
-	entries, err := s.liveTypes(spaceId)
-	if err != nil {
-		return nil
-	}
-	return entries
-}
 
 // retargetScope is the scope a template takes on once a set_properties op
 // leaves ids in its targetObjectType: the new target's, resolved as
@@ -875,13 +862,6 @@ func (s *Service) prewarmViewOptionValues(set map[string]json.RawMessage, setPat
 		// a view key is the query source's, as the apply resolves it
 		// (canonicalViewKey), never the object's own type's
 		key := resolvers.canonicalPropertyKeyIn(rawKey, viewScope)
-		// a spelling the codec finds ambiguous is the one candidate the
-		// scope lists, as the apply settles it (scopedKeySlots)
-		if entries, err := resolvers.liveProps(); err == nil {
-			if settled, ok := scopedCodecCandidate(resolvers.Options().Keys, rawKey, entries, viewScope); ok {
-				key = settled
-			}
-		}
 		format, err := bundle.GetRelationFormat(domain.RelationKey(key))
 		if err != nil {
 			var ok bool

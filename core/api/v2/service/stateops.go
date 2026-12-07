@@ -155,9 +155,6 @@ type v2StateApplier struct {
 	// ignored date preset from an update_view filter edit);
 	// applyPatchOps surfaces them on the EditResult.
 	warnings []v2model.Issue
-	// viewEdited is the dataview block a view op is editing, in document
-	// form: its own source decides the scope of its slots (viewScope)
-	viewEdited map[string]any
 	// preservedWarned are the bound properties whose untouched built-in
 	// value this PATCH has already said (warnPreserved)
 	preservedWarned map[string]bool
@@ -1904,6 +1901,7 @@ func (a *v2StateApplier) applyUpdateBlock(op opUpdateBlock, opPath string) error
 		}
 		merged[key] = value
 	}
+	repointed := repointedPropertyBlocks(doc.blocks, merged)
 	// the caller's key slots resolve against the object's type (property
 	// blocks) and the queried type (dataviews), as a fragment's do
 	if err := a.s.newBlockKeys(a.spaceId, a.resolvers.scope, a.viewScope()).rewriteSet(merged, keys, opPath+".set"); err != nil {
@@ -1921,10 +1919,9 @@ func (a *v2StateApplier) applyUpdateBlock(op opUpdateBlock, opPath string) error
 		return invalidPayloadError(opPath+".set", "/blocks/0",
 			func(member string) bool { _, ok := op.Set[member]; return ok }, err, blocksDoc(raw))
 	}
-	if _, repointed := op.Set["property"]; !repointed {
-		// an edit that leaves `property` alone leaves the stored key alone
-		a.keepBoundBlockKeys(blocks)
-	}
+	// an edit that leaves `property` alone, or sends it back as served,
+	// leaves the stored key alone
+	a.keepBoundBlockKeys(blocks, repointed)
 	a.spaceLinks().ExpandBlocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".set" }); err != nil {
 		return err
@@ -1948,10 +1945,14 @@ func (a *v2StateApplier) applyReplaceSubtree(op opReplaceSubtree, opPath string)
 	}
 	oldId := blockId(doc.blocks[idx])
 	oldSubtree := collectSubtreeIds(a.st, oldId)
+	repointed := repointedPropertyBlocks(doc.blocks, run)
 	blocks, topIds, err := a.fragmentBlocks(opPath+".blocks", run, false)
 	if err != nil {
 		return err
 	}
+	// a block sent back as the read served it keeps the key it is stored
+	// under: the read shows a bound built-in's block as the type's property
+	a.keepBoundBlockKeys(blocks, repointed)
 	if err := a.claimPayloadIds(blocks, oldSubtree, runPathFor(opPath, "blocks", topIds)); err != nil {
 		return err
 	}
@@ -2810,6 +2811,7 @@ func (a *v2StateApplier) applySetCell(op opSetCell, opPath string) error {
 	// an insert's do, and a built-in property the space does not have is
 	// refused before the table is re-imported — unless the cell already
 	// holds that reference, which sending the cell back does not introduce
+	repointed := repointedPropertyBlocks(doc.blocks, value)
 	cellKeys := a.s.newBlockKeys(a.spaceId, a.resolvers.scope, a.viewScope())
 	cellKeys.introduced = true
 	if err := cellKeys.carry(cells[ci]); err != nil {
@@ -2844,8 +2846,8 @@ func (a *v2StateApplier) applySetCell(op opSetCell, opPath string) error {
 			fmt.Sprintf("/blocks/0/rows/%d/cells/%d", ri, ci), nil, err, blocksDoc(raw))
 	}
 	// the whole table was re-imported from the rendered document: a property
-	// block the op did not write keeps the key it is stored under
-	a.keepBoundBlockKeys(blocks)
+	// block the op did not re-point keeps the key it is stored under
+	a.keepBoundBlockKeys(blocks, repointed)
 	a.spaceLinks().ExpandBlocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".value" }); err != nil {
 		return err

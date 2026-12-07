@@ -21,7 +21,6 @@ package v2service
 // leaves neither the state nor the applier's document view touched.
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -511,8 +510,6 @@ func (a *v2StateApplier) storedViewKey(spelling string) string {
 // spelling the dataview uses for each stored key it names (its properties
 // list and every view's columns), and returns the reset.
 func (a *v2StateApplier) bindViewDocSpellings(edited map[string]any) func() {
-	// the block under edit, for the scope its view slots resolve in
-	a.viewEdited = edited
 	spellings := map[string]string{}
 	// document order, properties list first: of two spellings of one key the
 	// first one written is the one a read shows
@@ -524,7 +521,7 @@ func (a *v2StateApplier) bindViewDocSpellings(edited map[string]any) func() {
 		}
 	}
 	a.viewDocSpellings = spellings
-	return func() { a.viewDocSpellings, a.viewEdited = nil, nil }
+	return func() { a.viewDocSpellings = nil }
 }
 
 // dataviewSpellingsInOrder lists the property spellings a dataview block
@@ -604,140 +601,6 @@ func (a *v2StateApplier) viewFormatName() func(string) (string, bool) {
 		}
 		return base(entry.Key)
 	}
-}
-
-// codecPropertyAmbiguity recognises the one codec refusal the view's scope
-// may settle: a spelling several live properties share, which the codec
-// decides by the document's type and a fragment has none.
-func codecPropertyAmbiguity(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "live properties in this space and the declared")
-}
-
-// scopedCodecCandidate is the stored key of the ONE property, among those
-// the codec's own vocabulary offers for spelling, that scope lists. ok is
-// false when the vocabulary does not find the spelling ambiguous, or scope
-// lists none or several of its candidates: nothing is resolved by a rule
-// the codec does not have.
-func scopedCodecCandidate(keys anyblockjson.KeyVocabulary, spelling string, entries []propertyEntry, scope map[string]bool) (string, bool) {
-	scoped, ok := keys.(anyblockjson.ScopedKeyVocabulary)
-	if !ok || spelling == "" || len(scope) == 0 || scoped.PropertyTermFacts(spelling).LiveStoredKey {
-		return "", false
-	}
-	candidates := sortedDistinct(scoped.PropertyKeyCandidates(spelling))
-	if len(candidates) < 2 {
-		return "", false
-	}
-	var listed []string
-	for _, e := range entries {
-		if e.Id != "" && scope[e.Id] && slices.Contains(candidates, e.Key) {
-			listed = append(listed, e.Key)
-		}
-	}
-	if len(listed) != 1 {
-		return "", false
-	}
-	return listed[0], true
-}
-
-// hasDuplicateMember reports a JSON value in which some object states one
-// member twice: decoding it into a map would silently keep one of them.
-func hasDuplicateMember(raw json.RawMessage) bool {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	type frame struct {
-		object bool
-		key    bool
-		seen   map[string]bool
-	}
-	var stack []*frame
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return false
-		}
-		top := (*frame)(nil)
-		if len(stack) > 0 {
-			top = stack[len(stack)-1]
-		}
-		if delim, ok := tok.(json.Delim); ok {
-			switch delim {
-			case '{':
-				if top != nil && top.object {
-					top.key = true
-				}
-				stack = append(stack, &frame{object: true, key: true, seen: map[string]bool{}})
-			case '[':
-				if top != nil && top.object {
-					top.key = true
-				}
-				stack = append(stack, &frame{})
-			default:
-				stack = stack[:len(stack)-1]
-			}
-			continue
-		}
-		if top == nil || !top.object {
-			continue
-		}
-		if top.key {
-			name, _ := tok.(string)
-			if top.seen[name] {
-				return true
-			}
-			top.seen[name] = true
-			top.key = false
-			continue
-		}
-		top.key = true
-	}
-}
-
-// scopedKeySlots answers the codec's property-ambiguity refusal of a sorts
-// or filters array: each `property` slot whose spelling the codec finds
-// ambiguous is replaced by the stored key of the one candidate the view's
-// scope lists. ok is false — and the codec's refusal stands — for any other
-// codec error, for input a map decode would not keep whole, and when no slot
-// is settled.
-func (a *v2StateApplier) scopedKeySlots(raw json.RawMessage, codecErr error) (json.RawMessage, bool) {
-	if !codecPropertyAmbiguity(codecErr) || hasDuplicateMember(raw) {
-		return nil, false
-	}
-	entries, err := a.propEntries()
-	if err != nil {
-		return nil, false
-	}
-	var decoded []any
-	if err := decodeJSONUseNumber(raw, &decoded); err != nil {
-		return nil, false
-	}
-	keys, scope := a.marshalOptions().Keys, a.viewScope()
-	settled := false
-	var walk func(nodes []any)
-	walk = func(nodes []any) {
-		for _, node := range nodes {
-			m, ok := node.(map[string]any)
-			if !ok {
-				continue
-			}
-			if nested, ok := m["filters"].([]any); ok {
-				walk(nested)
-				continue
-			}
-			spelling, _ := m["property"].(string)
-			if key, ok := scopedCodecCandidate(keys, spelling, entries, scope); ok {
-				m["property"] = key
-				settled = true
-			}
-		}
-	}
-	walk(decoded)
-	if !settled {
-		return nil, false
-	}
-	scoped, err := json.Marshal(decoded)
-	if err != nil {
-		return nil, false
-	}
-	return scoped, true
 }
 
 // canonicalizeDecodedKeySlots rewrites every `property` slot in a decoded
@@ -876,17 +739,8 @@ func (a *v2StateApplier) applyViewSorts(raw json.RawMessage, view map[string]any
 	// missing-property rule) — resolution is READ-ONLY here; the actual
 	// import happens on the block re-import
 	if _, err := anyblockjson.UnmarshalSorts(raw, a.marshalOptions()); err != nil {
-		// as for filters: a shared spelling is the view scope's to settle
-		accepted := false
-		if scoped, ok := a.scopedKeySlots(raw, err); ok {
-			if _, scopedErr := anyblockjson.UnmarshalSorts(scoped, a.marshalOptions()); scopedErr == nil {
-				raw, accepted = scoped, true
-			}
-		}
-		if !accepted {
-			appendCodecIssues(issues, err, path, "/sorts", memberDoc("sorts", raw))
-			return nil
-		}
+		appendCodecIssues(issues, err, path, "/sorts", memberDoc("sorts", raw))
+		return nil
 	}
 	var decoded []any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -933,22 +787,8 @@ func (a *v2StateApplier) applyViewFilters(raw json.RawMessage, view map[string]a
 		})
 	}
 	if _, err := anyblockjson.UnmarshalFilters(raw, opts); err != nil {
-		// the codec settles a spelling several properties share by the
-		// document's type, and a fragment has none: the view's own scope
-		// settles it (canonicalViewKey), so a refusal stands only if the
-		// form that scope resolves is refused too
-		accepted := false
-		if scoped, ok := a.scopedKeySlots(raw, err); ok {
-			if _, scopedErr := anyblockjson.UnmarshalFilters(scoped, opts); scopedErr == nil {
-				// the rest of the op reads the settled form, so the commit
-				// lands on the property the scope chose
-				raw, accepted = scoped, true
-			}
-		}
-		if !accepted {
-			appendCodecIssues(issues, err, path, "/filters", memberDoc("filters", raw))
-			return nil
-		}
+		appendCodecIssues(issues, err, path, "/filters", memberDoc("filters", raw))
+		return nil
 	}
 	var decoded []any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -1801,23 +1641,7 @@ func (a *v2StateApplier) mintViewId(views []any) string {
 // viewScope is the property scope of a view slot: the type the set queries,
 // when it queries exactly one (resolvePropertyInputIn).
 func (a *v2StateApplier) viewScope() map[string]bool {
-	host := a.hostViewScope()
-	if a.viewEdited == nil {
-		return host
-	}
-	// the dataview a view op edits may name its own source (a Sprint view on
-	// a Backlog page): that source's type decides, before the host's
-	return a.s.newBlockKeys(a.spaceId, nil, host).dataviewScope(a.viewEdited)
-}
-
-// hostViewScope is the scope of a dataview that names no source of its own:
-// the type the host object queries, or with no query source the type the
-// object has at this op.
-func (a *v2StateApplier) hostViewScope() map[string]bool {
 	setOf := a.st.Details().GetStringList(bundle.RelationKeySetOf)
-	if len(setOf) == 0 && a.resolvers != nil {
-		return a.resolvers.scope
-	}
 	if len(setOf) != 1 {
 		return nil
 	}

@@ -363,24 +363,95 @@ func unlistedCollisionError(b propertyBinding, spelling, path string) error {
 	if rel, err := bundle.GetRelation(domain.RelationKey(b.fallback)); err == nil && rel.Name != "" {
 		name = rel.Name
 	}
+	own := fmt.Sprintf("this space's property %q, which this object's type does not list (address it as %q)", b.Name, b.Key)
+	if spelling == b.fallback {
+		// the built-in's stored key is the spelling just refused (Genre is
+		// `genre` both ways): naming it as an address would send the same
+		// request back
+		return v2model.AmbiguousInput(
+			fmt.Sprintf("property key %q is ambiguous", spelling),
+			v2model.Issue{Path: path,
+				Message: fmt.Sprintf("%q matches the value this object holds under the built-in property %q and %s", spelling, name, own),
+				Hint: fmt.Sprintf("address this space's property as %q; the built-in value has no address of its own on this object, because its key is the spelling the space's property is served under",
+					b.Key)})
+	}
 	return ambiguousKeyError("property key", spelling, path, []string{
 		fmt.Sprintf("the value this object holds under the built-in property %q (address it as %q)", name, b.fallback),
-		fmt.Sprintf("this space's property %q, which this object's type does not list (address it as %q)", b.Name, b.Key),
+		own,
 	})
+}
+
+// propertyBlockSpellings collects, from document-form blocks, the spelling
+// each property block that states an id gives its `property`, through
+// nested children and table cells.
+func propertyBlockSpellings(out map[string]string, nodes ...any) {
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case []any:
+			for _, child := range node {
+				walk(child)
+			}
+		case []map[string]any:
+			for _, child := range node {
+				walk(child)
+			}
+		case map[string]any:
+			id, hasId := node["id"].(string)
+			if prop, ok := node["property"].(string); ok && hasId && id != "" && node["type"] == "property" {
+				out[id] = prop
+			}
+			for _, member := range []string{"children", "rows", "cells"} {
+				walk(node[member])
+			}
+		}
+	}
+	for _, node := range nodes {
+		walk(node)
+	}
+}
+
+// repointedPropertyBlocks are the ids of the property blocks a caller's
+// payload spells differently from the document as rendered: an explicit
+// change of the block's property. A block the payload sends back as it was
+// served, or does not carry, is not in the set. Call it before the payload's
+// key slots are rewritten.
+func repointedPropertyBlocks(rendered []map[string]any, payload ...any) map[string]bool {
+	sent := map[string]string{}
+	propertyBlockSpellings(sent, payload...)
+	if len(sent) == 0 {
+		return nil
+	}
+	served := map[string]string{}
+	propertyBlockSpellings(served, rendered)
+	var out map[string]bool
+	for id, spelling := range sent {
+		if was, ok := served[id]; !ok || was != spelling {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // keepBoundBlockKeys restores, on blocks an op re-imported from the rendered
 // document, the stored key of a property block the op did not re-point: the
 // render shows a bound built-in's block under the type's property, and only
-// the value's move rewrites the block.
-func (a *v2StateApplier) keepBoundBlockKeys(blocks []*model.Block) {
+// the value's move rewrites the block. One rule for update_block,
+// replace_subtree and set_cell: a reused block whose property the caller
+// left alone or sent back as served keeps the key it is stored under, and a
+// block in repointed, whose property the caller spelled differently, takes
+// what the caller named.
+func (a *v2StateApplier) keepBoundBlockKeys(blocks []*model.Block, repointed map[string]bool) {
 	bindings := a.bindings()
 	if len(bindings) == 0 {
 		return
 	}
 	for _, block := range blocks {
 		rel := block.GetRelation()
-		if rel == nil {
+		if rel == nil || repointed[block.Id] {
 			continue
 		}
 		live := a.st.Pick(block.Id)

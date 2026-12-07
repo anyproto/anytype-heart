@@ -182,7 +182,10 @@ func (s *Service) setTypeScope(spaceId, term string, entries []typeEntry, props 
 		return nil, false, nil
 	}
 	entry, ok, ambiguous, err := s.resolveTypeInput(spaceId, term, entries)
-	if err != nil || !ok || len(ambiguous) > 0 {
+	if err != nil {
+		return nil, false, fmt.Errorf("resolve type %q: %w", term, err)
+	}
+	if !ok || len(ambiguous) > 0 {
 		return nil, false, nil
 	}
 	if entry.Id == "" {
