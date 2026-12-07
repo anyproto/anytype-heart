@@ -691,7 +691,8 @@ func (s *Service) ReadChat(ctx context.Context, spaceId, chatId string, req v2mo
 
 	default:
 		return nil, v2model.ValidationFailed("invalid scope value",
-			v2model.Issue{Path: "/scope", Message: fmt.Sprintf("unknown value %q", req.Scope), Hint: "allowed: messages, mentions, reactions"})
+			enumIssue("/scope", req.Scope, "a read scope", []string{"messages", "mentions", "reactions"},
+				v2model.Issue{Path: "/scope", Message: fmt.Sprintf("unknown value %q", req.Scope), Hint: "allowed: messages, mentions, reactions"}))
 	}
 }
 

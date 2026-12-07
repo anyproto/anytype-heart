@@ -737,6 +737,7 @@ message Account {
             LocalApiScope scope = 7;
             bool isActive = 8;
             AppGrant grant = 9; // unset means an unscoped (legacy) key; only JsonAPI-scope keys may carry one
+            int64 lastUsedAt = 10; // unix timestamp in seconds of the key's last authenticated use; 0 means no use recorded yet
         }
         enum LocalApiScope {
             Limited = 0; // Used in WebClipper; AccountSelect(to be deprecated), ObjectSearch, ObjectShow, ObjectCreate, ObjectCreateFromURL, BlockPreview, BlockPaste, BroadcastPayloadEvent

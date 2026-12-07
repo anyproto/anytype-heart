@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -217,23 +218,19 @@ func (s *Service) PatchObject(ctx context.Context, spaceId, objectId string, bod
 	// conversion) come BEFORE the option guard and prewarm: the create-
 	// missing probe cannot see them, and an option created for a batch that
 	// is then refused is permanent (settype.go checkSetTypeTargets)
-	toInstall, err := s.checkSetTypeTargets(ctx, spaceId, ops, cur)
-	if err != nil {
+	if err := s.checkSetTypeTargets(ctx, spaceId, ops, cur); err != nil {
 		return nil, err
 	}
 	if err := s.guardCreateMissing(ctx, spaceId, objectId, ops, ifMatch, cur, pc, dryRun, createMissingOptions); err != nil {
 		return nil, err
 	}
 	s.prewarmCreateMissing(ops, resolvers)
-	if !dryRun {
-		if err := s.installSetTypeTargets(ctx, spaceId, toInstall); err != nil {
-			return nil, err
-		}
-	}
 
 	var result *v2model.EditResult
 	var favorite *bool
+	var lockedHeads []string
 	run := func(edit apicore.ObjectEdit) error {
+		lockedHeads = edit.Heads
 		res, applier, err := s.applyPatchOps(ctx, spaceId, objectId, ops, ifMatch, edit, resolvers, dryRun)
 		if errors.Is(err, errPlanDrift) {
 			return v2model.EtagMismatch(ComputeEtag(edit.Heads))
@@ -264,6 +261,16 @@ func (s *Service) PatchObject(ctx context.Context, spaceId, objectId string, bod
 		return nil, mapWriteError(spaceId, objectId, err)
 	}
 	result.Etag = ComputeEtag(heads)
+	if len(lockedHeads) > 0 && slices.Equal(heads, lockedHeads) {
+		// the commit recorded no change to the document: its diff can still
+		// count block changes when the editor normalizes what the ops wrote
+		// back to what was there (a duplicate view column), and a receipt
+		// saying blocks_changed beside an unchanged etag reads as an
+		// accepted edit. Only the block counts: a property change made
+		// outside the object (is_favorite) is real with the same heads.
+		result.DiffStats.BlocksAdded, result.DiffStats.BlocksRemoved = 0, 0
+		result.DiffStats.BlocksChanged, result.DiffStats.BlocksMoved = 0, 0
+	}
 	// the favorite flag is made real outside the object (stateops.go
 	// favorite): once the edit has committed, so a refused batch never
 	// favorites, and only on a transition — clearing a clear flag or setting
@@ -691,6 +698,15 @@ func (s *Service) newPatchContext(spaceId string, cur apicore.ObjectRead) (*patc
 		}
 		return pc, nil
 	}
-	pc.objectScope = s.typePropertyScope(spaceId, pbtypes.GetString(cur.Snapshot.Details, bundle.RelationKeyType.String()))
+	// a list that cannot be read is an error, not an empty scope: the scope
+	// decides which property a spelling names and which values an edit may
+	// not address (property_binding.go)
+	if typeId := pbtypes.GetString(cur.Snapshot.Details, bundle.RelationKeyType.String()); typeId != "" {
+		scope, err := s.typePropertyScopeOf(spaceId, typeId)
+		if err != nil {
+			return nil, fmt.Errorf("read the properties of type %s: %w", typeId, err)
+		}
+		pc.objectScope = scope
+	}
 	return pc, nil
 }

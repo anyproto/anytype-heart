@@ -189,6 +189,26 @@ func TestV2ServedExamplesAreAcceptedByTheirEndpoints(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			// given: exactly what GET /v2/schemas/<kind> publishes
 			fx := newV2Fixture(t)
+			// the examples speak of a space that has the built-in Task and the
+			// properties it comes with: nothing installs a built-in on first
+			// use, so the space has to have them
+			// (the query case builds its own task, with its property lists)
+			withTask := map[string]bool{"object": true, "shortcut": true, "template": true}[tc.kind]
+			if withTask {
+				fx.addBuiltInTask(t)
+			}
+			for _, key := range []domain.RelationKey{bundle.RelationKeyDone, bundle.RelationKeyDueDate} {
+				if !withTask {
+					break
+				}
+				rel := bundle.MustGetRelation(key)
+				fx.addRelation(t, testSpaceId, objectstore.TestObject{
+					bundle.RelationKeyId:             domain.String("drv-rel-" + key.String()),
+					bundle.RelationKeyRelationKey:    domain.String(key.String()),
+					bundle.RelationKeyName:           domain.String(rel.Name),
+					bundle.RelationKeyRelationFormat: domain.Int64(int64(rel.Format)),
+				})
+			}
 			entry, err := fx.SchemaKind(tc.kind)
 			require.NoError(t, err)
 			require.NotEmpty(t, entry.Example, "%s publishes no example", tc.kind)

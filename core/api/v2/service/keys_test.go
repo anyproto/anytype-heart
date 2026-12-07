@@ -45,6 +45,20 @@ func (fx *v2Fixture) addType(t *testing.T, spaceId string, obj objectstore.TestO
 	fx.objectStore.AddObjects(t, spaceId, []objectstore.TestObject{base})
 }
 
+// addBuiltInTask gives the space the built-in Task type, live, at the id the
+// fixture derives for it. A built-in type is usable only where the space has
+// it: nothing installs one on first use.
+func (fx *v2Fixture) addBuiltInTask(t *testing.T) {
+	t.Helper()
+	fx.addType(t, testSpaceId, objectstore.TestObject{
+		bundle.RelationKeyId:                domain.String("drv-ot-task"),
+		bundle.RelationKeyUniqueKey:         domain.String("ot-task"),
+		bundle.RelationKeyApiObjectKey:      domain.String("task"),
+		bundle.RelationKeyName:              domain.String("Task"),
+		bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_todo)),
+	})
+}
+
 func corpsePolicyFixture(t *testing.T) *v2Fixture {
 	fx := newV2Fixture(t)
 	fx.addRelation(t, testSpaceId, objectstore.TestObject{

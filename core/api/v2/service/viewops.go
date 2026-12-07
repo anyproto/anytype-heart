@@ -59,9 +59,11 @@ const maxV2ViewFilterNodes = 32
 const maxV2CustomOrderValues = 128
 
 // v2ViewFieldKinds maps each authorable §6.2 view-level field to its value
-// kind. groups and objectOrders are output-only editor state (§4a) and id is
-// immutable — all three get targeted rejections; anything else unknown gets
-// the allowed-field listing.
+// kind. object_orders is output-only editor state (§4a) and id is immutable —
+// both get targeted rejections; anything else unknown gets the allowed-field
+// listing. groups, the kanban column order, is authored by option NAME and
+// resolved after the whole merge (viewgroups.go), since group_by may be set
+// by the same op.
 var v2ViewFieldKinds = map[string]string{
 	"name":                "name",
 	"type":                "viewType",
@@ -81,6 +83,7 @@ var v2ViewFieldKinds = map[string]string{
 	"sorts":               "sorts",
 	"filters":             "filters",
 	"filter":              "filterString",
+	"groups":              "groups",
 }
 
 // v2ViewSetFieldList renders the allowed `set` fields for error text, in a
@@ -129,6 +132,7 @@ func (a *v2StateApplier) applyUpdateView(op opUpdateView, opPath string) error {
 		return err
 	}
 	delete(edited, "indent")
+	defer a.bindViewDocSpellings(edited)()
 	views, _ := edited["views"].([]any)
 	vi, err := resolveViewIndex(views, op.View, opPath)
 	if err != nil {
@@ -144,6 +148,7 @@ func (a *v2StateApplier) applyUpdateView(op opUpdateView, opPath string) error {
 	// membership is captured BEFORE the merges: a key the op itself just
 	// introduced must not vouch for its own existence
 	preKnown := dataviewMembership(edited)
+	groupByBefore, _ := view["group_by"].(string)
 
 	if err := a.applyViewSet(op.Set, edited, view, opPath, false, &issues, &keyUses); err != nil {
 		return err
@@ -157,6 +162,10 @@ func (a *v2StateApplier) applyUpdateView(op opUpdateView, opPath string) error {
 	// dataview's properties list are appended so the codec can rehydrate their
 	// formats (sorts/filters carry no cached format, SPEC §6.2)
 	a.validateViewKeys(edited, preKnown, keyUses, &issues)
+	// the kanban column order, against the view as the merge left it
+	if err := a.settleViewGroups(op.Set, view, groupByBefore, opPath, &issues); err != nil {
+		return err
+	}
 
 	if len(issues) > 0 {
 		return v2model.ValidationFailed("update_view rejected", issues...)
@@ -226,7 +235,7 @@ func (a *v2StateApplier) commitDataviewBlock(edited map[string]any, fullId, opPa
 		// below), so every member of the re-imported block is addressable
 		// under the op — but the path has to be the request's dialect, not
 		// the one-block scaffold UnmarshalBlock validates inside
-		return invalidPayloadError(opPath, "/blocks/0", nil, err)
+		return invalidPayloadError(opPath, "/blocks/0", nil, err, blocksDoc(raw))
 	}
 	if len(blocks) > 0 {
 		if dv := blocks[0].GetDataview(); dv != nil {
@@ -286,6 +295,65 @@ func (a *v2StateApplier) restoreUnauthoredViews(dv *model.BlockContentDataview, 
 			dv.Views[i].Filters = cloneDataviewView(lv).Filters
 		}
 	}
+	restoreUnauthoredGroupOrders(dv, liveDv, plan)
+}
+
+// restoreUnauthoredGroupOrders keeps the stored kanban column order of every
+// view the op did not author exactly as it is: the JSON round-trip keeps the
+// order but renumbers the indexes, which would read as an edit of a board
+// nobody touched. An authored view keeps what the import built from its
+// edited JSON: its own groups, a copy's, or an empty order where it had one.
+func restoreUnauthoredGroupOrders(dv, liveDv *model.BlockContentDataview, plan viewCommitPlan) {
+	live := make(map[string]*model.BlockContentDataviewGroupOrder, len(liveDv.GroupOrders))
+	for _, order := range liveDv.GroupOrders {
+		if order != nil {
+			live[order.ViewId] = order
+		}
+	}
+	imported := make(map[string]*model.BlockContentDataviewGroupOrder, len(dv.GroupOrders))
+	for _, order := range dv.GroupOrders {
+		if order != nil {
+			imported[order.ViewId] = order
+		}
+	}
+	var orders []*model.BlockContentDataviewGroupOrder
+	for _, view := range dv.Views {
+		if view == nil {
+			continue
+		}
+		if _, authored := plan.authored[view.Id]; authored {
+			switch order := imported[view.Id]; {
+			case order != nil:
+				orders = append(orders, order)
+			case live[view.Id] != nil:
+				// the op cleared the view's order (groups:null, or a new
+				// group_by): kept as an explicit empty order, because the
+				// dataview diff and its replay carry a changed order, and a
+				// removed one would leave every other device on the old
+				// columns
+				orders = append(orders, &model.BlockContentDataviewGroupOrder{ViewId: view.Id})
+			}
+			continue
+		}
+		if order := live[view.Id]; order != nil {
+			orders = append(orders, cloneGroupOrder(order))
+		}
+	}
+	dv.GroupOrders = orders
+}
+
+// cloneGroupOrder deep-copies one group order proto (cloneDataviewView's
+// marshal/unmarshal pattern).
+func cloneGroupOrder(in *model.BlockContentDataviewGroupOrder) *model.BlockContentDataviewGroupOrder {
+	data, err := in.Marshal()
+	if err != nil {
+		return in
+	}
+	out := &model.BlockContentDataviewGroupOrder{}
+	if err := out.Unmarshal(data); err != nil {
+		return in
+	}
+	return out
 }
 
 // cloneDataviewView deep-copies one view proto (the pbtypes.CopyBlock
@@ -334,7 +402,7 @@ func (a *v2StateApplier) applyViewSet(set map[string]json.RawMessage, edited, vi
 			*issues = append(*issues, v2model.Issue{Path: path,
 				Message: "columns are not set wholesale — use the op's columns channel, keyed by property key, so one change never rewrites the array"})
 			continue
-		case "groups", "object_orders":
+		case "object_orders":
 			*issues = append(*issues, v2model.Issue{Path: path,
 				Message: fmt.Sprintf("%q is output-only editor state — export writes it, writes must not", field)})
 			continue
@@ -399,8 +467,90 @@ func (a *v2StateApplier) canonicalViewKey(input string) (string, []string) {
 	if !ok || entry.Key == "" {
 		return input, nil
 	}
+	// the dataview under edit already names this property: the merge must
+	// address it by THAT spelling. The served slug is not always it — the
+	// format writes an internal key such as lastOpenedDate verbatim, since
+	// its slug cannot be a legend value — and a column looked up by the slug
+	// missed, so `hidden` landed on an appended duplicate while the shown
+	// column stayed visible (the silent no-op of the eval).
+	if spelled, ok := a.viewDocSpellings[entry.Key]; ok {
+		return spelled, nil
+	}
 	keyTaken, slugHolders := servedPropertyKeySets(entries)
 	return servedKey(entry.Key, entry.Slug, keyTaken, slugHolders), nil
+}
+
+// storedViewKey is the stored key a spelling in a dataview document stands
+// for, "" when nothing resolves it.
+func (a *v2StateApplier) storedViewKey(spelling string) string {
+	if spelling == "" {
+		return ""
+	}
+	if a.marshalOptions().Keys != nil && a.marshalKeys != nil {
+		if stored, emitted := a.marshalKeys.emittedCorpse(spelling); emitted {
+			return stored
+		}
+	}
+	if entries, err := a.propEntries(); err == nil {
+		entry, ok, ambiguous := a.s.resolvePropertyInputIn(spelling, entries, a.viewScope())
+		if ok && len(ambiguous) == 0 && entry.Key != "" {
+			return entry.Key
+		}
+	}
+	if bundle.HasRelation(domain.RelationKey(spelling)) {
+		return spelling
+	}
+	if key, ok := bundle.RelationKeyByApiSlug(spelling); ok {
+		return string(key)
+	}
+	return ""
+}
+
+// bindViewDocSpellings records, for the op about to edit `edited`, the
+// spelling the dataview uses for each stored key it names (its properties
+// list and every view's columns), and returns the reset.
+func (a *v2StateApplier) bindViewDocSpellings(edited map[string]any) func() {
+	spellings := map[string]string{}
+	// document order, properties list first: of two spellings of one key the
+	// first one written is the one a read shows
+	for _, spelling := range dataviewSpellingsInOrder(edited) {
+		if stored := a.storedViewKey(spelling); stored != "" {
+			if _, taken := spellings[stored]; !taken {
+				spellings[stored] = spelling
+			}
+		}
+	}
+	a.viewDocSpellings = spellings
+	return func() { a.viewDocSpellings = nil }
+}
+
+// dataviewSpellingsInOrder lists the property spellings a dataview block
+// names — its properties list, then every view's columns — in document
+// order, each once.
+func dataviewSpellingsInOrder(edited map[string]any) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw any) {
+		if m, ok := raw.(map[string]any); ok {
+			if key, _ := m["property"].(string); key != "" && !seen[key] {
+				seen[key] = true
+				out = append(out, key)
+			}
+		}
+	}
+	props, _ := edited["properties"].([]any)
+	for _, raw := range props {
+		add(raw)
+	}
+	views, _ := edited["views"].([]any)
+	for _, rawView := range views {
+		view, _ := rawView.(map[string]any)
+		cols, _ := view["columns"].([]any)
+		for _, raw := range cols {
+			add(raw)
+		}
+	}
+	return out
 }
 
 // viewFormatName resolves a property's format name by any spelling a view
@@ -410,6 +560,13 @@ func (a *v2StateApplier) canonicalViewKey(input string) (string, []string) {
 func (a *v2StateApplier) viewFormatName() func(string) (string, bool) {
 	base := a.s.formatNameResolver(a.spaceId)
 	return func(key string) (string, bool) {
+		// a property the batch would create has its planned format, which no
+		// store holds yet
+		if a.resolvers != nil && a.resolvers.dryRun {
+			if def, planned := a.resolvers.plannedProps[key]; planned {
+				return anyblockjson.FormatName(def.Format), true
+			}
+		}
 		// a built-in's key the space's own property answers to (a dormant
 		// built-in yields it) takes that property's format, not the
 		// built-in's
@@ -498,7 +655,7 @@ func (a *v2StateApplier) applyViewSetField(field, kind string, raw json.RawMessa
 				Message: fmt.Sprintf("%d characters — the cap is %d (the advertised maxLength)", length, max)})
 			return nil
 		}
-		if kind == "propertyKey" {
+		if kind == "propertyKey" && !(field == "cover_property" && s == viewCoverFromObject) {
 			canonical, ambiguous := a.canonicalViewKey(s)
 			if len(ambiguous) > 0 {
 				*issues = append(*issues, v2model.Issue{Path: path,
@@ -531,8 +688,14 @@ func (a *v2StateApplier) applyViewSetField(field, kind string, raw json.RawMessa
 			"listSize": anyblockjson.ViewListSizeNames(),
 		}[kind]
 		var s string
-		if err := json.Unmarshal(raw, &s); err != nil || !slices.Contains(allowed, s) {
+		if err := json.Unmarshal(raw, &s); err != nil {
 			badType("one of: " + strings.Join(allowed, ", "))
+			return nil
+		}
+		if !slices.Contains(allowed, s) {
+			noun := map[string]string{"viewType": "a view type", "cardSize": "a card size", "listSize": "a list size"}[kind]
+			*issues = append(*issues, enumIssue(path, s, noun, allowed, v2model.Issue{Path: path,
+				Message: fmt.Sprintf("%s takes one of: %s", field, strings.Join(allowed, ", "))}))
 			return nil
 		}
 		view[field] = s
@@ -542,6 +705,9 @@ func (a *v2StateApplier) applyViewSetField(field, kind string, raw json.RawMessa
 		return a.applyViewFilters(raw, view, path, issues, keyUses)
 	case "filterString":
 		return a.applyViewFilterString(raw, edited, view, path, issues)
+	case "groups":
+		// resolved once the merge is complete (settleViewGroups): the names
+		// are options of the view's group_by, which this same set may change
 	}
 	return nil
 }
@@ -573,7 +739,7 @@ func (a *v2StateApplier) applyViewSorts(raw json.RawMessage, view map[string]any
 	// missing-property rule) — resolution is READ-ONLY here; the actual
 	// import happens on the block re-import
 	if _, err := anyblockjson.UnmarshalSorts(raw, a.marshalOptions()); err != nil {
-		appendCodecIssues(issues, err, path, "/sorts")
+		appendCodecIssues(issues, err, path, "/sorts", memberDoc("sorts", raw))
 		return nil
 	}
 	var decoded []any
@@ -600,7 +766,7 @@ func (a *v2StateApplier) applyViewSorts(raw json.RawMessage, view map[string]any
 func (a *v2StateApplier) applyViewFilters(raw json.RawMessage, view map[string]any, path string, issues *[]v2model.Issue, keyUses *[]viewKeyUse) error {
 	nodes, err := decodeFilterNodes(raw, "") // the applier canonicalizes after this, so these leaves are as sent
 	if err != nil {
-		appendCodecIssues(issues, err, path, "")
+		appendCodecIssues(issues, err, path, "", nil)
 		return nil
 	}
 	// the advertised top-level node bound, enforced (M6); nesting is the
@@ -621,7 +787,7 @@ func (a *v2StateApplier) applyViewFilters(raw json.RawMessage, view map[string]a
 		})
 	}
 	if _, err := anyblockjson.UnmarshalFilters(raw, opts); err != nil {
-		appendCodecIssues(issues, err, path, "/filters")
+		appendCodecIssues(issues, err, path, "/filters", memberDoc("filters", raw))
 		return nil
 	}
 	var decoded []any
@@ -687,6 +853,12 @@ func (a *v2StateApplier) applyViewFilterString(raw json.RawMessage, edited, view
 	refKeys = appendMissing(refKeys, servedBundledSpellings(v2SystemQueryKeys, errKeys{})...)
 	for key := range dataviewMembership(edited) {
 		refKeys = appendMissing(refKeys, key)
+	}
+	if a.resolvers != nil && a.resolvers.dryRun {
+		// a property the batch would create, as the real run will know it
+		for _, entry := range a.resolvers.plannedEntries() {
+			refKeys = appendMissing(refKeys, entry.Key)
+		}
 	}
 	sort.Strings(refKeys)
 	acceptKeys := appendMissing(append([]string(nil), refKeys...), a.s.knownPropertyKeys(a.spaceId, a.v)...)
@@ -836,16 +1008,19 @@ func (a *v2StateApplier) applyColumnField(col map[string]any, field string, raw 
 			return reject(fmt.Sprintf("width takes an integer between 0 and %d (pixels; omit it to let the client pick per format)", maxV2ColumnWidth))
 		}
 		col[field] = n
-	case "align":
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil || !slices.Contains(anyblockjson.ColumnAlignNames(), s) {
-			return reject("align takes one of: " + strings.Join(anyblockjson.ColumnAlignNames(), ", "))
+	case "align", "aggregation":
+		allowed, noun := anyblockjson.ColumnAlignNames(), "an alignment"
+		if field == "aggregation" {
+			allowed, noun = anyblockjson.ColumnAggregationNames(), "an aggregation"
 		}
-		col[field] = s
-	case "aggregation":
+		refusal := v2model.Issue{Path: path, Message: field + " takes one of: " + strings.Join(allowed, ", ")}
 		var s string
-		if err := json.Unmarshal(raw, &s); err != nil || !slices.Contains(anyblockjson.ColumnAggregationNames(), s) {
-			return reject("aggregation takes one of: " + strings.Join(anyblockjson.ColumnAggregationNames(), ", "))
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return reject(refusal.Message)
+		}
+		if !slices.Contains(allowed, s) {
+			*issues = append(*issues, enumIssue(path, s, noun, allowed, refusal))
+			return false
 		}
 		col[field] = s
 	}
@@ -928,6 +1103,16 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 					*issues = append(*issues, removedPropertyIssue(a.spaceId, use.key, use.key, use.path, a.v))
 					continue
 				}
+				// a built-in the space never had: a view does not take a
+				// column, filter or sort on a property that is not here. One
+				// the dataview already carries stays (preKnown).
+				if absentBuiltInProperty(entries, use.key) {
+					if known == nil {
+						known = knownPropertyKeysIn(entries, a.v)
+					}
+					*issues = append(*issues, propertyRefusalIssue(entries, a.spaceId, use.key, use.path, a.v))
+					continue
+				}
 			}
 			props = append(props, map[string]any{
 				"property": use.key,
@@ -958,10 +1143,22 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 				continue
 			}
 		}
+		if strings.Contains(use.path, ".columns.") {
+			// a column key is most likely a misspelling of one of this
+			// dataview's own columns — offer those first, in the spelling a
+			// column patch takes
+			columns := sortedKeys(preKnown)
+			if tip := valueTip(use.key, columns); tip != "" {
+				*issues = append(*issues, v2model.Issue{Path: use.path,
+					Message: fmt.Sprintf("%q is neither a column of this dataview nor a property of the space: %s", use.key, tip),
+					Hint:    "this dataview's columns: " + joinCapped(columns)})
+				continue
+			}
+		}
 		if known == nil {
 			known = knownPropertyKeysIn(entries, a.v)
 		}
-		*issues = append(*issues, unknownPropertyIssue(use.key, use.path, known, propertyListHint(a.spaceId), a.v))
+		*issues = append(*issues, propertyRefusalIssue(entries, a.spaceId, use.key, use.path, a.v))
 	}
 	edited["properties"] = props
 }
@@ -1103,7 +1300,8 @@ func (a *v2StateApplier) resolveViewListTarget(views []any, after, before, posit
 		return len(views), nil
 	default:
 		return -1, v2model.ValidationFailed("invalid position",
-			v2model.Issue{Path: opPath + ".position", Message: fmt.Sprintf("unknown position %q", position), Hint: "allowed: first, last"})
+			positionIssue(opPath+".position", position,
+				v2model.Issue{Path: opPath + ".position", Message: fmt.Sprintf("unknown position %q", position), Hint: "allowed: first, last"}))
 	}
 }
 
@@ -1143,7 +1341,7 @@ func collectNodeKeys(nodes []searchFilterNode, path string, keyUses *[]viewKeyUs
 // appendCodecIssues rebases a codec/gate error's issues onto the op's field
 // path and appends them. stripPrefix removes the codec's own root segment
 // ("/filters", "/sorts") before rebasing.
-func appendCodecIssues(issues *[]v2model.Issue, err error, base, stripPrefix string) {
+func appendCodecIssues(issues *[]v2model.Issue, err error, base, stripPrefix string, doc validatedDoc) {
 	var v2Err *v2model.Error
 	if errors.As(err, &v2Err) {
 		for _, iss := range v2Err.Issues {
@@ -1155,10 +1353,11 @@ func appendCodecIssues(issues *[]v2model.Issue, err error, base, stripPrefix str
 	var ve *anyblockjson.ValidationError
 	if errors.As(err, &ve) {
 		for _, iss := range ve.Issues {
-			*issues = append(*issues, v2model.Issue{
-				Path:    rebaseSlashPath(base, strings.TrimPrefix(iss.Path, stripPrefix)),
-				Message: iss.Message,
-			})
+			// the did-you-mean reads the refused value back at the codec's
+			// own path, so it runs before the rebase
+			tipped := enumTipIssue(v2model.Issue{Path: iss.Path, Message: iss.Message}, doc)
+			tipped.Path = rebaseSlashPath(base, strings.TrimPrefix(iss.Path, stripPrefix))
+			*issues = append(*issues, tipped)
 		}
 		return
 	}
@@ -1241,6 +1440,7 @@ func (a *v2StateApplier) applyInsertView(op opInsertView, opPath string) error {
 		return err
 	}
 	delete(edited, "indent")
+	defer a.bindViewDocSpellings(edited)()
 	views, _ := edited["views"].([]any)
 	insertAt, err := a.resolveViewListTarget(views, op.After, op.Before, op.Position, opPath)
 	if err != nil {
@@ -1272,27 +1472,18 @@ func (a *v2StateApplier) applyInsertView(op opInsertView, opPath string) error {
 		}
 		delete(view, "id")
 	} else {
-		// the bare default: every property the dataview lists, VISIBLE (the
-		// GO-5969 lesson — the native CreateView default hides everything but
-		// name), ordered latest-first like the native default sort.
-		// last_modified_date is bundled and rides NO keyUse: the properties-list
-		// top-up would make the bare default self-modifying (a second bare
-		// insert in the same batch would grow an extra column), and the sort's
-		// format resolves from the store/bundle without a list entry.
-		props, _ := edited["properties"].([]any)
-		columns := make([]any, 0, len(props))
-		for _, raw := range props {
-			if p, ok := raw.(map[string]any); ok {
-				if key, _ := p["property"].(string); key != "" {
-					columns = append(columns, map[string]any{"property": key})
-				}
-			}
-		}
-		if len(columns) == 0 {
-			columns = []any{map[string]any{"property": "name"}}
-		}
+		// the bare default: a column per property the dataview lists, the
+		// name and the object's own fields VISIBLE (the GO-5969 lesson — the
+		// native CreateView default hides everything but name) and the app's
+		// bookkeeping columns hidden (viewdefaults.go), ordered latest-first
+		// like the native default sort. The columns channel below merges on
+		// top. last_modified_date is bundled and rides NO keyUse: the
+		// properties-list top-up would make the bare default self-modifying (a
+		// second bare insert in the same batch would grow an extra column),
+		// and the sort's format resolves from the store/bundle without a list
+		// entry.
 		view = map[string]any{
-			"columns": columns,
+			"columns": a.bareViewColumns(edited),
 			// the document vocabulary is slugs (§7.5a) — this literal is
 			// written straight into the view JSON, so it is spelled the way
 			// the export spells it
@@ -1300,6 +1491,7 @@ func (a *v2StateApplier) applyInsertView(op opInsertView, opPath string) error {
 		}
 	}
 	view["name"] = op.Name
+	groupByBefore, _ := view["group_by"].(string) // a copy's; "" for a bare insert
 
 	// set/columns merge on top of the base — update_view's exact channels, so
 	// create is "update_view aimed at a fresh view" (name rides the op's own
@@ -1311,6 +1503,9 @@ func (a *v2StateApplier) applyInsertView(op opInsertView, opPath string) error {
 		return err
 	}
 	a.validateViewKeys(edited, preKnown, keyUses, &issues)
+	if err := a.settleViewGroups(op.Set, view, groupByBefore, opPath, &issues); err != nil {
+		return err
+	}
 	if len(issues) > 0 {
 		return v2model.ValidationFailed("insert_view rejected", issues...)
 	}

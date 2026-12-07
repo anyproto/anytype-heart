@@ -77,6 +77,17 @@ var ErrSpaceDeleted = errors.New("space index is deleted")
 
 type CrossSpace interface {
 	QueryCrossSpace(ctx context.Context, q database.Query) (records []database.Record, err error)
+	// QueryCrossSpaceFirst returns one record matching q from any space whose
+	// object store is already open, or nil when none matches. It is for
+	// existence lookups where a miss only costs redundant work, such as file
+	// deduplication. It does not wait for the background warm-up and skips
+	// stores that are still opening (a first open can migrate the database).
+	// The open stores are queried concurrently with a small cap, and the
+	// remaining ones are dropped once a match is found. Every open space is
+	// searched, the tech space included. q.Offset is set to 0 and q.Limit to 1;
+	// no sort is added. When several spaces match, which record is returned is
+	// not defined. A space whose query fails is logged and skipped.
+	QueryCrossSpaceFirst(ctx context.Context, q database.Query) (*database.Record, error)
 	// QueryCrossSpaceNoWait queries only the spaces whose object stores are
 	// open right now, without waiting for the background warm-up (stores load
 	// sequentially on app start). Per-space queries run concurrently with a
@@ -111,6 +122,16 @@ type ObjectStore interface {
 
 	IterateSpaceIndex(ctx context.Context, f func(store spaceindex.Store) error) error
 	SpaceIndex(spaceId string) spaceindex.Store
+
+	// FulltextNameHits runs a full-text query once over the name and
+	// plural-name docs of the index (ftsearch.SearchNames) and returns every
+	// hit, not one per object, that passes the near-zero score gate a space
+	// query applies to its candidates (a hit scoring under the floor counts
+	// only with highlight ranges, read for those hits alone). The doc budget
+	// doubles from NameHitsFirstBudget until the index has no more name hits
+	// or NameHitsHardLimit docs were read. spaceId "" searches every space;
+	// each hit carries its own. ctx stops it between index reads.
+	FulltextNameHits(ctx context.Context, spaceId, query string) ([]*ftsearch.DocumentMatch, error)
 
 	// DeleteSpaceIndex closes and forgets the in-memory space index and removes
 	// the space's objectstore data (index + CRDT databases and directory) from disk.
@@ -398,6 +419,61 @@ func (s *dsObjectStore) Close(_ context.Context) (err error) {
 		s.componentCtxCancel()
 	}
 	return err
+}
+
+// NameHitsFirstBudget and NameHitsHardLimit bound FulltextNameHits: the
+// docs its first index read asks for, and the most it reads.
+const (
+	NameHitsFirstBudget = 500
+	NameHitsHardLimit   = 10000
+)
+
+func (s *dsObjectStore) FulltextNameHits(ctx context.Context, spaceId, query string) ([]*ftsearch.DocumentMatch, error) {
+	var hits []*ftsearch.DocumentMatch
+	for budget := NameHitsFirstBudget; ; budget = min(2*budget, NameHitsHardLimit) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		docs, err := s.fts.SearchNames(spaceId, query, budget)
+		if err != nil {
+			return nil, fmt.Errorf("search names: %w", err)
+		}
+		hits = docs
+		if len(docs) < budget || budget >= NameHitsHardLimit {
+			break
+		}
+	}
+	// the near-zero score gate: a weak hit needs highlight ranges, which the
+	// search above did not read, so they are read for the weak hits alone
+	var weak []string
+	for _, hit := range hits {
+		if !spaceindex.PassesScoreGate(hit) {
+			weak = append(weak, hit.ID)
+		}
+	}
+	if len(weak) == 0 {
+		return hits, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	highlighted, err := s.fts.SearchDocs(spaceId, query, weak)
+	if err != nil {
+		return nil, fmt.Errorf("read highlights of weak name hits: %w", err)
+	}
+	passed := make(map[string]bool, len(highlighted))
+	for _, match := range highlighted {
+		if spaceindex.PassesScoreGate(match) {
+			passed[match.ID] = true
+		}
+	}
+	kept := make([]*ftsearch.DocumentMatch, 0, len(hits))
+	for _, hit := range hits {
+		if spaceindex.PassesScoreGate(hit) || passed[hit.ID] {
+			kept = append(kept, hit)
+		}
+	}
+	return kept, nil
 }
 
 func (s *dsObjectStore) SpaceIndex(spaceId string) spaceindex.Store {
@@ -1138,6 +1214,77 @@ func (s *dsObjectStore) QueryCrossSpace(ctx context.Context, q database.Query) (
 	return collectCrossSpace(ctx, s, func(store spaceindex.Store) ([]database.Record, error) {
 		return store.Query(q)
 	})
+}
+
+func (s *dsObjectStore) QueryCrossSpaceFirst(ctx context.Context, q database.Query) (*database.Record, error) {
+	q.Offset = 0
+	q.Limit = 1
+
+	stores := s.beginCrossSpaceIteration()
+	defer s.endCrossSpaceIteration()
+
+	// Only stores that finished opening: a store that is still opening holds
+	// its init lock for the whole first open, which can include a migration
+	// of its database.
+	s.spaceOpenedLock.Lock()
+	opened := stores[:0]
+	for _, store := range stores {
+		if _, ok := s.openedSpaceIds[store.SpaceId()]; ok {
+			opened = append(opened, store)
+		}
+	}
+	s.spaceOpenedLock.Unlock()
+
+	var (
+		found     *database.Record
+		foundLock sync.Mutex
+	)
+	queryCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	g, gctx := errgroup.WithContext(queryCtx)
+	g.SetLimit(crossSpaceQueryConcurrency)
+	for _, store := range opened {
+		g.Go(func() error {
+			if gctx.Err() != nil {
+				return nil
+			}
+			// A store marked opened is initialized, so this returns at once. It
+			// guards the rare stale mark: a space index deleted and registered
+			// again can have a fresh store that is not initialized yet.
+			if err := store.Init(); err != nil {
+				log.Warn("cross-space first: init store", zap.String("spaceId", store.SpaceId()), zap.Error(err))
+				return nil
+			}
+			perSpaceQuery := q
+			// the per-space filter compilation mutates nested filters in
+			// place: give every space its own copy
+			perSpaceQuery.Filters = slices.Clone(q.Filters)
+			records, err := store.Query(perSpaceQuery)
+			if err != nil {
+				log.Warn("cross-space first: query store", zap.String("spaceId", store.SpaceId()), zap.Error(err))
+				return nil
+			}
+			if len(records) == 0 {
+				return nil
+			}
+			foundLock.Lock()
+			if found == nil {
+				found = &records[0]
+				stop()
+			}
+			foundLock.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, fmt.Errorf("cross-space first: %w", err)
+	}
+	if found == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("cross-space first: %w", err)
+		}
+	}
+	return found, nil
 }
 
 func (s *dsObjectStore) QueryCrossSpaceNoWait(ctx context.Context, q database.Query) ([]database.Record, bool, error) {

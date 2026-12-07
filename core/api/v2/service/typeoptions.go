@@ -14,6 +14,7 @@ package v2service
 // option id belongs — a value matching nothing that reads as if it matched."
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -100,11 +101,15 @@ func (s *Service) applyDeclaredOptionsAt(defs []anyblockjson.TypeProperty, resol
 		defPath := pathAt(i)
 
 		storedKey, ok := resolvers.PropertyStoredKey(docKey)
-		if !ok && resolvers.dryRun && resolvers.MintingProperty(docKey) {
+		// a property this request creates is declared WITH its vocabulary:
+		// those names are the definition, not values that might misspell an
+		// option that exists, so creating them needs no consent. Consent stays
+		// the rule for new names on a property that already exists.
+		fresh := resolvers.MintingProperty(docKey)
+		if !ok && resolvers.dryRun && fresh {
 			// a DRY RUN only: the property is not minted, so there is no key to
 			// create against. Preview the options instead of refusing — the
-			// real run creates the property first and then these. Consent is
-			// still required, because the real run would require it.
+			// real run creates the property first and then these.
 			//
 			// Gated on dryRun, not on MintingProperty alone. On a REAL run the
 			// stored-key read-back can also miss (the mint happened, the row
@@ -112,12 +117,15 @@ func (s *Service) applyDeclaredOptionsAt(defs []anyblockjson.TypeProperty, resol
 			// created while creating none — exactly the silent drop the file
 			// exists to end, and the opposite of the refusal
 			// PropertyStoredKey's own comment promises.
-			if !resolvers.CreateMissingConsent() {
-				return optionConsentErrorPending(docKey, def.Options[0].Name, defPath, resolvers.previewing)
-			}
+			slug := resolvers.mintedSlugByKey[docKey]
 			for _, opt := range def.Options {
 				if opt.Name != "" {
 					resolvers.PlanOption(docKey, opt.Name)
+					// and under the slug a view op in the batch names the
+					// property by (pendingDryRunOption)
+					if slug != "" {
+						resolvers.dryReported[optionRef{property: slug, name: opt.Name}] = true
+					}
 				}
 			}
 			continue
@@ -140,11 +148,11 @@ func (s *Service) applyDeclaredOptionsAt(defs []anyblockjson.TypeProperty, resol
 				continue
 			}
 			resolvers.DeclareOptionColor(domain.RelationKey(storedKey), opt.Name, opt.Color)
-			if _, created := resolvers.OptionId(domain.RelationKey(storedKey), opt.Name); !created {
-				// the resolver has recorded the reason (no consent, ambiguity,
-				// an RPC failure) and resolvers.err() surfaces it to the caller
-				continue
-			}
+			// a create that fails is recorded on the resolver (no consent,
+			// ambiguity, an RPC failure), and resolvers.err() surfaces it
+			resolvers.freshOptionConsent = fresh
+			resolvers.OptionId(domain.RelationKey(storedKey), opt.Name)
+			resolvers.freshOptionConsent = false
 		}
 	}
 	return resolvers.err()
@@ -231,11 +239,17 @@ func (s *Service) guardDeclaredOptionsAt(spaceId string, defs []anyblockjson.Typ
 	}
 	// the same chain the apply resolves the property by (folds and names
 	// included), so harvestStage or STAGE finds the existing property here
-	// as it will there; only a live, installed property holds options
-	find := func(spelling string) (propertyEntry, bool) {
+	// as it will there; only a live, installed property holds options, and
+	// a bundled one not installed here still has its format
+	find := func(spelling string) (entry propertyEntry, resolved, exists bool) {
 		entry, ok, ambiguous := s.resolvePropertyInput(spelling, properties)
-		return entry, ok && len(ambiguous) == 0 && entry.Id != ""
+		resolved = ok && len(ambiguous) == 0
+		return entry, resolved, resolved && entry.Id != ""
 	}
+	// declaredAt is where a name was first declared, per property: an
+	// option's name is its address (values, filters and board columns
+	// resolve by it), so one property holds each name once
+	declaredAt := map[optionRef]string{}
 
 	for i, def := range defs {
 		if len(def.Options) == 0 {
@@ -243,12 +257,35 @@ func (s *Service) guardDeclaredOptionsAt(spaceId string, defs []anyblockjson.Typ
 		}
 		defPath := pathAt(i)
 		docKey := declaredOptionKey(def)
-		entry, exists := find(docKey)
+		entry, resolved, exists := find(docKey)
 		spelling := docKey
 		if spellAt != nil {
 			if sent := spellAt(i); sent != "" {
 				spelling = sent
 			}
+		}
+		// a property is one property however it is spelled: the stored key
+		// when it resolves, else the slug a new one is minted under
+		identity := entry.Key
+		if !resolved || identity == "" {
+			identity = cmp.Or(sanitizeApiSlug(bundle.ApiSlugFromName(docKey)), docKey)
+		}
+		for j, opt := range def.Options {
+			if opt.Name == "" {
+				continue
+			}
+			ref := optionRef{property: identity, name: opt.Name}
+			optPath := fmt.Sprintf("%s/%d/name", defPath, j)
+			if first, twice := declaredAt[ref]; twice {
+				return v2model.ValidationFailed("an option name is declared twice",
+					v2model.Issue{
+						Path: optPath,
+						Message: fmt.Sprintf("option %q of %q is already declared at %s; a property holds each option name once",
+							opt.Name, spelling, first),
+						Hint: "declare it once, or give the second option another name",
+					})
+			}
+			declaredAt[ref] = optPath
 		}
 		// the options route takes the served key, a valid path segment
 		// whatever the caller spelled; a pending property has no route yet
@@ -262,10 +299,13 @@ func (s *Service) guardDeclaredOptionsAt(spaceId string, defs []anyblockjson.Typ
 		// document. UpdateType validates no document at all, so without this
 		// a PATCH could hang a vocabulary on a text property.
 		declaredFormat := def.Format
-		if declaredFormat == "" && exists {
+		if declaredFormat == "" && resolved {
 			declaredFormat = anyblockjson.FormatName(entry.Format)
 		}
-		if declaredFormat != "" && declaredFormat != "select" && declaredFormat != "multi_select" {
+		if declaredFormat == "" {
+			return formatlessOptionsError(spelling, defPath)
+		}
+		if declaredFormat != "select" && declaredFormat != "multi_select" {
 			return v2model.ValidationFailed("options need a select format",
 				v2model.Issue{
 					Path:    defPath,
@@ -274,12 +314,12 @@ func (s *Service) guardDeclaredOptionsAt(spaceId string, defs []anyblockjson.Typ
 		}
 
 		// a property this request mints holds no options at all, so every
-		// name declared against it is one the request would create
+		// name declared against it is one the request creates — as part of
+		// the definition, which needs no consent (applyDeclaredOptionsAt):
+		// the flag guards values that might misspell an option that exists,
+		// and here none does. The format rule above still applied.
 		if !exists {
-			if createMissingOptions {
-				continue // the format rule above still applied; consent is granted
-			}
-			return optionConsentErrorPending(spelling, def.Options[0].Name, defPath, dryRun)
+			continue
 		}
 		// held counts each name: a declared name two options share is the
 		// resolver's ambiguity refusal, with or without consent — said HERE,
@@ -306,6 +346,54 @@ func (s *Service) guardDeclaredOptionsAt(spaceId string, defs []anyblockjson.Typ
 				return optionConsentErrorAs(spaceId, spelling, routeKey, opt.Name, defPath, dryRun)
 			}
 		}
+	}
+	return nil
+}
+
+// formatlessOptionsError refuses options declared for a property this
+// request creates with no format: it would be created as text, which holds
+// no options.
+func formatlessOptionsError(spelling, defPath string) error {
+	return v2model.ValidationFailed("options need a select format",
+		v2model.Issue{
+			Path:    defPath,
+			Message: fmt.Sprintf("%q is created by this request with no format, and options apply to select and multi_select properties", spelling),
+			Hint:    `set "format": "select" or "multi_select" beside the options`,
+		})
+}
+
+// guardFormatlessOptions is the same refusal for a create_type document,
+// given before the format's own verdict on it (options on a text property),
+// which cannot say that the missing format is the repair.
+func (s *Service) guardFormatlessOptions(spaceId string, defs []map[string]any, path string) error {
+	var properties []propertyEntry
+	for i, def := range defs {
+		options, _ := def["options"].([]any)
+		if format, _ := def["format"].(string); len(options) == 0 || format != "" {
+			continue
+		}
+		var spelling string
+		for _, member := range []string{"property", "internal_key", "name"} {
+			if term, _ := def[member].(string); term != "" {
+				spelling = term
+				break
+			}
+		}
+		if properties == nil {
+			loaded, err := s.liveProperties(spaceId)
+			if err != nil {
+				return err
+			}
+			properties = loaded
+		}
+		if entry, resolved, ambiguous := s.resolvePropertyInput(spelling, properties); resolved && len(ambiguous) == 0 &&
+			!absentBuiltInProperty(properties, entry.Key) {
+			// an existing property brings its format; a built-in the space
+			// does not have brings none: the definition declares a property
+			// of the space's own and has to state its format like any other
+			continue
+		}
+		return formatlessOptionsError(spelling, fmt.Sprintf("%s/%d", path, i))
 	}
 	return nil
 }

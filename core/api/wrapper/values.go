@@ -595,10 +595,11 @@ func (r *Runner) resolveObjectRefValue(ctx context.Context, session *Session, sp
 func (r *Runner) objectsNamedExactly(ctx context.Context, spaceId, name string) ([]v2model.ObjectRow, error) {
 	var resp v2model.ListResponse[v2model.ObjectRow]
 	err := r.client.decode(ctx, apiRequest{
-		method: "POST",
-		path:   "/v2/spaces/" + seg(spaceId) + "/search",
-		query:  url.Values{"limit": []string{strconv.Itoa(maxObjectNameCandidates)}, "keys": []string{"name"}},
-		body:   map[string]any{"filter": "name = " + quoteFilterValue(name)},
+		method:   "POST",
+		readOnly: true,
+		path:     "/v2/spaces/" + seg(spaceId) + "/search",
+		query:    url.Values{"limit": []string{strconv.Itoa(maxObjectNameCandidates)}, "keys": []string{"name"}},
+		body:     map[string]any{"filter": "name = " + quoteFilterValue(name)},
 	}, &resp)
 	if err != nil {
 		return nil, fmt.Errorf("look up objects named %q: %w", name, err)

@@ -102,6 +102,10 @@ var (
 	// ErrInvalidGrant is wrapped by every grant validation failure, so callers
 	// can map any of them to a single bad-input code.
 	ErrInvalidGrant = fmt.Errorf("invalid app link grant")
+	// ErrAppLinkNotRewritable is returned when an app link file cannot be
+	// edited in place: a v0 envelope's payload is encrypted with the app key
+	// itself, and the hash-addressed rewrite path does not have it.
+	ErrAppLinkNotRewritable = fmt.Errorf("app link envelope does not support in-place updates")
 )
 
 type AppLinkInfo struct {
@@ -117,6 +121,14 @@ type AppLinkInfo struct {
 	// legacy unscoped key; enforcement keys off the grant, never off the key
 	// string format.
 	Grant *AppLinkGrant `json:"grant,omitempty"`
+	// LastUsedAt is the unix time (seconds) of the key's last authenticated
+	// use, as last saved; 0 means no use was saved yet. It is bookkeeping
+	// for the UI, not part of what the key may do: no authorization decision
+	// reads it, so it needs no envelope or grant version bump (an older
+	// binary drops the unknown field, and a rewrite by it only loses the
+	// time). The usage tracker in core/api saves it in batches, never per
+	// request (UpdateAppLinkLastUsed).
+	LastUsedAt int64 `json:"last_used_at,omitempty"`
 }
 
 // AppLinkGrant is the scope record of a JSON-API key: which spaces the key
@@ -261,7 +273,30 @@ func (r *wallet) UpdateAppLinkGrant(appHash string, grant *AppLinkGrant) error {
 	}
 	r.appLinkMu.Lock()
 	defer r.appLinkMu.Unlock()
-	return updateGrant(filepath.Join(r.repoPath, appLinkKeysDirectory), appHash, grant, r.accountKey)
+	if err := updateGrant(filepath.Join(r.repoPath, appLinkKeysDirectory), appHash, grant, r.accountKey); err != nil {
+		return fmt.Errorf("update app link grant: %w", err)
+	}
+	return nil
+}
+
+// UpdateAppLinkLastUsed saves lastUsedAt (unix seconds) as the last use of
+// the app link named by appHash, if it is newer than the saved one. Only that
+// field changes; the key, its grant and its envelope version are rewritten as
+// read. Returns ErrAppLinkNotFound for a revoked key, which this never
+// recreates, and ErrAppLinkNotRewritable for a v0 envelope.
+func (r *wallet) UpdateAppLinkLastUsed(appHash string, lastUsedAt int64) error {
+	if r.repoPath == "" {
+		return fmt.Errorf("repo path is not set")
+	}
+	if r.accountKey == nil {
+		return fmt.Errorf("account is not set")
+	}
+	r.appLinkMu.Lock()
+	defer r.appLinkMu.Unlock()
+	if err := updateLastUsed(filepath.Join(r.repoPath, appLinkKeysDirectory), appHash, lastUsedAt, r.accountKey); err != nil {
+		return fmt.Errorf("update app link last use: %w", err)
+	}
+	return nil
 }
 
 // ListAppLinks returns a list of all app links for this repo directory
@@ -466,10 +501,46 @@ func checkGrantEnvelope(info *AppLinkInfo, envelopeVersion int) error {
 // grant (nil clears it), leaving every other field — most importantly the key
 // string itself — unchanged. The envelope version follows the grant: ver 2
 // with one, ver 1 without, so the downgrade fail-closed property holds for
-// keys scoped after issuance too. v0 envelopes cannot be updated: their
-// payload is encrypted with the app key itself, which this path does not
-// have (it works from the hash alone).
+// keys scoped after issuance too. v0 envelopes cannot be updated (see
+// rewriteAppLink).
 func updateGrant(dir, appHash string, grant *AppLinkGrant, accountPriv crypto.PrivKey) error {
+	return rewriteAppLink(dir, appHash, accountPriv, func(info *AppLinkInfo, _ int) (int, bool, error) {
+		if err := ValidateAppLinkGrant(grant, model.AccountAuthLocalApiScope(info.Scope)); err != nil { // nolint:gosec
+			return 0, false, fmt.Errorf("validate grant: %w", err)
+		}
+		info.Grant = grant
+		return envelopeVersionFor(grant), true, nil
+	})
+}
+
+// updateLastUsed raises the saved LastUsedAt of the app link file named by
+// appHash to lastUsedAt. Nothing else changes: the envelope keeps the version
+// it was read with, and the key, the grant and every other field are written
+// back exactly as read. A value not newer than the saved one leaves the file
+// untouched, so the saved time only ever moves forward.
+func updateLastUsed(dir, appHash string, lastUsedAt int64, accountPriv crypto.PrivKey) error {
+	return rewriteAppLink(dir, appHash, accountPriv, func(info *AppLinkInfo, envelopeVersion int) (int, bool, error) {
+		if lastUsedAt <= info.LastUsedAt {
+			return 0, false, nil
+		}
+		info.LastUsedAt = lastUsedAt
+		return envelopeVersion, true, nil
+	})
+}
+
+// rewriteAppLink is the one in-place edit of an app link file. It re-reads
+// and fully re-verifies the v1/v2 envelope named by appHash, lets edit change
+// the verified record, and replaces the file atomically. edit returns the
+// envelope version to write and whether to write at all; an edit error
+// leaves the file untouched.
+//
+// The caller must hold appLinkMu for writing: a concurrent revoke must never
+// see its os.Remove undone by this rename (TestUpdateRacingRevoke).
+//
+// v0 envelopes cannot be rewritten (ErrAppLinkNotRewritable): their payload
+// is encrypted with the app key itself, which this path does not have (it
+// works from the hash alone).
+func rewriteAppLink(dir, appHash string, accountPriv crypto.PrivKey, edit func(info *AppLinkInfo, envelopeVersion int) (int, bool, error)) error {
 	path := filepath.Join(dir, appHash+".json")
 	// The whole file is read into memory up front — no handle on path may be
 	// live when os.Rename replaces it below (Windows opens files without
@@ -492,7 +563,7 @@ func updateGrant(dir, appHash string, grant *AppLinkGrant, accountPriv crypto.Pr
 	switch peek.Version {
 	case ver1, ver2:
 	default:
-		return fmt.Errorf("app link envelope version %d does not support grant updates", peek.Version)
+		return fmt.Errorf("app link envelope version %d: %w", peek.Version, ErrAppLinkNotRewritable)
 	}
 	// The sealed payload carries the key string, so the whole envelope is
 	// re-verified before the rewrite — signature, HMAC, and the filename↔key
@@ -508,11 +579,14 @@ func updateGrant(dir, appHash string, grant *AppLinkGrant, accountPriv crypto.Pr
 	if err != nil {
 		return fmt.Errorf("recover app key bytes: %w", err)
 	}
-	if err = ValidateAppLinkGrant(grant, model.AccountAuthLocalApiScope(info.Scope)); err != nil { // nolint:gosec
-		return fmt.Errorf("validate grant: %w", err)
+	envelopeVersion, write, err := edit(info, peek.Version)
+	if err != nil {
+		return fmt.Errorf("edit app link: %w", err)
 	}
-	info.Grant = grant
-	updated, err := buildEnvelope(envelopeVersionFor(grant), key, accountPriv, info)
+	if !write {
+		return nil
+	}
+	updated, err := buildEnvelope(envelopeVersion, key, accountPriv, info)
 	if err != nil {
 		return fmt.Errorf("build app link envelope: %w", err)
 	}

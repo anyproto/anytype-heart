@@ -225,25 +225,23 @@ func TestV2RefusalsQuoteTheTermSent(t *testing.T) {
 		assert.Equal(t, []v2model.Ref{update}, apiErr.Issues[0].SeeAlso, "the route takes the normalized slug")
 	})
 
-	t.Run("options declared on a property the batch creates offer only the resend", func(t *testing.T) {
-		// given
+	t.Run("a new option on an existing property quotes the property as sent", func(t *testing.T) {
+		// given: Location exists; a property the batch CREATES takes its
+		// declared options without consent, so the refusal is only for a
+		// new name on one that exists
 		fx := newTypeOpsFixture(t)
-		resend := v2model.Resend("create_missing_options", "true")
-		want := v2model.Issue{
-			Path:    "/ops/0/options",
-			Message: `property "Sales/Stage" has no option named "Won", and this request did not ask to create one`,
-			Hint:    "resend with " + resend.String() + " to create it",
-			SeeAlso: []v2model.Ref{resend},
-		}
 
-		// when: no consent
+		// when: no consent, the property addressed by its display name
 		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "",
-			opsBody(`{"op":"add_property","property":"Sales/Stage","format":"select","options":[{"name":"Won"}]}`), false, false)
+			opsBody(`{"op":"add_property","property":"Location","options":[{"name":"Greenhouse"}]}`), false, false)
 
-		// then: no options route for a property that does not exist yet
+		// then: the message quotes the name sent; the options route takes the
+		// served key
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
-		assert.Equal(t, want, apiErr.Issues[0])
+		assert.Equal(t, "/ops/0/options", apiErr.Issues[0].Path)
+		assert.Equal(t, `property "Location" has no option named "Greenhouse", and this request did not ask to create one`, apiErr.Issues[0].Message)
+		assert.Contains(t, apiErr.Issues[0].SeeAlso, v2model.RefListPropertyOptions(testSpaceId, "location"))
 	})
 
 	t.Run("an unresolvable query source is described, not quoted", func(t *testing.T) {

@@ -22,7 +22,7 @@ func storeListResponse[T any](c *gin.Context, s *v2service.Service, rows []T, to
 // ListSpacesHandler lists the live spaces granted to the API key.
 //
 //	@Summary		List spaces
-//	@Description	Returns the live spaces this API key can access, including one still loading on this device. A deleted, left, or still-joining space does not appear. has_not_granted_spaces is true when the key's grant excludes other live user spaces; if a requested space is missing, ask the user to grant access. The flag is independent of pagination: total and has_more describe only accessible spaces.
+//	@Description	The Anytype app calls a space a channel: a channel the user names is a space here, not a chat. Returns the live spaces this API key can access, including one still loading; deleted, left or still-joining ones do not appear. has_not_granted_spaces is true when the key's grant excludes other live spaces: if one is missing, ask the user to grant access. total counts accessible spaces only.
 //	@Id				list_spaces
 //	@Tags			Spaces
 //	@Produce		json
@@ -181,7 +181,7 @@ func ListPropertiesHandler(s *v2service.Service) gin.HandlerFunc {
 // ListTemplatesHandler lists a space's templates
 //
 //	@Summary		List templates
-//	@Description	`type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type starts from on its own.
+//	@Description	`type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type without a body or template starts from.
 //	@Id				list_templates
 //	@Tags			Templates
 //	@Produce		json

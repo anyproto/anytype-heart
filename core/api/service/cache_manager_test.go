@@ -159,16 +159,16 @@ func TestCrossSpaceTypeAndTagFiltersLackTheCorpseFilter(t *testing.T) {
 	_ = fx.service.subscribeToCrossSpaceTags()
 
 	// then — properties carry the corpse filter…
-	require.Contains(t, filtersBySub, "api.properties.crossspace")
-	assert.Contains(t, filtersBySub["api.properties.crossspace"], bundle.RelationKeyIsUninstalled)
+	require.Contains(t, filtersBySub, fx.service.cacheSubId("properties"))
+	assert.Contains(t, filtersBySub[fx.service.cacheSubId("properties")], bundle.RelationKeyIsUninstalled)
 
 	// …types and tags do NOT (the gap: a flag-only corpse would list in v1's
 	// type and tag namespaces; only the injected isDeleted default hides the
 	// prod double-flag shape)
-	require.Contains(t, filtersBySub, "api.types.crossspace")
-	assert.NotContains(t, filtersBySub["api.types.crossspace"], bundle.RelationKeyIsUninstalled,
+	require.Contains(t, filtersBySub, fx.service.cacheSubId("types"))
+	assert.NotContains(t, filtersBySub[fx.service.cacheSubId("types")], bundle.RelationKeyIsUninstalled,
 		"pinned asymmetry — adding the filter to types must update this test")
-	require.Contains(t, filtersBySub, "api.tags.crossspace")
-	assert.NotContains(t, filtersBySub["api.tags.crossspace"], bundle.RelationKeyIsUninstalled,
+	require.Contains(t, filtersBySub, fx.service.cacheSubId("tags"))
+	assert.NotContains(t, filtersBySub[fx.service.cacheSubId("tags")], bundle.RelationKeyIsUninstalled,
 		"pinned asymmetry — adding the filter to tags must update this test")
 }

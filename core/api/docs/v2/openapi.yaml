@@ -73,7 +73,12 @@ components:
                 example: 429
                 type: integer
             type: object
-      description: Shared write rate limit; legacy error envelope
+      description: Write rate limit of this API key; the write was not applied, retry it after Retry-After. Legacy error envelope
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
   schemas:
     AnyValue:
       oneOf:
@@ -681,6 +686,11 @@ components:
         key:
           description: identity key (types, properties)
           type: string
+        link:
+          description: The anytype:// link that opens the created object in the Anytype
+            app, with full ids, to give to a person. Set by object, collection, query
+            and template creates, not on a dry run.
+          type: string
         permanent:
           description: True when a delete removes the object for good instead of moving
             it to the Bin, or would on a dry run.
@@ -1146,7 +1156,21 @@ components:
           type: string
         id:
           type: string
+        key:
+          description: 'Type rows only: the type key. search_space with it as type
+            lists the type''s objects; create_object with it as type adds one.'
+          type: string
+        kind:
+          description: 'Search rows only: type on a row that is a type the query matched
+            by name or plural name, not an object. Absent on an object row.'
+          enum:
+          - type
+          type: string
         name:
+          type: string
+        plural_name:
+          description: 'Type rows only: the type''s plural name, empty when it has
+            none.'
           type: string
         properties:
           additionalProperties: {}
@@ -1154,6 +1178,8 @@ components:
         space_id:
           type: string
         type:
+          description: The object's type key, empty when its type is gone. Absent
+            on a type row.
           type: string
       type: object
     OptionRow:
@@ -1275,8 +1301,10 @@ components:
     SchemaEntry:
       properties:
         endpoint:
+          description: The route the schema's document is sent to; absent on a guide
           type: string
         example:
+          description: One worked example the endpoint accepts; absent on a guide
           type: object
         example_body:
           description: An op schema's example wrapped as the request body it is sent
@@ -1289,13 +1317,32 @@ components:
             type: string
           type: array
           uniqueItems: false
+        guide:
+          description: A guide kind's markdown text, served without endpoint, schema
+            or example
+          type: string
         kind:
           type: string
         schema:
+          description: The strict generation schema; absent on a guide
           type: object
+      type: object
+    SchemaGuideEntry:
+      properties:
+        description:
+          type: string
+        kind:
+          type: string
+        url:
+          type: string
       type: object
     SchemaIndex:
       properties:
+        guides:
+          items:
+            $ref: '#/components/schemas/SchemaGuideEntry'
+          type: array
+          uniqueItems: false
         kinds:
           items:
             $ref: '#/components/schemas/SchemaIndexEntry'
@@ -1330,6 +1377,43 @@ components:
           uniqueItems: false
       type: object
     Space:
+      properties:
+        description:
+          type: string
+        icon_image:
+          description: Icon id; download with GET /v2/spaces/{space_id}/files/{file_id}/content.
+          type: string
+        id:
+          description: |-
+            Id is the space's short reference: the last six characters of the
+            first half of its id. It is the full id instead when that tail is
+            shared with another visible space, or when the request asked for
+            `?ids=full`. Either spelling is accepted back on every route that
+            takes a space.
+          type: string
+        member_count:
+          description: Number of active participants in the local index.
+          minimum: 0
+          readOnly: true
+          type: integer
+        name:
+          type: string
+        role:
+          description: The caller's role, or no_permissions until their participant
+            is indexed.
+          enum:
+          - owner
+          - admin
+          - editor
+          - viewer
+          - no_permissions
+          readOnly: true
+          type: string
+      required:
+      - member_count
+      - role
+      type: object
+    SpaceReceipt:
       properties:
         description:
           type: string
@@ -1449,7 +1533,7 @@ components:
       properties:
         default:
           description: True when this is the type's default_template, the one a create
-            with no template of its own starts from.
+            without a body or template starts from.
           type: boolean
         id:
           type: string
@@ -1766,8 +1850,74 @@ info:
     property. An ambiguous spelling returns `400` with the candidates. An
     unknown spelling never creates a property implicitly.
 
+    Anytype ships built-in types and properties, such as `task` or `due_date`,
+    and a space has only some of them. The API never adds a built-in type or
+    property to a space. A write that needs an existing type or property and
+    names a built-in the space does not have returns `400` with code
+    `validation_failed`, and nothing is created or changed. This covers an
+    object's type and property values, a `set_type` target, a template's target,
+    a query source, and view columns, filters, and sorts. List the space's types
+    or properties and use one of those, or create your own and use the key the
+    create returns.
+
+    A type's property definitions are declarations, not references. A
+    definition that names a built-in property the space never had, with a
+    `format`, creates a property of the space's own under that key. Without a
+    `format` it is refused with `400`, because nothing says what to create.
+
+    A built-in property the space had and then removed is different. It is
+    refused with `400` on every write that would give it new data, a type's
+    property definition included, and the refusal says it was removed. Values
+    that objects already hold under it stay readable and can be edited or unset
+    in place. Restore the property in the Anytype app to use it again.
+
+    Creating a type reserves only a built-in type's key, not its name: a type of
+    your own can be named `Task` under another key. The types and properties
+    every space has, such as `page` or `name`, always keep their keys.
+
     Select options are addressed by their names. Object references remain full
     object ids and are included inline.
+
+    ### A key shared with a built-in property
+
+    A property of the space's own can hold the key of a built-in property the
+    space does not have, for example its own `due_date`. An object can still
+    hold a value under the built-in property, written before the space's
+    property existed or synced from another device. When the object's type lists
+    the space's property, object reads and edits treat the key as that property:
+
+    | The object holds | A read shows | An edit |
+    | --- | --- | --- |
+    | Only the space's property | That value | Updates it |
+    | Only the built-in value, in the same format | The built-in value, as the space's property. Nothing is rewritten | The first edit that changes the value moves it to the space's property |
+    | Both values | The space's property, with a warning | Updates the space's property, with a warning. The built-in value stays as stored |
+    | A built-in value in another format, or with select options | The space's property, with a warning | Updates the space's property, with a warning. The built-in value stays as stored |
+
+    A value that stays as stored is preserved: the API does not show it and does
+    not edit it. Select and multi-select values never move, because options
+    belong to one property. While a value is preserved, clearing the space's
+    property is refused with `400`. Set it to another value instead. While the
+    type lists the space's property, the built-in property's own stored key is
+    refused in an edit of that object.
+
+    When the object's type lists neither property and the object holds the
+    built-in value, a spelling that names both returns `400` with code
+    `ambiguous_input` and an address for each.
+
+    Some built-in properties are stored under the same key they are served
+    under, for example `genre`. The space's own `genre` then shares both
+    spellings with the built-in, and the two cases above read as follows:
+
+    - On a type that lists the space's `genre`, an edit under `genre` writes the
+      space's property. A built-in value on the object stays as stored.
+    - On a type that lists neither, while the object holds the built-in value,
+      `genre` is refused as ambiguous. The space's property is addressed by its
+      stored key, which the refusal names. The built-in value has no address of
+      its own on that object.
+
+    Only object reads and edits apply this rule. List rows, search results,
+    streams, and saved queries read the stored values, so they can still show the
+    built-in value where the object read shows the space's property.
 
     ### Block and view ids
 
@@ -1777,7 +1927,10 @@ info:
     an ambiguous suffix is refused with a list of candidates.
 
     Use `?ids=full` for the export shape, with full ids throughout. This is the
-    shape to store for a backup or use when cloning a document.
+    shape to store for a backup or use when cloning a document. It leaves out a
+    preserved built-in value, described above, and the read says so in a
+    warning. For a complete copy of such an object, export it from the Anytype
+    app.
 
     PATCH receipts follow the same choice: `created_blocks` and `created_views`
     use the labels from the resulting document by default, and full ids with
@@ -1786,6 +1939,9 @@ info:
     document retains its minted spelling in the receipt.
 
     ### Space references
+
+    Reading one space returns its `id`, `name`, optional `description` and
+    `icon_image`, your `role` and the active `member_count` from the members list.
 
     A space is normally served with a short reference: the last six characters
     of the first half of its full `<cid>.<replicationKey>` id. Space-scoped routes
@@ -1799,6 +1955,20 @@ info:
     key. Joining another space can make it ambiguous. Use `?ids=full` whenever a
     space reference will be stored outside the API. The spaces stream serves full
     ids only, for the same reason.
+
+    Object, collection, query and template creates return `link`, the
+    `anytype://` deep link that opens the new object in the Anytype app, and so
+    does every object read. A dry run creates nothing and returns no `link`. It
+    always carries full ids, so it is the form to store or give to a person.
+
+    In new content, that is an object create or inserted blocks, a link of
+    exactly the form `anytype://object?objectId=<id>&spaceId=<this space>`, with
+    no other parameter such as `cid`, `key` or `messageId`, is stored as an
+    object link, which counts toward the object's links and the target's
+    backlinks. This includes a document copied from a read: its same-space links
+    become object links, so the copy can link objects its source did not, and
+    those objects gain backlinks. Edits of existing blocks keep links as they
+    are.
 
     ## Read and search efficiently
 
@@ -1816,6 +1986,14 @@ info:
     you request. They do not embed a type object. Request the fields you need
     instead of reading every object separately. A search row also carries
     `discussion`, the chat id of the object's comment thread, when it has one.
+
+    A search with a `query` and neither `type` nor filters also returns the types
+    whose name or plural name matches, first, as rows with `kind: "type"`, the
+    type `key` and its `plural_name` (empty when the type has none). Search the
+    space with that key as `type` to list the type's objects, or create an object
+    with it. These rows count toward `total`, `offset` and `limit` like any other
+    row. Matching is full-text search over type names, not a listing: list a
+    space's types to see them all.
 
     Lists use `offset` and `limit`, with 25 rows by default. Responses include
     `total` and `has_more`, plus a narrowing hint when truncated. Chat messages
@@ -1881,7 +2059,11 @@ info:
 
     An object's type is part of the document envelope, not a property: change
     it with the `set_type` operation. Only layouts of one family convert, and
-    a refused change names the types the object can take instead.
+    a refused change names the types the object can take instead. Operations
+    after a `set_type` in the same batch resolve property keys and select
+    options against the new type, in property and block operations. A dry run
+    resolves them the same way. View operations do not follow the object's
+    type: a view with a query source resolves keys against that source.
 
     ### Concurrency, retries, and dry runs
 
@@ -1941,7 +2123,8 @@ info:
     widget list, or file, waits up to ten seconds for the load and then returns
     `503` with code `space_loading` and a `Retry-After` header. Nothing was read
     or written. Send the same request again after that delay. A template list
-    narrowed to a built-in type the space has not used yet can wait the same way.
+    narrowed to a type every space has, such as `page`, can wait the same way
+    while that type is still loading.
 
     A request refused for its own content, such as a missing field, is refused at
     once and never waits. A dry run of a type delete or of a property create,
@@ -2388,7 +2571,8 @@ paths:
     get:
       operationId: get_schema
       parameters:
-      - description: Schema kind, as listed by GET /v2/schemas
+      - description: 'Schema kind, as listed by GET /v2/schemas; guide: how to build
+          for someone'
         in: path
         name: kind
         required: true
@@ -2400,7 +2584,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SchemaEntry'
-          description: Schema + example
+          description: Schema + example, or a guide's markdown
         "400":
           $ref: '#/components/responses/BadRequest'
         "401":
@@ -2458,11 +2642,12 @@ paths:
       - Schemas
   /v2/search:
     post:
-      description: Type keys and option names resolve per space; unresolved spaces
-        produce warnings. Searches loaded spaces using query as full text over names
-        and indexed content. total is a lower bound when clipped; use has_more to
-        request further pages. Warnings report loading or unavailable stores. Each
-        row carries space_id.
+      description: Searches loaded spaces; type keys and option names resolve per
+        space. Warnings report skipped or unavailable spaces. total is a lower bound
+        when clipped; page while has_more. Rows carry space_id. Without type, filter
+        or filters, types whose name matches query lead as rows with kind type; search_space
+        with type set to a row's key lists its objects, create_object with it adds
+        one.
       operationId: search_global
       parameters:
       - description: Items to skip
@@ -2550,7 +2735,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListResponse-ObjectRow'
-          description: Minimal object rows with space_id
+          description: Minimal object rows with space_id, led by the types a text
+            query matches by name (kind type)
         "400":
           content:
             application/json:
@@ -2568,12 +2754,12 @@ paths:
       - Search
   /v2/spaces:
     get:
-      description: 'Returns the live spaces this API key can access, including one
-        still loading on this device. A deleted, left, or still-joining space does
-        not appear. has_not_granted_spaces is true when the key''s grant excludes
-        other live user spaces; if a requested space is missing, ask the user to grant
-        access. The flag is independent of pagination: total and has_more describe
-        only accessible spaces.'
+      description: 'The Anytype app calls a space a channel: a channel the user names
+        is a space here, not a chat. Returns the live spaces this API key can access,
+        including one still loading; deleted, left or still-joining ones do not appear.
+        has_not_granted_spaces is true when the key''s grant excludes other live spaces:
+        if one is missing, ask the user to grant access. total counts accessible spaces
+        only.'
       operationId: list_spaces
       parameters:
       - description: compact (default) is the short space reference; full is the whole
@@ -2613,9 +2799,12 @@ paths:
       tags:
       - Spaces
     post:
-      description: A retry the server already handled makes a second space unless
-        it carries the same idempotency key. A dry run validates the body and stops
-        there; creating a space cannot be simulated.
+      description: 'The Anytype app calls a space a channel: create one when the user
+        asks for a new channel. A retry with the same Idempotency-Key and body replays
+        the first reply; the same key with another body gets 409 idempotency_conflict.
+        A tool call has no key, so check list_spaces before repeating one whose outcome
+        is unknown. A dry run validates the body and stops there; creating a space
+        cannot be simulated.'
       operationId: create_space
       parameters:
       - description: Validate the body without creating
@@ -2648,13 +2837,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: Dry run; validation result without committing
         "201":
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: Created space
         "400":
           content:
@@ -2679,8 +2868,9 @@ paths:
       - Spaces
   /v2/spaces/{space_id}:
     get:
-      description: Only live spaces are served. A space that is deleted, left, or
-        still joining is a 404; one still loading on this device is served.
+      description: The Anytype app calls a space a channel. Live spaces include your
+        role and the active member_count. A space that is deleted, left, or still
+        joining is a 404; one still loading on this device is served.
       operationId: get_space
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -2720,9 +2910,9 @@ paths:
       tags:
       - Spaces
     patch:
-      description: At least one of the two fields must be present; a field left out
-        keeps its current value. The space icon and the default object type are not
-        writable through this API.
+      description: The Anytype app calls a space a channel. At least one of the two
+        fields must be present; a field left out keeps its current value. The space
+        icon and the default object type are not writable through this API.
       operationId: update_space
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -2760,7 +2950,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: The updated space row
         "400":
           content:
@@ -4327,10 +4517,11 @@ paths:
       tags:
       - Objects
     post:
-      description: Send an AnyBlock document or the shortcut {type, name, properties,
+      description: 'Send an AnyBlock document or the shortcut {type, name, icon, properties,
         markdown, layout_width_percent}. Members such as `blocks` select the document
-        form. Use `template` to choose a template or omit it to use the type's `default_template`.
-        Unknown type and property keys are rejected. New select options require `create_missing_options=true`.
+        form. `template` picks a template; omitted, the type''s `default_template`
+        applies unless you send a body. New select options require `create_missing_options=true`.
+        Give it a body worth opening: sections under headings, with lists.'
       operationId: create_object
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -4357,6 +4548,8 @@ paths:
               anyOf:
                 - additionalProperties: false
                   properties:
+                    icon:
+                      type: object
                     layout_width_percent:
                       description: Page width from 100 to 200 percent. Omit for the template or type default. Out-of-range values clamp with a warning.
                       type: number
@@ -4384,7 +4577,7 @@ paths:
                       maxProperties: 128
                       type: object
                     template:
-                      description: 'id of the template this object starts from. Leave it out: the type''s default_template applies when it has one, and nothing is applied when it does not. Reading the type first is not needed. The result names the template that was applied, how many blocks it added, and whether the body is those blocks followed by yours. Send "none" to start from nothing'
+                      description: id of the template this object starts from, or "none". Left out, the type's default_template applies only when the create sends no non-empty markdown or blocks; otherwise the object starts from your body alone. Reading the type first is not needed. The result names the template applied, whether your body follows it, and once created how many blocks it added
                       maxLength: 256
                       type: string
                     type:
@@ -4410,6 +4603,7 @@ paths:
                     icon:
                       type: object
                     kind:
+                      description: 'document kind: omit it for an ordinary object; template makes a template'
                       enum:
                         - page
                         - template
@@ -5512,7 +5706,7 @@ paths:
                   maxLength: 256
                   type: string
                 views:
-                  description: 'the query''s views, each whole: the fields the insert_view op''s set takes (except filter: write a view''s filters as nodes here), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All'
+                  description: 'the query''s views, each whole: the fields the insert_view op''s set takes (except filter: write a view''s filters as nodes here; and except groups: a kanban here takes its columns in option order, and update_view can set them), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All'
                   items:
                     properties:
                       alternate_rows:
@@ -5842,13 +6036,14 @@ paths:
       - Lists
   /v2/spaces/{space_id}/search:
     post:
-      description: '`filter` and `filters` are two spellings of the same thing, the
-        compact string and the structured array; sending both is refused. This is
-        a read carried by POST because the query needs a body, so pagination stays
-        in the query string and a `limit` or `offset` in the body is refused.'
+      description: '`filter` (compact string) and `filters` (structured array) spell
+        one filter; send one. Pagination is a query parameter, refused in the body.
+        Without type, filter or filters, types whose name matches query lead as rows
+        with kind type; search_space with type set to a row''s key lists its objects,
+        create_object with it adds one.'
       operationId: search_space
       parameters:
-      - description: Space id, from GET /v2/spaces
+      - description: 'Space id, from GET /v2/spaces (every space: POST /v2/search)'
         in: path
         name: space_id
         required: true
@@ -5932,7 +6127,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListResponse-ObjectRow'
-          description: Minimal object rows
+          description: Minimal object rows, led by the types a text query matches
+            by name (kind type)
         "400":
           content:
             application/json:
@@ -6146,7 +6342,7 @@ paths:
     get:
       description: '`type` narrows the list to the templates of one type. Each row''s
         id is what a create passes in `template`, and `default` marks the one a create
-        of that type starts from on its own.'
+        of that type without a body or template starts from.'
       operationId: list_templates
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -6342,10 +6538,11 @@ paths:
       tags:
       - Types
     post:
-      description: A `property_definitions` entry naming a property that does not
-        exist creates it alongside the type. The body is either the flat type body
-        or an AnyBlock document with kind "object_type"; `kind` or `type_settings`
-        picks the document form.
+      description: 'A `property_definitions` entry naming an unknown property creates
+        it, with the options it lists. The body is the flat type body or an AnyBlock
+        document with kind "object_type" (`kind` or `type_settings` picks it). A type''s
+        own views are where its objects are browsed: add a kanban grouped by its status
+        and a table of its useful fields with update_type insert_view.'
       operationId: create_type
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -6359,8 +6556,8 @@ paths:
         name: dry_run
         schema:
           type: boolean
-      - description: 'Create select options for names the property does not hold yet
-          (default false: an unmatched name is refused)'
+      - description: 'Create options for names an existing select property lacks (default
+          false: refused; a new property''s declared options need no flag)'
         in: query
         name: create_missing_options
         schema:
@@ -6379,7 +6576,7 @@ paths:
                       pattern: ^[a-zA-Z0-9_]+$
                       type: string
                     default_template:
-                      description: id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it
+                      description: id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it
                       maxLength: 256
                       type: string
                     default_view:
@@ -6393,7 +6590,6 @@ paths:
                         - graph
                       type: string
                     icon:
-                      additionalProperties: false
                       description: 'give format plus its own member: emoji, name or file'
                       oneOf:
                         - properties:
@@ -6405,10 +6601,21 @@ paths:
                         - properties:
                             format:
                               const: icon
+                            name:
+                              description: a built-in icon name, with format icon
+                              maxLength: 64
+                              pattern: ^[^/]+$
+                              type: string
                           required:
                             - format
                             - name
                         - properties:
+                            emoji: false
+                            file:
+                              description: id of an image object in this space, with format file
+                              maxLength: 255
+                              pattern: ^[^/]+$
+                              type: string
                             format:
                               const: file
                           required:
@@ -6432,23 +6639,14 @@ paths:
                           maxLength: 32
                           minLength: 1
                           type: string
-                        file:
-                          description: id of an image object in this space, with format file
-                          maxLength: 4096
-                          minLength: 1
-                          type: string
                         format:
                           enum:
                             - emoji
                             - icon
                             - file
                           type: string
-                        name:
-                          description: a built-in icon name, with format icon
-                          maxLength: 256
-                          minLength: 1
-                          type: string
                       type: object
+                      unevaluatedProperties: false
                     layout:
                       description: the layout instances of this type get; basic unless you need another
                       enum:
@@ -6478,7 +6676,7 @@ paths:
                         description: names its property by name or by property, one of the two
                         properties:
                           format:
-                            description: the new property's format; omit it and an unknown name is created as text
+                            description: the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image
                             enum:
                               - text
                               - number
@@ -6498,7 +6696,7 @@ paths:
                             minLength: 1
                             type: string
                           options:
-                            description: 'select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true'
+                            description: 'select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true'
                             items:
                               additionalProperties: false
                               properties:
@@ -6723,8 +6921,8 @@ paths:
         name: dry_run
         schema:
           type: boolean
-      - description: 'Create select options for names the property does not hold yet
-          (default false: an unmatched name is refused)'
+      - description: 'Create options for names an existing select property lacks (default
+          false: refused; a new property''s declared options need no flag)'
         in: query
         name: create_missing_options
         schema:
@@ -6738,7 +6936,7 @@ paths:
                   description: the flat body, every member optional; at least one
                   properties:
                     default_template:
-                      description: id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it
+                      description: id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it
                       maxLength: 256
                       type: string
                     default_view:
@@ -6752,7 +6950,6 @@ paths:
                         - graph
                       type: string
                     icon:
-                      additionalProperties: false
                       description: 'give format plus its own member: emoji, name or file'
                       oneOf:
                         - properties:
@@ -6764,10 +6961,21 @@ paths:
                         - properties:
                             format:
                               const: icon
+                            name:
+                              description: a built-in icon name, with format icon
+                              maxLength: 64
+                              pattern: ^[^/]+$
+                              type: string
                           required:
                             - format
                             - name
                         - properties:
+                            emoji: false
+                            file:
+                              description: id of an image object in this space, with format file
+                              maxLength: 255
+                              pattern: ^[^/]+$
+                              type: string
                             format:
                               const: file
                           required:
@@ -6791,23 +6999,14 @@ paths:
                           maxLength: 32
                           minLength: 1
                           type: string
-                        file:
-                          description: id of an image object in this space, with format file
-                          maxLength: 4096
-                          minLength: 1
-                          type: string
                         format:
                           enum:
                             - emoji
                             - icon
                             - file
                           type: string
-                        name:
-                          description: a built-in icon name, with format icon
-                          maxLength: 256
-                          minLength: 1
-                          type: string
                       type: object
+                      unevaluatedProperties: false
                     layout:
                       description: the layout instances of this type get; basic unless you need another
                       enum:
@@ -6839,7 +7038,7 @@ paths:
                         description: names its property by name or by property, one of the two
                         properties:
                           format:
-                            description: the new property's format; omit it and an unknown name is created as text
+                            description: the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image
                             enum:
                               - text
                               - number
@@ -6859,7 +7058,7 @@ paths:
                             minLength: 1
                             type: string
                           options:
-                            description: 'select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true'
+                            description: 'select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true'
                             items:
                               additionalProperties: false
                               properties:
@@ -6894,7 +7093,6 @@ paths:
                   description: 'a partial type document: properties carries the type''s own details, type_settings the settings to change'
                   properties:
                     icon:
-                      additionalProperties: false
                       description: 'give format plus its own member: emoji, name or file'
                       oneOf:
                         - properties:
@@ -6906,10 +7104,21 @@ paths:
                         - properties:
                             format:
                               const: icon
+                            name:
+                              description: a built-in icon name, with format icon
+                              maxLength: 64
+                              pattern: ^[^/]+$
+                              type: string
                           required:
                             - format
                             - name
                         - properties:
+                            emoji: false
+                            file:
+                              description: id of an image object in this space, with format file
+                              maxLength: 255
+                              pattern: ^[^/]+$
+                              type: string
                             format:
                               const: file
                           required:
@@ -6933,23 +7142,14 @@ paths:
                           maxLength: 32
                           minLength: 1
                           type: string
-                        file:
-                          description: id of an image object in this space, with format file
-                          maxLength: 4096
-                          minLength: 1
-                          type: string
                         format:
                           enum:
                             - emoji
                             - icon
                             - file
                           type: string
-                        name:
-                          description: a built-in icon name, with format icon
-                          maxLength: 256
-                          minLength: 1
-                          type: string
                       type: object
+                      unevaluatedProperties: false
                     properties:
                       additionalProperties: false
                       description: the type's own details, name and description only
@@ -6969,7 +7169,7 @@ paths:
                       additionalProperties: false
                       properties:
                         default_template:
-                          description: id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it
+                          description: id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it
                           maxLength: 256
                           type: string
                         default_view:
@@ -7008,7 +7208,7 @@ paths:
                             description: names its property by name or by property, one of the two
                             properties:
                               format:
-                                description: the new property's format; omit it and an unknown name is created as text
+                                description: the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image
                                 enum:
                                   - text
                                   - number
@@ -7028,7 +7228,7 @@ paths:
                                 minLength: 1
                                 type: string
                               options:
-                                description: 'select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true'
+                                description: 'select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true'
                                 items:
                                   additionalProperties: false
                                   properties:

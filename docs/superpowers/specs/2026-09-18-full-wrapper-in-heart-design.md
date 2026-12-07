@@ -260,8 +260,9 @@ per request (a rebuilt engine after `ReassignAddress` is picked up without
 rebuilding the transport); it never supplies a bearer. The client sends the
 bearer taken from the `/mcp` request, so every inner `/v2` call is
 authenticated, scoped and grant-gated as the caller. The write rate limiter
-keys on the stamped loopback address, shared with real loopback callers by
-design. The engine runs on its own goroutine so the request context's end
+keys on the caller's API key, not on the stamped address, so the tools'
+writes draw on the same budget as that key's direct `/v1` and `/v2` writes.
+The engine runs on its own goroutine so the request context's end
 ends the wait; the runner's turn is a channel a waiter can abandon. The
 mobile bridge branch's variant of this transport forces a
 per-process internal key; when it merges it builds on this file and keeps
@@ -318,13 +319,34 @@ result budget on this delivery (same as stdio; `DefaultResultChars` = 0).
   `structuredContent`, byte for byte except the top-level `warnings`: a
   warning's message and hint are re-spelled through its `see_also` like an
   error's (below), so a success-path repair names a tool, not a route.
+  **The text content alone** also spells the HTML-safety escapes Go's JSON
+  encoder writes (`\u0026`, `\u003c`, `\u003e`) as the `&`, `<` and `>` they
+  stand for (decided 2026-12-01, eval trap T1): the same JSON value, but a
+  model copies text, and a served `link` with `\u0026` between its two
+  parameters, pasted into a reply, opens nothing. Every other escape, an
+  escaped backslash included, is kept; `structuredContent` and the REST
+  bytes are unchanged (`core/api/wrapper/full/modeltext.go`).
 - **Idempotency**: the executor mints an `Idempotency-Key` for every
-  mutating call and reuses it across the client's own transport retries,
-  as the curated Runner does, so a model never needs one. The caller may
-  choose the key only on `toggle_chat_reaction`: a toggle's blind replay
-  is not harmless — sent twice it removes the reaction — so a caller that
-  lost a response must be able to replay under the same key (scenario
-  MCP-29 depends on it). There an explicit key is sent as given, after the
+  mutating call that does not carry its own. A minted key lives for that
+  one call: the client's own transport retries within it reuse it, and a
+  later tool call, even one identical to a call whose reply was lost or
+  timed out, gets a fresh key, so the server evaluates it afresh and it
+  may apply again (or be refused on its own terms, such as a 412 for an
+  `if_match` the first call already moved past). That is narrower than the
+  curated Runner, which keeps the last write's key in its session and
+  reuses it for an identical resolved request within 60 s
+  (`wrapper/runner.go` `mutationKey`); the full tier keeps no state (§3.4),
+  so it has nowhere to keep that key. A model needs no key for this. The
+  one exception is `toggle_chat_reaction`, the only tool where the caller
+  may choose the key: a toggle's blind replay is not harmless — sent twice
+  it removes the reaction — so a caller that lost a response must be able
+  to replay under the same key, and an identical retry carrying the same
+  explicit `idempotency_key` replays the first result while that result
+  is still in the replay store (scenario MCP-29 depends on it). The store
+  is in-process and keeps the last 1,024 results (`core/api/v2`
+  `idempotencyMaxEntries`), so after a restart or an eviction the retry
+  applies again — for a toggle, it toggles back. There an explicit key is
+  sent as given, after the
   same 1–255 visible ASCII bound the v2 middleware enforces for every REST
   caller. On every other tool `idempotency_key` is refused pre-flight as an
   argument the tool does not take — on an open document body too, which
@@ -332,6 +354,38 @@ result budget on this delivery (same as stdio; `DefaultResultChars` = 0).
 - **Errors are in-band** (`isError: true`) carrying the C6 envelope's
   message, issues and hints. Transport failure of the in-process call (no
   account running) renders the "ask the user" tip `mcp.go` already has.
+  A tool call whose reply is lost does not pass the bare context error
+  through. One cancelled while it waits in the per-key admission queue
+  (§3.1) gets HTTP 429 before `HandleMessage` runs; one whose context ends
+  after admission but before dispatch gets the JSON-RPC error of §3.2.
+  After dispatch the handler may continue once the caller stops waiting.
+  A write follows one rule, erring on the safe side: once an attempt may
+  have reached a handler (it sent bytes, or nothing proves it did not),
+  the write is unconfirmed unless a later attempt brings back a whole 2xx
+  receipt, the write's own or its idempotent replay. A later refusal
+  (403, 429, 503), a dial failure or the call ending does not settle it.
+  A server failure (a 5xx but 503) may have applied part of it, and a 2xx
+  whose receipt is cut off or does not decode was applied, so both are
+  unconfirmed too. "Not written", "deleted nothing" and "nothing was
+  created" are said only from a decoded receipt, or from a refusal of the
+  first send with nothing sent before it; a curated batch marks an
+  unconfirmed target "got no answer". The model is told the write may
+  have been applied or may still finish, so it waits, then checks, and
+  if the check does not settle it, stops and tells the user rather than
+  calling again. A toggle the caller keyed itself is repeated identically
+  under that key, which replays the result only while the replay store
+  holds it (in memory, lost on restart, evicted after 1,024 keys), so
+  after a restart the reaction is checked first. A read or a dry run says
+  to call again. When nothing was sent, what was said is reported as
+  said: a 429 or 503 refusal, a refusal whose status arrived without its
+  body (with a fallback message), or a connection that could not be had,
+  a deadline included. The rule is deliberately coarse: some writes that
+  never ran read as unconfirmed. Go's socket transport resends a keyed
+  request by itself when a reused connection breaks, and counts a send
+  of zero bytes, or a followed redirect, the same as one that arrived;
+  the in-process transport answers a deadline with the context's error
+  even when a refusal is already buffered. Each costs the model a check,
+  never a duplicate.
 - **Hint rendering by lookup, no regex table**: each issue's `SeeAlso` ref
   renders as the tool name plus bound arguments; the ref's REST spelling
   (`Ref.String()`, which the prose contains verbatim by contract) is

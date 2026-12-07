@@ -22,7 +22,8 @@ package wrapper
 // agent-tuned tip — the server's C6 hints survive through ToolError, the
 // ops→tool vocabulary translation has already run, and this layer adds the
 // two tips only a process boundary can know (the API server is unreachable;
-// the key was rejected — both "ask the user", not "change the call").
+// the key was rejected — both "ask the user", not "change the call"). A
+// request that ended unanswered carries its own text (NoAnswerError).
 // Protocol-level errors (unknown tool, malformed JSON) are JSON-RPC errors,
 // per spec; the unknown-tool message still lists the tier's tools.
 
@@ -219,7 +220,7 @@ func (e *tierExecutor) Tools() []ToolListing {
 func (e *tierExecutor) Instructions() string { return mcpInstructions(e.tier) }
 
 func (e *tierExecutor) Run(ctx context.Context, name string, args map[string]any) (*Result, error) {
-	return e.runner.Run(ctx, name, args)
+	return e.runner.run(ctx, name, args, e.tier)
 }
 
 // Serve reads newline-delimited JSON-RPC messages from in and writes
@@ -446,6 +447,7 @@ func mcpInstructions(tier Tier) string {
 		"spaces lists space ids when none is known; " +
 		"find (space + query/type/filter) numbers matching objects 1, 2, … — pass that number as `object` to the other tools, and re-run find to renumber; " +
 		"find with a space and none of the three matches nothing, so it lists the space unnumbered and no number exists to pass on; " +
+		"list_types lists the types a space has — only those, besides system types such as relation_option, can be created, searched or set as a type, nothing adds a built-in type on first use; " +
 		"describe a type BEFORE create or set_properties — property names and select option names must match exactly; " +
 		"read lists every block with its text and the short label the editing tools take as `block` — " +
 		"edit_text alone can skip it: omit block and the find snippet locates the block when it matches exactly one.")
@@ -551,7 +553,9 @@ func (s *MCPServer) toolList() string {
 // the ops→tool translation); this layer adds the two conditions whose fix
 // is outside the model's reach — both must say "ask the user", or a small
 // model burns its retries re-sending variants of a call that can never
-// succeed.
+// succeed. A request that ended unanswered already says what that means
+// (client.do classifies it where it failed), inside whatever the tool knows
+// about the rest of the call.
 func (s *MCPServer) errorText(err error) string {
 	var te *ToolError
 	if errors.As(err, &te) {
@@ -559,6 +563,10 @@ func (s *MCPServer) errorText(err error) string {
 			return te.Text + "\nfix: the API key was rejected — ask the user to check ANYTYPE_API_KEY (Anytype app → Settings → API keys); no change to the call will help"
 		}
 		return te.Text
+	}
+	var na *NoAnswerError
+	if errors.As(err, &na) {
+		return err.Error()
 	}
 	// not a ToolError: the request never reached the API server (transport)
 	// or failed wrapper-side; transport failures name the base URL so the

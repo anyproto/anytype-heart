@@ -1,6 +1,7 @@
 package v2service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
@@ -250,4 +252,99 @@ func TestSearchBodyIsTheSearchRequest(t *testing.T) {
 	}
 	sort.Strings(got)
 	assert.Equal(t, want, got)
+}
+
+// TestUpdateTypeTakesTheIconItsReadServes pins the read-back loop on a
+// type's icon: the format serves a named icon with the legacy emoji it
+// superseded beside it, and a caller that sends that icon back to
+// update_type must pass the schema it validates against as well as the
+// endpoint. The flat type body keeps its wider icon for this reason; the
+// create shortcut's authoring icon is closed per variant.
+func TestUpdateTypeTakesTheIconItsReadServes(t *testing.T) {
+	// given — a type whose icon is named and still carries its old emoji
+	fx := newV2Fixture(t)
+	fx.addTaskType(t)
+	read := editRead(t, `{"formatVersion":"2.0","kind":"object_type","id":"type-chore","internal_key":"chore",`+
+		`"properties":{"name":"Chore"},"icon":{"format":"icon","name":"book","emoji":"📚","color":"red"}}`)
+	fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "type-chore").Return(read, nil).Maybe()
+
+	// when — the icon as get_type serves it
+	body, _, err := fx.GetType(context.Background(), testSpaceId, "chore", ObjectQuery{})
+	require.NoError(t, err)
+	var served struct {
+		Icon json.RawMessage `json:"icon"`
+	}
+	require.NoError(t, json.Unmarshal(body, &served))
+	require.Contains(t, string(served.Icon), `"emoji"`, "the read serves the legacy emoji beside the named icon")
+	require.Contains(t, string(served.Icon), `"name"`)
+	patch := json.RawMessage(`{"icon":` + string(served.Icon) + `}`)
+
+	// then: the served type schema, the composed update_type body and the
+	// endpoint all take it back
+	entry, err := schemaKind("type")
+	require.NoError(t, err)
+	assert.NoError(t, validateAgainstSchema(t, entry.Schema, patch), "get_schema with kind type")
+	composed, err := ComposeOpenAPIBodies()
+	require.NoError(t, err)
+	var instance any
+	require.NoError(t, json.Unmarshal(patch, &instance))
+	assert.NoError(t, compileOpenAPIBody(t, composed, composed.Bodies[v2model.OpUpdateType]).Validate(instance), "the update_type body")
+	_, err = fx.UpdateType(context.Background(), testSpaceId, "chore", "", patch, true, false)
+	assert.NoError(t, err, "the endpoint")
+}
+
+// TestUpdateTypeIconSchemaMatchesDryRun pins that the type body's icon
+// schema advertises what update_type takes: each variant closed over its own
+// member, the legacy emoji only beside a named icon (the read-back shape),
+// and the format's bounds.
+func TestUpdateTypeIconSchemaMatchesDryRun(t *testing.T) {
+	entry, err := schemaKind("type")
+	require.NoError(t, err)
+	composed, err := ComposeOpenAPIBodies()
+	require.NoError(t, err)
+	updateBody := compileOpenAPIBody(t, composed, composed.Bodies[v2model.OpUpdateType])
+
+	for _, tc := range []struct {
+		name  string
+		icon  string
+		valid bool
+	}{
+		{"an emoji", `{"format":"emoji","emoji":"🌱"}`, true},
+		{"a named icon in a colour", `{"format":"icon","name":"book","color":"red"}`, true},
+		{"a named icon with its legacy emoji, as a read serves it", `{"format":"icon","name":"book","emoji":"📚"}`, true},
+		{"a file icon", `{"format":"file","file":"bafyreiimage"}`, true},
+		{"an emoji beside a file", `{"format":"emoji","emoji":"🌱","file":"bafyreiimage"}`, false},
+		{"an emoji beside a name", `{"format":"emoji","emoji":"📚","name":"book"}`, false},
+		{"a file icon with an emoji", `{"format":"file","file":"bafyreiimage","emoji":"🌱"}`, false},
+		{"a named icon over 64 characters", `{"format":"icon","name":"` + strings.Repeat("a", 65) + `"}`, false},
+		{"a named icon with a slash", `{"format":"icon","name":"a/b"}`, false},
+		{"a file id over 255 characters", `{"format":"file","file":"` + strings.Repeat("b", 256) + `"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			fx := newV2Fixture(t)
+			fx.addTaskType(t)
+			patch := json.RawMessage(`{"icon":` + tc.icon + `}`)
+			var instance any
+			require.NoError(t, json.Unmarshal(patch, &instance))
+
+			// when
+			servedErr := validateAgainstSchema(t, entry.Schema, patch)
+			bodyErr := updateBody.Validate(instance)
+			_, updateErr := fx.UpdateType(context.Background(), testSpaceId, "chore", "", patch, true, false)
+
+			// then
+			if tc.valid {
+				assert.NoError(t, servedErr, "get_schema with kind type refuses what update_type takes")
+				assert.NoError(t, bodyErr, "the update_type body refuses what update_type takes")
+				assert.NoError(t, updateErr)
+				return
+			}
+			assert.Error(t, servedErr, "get_schema with kind type takes what update_type refuses")
+			assert.Error(t, bodyErr, "the update_type body takes what update_type refuses")
+			apiErr := v2Err(t, updateErr)
+			require.NotEmpty(t, apiErr.Issues)
+			assert.True(t, strings.HasPrefix(apiErr.Issues[0].Path, "/icon"), "%+v", apiErr.Issues)
+		})
+	}
 }

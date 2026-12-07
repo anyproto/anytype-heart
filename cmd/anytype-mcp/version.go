@@ -16,13 +16,13 @@ import (
 // The desktop app never replaces a stable copy with a lower Rev, and the
 // Claude bundle's version is 2.<Rev>.0. guard_test.go fails when the
 // sources or a dependency version change without a bump.
-const Rev = 6
+const Rev = 7
 
 // revMarker is Rev as a plain string in every build, for any OS, so the
 // revision of a file can be read with grep -a without running it. It is
 // a variable, so the linker keeps it whole; version reports the number it
 // carries, and a test pins it to Rev.
-var revMarker = "anytype-mcp-rev:6"
+var revMarker = "anytype-mcp-rev:7"
 
 // Set at link time (-ldflags -X main.…).
 //

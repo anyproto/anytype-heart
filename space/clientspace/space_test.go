@@ -10,9 +10,13 @@ import (
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage/mock_headstorage"
 	"github.com/anyproto/any-sync/commonspace/mock_commonspace"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/anytype-heart/core/block/object/objectcache/mock_objectcache"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/threads"
+	"github.com/anyproto/anytype-heart/space/internal/objectprovider"
 	"github.com/anyproto/anytype-heart/space/spacecore/storage/anystorage/mock_anystorage"
 	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
@@ -116,4 +120,46 @@ func TestCanManageSpace_TechSpace(t *testing.T) {
 	techSpace := &space{spaceType: spacedomain.SpaceTypeTech}
 
 	assert.True(t, techSpace.CanManageSpace())
+}
+
+type recordingInstaller struct {
+	missing  domain.BundledObjectIds
+	policies []domain.BundledInstallPolicy
+	ids      []string
+}
+
+func (r *recordingInstaller) BundledObjectsIdsToInstall(context.Context, Space, []string) (domain.BundledObjectIds, error) {
+	return r.missing, nil
+}
+
+func (r *recordingInstaller) InstallBundledObjects(ctx context.Context, _ Space, ids []string) ([]string, []*domain.Details, error) {
+	r.ids = ids
+	r.policies = append(r.policies, domain.BundledInstallPolicyFromContext(ctx))
+	return nil, nil, nil
+}
+
+// Provisioning installs the system's own set as it is: the repair pass states
+// the keep-identity policy instead of running under the default guard.
+func TestTryLoadBundledAndInstallIfMissing_InstallPolicy(t *testing.T) {
+	// given: one system object is neither stored nor loadable
+	common := mock_commonspace.NewMockSpace(gomock.NewController(t))
+	common.EXPECT().StoredIds().Return(nil).Times(2)
+	cache := mock_objectcache.NewMockCache(t)
+	cache.EXPECT().GetObject(mock.Anything, "derived").Return(nil, errors.New("missing tree")).Once()
+	source := getBundledObjectsToInstall()[0]
+	installer := &recordingInstaller{missing: domain.BundledObjectIds{{SourceId: source, DerivedObjectId: "derived"}}}
+	spc := &space{
+		common:                       common,
+		installer:                    installer,
+		loadMissingBundledObjectsCtx: context.Background(),
+		ObjectProvider:               objectprovider.NewObjectProvider("space", "", cache),
+	}
+	want := []domain.BundledInstallPolicy{domain.KeepBundledIdentity}
+
+	// when
+	spc.tryLoadBundledAndInstallIfMissing(true)
+
+	// then
+	assert.Equal(t, want, installer.policies)
+	assert.Equal(t, []string{source}, installer.ids)
 }

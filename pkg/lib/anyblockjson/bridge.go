@@ -436,6 +436,23 @@ func RenderInlineText(text string, marks []*model.BlockContentTextMark) string {
 	return codec.RenderInlineText(text, external)
 }
 
+// RenderInlineTextChecked is RenderInlineText with the codec's resource
+// bound enforced: a link whose escaped destination exceeds the format bound
+// is an error rather than dropped, as Marshal reports it on a read.
+func RenderInlineTextChecked(text string, marks []*model.BlockContentTextMark) (string, error) {
+	external := make([]*externalmodel.BlockContentTextMark, len(marks))
+	for i, mark := range marks {
+		if mark == nil {
+			continue
+		}
+		external[i] = &externalmodel.BlockContentTextMark{}
+		if err := transcode(mark, external[i]); err != nil {
+			return "", err
+		}
+	}
+	return codec.RenderInlineTextChecked(text, external)
+}
+
 // ToExternalSnapshot and FromExternalSnapshot use the shared AnyBlock v1
 // protobuf wire contract. Unknown fields are retained by protobuf, so the
 // bridge does not need a second hand-written model mapping.

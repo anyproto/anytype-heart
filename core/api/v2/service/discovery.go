@@ -6,7 +6,6 @@ package v2service
 // the format's vocabulary (C2: keys and names, no id/key duality).
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -180,6 +179,21 @@ func visibleSpaces(views []*domain.Details, grant *util.ApiGrant, techSpaceId st
 	return rows, hasNotGrantedSpaces
 }
 
+func activeMemberFilters() []database.FilterRequest {
+	return []database.FilterRequest{
+		{
+			RelationKey: bundle.RelationKeyResolvedLayout,
+			Condition:   model.BlockContentDataviewFilter_Equal,
+			Value:       domain.Int64(int64(model.ObjectType_participant)),
+		},
+		{
+			RelationKey: bundle.RelationKeyParticipantStatus,
+			Condition:   model.BlockContentDataviewFilter_Equal,
+			Value:       domain.Int64(int64(model.ParticipantStatus_Active)),
+		},
+	}
+}
+
 // ListMembers returns minimal member rows (active participants) — agents
 // need member ids for assignee/creator property values.
 func (s *Service) ListMembers(ctx context.Context, spaceId string, offset, limit int) ([]v2model.MemberRow, int, bool, error) {
@@ -187,18 +201,7 @@ func (s *Service) ListMembers(ctx context.Context, spaceId string, offset, limit
 		return nil, 0, false, err
 	}
 	records, total, err := s.store.SpaceIndex(spaceId).QueryAndCount(database.Query{
-		Filters: []database.FilterRequest{
-			{
-				RelationKey: bundle.RelationKeyResolvedLayout,
-				Condition:   model.BlockContentDataviewFilter_Equal,
-				Value:       domain.Int64(int64(model.ObjectType_participant)),
-			},
-			{
-				RelationKey: bundle.RelationKeyParticipantStatus,
-				Condition:   model.BlockContentDataviewFilter_Equal,
-				Value:       domain.Int64(int64(model.ParticipantStatus_Active)),
-			},
-		},
+		Filters: activeMemberFilters(),
 		Sorts: database.WithIdTieBreak([]database.SortRequest{{
 			RelationKey: bundle.RelationKeyName,
 			Type:        model.BlockContentDataviewSort_Asc,
@@ -237,11 +240,19 @@ func (s *Service) GetMemberMe(ctx context.Context, spaceId string) (v2model.Memb
 	if err := s.ensureSpace(ctx, spaceId); err != nil {
 		return v2model.MemberRow{}, err
 	}
-	if s.accountId == "" {
+	row := s.indexedMemberMe(spaceId)
+	if row.Identity == "" {
 		return v2model.MemberRow{}, v2model.NotFound(
 			"the caller's account identity is not available on this server",
 			v2model.Issue{Message: "the server holds no account identity to answer with"}.
 				Hintf("list members with %s instead", v2model.RefListMembers(spaceId)))
+	}
+	return row, nil
+}
+
+func (s *Service) indexedMemberMe(spaceId string) v2model.MemberRow {
+	if s.accountId == "" {
+		return v2model.MemberRow{}
 	}
 	row := v2model.MemberRow{
 		Id:       domain.NewParticipantId(spaceId, s.accountId),
@@ -254,7 +265,7 @@ func (s *Service) GetMemberMe(ctx context.Context, spaceId string) (v2model.Memb
 		row.IconImage = details.GetString(bundle.RelationKeyIconImage)
 		row.Role = memberRole(model.ParticipantPermissions(details.GetInt64(bundle.RelationKeyParticipantPermissions)))
 	}
-	return row, nil
+	return row
 }
 
 // memberRole maps participant permissions to the API role vocabulary
@@ -325,6 +336,7 @@ func (s *Service) GetType(ctx context.Context, spaceId, typeKey string, q Object
 	if err != nil {
 		return nil, "", err
 	}
+	q.noLink = true
 	return s.GetObject(ctx, spaceId, entry.Id, q)
 }
 
@@ -383,18 +395,16 @@ func (s *Service) ListPropertyOptions(ctx context.Context, spaceId, propertyKey,
 	if err != nil {
 		return nil, 0, false, err
 	}
-	options, err := s.store.SpaceIndex(spaceId).ListRelationOptions(domain.RelationKey(entry.Key))
+	// option order (relationutils.CompareOptionOrder), the order the app shows them in and
+	// the order the creating request listed them in: by orderId, options
+	// without one last, ties by name. The store returns options in no defined
+	// order, and a page is a slice of this one.
+	options, err := s.optionsInOptionOrder(spaceId, entry.Key)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("list options of property %s: %w", propertyKey, err)
 	}
-
 	options = slices.DeleteFunc(options, func(option *model.RelationOption) bool {
-		return option == nil || (prefix != "" && !strings.HasPrefix(strings.ToLower(option.Text), strings.ToLower(prefix)))
-	})
-	// by name, ties by id: the store returns options in no defined order, and
-	// a page is a slice of this order
-	slices.SortFunc(options, func(a, b *model.RelationOption) int {
-		return cmp.Or(strings.Compare(a.Text, b.Text), strings.Compare(a.Id, b.Id))
+		return prefix != "" && !strings.HasPrefix(strings.ToLower(option.Text), strings.ToLower(prefix))
 	})
 	rows := make([]v2model.OptionRow, 0, len(options))
 	for _, option := range options {

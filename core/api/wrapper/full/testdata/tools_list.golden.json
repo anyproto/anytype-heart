@@ -39,7 +39,7 @@
     "additionalProperties": false,
     "properties": {
      "kind": {
-      "description": "Schema kind, as listed by `list_schemas`",
+      "description": "Schema kind, as listed by `list_schemas`; guide: how to build for someone",
       "type": "string"
      }
     },
@@ -54,7 +54,7 @@
   },
   {
    "name": "search_global",
-   "description": "Search objects across spaces. Type keys and option names resolve per space; unresolved spaces produce warnings. Searches loaded spaces using query as full text over names and indexed content. total is a lower bound when clipped; use has_more to request further pages. Warnings report loading or unavailable stores. Each row carries space_id.",
+   "description": "Search objects across spaces. Searches loaded spaces; type keys and option names resolve per space. Warnings report skipped or unavailable spaces. total is a lower bound when clipped; page while has_more. Rows carry space_id. Without type, filter or filters, types whose name matches query lead as rows with kind type; search_space with type set to a row's key lists its objects, create_object with it adds one.",
    "inputSchema": {
     "additionalProperties": false,
     "not": {
@@ -244,7 +244,7 @@
   },
   {
    "name": "list_spaces",
-   "description": "List spaces. Returns the live spaces this API key can access, including one still loading on this device. A deleted, left, or still-joining space does not appear. has_not_granted_spaces is true when the key's grant excludes other live user spaces; if a requested space is missing, ask the user to grant access. The flag is independent of pagination: total and has_more describe only accessible spaces.",
+   "description": "List spaces. The Anytype app calls a space a channel: a channel the user names is a space here, not a chat. Returns the live spaces this API key can access, including one still loading; deleted, left or still-joining ones do not appear. has_not_granted_spaces is true when the key's grant excludes other live spaces: if one is missing, ask the user to grant access. total counts accessible spaces only.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -271,7 +271,7 @@
   },
   {
    "name": "create_space",
-   "description": "Create a space. A retry the server already handled makes a second space unless it carries the same idempotency key. A dry run validates the body and stops there; creating a space cannot be simulated.",
+   "description": "Create a space. The Anytype app calls a space a channel: create one when the user asks for a new channel. A retry with the same Idempotency-Key and body replays the first reply; the same key with another body gets 409 idempotency_conflict. A tool call has no key, so check list_spaces before repeating one whose outcome is unknown. A dry run validates the body and stops there; creating a space cannot be simulated.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -298,7 +298,7 @@
   },
   {
    "name": "get_space",
-   "description": "Get a space. Only live spaces are served. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
+   "description": "Get a space. The Anytype app calls a space a channel. Live spaces include your role and the active member_count. A space that is deleted, left, or still joining is a 404; one still loading on this device is served.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -322,7 +322,7 @@
   },
   {
    "name": "update_space",
-   "description": "Update a space. At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.",
+   "description": "Update a space. The Anytype app calls a space a channel. At least one of the two fields must be present; a field left out keeps its current value. The space icon and the default object type are not writable through this API.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -883,7 +883,7 @@
   },
   {
    "name": "create_object",
-   "description": "Create an object. Send an AnyBlock document or the shortcut {type, name, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. Use `template` to choose a template or omit it to use the type's `default_template`. Unknown type and property keys are rejected. New select options require `create_missing_options=true`. The document form's schema and a worked example come from `get_schema` with kind: object; the other forms need no lookup.",
+   "description": "Create an object. Send an AnyBlock document or the shortcut {type, name, icon, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies unless you send a body. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists. The document form's schema and a worked example come from `get_schema` with kind: object; the other forms need no lookup.",
    "inputSchema": {
     "anyOf": [
      {
@@ -891,8 +891,8 @@
       "properties": {
        "create_missing_options": {},
        "dry_run": {},
+       "icon": {},
        "layout_width_percent": {
-        "description": "Page width from 100 to 200 percent. Omit for the template or type default. Out-of-range values clamp with a warning.",
         "type": "number"
        },
        "markdown": {},
@@ -912,7 +912,6 @@
           "null"
          ]
         },
-        "description": "property key → value. A list-shaped key takes an array of option names or object ids; a date takes a date string such as 2026-08-01 or 2026-08-01T09:30:00Z rather than unix seconds",
         "maxProperties": 128,
         "type": "object"
        },
@@ -979,6 +978,7 @@
       "type": "object"
      },
      "kind": {
+      "description": "document kind: omit it for an ordinary object; template makes a template",
       "enum": [
        "page",
        "template"
@@ -1008,7 +1008,7 @@
       "type": "string"
      },
      "template": {
-      "description": "id of the template this object starts from. Leave it out: the type's default_template applies when it has one, and nothing is applied when it does not. Reading the type first is not needed. The result names the template that was applied, how many blocks it added, and whether the body is those blocks followed by yours. Send \"none\" to start from nothing",
+      "description": "id of the template this object starts from, or \"none\". Left out, the type's default_template applies only when the create sends no non-empty markdown or blocks; otherwise the object starts from your body alone. Reading the type first is not needed. The result names the template applied, whether your body follows it, and once created how many blocks it added",
       "maxLength": 256,
       "type": "string"
      },
@@ -1962,7 +1962,7 @@
       "type": "string"
      },
      "views": {
-      "description": "the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All",
+      "description": "the query's views, each whole: the fields the insert_view op's set takes (except filter: write a view's filters as nodes here; and except groups: a kanban here takes its columns in option order, and update_view can set them), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All",
       "items": {
        "properties": {
         "alternate_rows": {
@@ -2651,7 +2651,7 @@
   },
   {
    "name": "search_space",
-   "description": "Search objects in a space. `filter` and `filters` are two spellings of the same thing, the compact string and the structured array; sending both is refused. This is a read carried by POST because the query needs a body, so pagination stays in the query string and a `limit` or `offset` in the body is refused.",
+   "description": "Search objects in a space. `filter` (compact string) and `filters` (structured array) spell one filter; send one. Pagination is a query parameter, refused in the body. Without type, filter or filters, types whose name matches query lead as rows with kind type; search_space with type set to a row's key lists its objects, create_object with it adds one.",
    "inputSchema": {
     "additionalProperties": false,
     "not": {
@@ -2732,7 +2732,7 @@
       "type": "array"
      },
      "space_id": {
-      "description": "Space id, from `list_spaces`",
+      "description": "Space id, from `list_spaces` (every space: `search_global`)",
       "type": "string"
      },
      "type": {
@@ -2878,7 +2878,7 @@
   },
   {
    "name": "list_templates",
-   "description": "List templates. `type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type starts from on its own.",
+   "description": "List templates. `type` narrows the list to the templates of one type. Each row's id is what a create passes in `template`, and `default` marks the one a create of that type without a body or template starts from.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -2999,7 +2999,7 @@
   },
   {
    "name": "create_type",
-   "description": "Create a type. A `property_definitions` entry naming a property that does not exist creates it alongside the type. The body is either the flat type body or an AnyBlock document with kind \"object_type\"; `kind` or `type_settings` picks the document form. The document form's schema and a worked example come from `get_schema` with kind: type_document; the other forms need no lookup.",
+   "description": "Create a type. A `property_definitions` entry naming an unknown property creates it, with the options it lists. The body is the flat type body or an AnyBlock document with kind \"object_type\" (`kind` or `type_settings` picks it). A type's own views are where its objects are browsed: add a kanban grouped by its status and a table of its useful fields with update_type insert_view. The document form's schema and a worked example come from `get_schema` with kind: type_document; the other forms need no lookup.",
    "inputSchema": {
     "anyOf": [
      {
@@ -3012,8 +3012,6 @@
        "default_view": {},
        "dry_run": {},
        "icon": {
-        "additionalProperties": false,
-        "description": "give format plus its own member: emoji, name or file",
         "oneOf": [
          {
           "properties": {
@@ -3030,6 +3028,12 @@
           "properties": {
            "format": {
             "const": "icon"
+           },
+           "name": {
+            "description": "a built-in icon name, with format icon",
+            "maxLength": 64,
+            "pattern": "^[^/]+$",
+            "type": "string"
            }
           },
           "required": [
@@ -3039,6 +3043,13 @@
          },
          {
           "properties": {
+           "emoji": false,
+           "file": {
+            "description": "id of an image object in this space, with format file",
+            "maxLength": 255,
+            "pattern": "^[^/]+$",
+            "type": "string"
+           },
            "format": {
             "const": "file"
            }
@@ -3070,12 +3081,6 @@
           "minLength": 1,
           "type": "string"
          },
-         "file": {
-          "description": "id of an image object in this space, with format file",
-          "maxLength": 4096,
-          "minLength": 1,
-          "type": "string"
-         },
          "format": {
           "enum": [
            "emoji",
@@ -3083,15 +3088,10 @@
            "file"
           ],
           "type": "string"
-         },
-         "name": {
-          "description": "a built-in icon name, with format icon",
-          "maxLength": 256,
-          "minLength": 1,
-          "type": "string"
          }
         },
-        "type": "object"
+        "type": "object",
+        "unevaluatedProperties": false
        },
        "layout": {},
        "layout_width_percent": {},
@@ -3138,11 +3138,11 @@
       "type": "object"
      },
      "create_missing_options": {
-      "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+      "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
       "type": "boolean"
      },
      "default_template": {
-      "description": "id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it",
+      "description": "id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it",
       "maxLength": 256,
       "type": "string"
      },
@@ -3205,7 +3205,7 @@
        "description": "names its property by name or by property, one of the two",
        "properties": {
         "format": {
-         "description": "the new property's format; omit it and an unknown name is created as text",
+         "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
          "enum": [
           "text",
           "number",
@@ -3228,7 +3228,7 @@
          "type": "string"
         },
         "options": {
-         "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+         "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
          "items": {
           "additionalProperties": false,
           "properties": {
@@ -3379,11 +3379,11 @@
     "description": "the flat type body with the fields to change, a partial type document, or an ops envelope that edits the property list and the views one op at a time",
     "properties": {
      "create_missing_options": {
-      "description": "Create select options for names the property does not hold yet (default false: an unmatched name is refused)",
+      "description": "Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)",
       "type": "boolean"
      },
      "default_template": {
-      "description": "id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it",
+      "description": "id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it",
       "maxLength": 256,
       "type": "string"
      },
@@ -3404,7 +3404,6 @@
       "type": "boolean"
      },
      "icon": {
-      "additionalProperties": false,
       "description": "give format plus its own member: emoji, name or file",
       "oneOf": [
        {
@@ -3422,6 +3421,12 @@
         "properties": {
          "format": {
           "const": "icon"
+         },
+         "name": {
+          "description": "a built-in icon name, with format icon",
+          "maxLength": 64,
+          "pattern": "^[^/]+$",
+          "type": "string"
          }
         },
         "required": [
@@ -3431,6 +3436,13 @@
        },
        {
         "properties": {
+         "emoji": false,
+         "file": {
+          "description": "id of an image object in this space, with format file",
+          "maxLength": 255,
+          "pattern": "^[^/]+$",
+          "type": "string"
+         },
          "format": {
           "const": "file"
          }
@@ -3462,12 +3474,6 @@
         "minLength": 1,
         "type": "string"
        },
-       "file": {
-        "description": "id of an image object in this space, with format file",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-       },
        "format": {
         "enum": [
          "emoji",
@@ -3475,15 +3481,10 @@
          "file"
         ],
         "type": "string"
-       },
-       "name": {
-        "description": "a built-in icon name, with format icon",
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
        }
       },
-      "type": "object"
+      "type": "object",
+      "unevaluatedProperties": false
      },
      "if_match": {
       "description": "The etag the type must still carry",
@@ -3574,7 +3575,7 @@
        "description": "names its property by name or by property, one of the two",
        "properties": {
         "format": {
-         "description": "the new property's format; omit it and an unknown name is created as text",
+         "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
          "enum": [
           "text",
           "number",
@@ -3597,7 +3598,7 @@
          "type": "string"
         },
         "options": {
-         "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+         "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
          "items": {
           "additionalProperties": false,
           "properties": {
@@ -3651,7 +3652,7 @@
       "additionalProperties": false,
       "properties": {
        "default_template": {
-        "description": "id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it",
+        "description": "id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it",
         "maxLength": 256,
         "type": "string"
        },
@@ -3698,7 +3699,7 @@
          "description": "names its property by name or by property, one of the two",
          "properties": {
           "format": {
-           "description": "the new property's format; omit it and an unknown name is created as text",
+           "description": "the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image",
            "enum": [
             "text",
             "number",
@@ -3721,7 +3722,7 @@
            "type": "string"
           },
           "options": {
-           "description": "select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true",
+           "description": "select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true",
            "items": {
             "additionalProperties": false,
             "properties": {

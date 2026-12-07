@@ -36,13 +36,55 @@ func (fx *v2Fixture) registerSpaceView(t *testing.T, spaceId, name, description 
 	}})
 }
 
+func TestV2GetSpaceMembership(t *testing.T) {
+	participant := func(account string, status model.ParticipantStatus, permissions model.ParticipantPermissions) objectstore.TestObject {
+		return objectstore.TestObject{
+			bundle.RelationKeyId:                     domain.String(domain.NewParticipantId(testSpaceId, account)),
+			bundle.RelationKeyResolvedLayout:         domain.Int64(int64(model.ObjectType_participant)),
+			bundle.RelationKeyParticipantStatus:      domain.Int64(int64(status)),
+			bundle.RelationKeyParticipantPermissions: domain.Int64(int64(permissions)),
+		}
+	}
+	for _, tc := range []struct {
+		permissions model.ParticipantPermissions
+		role        string
+	}{
+		{model.ParticipantPermissions_Owner, "owner"},
+		{model.ParticipantPermissions_Admin, "admin"},
+		{model.ParticipantPermissions_Writer, "editor"},
+		{model.ParticipantPermissions_Reader, "viewer"},
+		{model.ParticipantPermissions_NoPermissions, "no_permissions"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			fx := newV2Fixture(t)
+			fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+				participant(testAccountId, model.ParticipantStatus_Active, tc.permissions),
+				participant("pending", model.ParticipantStatus_Joining, model.ParticipantPermissions_Reader),
+				participant("former", model.ParticipantStatus_Removed, model.ParticipantPermissions_Writer),
+			})
+			space, err := fx.GetSpace(context.Background(), testSpaceId)
+			require.NoError(t, err)
+			assert.Equal(t, tc.role, space.Role)
+			assert.Equal(t, 1, space.MemberCount)
+
+			fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+				participant("pending", model.ParticipantStatus_Active, model.ParticipantPermissions_Reader),
+			})
+			space, err = fx.GetSpace(context.Background(), testSpaceId)
+			require.NoError(t, err)
+			assert.Equal(t, tc.role, space.Role)
+			assert.Equal(t, 2, space.MemberCount)
+		})
+	}
+}
+
 func TestV2GetSpace(t *testing.T) {
 	t.Run("row from the space view — zero RPCs", func(t *testing.T) {
 		// given: NO mock expectations — a WorkspaceOpen or ObjectShow (the v1
 		// N+1 shape) would fail the test
 		fx := newV2FixtureBare(t)
 		fx.registerSpaceView(t, "spaceS", "Work", "The local-first wiki")
-		want := v2model.Space{Id: "spaceS", Name: "Work", Description: "The local-first wiki"}
+		want := v2model.Space{SpaceRow: v2model.SpaceRow{Id: "spaceS", Name: "Work", Description: "The local-first wiki"}, Role: "no_permissions"}
 
 		// when
 		got, err := fx.GetSpace(context.Background(), "spaceS")
@@ -104,7 +146,7 @@ func TestV2CreateSpace(t *testing.T) {
 				fields[bundle.RelationKeyDescription.String()].GetStringValue() == "Scratch space" &&
 				int64(fields[bundle.RelationKeySpaceType.String()].GetNumberValue()) == int64(model.SpaceType_SpaceTypeRegular)
 		})).Return(&pb.RpcWorkspaceCreateResponse{SpaceId: "newSpace1"})
-		want := &v2model.Space{Id: "newSpace1", Name: "Research", Description: "Scratch space"}
+		want := &v2model.SpaceReceipt{Id: "newSpace1", Name: "Research", Description: "Scratch space"}
 
 		// when
 		got, err := fx.CreateSpace(context.Background(), v2model.CreateSpaceRequest{Name: "Research", Description: "Scratch space"}, false)
@@ -133,7 +175,7 @@ func TestV2CreateSpace(t *testing.T) {
 		// given: any RPC fails the mock — a dry-run space create must not
 		// create a space
 		fx := newV2FixtureBare(t)
-		want := &v2model.Space{Name: "Research", DryRun: true}
+		want := &v2model.SpaceReceipt{Name: "Research", DryRun: true}
 
 		// when
 		got, err := fx.CreateSpace(context.Background(), v2model.CreateSpaceRequest{Name: "Research"}, true)
@@ -232,7 +274,7 @@ func TestV2UpdateSpace(t *testing.T) {
 				fields[bundle.RelationKeyName.String()].GetStringValue() == "New name" &&
 				!hasDescription // omitted fields must not ride the RPC
 		})).Return(&pb.RpcWorkspaceSetInfoResponse{})
-		want := &v2model.Space{Id: "spaceS", Name: "New name", Description: "Keep me"}
+		want := &v2model.SpaceReceipt{Id: "spaceS", Name: "New name", Description: "Keep me"}
 
 		// when
 		got, err := fx.UpdateSpace(context.Background(), "spaceS", v2model.UpdateSpaceRequest{Name: name("New name")}, false)
@@ -252,7 +294,7 @@ func TestV2UpdateSpace(t *testing.T) {
 			_, hasName := fields[bundle.RelationKeyName.String()]
 			return hasDescription && v.GetStringValue() == "" && !hasName
 		})).Return(&pb.RpcWorkspaceSetInfoResponse{})
-		want := &v2model.Space{Id: "spaceS", Name: "Work"}
+		want := &v2model.SpaceReceipt{Id: "spaceS", Name: "Work"}
 
 		// when
 		got, err := fx.UpdateSpace(context.Background(), "spaceS", v2model.UpdateSpaceRequest{Description: name("")}, false)
@@ -306,7 +348,7 @@ func TestV2UpdateSpace(t *testing.T) {
 		// given: any RPC fails the mock
 		fx := newV2FixtureBare(t)
 		fx.registerSpaceView(t, "spaceS", "Old", "Keep me")
-		want := &v2model.Space{Id: "spaceS", Name: "New", Description: "Keep me", DryRun: true}
+		want := &v2model.SpaceReceipt{Id: "spaceS", Name: "New", Description: "Keep me", DryRun: true}
 
 		// when
 		got, err := fx.UpdateSpace(context.Background(), "spaceS", v2model.UpdateSpaceRequest{Name: name("New")}, true)

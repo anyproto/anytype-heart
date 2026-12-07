@@ -15,6 +15,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 )
 
 func writeFile(path, content string) error {
@@ -115,52 +117,52 @@ func TestCreate(t *testing.T) {
 	})
 
 	t.Run("a template the type chose is named in the receipt", func(t *testing.T) {
-		// given — the body carried no template, so the blocks that appear in
-		// the new object came from somewhere the caller cannot see
+		// given — a bodyless create starts from the type's default, so the
+		// blocks that appear in the new object came from somewhere the caller
+		// cannot see. A create with a body skips the default, which is why
+		// this request sends none
 		fx := newFixture(t)
 		fx.stub("POST /v2/spaces/space1/objects", 200,
-			`{"id":"bafynew","type":"task","etag":"e1","template":{"id":"bafytpl","name":"Weekly task","source":"type_default","blocks_added":4,"combined":true}}`)
+			`{"id":"bafynew","type":"task","etag":"e1","template":{"id":"bafytpl","name":"Weekly task","source":"type_default","blocks_added":4}}`)
 
 		// when
-		result, err := fx.Run(ctx, "create", map[string]any{"space": "space1", "type": "task", "name": "X",
-			"markdown": "# Mine"})
+		result, err := fx.Run(ctx, "create", map[string]any{"space": "space1", "type": "task", "name": "X"})
 
 		// then
 		require.NoError(t, err)
 		assert.Contains(t, result.Text, "started from template Weekly task (the type's default)")
-		assert.Contains(t, result.Text, "it wrote 4 blocks, and yours follow",
+		assert.Contains(t, result.Text, "it wrote 4 blocks",
 			"what the object holds is a read-back the receipt can spare the caller")
+		assert.NotContains(t, result.Text, "yours follow", "nothing of the caller's follows a bodyless create")
 	})
 
-	t.Run("a template that added blocks to a bodyless request says only that", func(t *testing.T) {
-		// given — nothing of the caller's follows, so there is no "and yours"
+	t.Run("a template that added one block to a bodyless request says only that", func(t *testing.T) {
+		// given — nothing of the caller's follows, so there is no "and yours";
+		// this tool names no template, so the type chose it
 		fx := newFixture(t)
 		fx.stub("POST /v2/spaces/space1/objects", 200,
-			`{"id":"bafynew","type":"task","etag":"e1","template":{"id":"bafytpl","name":"Weekly task","source":"request","blocks_added":1}}`)
+			`{"id":"bafynew","type":"task","etag":"e1","template":{"id":"bafytpl","name":"Weekly task","source":"type_default","blocks_added":1}}`)
 
 		result, err := fx.Run(ctx, "create", map[string]any{"space": "space1", "type": "task", "name": "X"})
 
 		require.NoError(t, err)
-		assert.Contains(t, result.Text, "it wrote 1 block")
-		assert.NotContains(t, result.Text, "yours follow")
-		assert.NotContains(t, result.Text, "the type's default",
-			"the request chose this one, and a receipt that says otherwise is wrong about who did")
+		assert.Contains(t, result.Text, "1 block")
+		assert.NotContains(t, result.Text, "1 blocks")
+		assert.NotContains(t, result.Text, "follow")
 	})
 
-	t.Run("a dry run has no count and still says the body would be combined", func(t *testing.T) {
-		// given — a dry run does not build the template, so only the caller's
-		// own half of the composition is known
+	t.Run("a create with a body names no template, on a dry run as on a real one", func(t *testing.T) {
+		// given — the body is the caller's choice of content, so the type's
+		// default is not applied and the server names none
 		fx := newFixture(t)
 		fx.DryRun = true
-		fx.stub("POST /v2/spaces/space1/objects", 200,
-			`{"type":"task","dry_run":true,"template":{"id":"bafytpl","name":"Weekly task","source":"type_default","combined":true}}`)
+		fx.stub("POST /v2/spaces/space1/objects", 200, `{"type":"task","dry_run":true}`)
 
 		result, err := fx.Run(ctx, "create", map[string]any{"space": "space1", "type": "task", "name": "X",
 			"markdown": "# Mine"})
 
 		require.NoError(t, err)
-		assert.Contains(t, result.Text, "your blocks follow it")
-		assert.NotContains(t, result.Text, "it wrote")
+		assert.NotContains(t, result.Text, "template")
 	})
 
 	t.Run("no template means nothing is said about one", func(t *testing.T) {
@@ -728,5 +730,45 @@ func TestFileStore(t *testing.T) {
 		got, err = (&FileStore{Path: path}).Load()
 		require.NoError(t, err)
 		assert.Equal(t, &Session{}, got)
+	})
+}
+
+// TestTemplateComposition covers the receipt's composition clause for a
+// template the request named, the only one a body can follow: the type's
+// default is skipped when the create sends a body.
+func TestTemplateComposition(t *testing.T) {
+	count := func(n int) *int { return &n }
+	for _, tc := range []struct {
+		name    string
+		applied *v2model.AppliedTemplate
+		count   string // the count the clause names, empty for none
+		follows bool
+	}{
+		{"a real run says what the template wrote and that the body follows",
+			&v2model.AppliedTemplate{Id: "tpl", Name: "Daily", Source: "request", BlocksAdded: count(3), Combined: true}, "3 blocks", true},
+		{"one block is one block",
+			&v2model.AppliedTemplate{Id: "tpl", Name: "Daily", Source: "request", BlocksAdded: count(1)}, "1 block", false},
+		{"a dry run has no count and still says the body would follow",
+			&v2model.AppliedTemplate{Id: "tpl", Name: "Daily", Source: "request", Combined: true}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clause := templateComposition(tc.applied)
+			if tc.count != "" {
+				assert.Contains(t, clause, tc.count)
+			} else {
+				assert.NotContains(t, clause, "block ", "no count is known")
+				assert.NotContains(t, clause, "wrote")
+			}
+			if tc.follows {
+				assert.Contains(t, clause, "follow")
+			} else {
+				assert.NotContains(t, clause, "follow")
+			}
+			assert.Equal(t, "Daily", templateLabel(tc.applied), "the caller chose it, so it is not called the type's default")
+		})
+	}
+
+	t.Run("a template that wrote nothing under no body says nothing", func(t *testing.T) {
+		assert.Equal(t, "", templateComposition(&v2model.AppliedTemplate{Id: "tpl", Source: "request", BlocksAdded: count(0)}))
 	})
 }

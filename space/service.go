@@ -170,6 +170,7 @@ type service struct {
 	preloadCh              chan struct{}                       // closed by triggerRelease()
 	applySpaceStatusHook   func(spaceViewStatus)               // test seam; nil in production
 	startStatusHook        func(spaceinfo.SpacePersistentInfo) // test seam; nil in production
+	waitHook               func(spaceId string)                // test seam: a caller is about to wait on a space someone else is starting; nil in production
 	accountMetadataSymKey  crypto.SymKey
 	accountMetadataPayload []byte
 	repKey                 uint64
@@ -181,6 +182,12 @@ type service struct {
 	ctx       context.Context // use ctx for the long operations within the lifecycle of the service, excluding Run
 	ctxCancel context.CancelFunc
 	isClosing atomic.Bool
+	// creating counts the creates in flight (beginCreate), so Close can wait
+	// for them before it closes the tech space
+	creating sync.WaitGroup
+	// oneToOneCreates holds the one-to-one creates in flight by space id,
+	// each closed when its attempt returns (guarded by mu)
+	oneToOneCreates map[string]chan struct{}
 
 	syncAllMu      sync.Mutex
 	syncAllRunning bool
@@ -855,8 +862,10 @@ func (s *service) Close(ctx context.Context) error {
 	if s.ctxCancel != nil {
 		s.ctxCancel()
 	}
-	s.isClosing.Store(true)
 	s.mu.Lock()
+	// set under s.mu: a create admitted or publishing its controller after
+	// this sees it (beginCreate, publishCreated)
+	s.isClosing.Store(true)
 	ctrls := make([]spacecontroller.SpaceController, 0, len(s.spaceControllers))
 	for _, ctrl := range s.spaceControllers {
 		ctrls = append(ctrls, ctrl)
@@ -875,6 +884,9 @@ func (s *service) Close(ctx context.Context) error {
 		}(ctrl)
 	}
 	wg.Wait()
+	// a create still in flight has seen s.ctx end; once it returns, its
+	// controller was either in the list above or closed by the create itself
+	s.creating.Wait()
 	err := s.techSpace.Close(ctx)
 	if err != nil {
 		log.Error("close tech space", zap.Error(err))

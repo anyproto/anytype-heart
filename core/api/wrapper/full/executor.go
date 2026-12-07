@@ -16,6 +16,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -63,7 +64,17 @@ const Instructions = "Anytype tools over the local API, one per operation. " +
 	"Each op's members are listed in the tool's description; get_op_schema with the op name serves their value shapes and a worked example. " +
 	"get_schema serves a full document kind's schema with a worked example (object, type_document, template, document); the shortcut bodies need no lookup. " +
 	"dry_run: true previews any write and reports what it would change. " +
-	"Every error says how to fix the call — follow it and retry once."
+	"Every error says how to fix the call: follow it and retry once. " +
+	"A write that got no reply may still have happened: check (list or get) before repeating it. " +
+	"The Anytype app calls a space a channel. " +
+	"Before you build something new for someone, read the building guide: get_schema with kind guide. " +
+	"If the request is short and leaves out who is involved, the stages, how often, or where it should live, " +
+	"ask two or three short questions first, then build. " +
+	"Model richly: a type per kind of thing with typed fields, people and recurring things as linked objects, " +
+	"a status select in life-cycle order with a kanban, and a table of the useful fields. " +
+	"Use what the person told you; add labeled examples only when they gave nothing real. " +
+	"Pin what you made: for everyone (create_widget scope space) when the space is meant to be shared and you own or admin it, " +
+	"otherwise for the user only (scope personal). get_space shows your role and the member count. To link the user to an object, give the link its create or get_object result carries."
 
 // Run executes one tool call.
 func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*wrapper.Result, error) {
@@ -77,6 +88,12 @@ func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*
 	}
 	status, body, err := e.client.DoRaw(ctx, req)
 	if err != nil {
+		// a write the caller keyed itself is safe to repeat under its key,
+		// and that is the repair; any other unanswered write is checked first
+		var na *wrapper.NoAnswerError
+		if _, keyed := args[callerRetryKeyArg]; keyed && errors.As(err, &na) && na.Write {
+			na.RetryKey = req.IdempotencyKey
+		}
 		return nil, err
 	}
 	if status < 200 || status > 299 {
@@ -86,7 +103,7 @@ func (e *Executor) Run(ctx context.Context, name string, args map[string]any) (*
 		return &wrapper.Result{Text: "ok"}, nil
 	}
 	body = respellWarnings(body)
-	return &wrapper.Result{Text: string(body), JSON: json.RawMessage(body)}, nil
+	return &wrapper.Result{Text: modelText(body), JSON: json.RawMessage(body)}, nil
 }
 
 // respellWarnings re-spells the routes in a success body's top-level
@@ -139,8 +156,7 @@ func respellWarnings(body []byte) []byte {
 	if err != nil {
 		return body
 	}
-	out := make([]byte, 0, len(body)-(end-start)+len(encoded))
-	out = append(out, body[:start]...)
+	out := append([]byte(nil), body[:start]...)
 	out = append(out, encoded...)
 	return append(out, body[end:]...)
 }
@@ -172,7 +188,7 @@ func topLevelMember(body []byte, name string) (int, int, bool) {
 
 // assemble places the arguments on the wire.
 func (e *Executor) assemble(tool Tool, args map[string]any) (wrapper.RawRequest, error) {
-	req := wrapper.RawRequest{Method: tool.Method, Path: tool.Path, Query: url.Values{}, Headers: http.Header{}}
+	req := wrapper.RawRequest{Method: tool.Method, Path: tool.Path, Query: url.Values{}, Headers: http.Header{}, ReadOnly: tool.ReadOnly}
 	body := map[string]any{}
 	for name, value := range args {
 		arg, known := tool.Arg(name)

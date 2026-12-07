@@ -9,20 +9,24 @@ package v2service
 // validation layer (refs.go) in front.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 
@@ -44,6 +48,18 @@ type docEnvelope struct {
 	// anyblockjson.Unmarshal and the snapshot, never through this struct.
 	TypeSettings *typeSettingsEnvelope `json:"type_settings"`
 	Items        []string              `json:"collection_items"`
+	// QuerySource is a query document's source: the types it queries, or the
+	// properties whose holders it lists. Both are references to what the
+	// space has (validateQuerySource).
+	QuerySource *querySourceEnvelope `json:"query_source"`
+}
+
+type querySourceEnvelope struct {
+	Types      []string `json:"types"`
+	Properties []string `json:"properties"`
+	// rewritten is set when validateQuerySource replaced an entry with the
+	// spelling the import resolves, and the body has to carry it too
+	rewritten bool
 }
 
 // typeSettingsEnvelope is the slice of §2a's type_settings the API's own
@@ -76,13 +92,26 @@ type v2ObjectShortcut struct {
 	Properties         map[string]json.RawMessage `json:"properties"`
 	Markdown           string                     `json:"markdown"`
 	LayoutWidthPercent json.RawMessage            `json:"layout_width_percent"`
+	Icon               json.RawMessage            `json:"icon"`
 }
 
 // shortcutKeys gates the shortcut body. `template` is absent on purpose: it
 // is lifted out of the body before the discriminator runs (liftTemplate), so
 // by the time this gate is reached no create body has one, whichever form it
 // was sent in.
-var shortcutKeys = map[string]bool{"type": true, "name": true, "properties": true, "markdown": true, "layout_width_percent": true}
+//
+// `icon` is the document's own member, same slot and same shape, so the
+// shortcut takes it too: an icon beside a name and a markdown body was the one
+// mixed body callers actually sent, and the document form it used to select
+// then refused the name and the body rather than the member that chose it.
+// Without a name or markdown beside it the body stays the document it always
+// was (picksDocumentForm).
+var shortcutKeys = map[string]bool{"type": true, "name": true, "icon": true, "properties": true, "markdown": true, "layout_width_percent": true}
+
+// shortcutOnlyKeys are the shortcut members the full document has no root
+// member for: the display name and the markdown body, which the document
+// spells properties.name and blocks.
+var shortcutOnlyKeys = []string{"name", "markdown"}
 
 // docCreateOptions parameterizes the shared document create path.
 type docCreateOptions struct {
@@ -110,6 +139,11 @@ type docCreateOptions struct {
 	// through POST /objects, which is where a caller creates an instance.
 	template        string
 	honourTemplates bool
+	// sentBody is the shortcut's word that the request sent a markdown body,
+	// carried because the document may no longer show it: a body that is
+	// only the title is lifted into the name and leaves no blocks behind,
+	// and the caller still chose its content rather than the type's default.
+	sentBody bool
 }
 
 // CreateObject implements POST /v2/spaces/{space_id}/objects.
@@ -122,11 +156,21 @@ func (s *Service) CreateObject(ctx context.Context, spaceId string, body []byte,
 		return nil, v2model.ValidationFailed("request body is not a JSON object",
 			v2model.Issue{Message: err.Error()})
 	}
+	// a version marker the reader cannot read is the verdict before any
+	// other: every refusal and repair below reads the members under the
+	// current grammar, which is not the one such a body was written in
+	if err := formatVersionVerdict(body); err != nil {
+		return nil, err
+	}
+	stripped, err := stripReadEnvelope(fields, formlessReadMembers)
+	if err != nil {
+		return nil, err
+	}
 	template, lifted, err := liftTemplate(fields)
 	if err != nil {
 		return nil, err
 	}
-	if lifted {
+	if lifted || stripped {
 		if body, err = encodeEnvelope(fields); err != nil {
 			return nil, err
 		}
@@ -141,7 +185,10 @@ func (s *Service) CreateObject(ctx context.Context, spaceId string, body []byte,
 	// §8/R7 discriminator: a member only the document has (blocks, kind,
 	// formatVersion, cover…) picks the full document; a key neither form
 	// takes stays with the shortcut, whose refusal lists its accepted members
-	if hasDocumentOnlyMember(fields) {
+	if picksDocumentForm(fields) {
+		if err := mixedCreateFormError(fields); err != nil {
+			return nil, err
+		}
 		return s.createFromDocument(ctx, spaceId, body, opts)
 	}
 	return s.createFromShortcut(ctx, spaceId, fields, opts)
@@ -165,12 +212,28 @@ var documentOnlyMembers = sync.OnceValue(func() map[string]bool {
 	return members
 })
 
-// hasDocumentOnlyMember reports whether a create body carries a member only
-// the full document form takes. A percentage-only document can also rely on
-// the default page type, while the shortcut requires an explicit type.
-func hasDocumentOnlyMember(fields map[string]json.RawMessage) bool {
-	if fields["layout_width_percent"] != nil && fields["type"] == nil && fields["name"] == nil && fields["markdown"] == nil {
-		return true
+// picksDocumentForm reports whether a create body is the full document
+// form: it carries a member only the document takes, or it carries none of
+// the shortcut-only members (name, markdown) and is one of the two documents
+// the shortcut also reads as members of its own:
+//
+//   - an icon: the document's own member, and a typed body of properties and
+//     an icon was a document before the shortcut took icons, so it stays one,
+//     with the document's normalization (a pasted read's etag and warnings)
+//     and its duplicate-member checks;
+//   - a width with no type: a document may rely on the default page type,
+//     while the shortcut requires an explicit one.
+//
+// A body of properties alone stays with the shortcut, whose refusal names the
+// missing type.
+func picksDocumentForm(fields map[string]json.RawMessage) bool {
+	if fields["name"] == nil && fields["markdown"] == nil {
+		if fields["icon"] != nil {
+			return true
+		}
+		if fields["layout_width_percent"] != nil && fields["type"] == nil {
+			return true
+		}
 	}
 	only := documentOnlyMembers()
 	for key := range fields {
@@ -179,6 +242,193 @@ func hasDocumentOnlyMember(fields map[string]json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+// mixedCreateFormError refuses a body that carries a shortcut-only member
+// (name, markdown) beside members only the document takes. The document
+// members are what picked the form, so the refusal is addressed to them:
+// left to the document validation, the body was refused at name and
+// markdown, the two members the caller had right, and the ones that needed
+// moving were never named. Each issue carries the same repair: for the
+// shortcut, drop every member it does not take (and add the type it
+// requires); for the document, where it takes the name and the markdown.
+//
+// CreateObject has already refused a version marker the reader cannot read,
+// so the members here are the current grammar's. The shortcut repair names
+// at most maxRepairMembers members and counts the rest: a body can carry
+// any number of root members, and the refusal stays one bounded text.
+func mixedCreateFormError(fields map[string]json.RawMessage) error {
+	var sent, moves []string
+	for _, key := range shortcutOnlyKeys {
+		if _, ok := fields[key]; !ok {
+			continue
+		}
+		sent = append(sent, key)
+		switch key {
+		case "name":
+			moves = append(moves, "the name in properties.name")
+		case "markdown":
+			moves = append(moves, "the body as blocks")
+		}
+	}
+	if len(sent) == 0 {
+		return nil
+	}
+	only := documentOnlyMembers()
+	// the issues go to the members that picked the document form; the
+	// shortcut repair drops every member the shortcut does not take
+	var members, drop []string
+	for _, key := range sortedKeys(fields) {
+		if only[key] {
+			members = append(members, key)
+		}
+		if !shortcutKeys[key] {
+			drop = append(drop, key)
+		}
+	}
+	keep := "drop " + repairMemberList(drop)
+	if fields["type"] == nil {
+		keep += " and add type, the type key"
+	}
+	issues := make([]v2model.Issue, 0, len(members))
+	for _, key := range members {
+		issues = append(issues, v2model.Issue{
+			Path:    v2model.MemberPointer(key),
+			Message: fmt.Sprintf("%s belongs to the full document form, which takes no %s", key, strings.Join(sent, " or ")),
+		}.Hintf("to keep the shortcut, %s; or send the document form with %s; %s shows it",
+			keep, strings.Join(moves, " and "), v2model.RefGetSchema("object")))
+	}
+	return v2model.ValidationFailed("the body mixes the shortcut and the full document form", issues...)
+}
+
+// The repair's list of members is bounded twice: by count and by bytes. A
+// member name is the caller's text and can be as long as the body, and the
+// repair rides every issue of the refusal, so a pasted key must not be
+// copied into it whole.
+const (
+	// maxRepairMembers bounds how many members a repair names.
+	maxRepairMembers = 8
+	// maxRepairNameBytes bounds one displayed name; a longer one is cut at
+	// a character boundary and marked.
+	maxRepairNameBytes = 64
+	// maxRepairListBytes bounds the displayed names together.
+	maxRepairListBytes = 256
+)
+
+// repairMemberList names members for a repair within maxRepairMembers names
+// and maxRepairListBytes bytes, each name cut to maxRepairNameBytes, and
+// counts the members it leaves out.
+func repairMemberList(members []string) string {
+	shown := make([]string, 0, maxRepairMembers)
+	used := 0
+	for _, member := range members {
+		if len(shown) == maxRepairMembers {
+			break
+		}
+		name := truncateRepairName(member)
+		if len(shown) > 0 && used+len(name) > maxRepairListBytes {
+			break
+		}
+		shown = append(shown, name)
+		used += len(name)
+	}
+	if rest := len(members) - len(shown); rest > 0 {
+		return fmt.Sprintf("%s and %d more the shortcut does not take", strings.Join(shown, ", "), rest)
+	}
+	return joinAnd(shown)
+}
+
+// truncateRepairName cuts a member name to maxRepairNameBytes at a
+// character boundary.
+func truncateRepairName(name string) string {
+	if len(name) <= maxRepairNameBytes {
+		return name
+	}
+	cut := maxRepairNameBytes
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + "..."
+}
+
+// formatVersionVerdict is the format's own refusal of a declared version
+// marker it cannot read: a newer formatVersion (version_unsupported, naming
+// both versions), an older or malformed one at /formatVersion, the legacy
+// draft marker version 1, whose repair is a re-export, or a marker the body
+// repeats. Nil when the body declares no marker or one the reader takes.
+//
+// The marker is judged on its own, in a probe holding nothing else: the
+// format checks a whole body's JSON before its marker, so a duplicate member
+// anywhere in it would otherwise be reported first and the marker never
+// judged, and a repair offered for it under the current grammar. The probe
+// is built from the body's raw members, not its decoded map, which keeps
+// only the last of two equal keys: a marker the body repeats reaches the
+// format repeated, and is refused as such. formatVersion is the marker when
+// the body has one; the legacy version is judged only in its absence, since
+// beside a readable formatVersion it is redundant rather than unreadable.
+func formatVersionVerdict(body []byte) error {
+	markers, err := rootMarkerMembers(body)
+	if err != nil {
+		return nil
+	}
+	key := "formatVersion"
+	switch {
+	case len(markers["version"]) > 1 && len(markers["formatVersion"]) <= 1:
+		key = "version"
+	case len(markers["formatVersion"]) == 0:
+		key = "version"
+	}
+	if len(markers[key]) == 0 {
+		return nil
+	}
+	var probe bytes.Buffer
+	probe.WriteByte('{')
+	for i, raw := range markers[key] {
+		if i > 0 {
+			probe.WriteByte(',')
+		}
+		fmt.Fprintf(&probe, "%q:", key)
+		probe.Write(raw)
+	}
+	probe.WriteByte('}')
+	err = anyblockjson.Validate(probe.Bytes())
+	var verdict *anyblockjson.ValidationError
+	if !errors.As(err, &verdict) || len(verdict.Issues) == 0 {
+		return nil
+	}
+	if !verdict.NewerFormat {
+		for _, issue := range verdict.Issues {
+			if issue.Path != "/formatVersion" && issue.Path != "/version" {
+				return nil
+			}
+		}
+	}
+	return mapUnmarshalError(probe.Bytes(), err, "object")
+}
+
+// rootMarkerMembers collects every occurrence of the version markers among a
+// JSON object's top-level members, raw and in order, in one pass.
+func rootMarkerMembers(body []byte) (map[string][]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil, fmt.Errorf("not a JSON object")
+	}
+	markers := map[string][]json.RawMessage{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, _ := token.(string)
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		if key == "formatVersion" || key == "version" {
+			markers[key] = append(markers[key], value)
+		}
+	}
+	return markers, nil
 }
 
 // liftTemplate takes the `template` member off a create body and reports
@@ -253,8 +503,8 @@ func (s *Service) createFromShortcut(ctx context.Context, spaceId string, fields
 			return nil, v2model.ValidationFailed("unknown field in create shortcut",
 				v2model.Issue{
 					Path:    v2model.MemberPointer(key),
-					Message: fmt.Sprintf("unknown key %q — the shortcut accepts type, name, properties, markdown, layout_width_percent", key),
-				}.Hintf("for blocks, an icon or a cover, send the full document form; %s shows it", v2model.RefGetSchema("object")))
+					Message: fmt.Sprintf("unknown key %q — the shortcut accepts type, name, icon, properties, markdown, layout_width_percent", key),
+				}.Hintf("for blocks or a cover, send the full document form; %s shows it", v2model.RefGetSchema("object")))
 		}
 	}
 	raw, err := encodeEnvelope(fields)
@@ -279,6 +529,11 @@ func (s *Service) createFromShortcut(ctx context.Context, spaceId string, fields
 	}
 	if shortcut.LayoutWidthPercent != nil {
 		doc["layout_width_percent"] = shortcut.LayoutWidthPercent
+	}
+	// the document's own icon member, same slot and shape: the format
+	// validates it, and a refusal is addressed at /icon as sent
+	if shortcut.Icon != nil {
+		doc["icon"] = shortcut.Icon
 	}
 	properties := shortcut.Properties
 	if properties == nil {
@@ -359,6 +614,7 @@ func (s *Service) createFromShortcut(ctx context.Context, spaceId string, fields
 	// document body honoured it, so the same flag worked or not depending on
 	// which form the caller picked; passing the struct is what keeps a new
 	// option from repeating that.
+	opts.sentBody = shortcut.Markdown != ""
 	result, err := s.createFromDocument(ctx, spaceId, docJSON, opts)
 	if err != nil && markdownBlocks {
 		// the blocks array is synthetic here — readdress its issues to the
@@ -583,8 +839,8 @@ func (s *Service) typeShowsNameAsTitle(spaceId, typeTerm string) bool {
 		return true
 	}
 	if entry.Id == "" {
-		// a bundled type this space has not installed yet: the create
-		// installs it, so the layout that will apply is the bundle's
+		// a system type without a live row (dormantBundledType): its layout
+		// is the bundle's
 		bundled, bundleErr := bundle.GetType(domain.TypeKey(entry.Key))
 		if bundleErr != nil {
 			return true
@@ -641,7 +897,7 @@ func rebaseMarkdownCreateError(err error, dropped int) error {
 }
 
 // normalizeCreateBody strips the v2 read-envelope additions (etag,
-// warnings, discussion) so "read a document, create a copy" works from every GET shape,
+// warnings, discussion, link) so "read a document, create a copy" works from every GET shape,
 // and refuses the partial ?block= subtree marker — a subtree is not a
 // document.
 func normalizeCreateBody(body []byte) ([]byte, error) {
@@ -650,16 +906,46 @@ func normalizeCreateBody(body []byte) ([]byte, error) {
 		return nil, v2model.ValidationFailed("request body is not a JSON object",
 			v2model.Issue{Message: err.Error()})
 	}
+	if _, err := stripReadEnvelope(fields, readEnvelopeMembers); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
+}
+
+// stripReadEnvelope takes members of a read's envelope off a create body, in
+// place, and reports whether it took any: the members a read serves about
+// the SOURCE object that a copy does not start with. A subtree read is
+// refused by name.
+func stripReadEnvelope(fields map[string]json.RawMessage, members []string) (bool, error) {
 	if _, partial := fields["subtree"]; partial {
-		return nil, v2model.ValidationFailed("this body is a partial subtree read (a read with the block parameter), not a whole document",
+		return false, v2model.ValidationFailed("this body is a partial subtree read (a read with the block parameter), not a whole document",
 			v2model.Issue{Path: "/subtree", Message: "an object cannot be created from a subtree read — it is a fragment of another document"}.
 				Hintf("read the source object whole with %s, without the block parameter, for a complete document", v2model.NewRef(v2model.OpGetObject).With("ids", "full")))
 	}
-	delete(fields, "etag") // C7: concurrency lives in headers, never in create bodies
-	delete(fields, "warnings")
-	delete(fields, "discussion") // a live fact about the SOURCE object; a copy starts without one
-	return encodeEnvelope(fields)
+	stripped := false
+	for _, key := range members {
+		if _, ok := fields[key]; ok {
+			delete(fields, key)
+			stripped = true
+		}
+	}
+	return stripped, nil
 }
+
+// readEnvelopeMembers are the read-only members a pasted read carries:
+// etag (C7: concurrency lives in headers, never in create bodies), the
+// read's own warnings, discussion, a live fact about the source object, and
+// link, the source's deep link (a copy gets its own).
+var readEnvelopeMembers = []string{"etag", "warnings", "discussion", "link"}
+
+// formlessReadMembers are the read envelope members neither form's schema
+// declares as authorable (link is output-only). POST /objects drops them
+// before it chooses a form, so they pick
+// neither: the shortcut tolerates them as the document form always has, and
+// a mixed body's repair is not one the shortcut then refuses at /etag.
+// discussion is the document's own member and keeps picking that form,
+// whose normalization drops it.
+var formlessReadMembers = []string{"etag", "warnings", "link"}
 
 // withCurrentFormat supplies the current format for an unversioned request.
 // The codec validates both explicit markers, including the legacy numeric version.
@@ -857,8 +1143,26 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		}
 	}
 
+	// 1b. an option object names the property it belongs to by value
+	if body, err = s.canonicalizeOptionOwner(ctx, spaceId, body, &envelope); err != nil {
+		return nil, err
+	}
+
+	// 1c. a type or property object does not choose the stored identity it
+	// is created under, and a property object does not take a built-in
+	// property's stored key
+	if err := rejectDefinitionInternalKey(spaceId, body, &envelope); err != nil {
+		return nil, err
+	}
+	if err := rejectBuiltInRelationKey(spaceId, &envelope); err != nil {
+		return nil, err
+	}
+
 	// 2. referential validation (R9) — reject before anything is created
 	if err := s.validateDocumentRefs(ctx, spaceId, &envelope, opts, spellings, sent); err != nil {
+		return nil, err
+	}
+	if body, err = withQuerySource(body, envelope.QuerySource); err != nil {
 		return nil, err
 	}
 
@@ -872,7 +1176,16 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		templateWarnings []v2model.Issue
 	)
 	if opts.honourTemplates {
-		appliedTemplate, templateWarnings, err = s.resolveDocumentTemplate(ctx, spaceId, &envelope, opts.template)
+		requested := opts.template
+		if requested == "" && (opts.sentBody || documentHasBlocks(body)) {
+			// a body is a choice of content. The type's default is where an
+			// object the caller left empty starts; stacked under a body the
+			// caller wrote, it added sections nobody asked for, whose
+			// headings the body then repeated. Who chose the template
+			// decides: a template the request names still applies.
+			requested = createTemplateNone
+		}
+		appliedTemplate, templateWarnings, err = s.resolveDocumentTemplate(ctx, spaceId, &envelope, requested)
 		if err != nil {
 			return nil, err
 		}
@@ -899,6 +1212,24 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 			return nil, err
 		}
 	}
+	// the document is the caller's new content: a deep link into this space
+	// becomes the Object mark that feeds links and backlinks. That holds for
+	// a read posted back as well, which then gains the links its source's
+	// URL marks never made (APIV2.md §1.4)
+	links := s.newSpaceLinkExpander(ctx).within(spaceId, resolvers.Options())
+	// a link the document cannot store refuses the create BEFORE the import
+	// below can mint an option or a property: the links are checked first on
+	// a preview import whose resolvers only record what they would create.
+	// A dry run's own import is that preview already.
+	if !opts.dryRun && bytes.Contains(body, []byte("](")) {
+		preview := s.newCreatingResolvers(ctx, spaceId, true, opts.createMissingOptions)
+		preview.scope, preview.siteFor = resolvers.scope, resolvers.siteFor
+		if _, previewed, err := anyblockjson.Unmarshal(body, preview.Options()); err == nil {
+			if err := links.Blocks("/blocks", previewed.Blocks); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var widthWarnings []v2model.Issue
 	importOptions := resolvers.Options()
 	importOptions.OnWarning = collectWidthWarnings(&widthWarnings)
@@ -914,8 +1245,9 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 	if err := resolvers.err(); err != nil {
 		return nil, fmt.Errorf("resolve document references: %w", err)
 	}
-	links := s.newSpaceLinkExpander(ctx)
-	links.Blocks(snapshot.Blocks)
+	if err := links.Blocks("/blocks", snapshot.Blocks); err != nil {
+		return nil, err
+	}
 
 	// The importer needs the stored type key, but every v2 response speaks the
 	// stable API vocabulary. In particular, a custom type slug is rewritten to
@@ -1005,9 +1337,15 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		created, err = s.creator.CreateObjectFromSnapshot(ctx, spaceId, snapshot, "")
 	}
 	if err != nil {
+		if refusal := s.builtInCreateRefusal(spaceId, err, errKeysFor(ctx)); refusal != nil {
+			return nil, refusal
+		}
 		return nil, fmt.Errorf("create object in space %s: %w", spaceId, err)
 	}
 	result.Id = created.Id
+	// the link a caller hands a person, or stores: full ids, whatever the
+	// request's ids shape or its spelling of the space (§1.4)
+	result.Link = objectDeepLink(spaceId, created.Id)
 	if result.Template != nil {
 		// what the template put in the object, which the caller did not send
 		// and would otherwise have to read the object back to see. A pointer
@@ -1027,6 +1365,18 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		})
 	}
 	return result, nil
+}
+
+// documentHasBlocks reports whether a create document carries blocks of its
+// own: an explicit blocks array, or the shortcut's markdown, which is blocks
+// by the time the document path runs. It reads the document rather than the
+// snapshot because the template is resolved before the import, whose
+// resolvers may mint.
+func documentHasBlocks(body []byte) bool {
+	var doc struct {
+		Blocks []json.RawMessage `json:"blocks"`
+	}
+	return json.Unmarshal(body, &doc) == nil && len(doc.Blocks) > 0
 }
 
 // countRequestBlocks counts the blocks the request's own document carries,
@@ -1141,6 +1491,57 @@ func rejectTypeInternalKey(body []byte) error {
 		})
 }
 
+// rejectDefinitionInternalKey refuses the root `internal_key` on an object
+// created under the system types `object_type` and `relation`.
+//
+// The member is the stored key the new object's identity is derived from. On
+// a type or property object it would let a caller create under a built-in's
+// reserved key — `book`, `author` — which the type gate cannot see, since the
+// document's type is the system's own. The definition endpoints mint keys.
+// Any other object keeps the member as an export wrote it, so a read body
+// still creates a copy.
+func rejectDefinitionInternalKey(spaceId string, body []byte, envelope *docEnvelope) error {
+	if envelope.Type != bundle.TypeKeyObjectType.String() && envelope.Type != bundle.TypeKeyRelation.String() {
+		return nil
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil // malformed JSON is the format validation's verdict to give
+	}
+	if _, present := root["internal_key"]; !present {
+		return nil
+	}
+	return v2model.ValidationFailed("the document carries a stored key",
+		v2model.Issue{
+			Path:    "/internal_key",
+			Message: "internal_key is the stored key of a type or property definition, and an object create does not choose one",
+		}.Hintf("drop it; define a type with %s or a property with %s, which return the key to use",
+			v2model.RefCreateType(spaceId), v2model.RefCreateProperty(spaceId)))
+}
+
+// rejectBuiltInRelationKey refuses a property object created through the
+// generic route under a built-in property's stored key: the object would
+// answer to that key as if the space had the built-in, and nothing here
+// installs one. POST /properties creates a property and returns its key.
+func rejectBuiltInRelationKey(spaceId string, envelope *docEnvelope) error {
+	if envelope.Type != bundle.TypeKeyRelation.String() {
+		return nil
+	}
+	ownerKey := bundle.RelationKeyRelationKey.String()
+	var term string
+	if err := json.Unmarshal(envelope.Properties[ownerKey], &term); err != nil || term == "" {
+		return nil // absent, or the document validator's to refuse
+	}
+	if !bundle.HasRelation(domain.RelationKey(term)) {
+		return nil
+	}
+	return v2model.ValidationFailed("a property object cannot take a built-in property's key",
+		v2model.Issue{
+			Path:    propertiesPointer(bundle.ApiSlug(ownerKey)),
+			Message: fmt.Sprintf("%q is the stored key of a built-in property, and the API does not add built-in properties to a space", term),
+		}.Hintf("create a property of your own with %s and use the key it returns", v2model.RefCreateProperty(spaceId)))
+}
+
 // mapUnmarshalError converts anyblockjson validation errors into C6 errors.
 // mapUnmarshalError is the C6 shape of a format error. kind names the
 // schema that documents the whole document ("object", "type"), or is empty
@@ -1157,7 +1558,11 @@ func mapUnmarshalError(body []byte, err error, kind string) error {
 		}
 		return v2model.VersionUnsupported(docVersion, anyblockjson.FormatVersion)
 	}
-	return v2model.ValidationFailed("the document failed AnyBlock validation", documentIssues(kind, validationErr.Issues)...)
+	// an enum verdict gets the did-you-mean, read back from body — `kind`
+	// against what this endpoint takes, not the format's every kind
+	doc := docLookup(body)
+	issues := endpointKindIssues(documentIssues(kind, validationErr.Issues), doc, kind)
+	return v2model.ValidationFailed("the document failed AnyBlock validation", enumTipIssues(issues, doc)...)
 }
 
 // documentCreateKinds are the document kinds POST objects and POST templates
@@ -1227,7 +1632,7 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 
 	if envelope.Type != "" && envelope.Type != string(bundle.TypeKeyTemplate) {
 		if !s.typeKeyExists(spaceId, envelope.Type) {
-			return s.unknownTypeKeyError(spaceId, envelope.Type, "/type", v)
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, envelope.Type, "/type", v)
 		}
 		if err := rejectRestrictedType(envelope.Type, sentType); err != nil {
 			return err
@@ -1243,7 +1648,7 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 	}
 	if envelope.TemplateFor != "" {
 		if !s.typeKeyExists(spaceId, envelope.TemplateFor) {
-			return s.unknownTypeKeyError(spaceId, envelope.TemplateFor, "/template_for", v)
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, envelope.TemplateFor, "/template_for", v)
 		}
 		if err := s.refuseRemovedType(ctx, spaceId, envelope.TemplateFor, orDefault(sent.TemplateFor, envelope.TemplateFor), "/template_for"); err != nil {
 			return err
@@ -1256,8 +1661,258 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 			v2model.Issue{Path: "/collection_items", Message: fmt.Sprintf("collection_items requires type \"collection\", got %q", sentType)}.Hintf("create a collection with %s", v2model.RefCreateCollection(spaceId)))
 	}
 
+	docScope := func() (map[string]bool, error) {
+		return s.createPropertyScope(spaceId, envelope.Kind, envelope.Type, envelope.TemplateFor)
+	}
+	if err := s.validateQuerySource(ctx, spaceId, envelope.QuerySource, docScope, v); err != nil {
+		return err
+	}
+
 	// property keys must exist — did-you-mean, never silent create (R9)
 	return s.validatePropertyKeys(ctx, spaceId, envelope.Properties, spellings)
+}
+
+// canonicalizeOptionOwner resolves the property an option document belongs
+// to. `relation_key` is a property reference carried as a VALUE, so the key
+// passes never see it: it is resolved here to a property the space has live
+// and rewritten to that property's stored key, the only spelling the option
+// is found under. A property the space does not have — a built-in included,
+// which nothing installs — is refused: the option would belong to nothing.
+func (s *Service) canonicalizeOptionOwner(ctx context.Context, spaceId string, body []byte, envelope *docEnvelope) ([]byte, error) {
+	ownerKey := bundle.RelationKeyRelationKey.String()
+	raw, ok := envelope.Properties[ownerKey]
+	if envelope.Type != bundle.TypeKeyRelationOption.String() || !ok {
+		return body, nil
+	}
+	var term string
+	if err := json.Unmarshal(raw, &term); err != nil || term == "" {
+		return body, nil // the document validator owns a malformed value
+	}
+	v := errKeysFor(ctx)
+	path := propertiesPointer(bundle.ApiSlug(ownerKey))
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil, err
+	}
+	stored := term
+	if !propertyKeyInstalledIn(entries, term) {
+		entry, resolved, ambiguous := s.resolvePropertyInput(term, entries)
+		if len(ambiguous) > 0 {
+			return nil, ambiguousKeyError(v.propertyWord(), term, path, ambiguous)
+		}
+		if !resolved || entry.Id == "" {
+			return nil, v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
+				propertyRefusalIssue(entries, spaceId, term, path, v))
+		}
+		stored = entry.Key
+	}
+	if stored == term {
+		return body, nil
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	rewritten, err := rawJSON(stored)
+	if err != nil {
+		return nil, err
+	}
+	envelope.Properties[ownerKey] = rewritten
+	if fields["properties"], err = rawJSON(envelope.Properties); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
+}
+
+// validateQuerySource checks a full query document's source before the
+// import: the same gates POST /queries applies. A source type that is a
+// built-in the space does not have (or removed) is refused, and a source
+// property is a lookup — it names a property the space has and never creates
+// one. Both lists leave here as the import will store them: a type or a
+// property the space has, matched by a spelling other than its stored key,
+// is written as that key, so the import cannot read the spelling as
+// something else (a type named "book" as the built-in key `book`). A
+// property spelling several properties answer to is settled by the
+// document's own type scope, docScope, or refused here, before the import
+// writes anything.
+func (s *Service) validateQuerySource(ctx context.Context, spaceId string, source *querySourceEnvelope, docScope func() (map[string]bool, error), v errKeys) error {
+	if source == nil {
+		return nil
+	}
+	if len(source.Types) > 0 {
+		typeEntries, err := s.liveTypes(spaceId)
+		if err != nil {
+			return err
+		}
+		propertyEntries, err := s.liveProperties(spaceId)
+		if err != nil {
+			return err
+		}
+		for i, term := range source.Types {
+			path := fmt.Sprintf("/query_source/types/%d", i)
+			// 1. an exact address: a live type's id or stored key as it is,
+			// its served key as the stored key it stands for, and the key of
+			// a built-in the space has (a system type may have no row)
+			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == term || e.Key == term) }) {
+				continue
+			}
+			if keys := liveTypeKeysBy(typeEntries, func(e typeEntry) bool { return e.Slug == term }); len(keys) > 0 {
+				if len(keys) > 1 {
+					return ambiguousKeyError(v.typeWord(), term, path, keys)
+				}
+				source.Types[i] = keys[0]
+				source.rewritten = true
+				continue
+			}
+			hasBuiltIn := func(key string) bool {
+				return bundle.HasObjectTypeByKey(domain.TypeKey(key)) && !dormantBundledType(key, typeEntries)
+			}
+			if hasBuiltIn(term) {
+				continue
+			}
+			if key, ok := bundle.TypeKeyByApiSlug(term); ok && hasBuiltIn(string(key)) {
+				continue
+			}
+			// 2. an id form that decodes to a type the space has: the
+			// reference the import stores
+			ref := term
+			for _, prefix := range []string{derivedTypeIdPrefix, addr.ObjectTypeKeyToIdPrefix, addr.BundledObjectTypeURLPrefix} {
+				if bare, ok := strings.CutPrefix(term, prefix); ok && bare != "" {
+					ref = bare
+					break
+				}
+			}
+			if ref != term && (hasBuiltIn(ref) ||
+				slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == ref || e.Key == ref) })) {
+				continue
+			}
+			// 3. a display name, as the stored key of the one type it names:
+			// left as a name, the import would read it as a built-in's key
+			if keys := liveTypeKeysBy(typeEntries, func(e typeEntry) bool { return e.Name == term }); len(keys) > 0 {
+				if len(keys) > 1 {
+					return ambiguousKeyError(v.typeWord(), term, path, keys)
+				}
+				source.Types[i] = keys[0]
+				source.rewritten = true
+				continue
+			}
+			// 4. what the space does not have
+			// a property in the type list would be stored as the source
+			// verbatim: a query by a property this slot never resolved
+			isProperty := func(id string) bool {
+				return strings.HasPrefix(id, addr.RelationKeyToIdPrefix) || strings.HasPrefix(id, addr.BundledRelationURLPrefix) ||
+					slices.ContainsFunc(propertyEntries, func(e propertyEntry) bool { return e.Id != "" && e.Id == id })
+			}
+			if isProperty(term) || isProperty(ref) {
+				return queryTypeSlotHoldsProperty(term, path)
+			}
+			key, named := bundledTypeNamed(ref)
+			if !named || !dormantBundledType(key, typeEntries) {
+				continue
+			}
+			if err := s.refuseRemovedType(ctx, spaceId, key, term, path); err != nil {
+				return err
+			}
+		}
+	}
+	if len(source.Properties) > 0 {
+		entries, err := s.liveProperties(spaceId)
+		if err != nil {
+			return err
+		}
+		var issues []v2model.Issue
+		for i, term := range source.Properties {
+			// a property's object id: the import reads this slot as a KEY and
+			// would create a property named after an id it does not know, so
+			// the entry becomes the stored key of the property it names
+			if at := slices.IndexFunc(entries, func(e propertyEntry) bool { return e.Id != "" && e.Id == term }); at >= 0 {
+				source.Properties[i] = entries[at].Key
+				source.rewritten = true
+				continue
+			}
+			entry, ok, ambiguous := s.resolvePropertyInput(term, entries)
+			path := fmt.Sprintf("/query_source/properties/%d", i)
+			if len(ambiguous) > 0 {
+				// the document's type decides, here: left to the import, the
+				// refusal would come after it had written for other members
+				scope, err := docScope()
+				if err != nil {
+					return err
+				}
+				scoped, settled, still := s.resolvePropertyInputIn(term, entries, scope)
+				if len(still) > 0 || !settled || scoped.Id == "" {
+					return ambiguousKeyError(v.propertyWord(), term, path, ambiguous)
+				}
+				source.Properties[i] = scoped.Key
+				source.rewritten = true
+				continue
+			}
+			if ok && !absentBuiltInProperty(entries, entry.Key) {
+				if entry.Id != "" && entry.Key != term {
+					// the import reads the stored key as it is, and cannot
+					// find the spelling ambiguous where this chain did not
+					source.Properties[i] = entry.Key
+					source.rewritten = true
+				}
+				continue
+			}
+			issues = append(issues, propertyRefusalIssue(entries, spaceId, term, path, v))
+		}
+		if len(issues) > 0 {
+			return v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertiesWord()), issues...)
+		}
+	}
+	return nil
+}
+
+// liveTypeKeysBy lists the stored keys of the live types that match, in
+// entry order.
+func liveTypeKeysBy(entries []typeEntry, match func(typeEntry) bool) []string {
+	var keys []string
+	for _, e := range entries {
+		if e.Id != "" && match(e) {
+			keys = append(keys, e.Key)
+		}
+	}
+	return keys
+}
+
+// derivedTypeIdPrefix is the format's derived type id, `type-<key>`: one of
+// the spellings a type-key slot is read in, beside the platform's `ot-<key>`.
+const derivedTypeIdPrefix = "type-"
+
+// queryTypeSlotHoldsProperty refuses a property identifier in a query
+// source's type list.
+func queryTypeSlotHoldsProperty(term, path string) error {
+	return v2model.ValidationFailed("a property in the query source's type list",
+		v2model.Issue{
+			Path:    path,
+			Message: fmt.Sprintf("%q is a property's id, and query_source.types lists types", term),
+			Hint:    "to query by a property, name it by its key in query_source.properties",
+		})
+}
+
+// withQuerySource writes a query source the validation rewrote back into the
+// body the import reads.
+func withQuerySource(body []byte, source *querySourceEnvelope) ([]byte, error) {
+	if source == nil || !source.rewritten {
+		return body, nil
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	group := map[string][]string{}
+	if len(source.Types) > 0 {
+		group["types"] = source.Types
+	}
+	if len(source.Properties) > 0 {
+		group["properties"] = source.Properties
+	}
+	if fields["query_source"], err = rawJSON(group); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
 }
 
 // documentOptionSites addresses an option refusal on a create body at the
@@ -1328,9 +1983,18 @@ func (s *Service) refuseRemovedType(ctx context.Context, spaceId, typeKey, spell
 	if err != nil {
 		return unverifiableTypeError(spelledAs, spaceId, err)
 	}
+	v := errKeysFor(ctx)
 	if isRemoved {
-		v := errKeysFor(ctx)
 		return v2model.ValidationFailed(fmt.Sprintf("removed %s", v.typeWord()), removedTypeIssueAs(spaceId, spelledAs, path))
+	}
+	// a built-in type the space never had: nothing installs it
+	// (dormantBundledType), so nothing is created in it, retyped to it or
+	// queried by it
+	if dormantBundledType(typeKey, entries) {
+		builtIn := builtInType{Key: typeKey, Slug: bundle.TypeApiSlug(typeKey), Name: bundle.MustGetType(domain.TypeKey(typeKey)).Name}
+		return v2model.ValidationFailed(
+			fmt.Sprintf("type %q not found in space %q", spelledAs, spaceId),
+			absentBuiltInTypeIssue(spaceId, spelledAs, builtIn, path, s.knownTypeKeys(spaceId, v), v))
 	}
 	return nil
 }
@@ -1406,6 +2070,15 @@ func (s *Service) validatePropertyKeys(ctx context.Context, spaceId string, prop
 				if isRemoved {
 					issues = append(issues, removedPropertyIssue(spaceId, key, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 					removedCount++
+					continue
+				}
+				// a built-in the space never had: the API does not add it,
+				// and a value must not land on a key no property holds
+				if absentBuiltInProperty(entries, key) {
+					if known == nil {
+						known = knownPropertyKeysIn(entries, v)
+					}
+					issues = append(issues, propertyRefusalIssue(entries, spaceId, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 				}
 			}
 			continue
@@ -1429,7 +2102,7 @@ func (s *Service) validatePropertyKeys(ctx context.Context, spaceId string, prop
 		if known == nil {
 			known = knownPropertyKeysIn(entries, v)
 		}
-		issues = append(issues, unknownPropertyIssue(key, propertiesPointer(spelledAs(key)), known, propertyListHint(spaceId), v))
+		issues = append(issues, propertyRefusalIssue(entries, spaceId, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 	}
 	if len(issues) > 0 {
 		// the envelope names what actually happened: "unknown" on a key the

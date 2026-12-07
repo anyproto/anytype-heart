@@ -3,6 +3,8 @@ package server
 import (
 	"net/http"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -14,12 +16,27 @@ import (
 )
 
 const (
-	defaultPage               = 0
-	defaultPageSize           = 100
-	minPageSize               = 1
-	maxPageSize               = 1000
-	maxWriteRequestsPerSecond = 1  // allow sustained 1 request per second
-	maxBurstRequests          = 60 // allow all requests in the first second
+	defaultPage     = 0
+	defaultPageSize = 100
+	minPageSize     = 1
+	maxPageSize     = 1000
+)
+
+// The write rate limit, per API key (ensureRateLimit). It protects against
+// accidental loops and broken client logic; it is not a security boundary.
+const (
+	// maxWriteRequestsPerSecond is the sustained write rate of one key.
+	maxWriteRequestsPerSecond = 5
+	// maxBurstRequests is how many writes one key may send at once before
+	// the sustained rate applies.
+	maxBurstRequests = 60
+	// maxWriteRateLimitWait is the longest a write over the budget waits for
+	// its slot; a write whose slot is further away is refused with 429.
+	maxWriteRateLimitWait = time.Second
+	// writeRateLimitIdle is how long a key's budget is kept unused. It is far
+	// above the time a bucket takes to refill (maxBurstRequests /
+	// maxWriteRequestsPerSecond, 12 s), so forgetting one grants nothing.
+	writeRateLimitIdle = 10 * time.Minute
 )
 
 // envApiAllowedOrigins adds comma-separated exact origins to the allowlist, for
@@ -87,10 +104,16 @@ func (srv *Server) NewRouter(mw apicore.ClientCommands, eventService apicore.Eve
 }
 
 // setupMiddleware configures the base middleware for the router
+// ginModeOnce sets gin's mode once per process: the mode is a package-level
+// variable gin reads without a lock, so setting it again for every new server
+// (each rebind of the API builds one) races with requests still running on
+// the old server. The environment it depends on does not change.
+var ginModeOnce sync.Once
+
 func (srv *Server) setupMiddleware() *gin.Engine {
 	isDebug := os.Getenv("ANYTYPE_API_DEBUG") == "1"
 	if !isDebug {
-		gin.SetMode(gin.ReleaseMode)
+		ginModeOnce.Do(func() { gin.SetMode(gin.ReleaseMode) })
 	}
 
 	router := gin.New()
@@ -120,10 +143,13 @@ func createPaginationMiddleware() gin.HandlerFunc {
 	})
 }
 
-// createRateLimitMiddleware creates and returns rate limit middleware
+// createRateLimitMiddleware creates the write rate limit middleware: one
+// limiter for the engine, shared by the /v1 and /v2 write routes, so a key's
+// writes draw on one budget whichever version or MCP tool sends them.
 func createRateLimitMiddleware() gin.HandlerFunc {
 	isRateLimitDisabled := os.Getenv("ANYTYPE_API_DISABLE_RATE_LIMIT") == "1"
-	return ensureRateLimit(maxWriteRequestsPerSecond, maxBurstRequests, isRateLimitDisabled)
+	limiter := newWriteLimiter(maxWriteRequestsPerSecond, maxBurstRequests, maxWriteRateLimitWait, writeRateLimitIdle)
+	return ensureRateLimit(limiter, isRateLimitDisabled)
 }
 
 // registerDocumentationRoutes registers Swagger and OpenAPI documentation routes

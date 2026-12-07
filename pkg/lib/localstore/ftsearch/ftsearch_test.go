@@ -148,6 +148,38 @@ func TestNamePrefixSearch(t *testing.T) {
 	_ = ft.Close(nil)
 }
 
+func TestSearchNames(t *testing.T) {
+	tmpDir, _ := os.MkdirTemp("", "")
+	fixture := newFixture(tmpDir, t)
+	ft := fixture.ft
+	for _, doc := range []SearchDoc{
+		{Id: "id1/r/name", Title: "grocery item"},
+		{Id: "id2/r/pluralName", Title: "groceries"},
+		{Id: "id3/r/description", Text: "grocery shopping list"},
+		{Id: "id4/r/snippet", Text: "grocery"},
+		{Id: "id5/b/block", Text: "grocery"},
+		{Id: "id6/r/name", Title: "milk"},
+	} {
+		require.NoError(t, ft.Index(doc))
+	}
+
+	// a name or plural-name doc only, by the detailed query: one word of
+	// several matches, and a plural through the stemmer
+	search, err := ft.SearchNames("", "grocery list", 0)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(search))
+	for _, match := range search {
+		ids = append(ids, match.ID)
+	}
+	assert.ElementsMatch(t, []string{"id1/r/name", "id2/r/pluralName"}, ids)
+
+	search, err = ft.SearchNames("", "shopping", 0)
+	require.NoError(t, err)
+	assert.Empty(t, search, "a description never matches")
+
+	_ = ft.Close(nil)
+}
+
 func TestNewFTSearch(t *testing.T) {
 	testCases := []struct {
 		name   string

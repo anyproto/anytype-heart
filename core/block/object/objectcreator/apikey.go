@@ -152,6 +152,24 @@ func (n apiKeyNamespace) occupy(name, key string) {
 func (s *service) loadApiKeyNamespace(spaceId string, kind apiKeyKind) (apiKeyNamespace, error) {
 	ns := apiKeyNamespace{kind: kind, holder: map[string]string{}}
 
+	records, err := s.liveApiKeyRecords(spaceId, kind)
+	if err != nil {
+		return ns, fmt.Errorf("read api key namespace: %w", err)
+	}
+	for _, record := range records {
+		key := storedKeyOf(record.Details, kind)
+		if key == "" {
+			continue
+		}
+		ns.occupy(key, key)
+		ns.occupy(record.Details.GetString(bundle.RelationKeyApiObjectKey), key)
+	}
+	return ns, nil
+}
+
+// liveApiKeyRecords lists the live types or properties of a space: the rows
+// that occupy its key namespace.
+func (s *service) liveApiKeyRecords(spaceId string, kind apiKeyKind) ([]database.Record, error) {
 	layout := model.ObjectType_relation
 	if kind == apiKeyKindType {
 		layout = model.ObjectType_objectType
@@ -171,17 +189,9 @@ func (s *service) loadApiKeyNamespace(spaceId string, kind apiKeyKind) (apiKeyNa
 		},
 	})
 	if err != nil {
-		return ns, fmt.Errorf("list %s of space %s: %w", kindName(kind), spaceId, err)
+		return nil, fmt.Errorf("list %s of space %s: %w", kindName(kind), spaceId, err)
 	}
-	for _, record := range records {
-		key := storedKeyOf(record.Details, kind)
-		if key == "" {
-			continue
-		}
-		ns.occupy(key, key)
-		ns.occupy(record.Details.GetString(bundle.RelationKeyApiObjectKey), key)
-	}
-	return ns, nil
+	return records, nil
 }
 
 func storedKeyOf(details *domain.Details, kind apiKeyKind) string {

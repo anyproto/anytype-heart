@@ -83,6 +83,105 @@ func TestEnsureAuthenticatedInstallsIntegrationName(t *testing.T) {
 	})
 }
 
+// Every authenticated request is a use of its key — the cached session too,
+// since the cache serves nearly every request and the mint alone would miss
+// them. A request that fails authentication is not a use. (A request that
+// authenticates and is then refused by a later gate, such as the /v2 scope
+// or space-grant gate, is one: the key itself was accepted.)
+func TestEnsureAuthenticatedRecordsKeyUse(t *testing.T) {
+	newRequest := func(bearer string) (*gin.Context, *httptest.ResponseRecorder) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		c.Request = req
+		return c, w
+	}
+	recordUses := func(fx *fixture) *[]string {
+		var got []string
+		fx.SetKeyUseHook(func(keyId string) { got = append(got, keyId) })
+		return &got
+	}
+
+	t.Run("fresh mint and cached session both record the key id", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.KeyToToken = make(map[string]ApiSessionEntry)
+		got := recordUses(fx)
+		fx.mwMock.EXPECT().
+			WalletCreateSession(mock.Anything, &pb.RpcWalletCreateSessionRequest{
+				Auth: &pb.RpcWalletCreateSessionRequestAuthOfAppKey{AppKey: "someKey"},
+			}).
+			Return(&pb.RpcWalletCreateSessionResponse{
+				Token:        "tok",
+				AccountScope: model.AccountAuth_JsonAPI,
+				AppHash:      "hash1",
+				Error: &pb.RpcWalletCreateSessionResponseError{
+					Code: pb.RpcWalletCreateSessionResponseError_NULL,
+				},
+			}).Once()
+		middleware := fx.ensureAuthenticated(fx.mwMock)
+		want := []string{"hash1", "hash1"}
+
+		// when: the first request mints, the second hits the cache
+		first, _ := newRequest("someKey")
+		middleware(first)
+		second, _ := newRequest("someKey")
+		middleware(second)
+
+		// then
+		require.False(t, first.IsAborted())
+		require.False(t, second.IsAborted())
+		require.Equal(t, want, *got)
+	})
+
+	t.Run("a key refused at the mint records nothing", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.KeyToToken = make(map[string]ApiSessionEntry)
+		got := recordUses(fx)
+		fx.mwMock.EXPECT().
+			WalletCreateSession(mock.Anything, mock.Anything).
+			Return(&pb.RpcWalletCreateSessionResponse{
+				Error: &pb.RpcWalletCreateSessionResponseError{
+					Code: pb.RpcWalletCreateSessionResponseError_UNKNOWN_ERROR,
+				},
+			}).Once()
+		middleware := fx.ensureAuthenticated(fx.mwMock)
+
+		// when
+		c, w := newRequest("badKey")
+		middleware(c)
+
+		// then
+		require.Equal(t, http.StatusUnauthorized, w.Code)
+		require.Empty(t, *got)
+	})
+
+	t.Run("a cached session past its key's expiry records nothing", func(t *testing.T) {
+		// given: the session was minted while the key was valid
+		fx := newFixture(t)
+		fx.KeyToToken = map[string]ApiSessionEntry{
+			"someKey": {
+				Token:    "tok",
+				Scope:    model.AccountAuth_JsonAPI,
+				KeyId:    "hash1",
+				ExpireAt: time.Now().Add(-time.Minute).Unix(),
+			},
+		}
+		got := recordUses(fx)
+		middleware := fx.ensureAuthenticated(fx.mwMock)
+
+		// when
+		c, w := newRequest("someKey")
+		middleware(c)
+
+		// then
+		require.Equal(t, http.StatusUnauthorized, w.Code)
+		require.Empty(t, *got)
+	})
+}
+
 func TestEnsureMetadataHeader(t *testing.T) {
 	t.Run("sets correct header", func(t *testing.T) {
 		// given
@@ -613,85 +712,5 @@ func TestEnsureAnalyticsEvent(t *testing.T) {
 		require.Len(t, msgArg.Messages, 1)
 		payload := msgArg.Messages[0].GetPayloadBroadcast().Payload
 		require.Contains(t, payload, `"apiAppName":"my-integration"`)
-	})
-}
-
-func TestRateLimit(t *testing.T) {
-	router := gin.New()
-	router.GET("/", ensureRateLimit(1, 1, false), func(c *gin.Context) {
-		c.String(http.StatusOK, "OK")
-	})
-
-	t.Run("first request allowed", func(t *testing.T) {
-		// given
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", "/", nil)
-		req.RemoteAddr = "1.2.3.4:5678"
-
-		// when
-		router.ServeHTTP(w, req)
-
-		// then
-		require.Equal(t, http.StatusOK, w.Code)
-	})
-
-	t.Run("second request rate-limited", func(t *testing.T) {
-		// given
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", "/", nil)
-		req.RemoteAddr = "1.2.3.4:5678"
-
-		// when
-		router.ServeHTTP(w, req)
-
-		// then
-		require.Equal(t, http.StatusTooManyRequests, w.Code)
-	})
-
-	t.Run("burst of size 2 allows two requests", func(t *testing.T) {
-		burstRouter := gin.New()
-		burstRouter.GET("/", ensureRateLimit(1, 2, false), func(c *gin.Context) {
-			c.String(http.StatusOK, "OK")
-		})
-
-		// first request (within burst)
-		w1 := httptest.NewRecorder()
-		req1 := httptest.NewRequest("GET", "/", nil)
-		req1.RemoteAddr = "1.2.3.4:5678"
-		burstRouter.ServeHTTP(w1, req1)
-		require.Equal(t, http.StatusOK, w1.Code)
-
-		// second request (within burst)
-		w2 := httptest.NewRecorder()
-		req2 := httptest.NewRequest("GET", "/", nil)
-		req2.RemoteAddr = "1.2.3.4:5678"
-		burstRouter.ServeHTTP(w2, req2)
-		require.Equal(t, http.StatusOK, w2.Code)
-
-		// the third request should be rate-limited
-		w3 := httptest.NewRecorder()
-		req3 := httptest.NewRequest("GET", "/", nil)
-		req3.RemoteAddr = "1.2.3.4:5678"
-		burstRouter.ServeHTTP(w3, req3)
-		require.Equal(t, http.StatusTooManyRequests, w3.Code)
-	})
-
-	t.Run("disabled rate limit allows all requests", func(t *testing.T) {
-		// given
-		disabledRouter := gin.New()
-		disabledRouter.GET("/", ensureRateLimit(1, 1, true), func(c *gin.Context) {
-			c.String(http.StatusOK, "OK")
-		})
-
-		// when
-		for i := 0; i < 5; i++ {
-			w := httptest.NewRecorder()
-			req := httptest.NewRequest("GET", "/", nil)
-			req.RemoteAddr = "1.2.3.4:5678"
-			disabledRouter.ServeHTTP(w, req)
-
-			// then
-			require.Equal(t, http.StatusOK, w.Code)
-		}
 	})
 }

@@ -81,6 +81,18 @@ func IsInternalType(typeKey domain.TypeKey) bool {
 	return ok
 }
 
+// IsSystemType reports whether a type is one of the system's own
+// (SystemTypes): the internal types and the ones every space is provisioned
+// with and cannot remove.
+func IsSystemType(typeKey domain.TypeKey) bool {
+	for _, key := range SystemTypes {
+		if key == typeKey {
+			return true
+		}
+	}
+	return false
+}
+
 var typeKeyByName = make(map[string]domain.TypeKey)
 
 // filled in init

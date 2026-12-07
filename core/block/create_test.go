@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/gogo/protobuf/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -17,6 +19,10 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	coresb "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+	"github.com/anyproto/anytype-heart/space/clientspace"
+	"github.com/anyproto/anytype-heart/space/mock_space"
+	"github.com/anyproto/anytype-heart/space/spaceinfo"
+	"github.com/anyproto/anytype-heart/util/pbtypes"
 )
 
 // pageTypeUniqueKey is the raw unique key form ("ot-page") accepted by
@@ -123,4 +129,79 @@ func TestService_CreateLinkToTheNewObject_RejectsNonLinkBlockBeforeObjectCreatio
 	assert.Empty(t, objectId, "no objectId returned — proxy for: no orphan object in the space")
 	assert.Nil(t, details)
 	creator.AssertNotCalled(t, "CreateObject", mock.Anything, mock.Anything, mock.Anything)
+}
+
+type createCallerKey struct{}
+
+// A space create that has begun runs on when its caller stops waiting (an
+// API client past its deadline, a reset gRPC stream), keeping the caller's
+// values: cut short, it left a space half made. It ends when the service
+// closes, or createGrace after the caller leaves. A caller already gone
+// gets nothing made.
+func TestCreateWorkspaceOutlivesItsCaller(t *testing.T) {
+	req := &pb.RpcWorkspaceCreateRequest{Details: &types.Struct{Fields: map[string]*types.Value{
+		bundle.RelationKeyName.String():      pbtypes.String("Film Club"),
+		bundle.RelationKeySpaceType.String(): pbtypes.Float64(float64(model.SpaceType_SpaceTypeRegular)),
+	}}}
+	stop := errors.New("stop after the space create")
+	// run drives one CreateWorkspace; inCreate sees the context the space
+	// create got
+	run := func(t *testing.T, svc *Service, caller context.Context, inCreate func(ctx context.Context)) error {
+		spaces := mock_space.NewMockService(t)
+		svc.spaceService = spaces
+		spaces.EXPECT().Create(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, _ *spaceinfo.SpaceDescription) (clientspace.Space, error) {
+				inCreate(ctx)
+				return nil, stop
+			}).Once()
+		_, _, err := svc.CreateWorkspace(caller, req)
+		return err
+	}
+	ended := func(t *testing.T, ctx context.Context, what string) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Error(what)
+		}
+	}
+
+	t.Run("the caller leaving does not end it", func(t *testing.T) {
+		svc := &Service{componentCtx: context.Background()}
+		caller, leave := context.WithCancel(context.WithValue(context.Background(), createCallerKey{}, "attribution"))
+		err := run(t, svc, caller, func(ctx context.Context) {
+			leave()
+			assert.NoError(t, ctx.Err(), "the create ended with its caller")
+			assert.Equal(t, "attribution", ctx.Value(createCallerKey{}), "the create lost the caller's values")
+		})
+		require.ErrorIs(t, err, stop)
+	})
+	t.Run("it ends createGrace after the caller leaves", func(t *testing.T) {
+		grace := createGrace
+		createGrace = 10 * time.Millisecond
+		t.Cleanup(func() { createGrace = grace })
+		svc := &Service{componentCtx: context.Background()}
+		caller, leave := context.WithCancel(context.Background())
+		err := run(t, svc, caller, func(ctx context.Context) {
+			leave()
+			ended(t, ctx, "the create outlived its grace")
+		})
+		require.ErrorIs(t, err, stop)
+	})
+	t.Run("it ends when the service closes", func(t *testing.T) {
+		life, closeService := context.WithCancel(context.Background())
+		svc := &Service{componentCtx: life}
+		err := run(t, svc, context.Background(), func(ctx context.Context) {
+			closeService()
+			ended(t, ctx, "the create outlived the service")
+		})
+		require.ErrorIs(t, err, stop)
+	})
+	t.Run("a caller already gone gets nothing made", func(t *testing.T) {
+		// no expectation on the space service: a create fails the test
+		svc := &Service{componentCtx: context.Background(), spaceService: mock_space.NewMockService(t)}
+		gone, leave := context.WithCancel(context.Background())
+		leave()
+		_, _, err := svc.CreateWorkspace(gone, req)
+		require.ErrorIs(t, err, context.Canceled)
+	})
 }

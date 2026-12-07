@@ -123,6 +123,10 @@ func readLiveState(sb smartblock.SmartBlock) apicore.ObjectRead {
 			Collections: pbtypes.CopyStruct(st.Store(), true),
 			Key:         st.UniqueKeyInternal(),
 			FileInfo:    st.GetFileInfo().ToModel(),
+			// the format the object recorded for each value, copied under
+			// the lock: a read, a dry run and a commit judge a value by the
+			// same links (v2 property_binding.go)
+			RelationLinks: st.PickRelationLinks().Copy(),
 		},
 		Heads: append([]string(nil), sb.GetDocInfo().Heads...),
 		// captured under the same lock so a dry run sees the same verdict the

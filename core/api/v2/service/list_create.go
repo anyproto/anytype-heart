@@ -18,6 +18,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/filterstring"
+	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/storeresolver"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
@@ -100,7 +101,7 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 				return nil, err
 			}
 		}
-		return nil, s.unknownTypeKeyError(spaceId, req.Type, "/type", errKeysFor(ctx))
+		return nil, s.unknownTypeKeyErrorCtx(ctx, spaceId, req.Type, "/type", errKeysFor(ctx))
 	}
 	typeId := entry.Id
 	// downstream builders derive `ot-` URLs from the type term — hand them
@@ -285,6 +286,11 @@ func queryDocumentError(err error, explicitViews bool) error {
 			continue
 		}
 		message := v2Err.Issues[i].Message
+		if allowed, tipped := strings.CutPrefix(v2Err.Issues[i].Hint, "allowed: "); tipped {
+			// an enum verdict's did-you-mean moved its allowed list to the
+			// hint, which the repair below replaces: keep it with the message
+			message += " (allowed: " + allowed + ")"
+		}
 		if explicitViews {
 			v2Err.Issues[i] = v2model.Issue{Path: "/views" + rest, Message: message}.
 				Hintf("a view's members are listed on %s — the fields the insert_view op takes (%s)",
@@ -391,6 +397,11 @@ type viewKeyRef struct {
 	key     string
 	spelled string
 	path    string
+	// anyLive marks a slot that takes any live property of the space, listed
+	// on the type or not: a gallery's cover and a calendar's end, which
+	// develop never checked against the type. Only a property the space does
+	// not have is refused there.
+	anyLive bool
 }
 
 // filterNodeProbe decodes the §6.2 filter tree just deep enough to collect
@@ -412,11 +423,18 @@ type sortProbe struct {
 }
 
 type viewProbe struct {
-	GroupBy string            `json:"group_by"`
-	Sorts   []sortProbe       `json:"sorts"`
-	Filters []filterNodeProbe `json:"filters"`
-	Columns []sortProbe       `json:"columns"` // columns carry `property` too
+	GroupBy       string            `json:"group_by"`
+	CoverProperty string            `json:"cover_property"`
+	EndProperty   string            `json:"end_property"`
+	Sorts         []sortProbe       `json:"sorts"`
+	Filters       []filterNodeProbe `json:"filters"`
+	Columns       []sortProbe       `json:"columns"` // columns carry `property` too
 }
+
+// viewCoverFromObject is the value of a view's cover slot that names no
+// property: each card shows its object's own cover. The clients write it, so
+// a view may state it and it is never checked as a property key.
+const viewCoverFromObject = "pageCover"
 
 // collectViewPropertyKeys gathers every property key the request's filters,
 // sorts and views address, each with its JSON path. req carries the caller's
@@ -454,6 +472,13 @@ func collectViewPropertyKeys(req v2model.CreateQueryRequest, canon func(string) 
 			prefix := fmt.Sprintf("/views/%d", i)
 			if view.GroupBy != "" {
 				refs = append(refs, viewKeyRef{key: canon(view.GroupBy), spelled: view.GroupBy, path: prefix + "/group_by"})
+			}
+			// a gallery's cover and a calendar's end are property slots too
+			if view.CoverProperty != "" && view.CoverProperty != viewCoverFromObject {
+				refs = append(refs, viewKeyRef{key: canon(view.CoverProperty), spelled: view.CoverProperty, path: prefix + "/cover_property", anyLive: true})
+			}
+			if view.EndProperty != "" {
+				refs = append(refs, viewKeyRef{key: canon(view.EndProperty), spelled: view.EndProperty, path: prefix + "/end_property", anyLive: true})
 			}
 			for j, sort := range view.Sorts {
 				if sort.Property != "" {
@@ -550,6 +575,9 @@ func (s *Service) validateViewKeys(ctx context.Context, spaceId, typeId, typeKey
 			}
 			continue
 		}
+		if ref.anyLive && propertyKeyInstalledIn(entries, ref.key) {
+			continue
+		}
 		if ref.key == "type" {
 			// the search surface takes `type` as a pseudo-key; a query carries
 			// its scope in setOf already, so the leaf is redundant here — say
@@ -627,10 +655,17 @@ func (s *Service) buildQueryDocument(spaceId, typeId string, req v2model.CreateQ
 		}
 	}
 
+	// the queried type's own fields join the properties list, as a set's
+	// dataview lists its type's relations: a view without columns shows
+	// them (viewdefaults.go), and a later insert_view finds them there
+	properties := s.dataviewProperties(spaceId, referenced, s.queryTypeFields(spaceId, typeId)...)
+	if views, err = withDefaultColumns(views, properties); err != nil {
+		return nil, err
+	}
 	dataview := map[string]any{
 		"id":         dataviewBlockId,
 		"type":       "dataview",
-		"properties": s.dataviewProperties(spaceId, referenced),
+		"properties": properties,
 		"views":      views,
 	}
 	if fields["blocks"], err = rawJSON([]any{dataview}); err != nil {
@@ -640,12 +675,19 @@ func (s *Service) buildQueryDocument(spaceId, typeId string, req v2model.CreateQ
 }
 
 // dataviewProperties lists the dataview's available properties ({key,
-// format}, §6.2): name plus every referenced key, formats resolved from the
-// space (falling back to text).
-func (s *Service) dataviewProperties(spaceId string, referenced []viewKeyRef) []map[string]string {
+// format}, §6.2): name, the type's own fields in the type's order, then every
+// other referenced key, formats resolved from the space (falling back to
+// text).
+func (s *Service) dataviewProperties(spaceId string, referenced []viewKeyRef, typeFields ...string) []map[string]string {
 	resolve := storeFormatResolver(s, spaceId)
 	keys := []string{"name"}
 	seen := map[string]bool{"name": true}
+	for _, key := range typeFields {
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
 	for _, ref := range referenced {
 		if !seen[ref.key] {
 			seen[ref.key] = true
@@ -672,6 +714,77 @@ func (s *Service) dataviewProperties(spaceId string, referenced []viewKeyRef) []
 		out = append(out, map[string]string{"property": key, "format": format})
 	}
 	return out
+}
+
+// queryTypeFields is the queried type's own fields — its featured and
+// recommended lists, in order, as stored keys — that are live properties of
+// the space; nil when the type cannot be read.
+func (s *Service) queryTypeFields(spaceId, typeId string) []string {
+	details, err := s.store.SpaceIndex(spaceId).GetDetails(typeId)
+	if err != nil || details == nil {
+		return nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil
+	}
+	reads := storeresolver.New(s.store.SpaceIndex(spaceId))
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range typeFieldRelationLists {
+		for _, id := range details.GetStringList(list) {
+			def, ok := reads.PropertyById(id)
+			key := string(def.Key)
+			if !ok || key == "" || seen[key] || !propertyKeyInstalledIn(entries, key) {
+				continue
+			}
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// withDefaultColumns gives every view of a create_query that names no
+// columns the default column list (viewdefaults.go): one column per
+// dataview property, the name and the query's own fields shown, the app's
+// bookkeeping columns hidden. A view with columns keeps them as sent.
+func withDefaultColumns(views json.RawMessage, properties []map[string]string) (json.RawMessage, error) {
+	var decoded []map[string]json.RawMessage
+	if err := json.Unmarshal(views, &decoded); err != nil {
+		return views, nil // the codec reports the shape
+	}
+	changed := false
+	for _, view := range decoded {
+		if view == nil {
+			continue
+		}
+		if raw, named := view["columns"]; named && !isJSONNull(raw) {
+			continue
+		}
+		columns := make([]map[string]any, 0, len(properties))
+		for _, p := range properties {
+			column := map[string]any{"property": p["property"]}
+			if !defaultColumnShown(p["property"], nil, false) {
+				column["hidden"] = true
+			}
+			columns = append(columns, column)
+		}
+		raw, err := json.Marshal(columns)
+		if err != nil {
+			return nil, fmt.Errorf("encode default columns: %w", err)
+		}
+		view["columns"] = raw
+		changed = true
+	}
+	if !changed {
+		return views, nil
+	}
+	out, err := json.Marshal(decoded)
+	if err != nil {
+		return nil, fmt.Errorf("encode views: %w", err)
+	}
+	return out, nil
 }
 
 // storeFormatResolver builds a bundle-aware format resolver over the space.

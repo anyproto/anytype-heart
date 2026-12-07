@@ -95,14 +95,78 @@ func (r *Runner) runSpaces(ctx context.Context, session *Session, args map[strin
 	}, nil
 }
 
+// listTypesResult is list_types' machine shape.
+type listTypesResult struct {
+	Types   []v2model.TypeRow `json:"types"`
+	Total   int               `json:"total"`
+	Offset  int               `json:"offset"`
+	HasMore bool              `json:"has_more"`
+}
+
+// runListTypes lists the types the space has: the only types create, find
+// and set_properties accept, since nothing adds a built-in type to a space
+// on first use.
+func (r *Runner) runListTypes(ctx context.Context, _ *Session, args map[string]any) (*Result, error) {
+	offset, limit := 0, 50
+	if v, ok := args["offset"]; ok {
+		n, err := intArg(v)
+		if err != nil {
+			return nil, fmt.Errorf("list_types: offset: %w", err)
+		}
+		offset = n
+	}
+	if v, ok := args["limit"]; ok {
+		n, err := intArg(v)
+		if err != nil {
+			return nil, fmt.Errorf("list_types: limit: %w", err)
+		}
+		limit = n
+	}
+	var resp v2model.ListResponse[v2model.TypeRow]
+	err := r.client.decode(ctx, apiRequest{
+		method: "GET",
+		path:   "/v2/spaces/" + seg(spaceArg(args)) + "/types",
+		query:  url.Values{"limit": []string{strconv.Itoa(limit)}, "offset": []string{strconv.Itoa(offset)}},
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	for _, row := range resp.Data {
+		name := row.Name
+		if name == "" {
+			name = "(unnamed)"
+		}
+		fmt.Fprintf(&b, "%s%s%s\n", name, spaceRowSeparator, row.Key)
+	}
+	switch {
+	case resp.Total == 0:
+		b.WriteString("no types")
+	case resp.HasMore:
+		fmt.Fprintf(&b, "%d types — showing %d; continue with offset %d", resp.Total, len(resp.Data), offset+len(resp.Data))
+	default:
+		fmt.Fprintf(&b, "%d types", resp.Total)
+	}
+	// by key, as find's type rows steer: a name can spell another type's
+	// key (a type named "task" beside the built-in keyed `task`)
+	b.WriteString("\nthese are the types this space has: pass a type's key (the word after the dash), not its name, as type to create, find, describe and set_properties")
+	return &Result{
+		Text: b.String(),
+		JSON: listTypesResult{Types: resp.Data, Total: resp.Total, Offset: offset, HasMore: resp.HasMore},
+	}, nil
+}
+
 // findResult is find's machine shape. Listing marks the no-criteria call
 // (§8.33): its Rows carry no handle numbers, because nothing was matched.
 type findResult struct {
 	Handles []Handle `json:"handles"`
-	Total   int      `json:"total"`
-	HasMore bool     `json:"has_more"`
-	Listing bool     `json:"listing,omitempty"`
-	Rows    []Handle `json:"rows,omitempty"`
+	// Types are the types the query matched by name, unnumbered; they count
+	// in Total like every row the search served
+	Types   []findType `json:"types,omitempty"`
+	Total   int        `json:"total"`
+	HasMore bool       `json:"has_more"`
+	Listing bool       `json:"listing,omitempty"`
+	Rows    []Handle   `json:"rows,omitempty"`
 }
 
 // runFind searches a space — or, when the call names no criterion at all,
@@ -147,8 +211,9 @@ func (r *Runner) runFind(ctx context.Context, session *Session, args map[string]
 	var resp v2model.ListResponse[v2model.ObjectRow]
 	search := func() error {
 		return r.client.decode(ctx, apiRequest{
-			method: "POST",
-			path:   "/v2/spaces/" + seg(space) + "/search",
+			method:   "POST",
+			readOnly: true,
+			path:     "/v2/spaces/" + seg(space) + "/search",
 			// keys=name: a refused filter or type is refused in the name
 			// vocabulary this surface teaches (§4.3) — the rows themselves
 			// are unaffected (their `type` stays the key)
@@ -172,8 +237,17 @@ func (r *Runner) runFind(ctx context.Context, session *Session, args map[string]
 	}
 
 	handles := make([]Handle, 0, len(resp.Data))
-	for i, row := range resp.Data {
-		handles = append(handles, Handle{N: i + 1, Id: row.Id, Name: row.Name, Type: row.Type})
+	var types []findType
+	for _, row := range resp.Data {
+		if row.Kind != "" {
+			// a row with a kind is no object: a text query's search leads
+			// with the types whose names match it. A handle is the object
+			// address a write goes to, so a type is listed unnumbered; it
+			// still counts in total like every row the search served
+			types = append(types, findType{Id: row.Id, Name: row.Name, Key: row.Key, PluralName: row.PluralName})
+			continue
+		}
+		handles = append(handles, Handle{N: len(handles) + 1, Id: row.Id, Name: row.Name, Type: row.Type})
 	}
 	// the TEXT channel spells each row's type by display NAME — find is
 	// where the model learns the type vocabulary it hands back to describe
@@ -206,6 +280,12 @@ func (r *Runner) runFind(ctx context.Context, session *Session, args map[string]
 	session.Handles = storedHandles(handles)
 
 	var b strings.Builder
+	for _, t := range types {
+		// the name labels the type; the argument is its key, the one
+		// spelling that selects this type and no other: a key wins over a
+		// display name, and two types can share a name
+		fmt.Fprintf(&b, "type %s: find or create with type %q\n", t.Name, t.Key)
+	}
 	for _, h := range handles {
 		fmt.Fprintf(&b, "%d. %s (%s)\n", h.N, displayName(h), typeLabel(typeNames, h.Type))
 	}
@@ -213,15 +293,30 @@ func (r *Runner) runFind(ctx context.Context, session *Session, args map[string]
 	case resp.Total == 0:
 		b.WriteString("no matches")
 	case resp.HasMore:
-		fmt.Fprintf(&b, "%d matches — showing %d; narrow with filter or query, or raise limit", resp.Total, len(handles))
+		// a clipped full-text total counts what the server read, a lower
+		// bound, as the REST message says
+		atLeast := ""
+		if _, ok := body["query"]; ok {
+			atLeast = "at least "
+		}
+		fmt.Fprintf(&b, "%s%d matches — showing %d; narrow with filter or query, or raise limit", atLeast, resp.Total, len(resp.Data))
 	default:
 		fmt.Fprintf(&b, "%d matches", resp.Total)
 	}
 	b.WriteString(warningsText(resp.Warnings))
 	return &Result{
 		Text: b.String(),
-		JSON: findResult{Handles: handles, Total: resp.Total, HasMore: resp.HasMore},
+		JSON: findResult{Handles: handles, Types: types, Total: resp.Total, HasMore: resp.HasMore},
 	}, nil
+}
+
+// findType is a type a find's query matched by name: listed, never numbered,
+// because a handle is an object address.
+type findType struct {
+	Id         string `json:"id"`
+	Name       string `json:"name"`
+	Key        string `json:"key"`
+	PluralName string `json:"plural_name,omitempty"`
 }
 
 // displayName renders a row's name, naming the empty case rather than
@@ -653,6 +748,10 @@ func setBatchError(err error, targets []setTarget, failed int) error {
 	}
 	var te *ToolError
 	if !errors.As(err, &te) {
+		if unconfirmedWrite(err) {
+			// no answer: this one object may yet be written, the rest is known
+			return fmt.Errorf("%s — %s got no answer%s: %w", prefix, targets[failed].label, tail, err)
+		}
 		return fmt.Errorf("%s — %s was not written%s: %w", prefix, targets[failed].label, tail, err)
 	}
 	te.Text = fmt.Sprintf("%s — %s was not written%s: %s", prefix, targets[failed].label, tail, te.Text)
@@ -900,6 +999,10 @@ func deleteBatchError(err error, refs []string) error {
 	}
 	var te *ToolError
 	if !errors.As(err, &te) {
+		if unconfirmedWrite(err) {
+			// no answer: the batch may yet be applied, as a whole
+			return fmt.Errorf("the %d deletes apply together or not at all: %w", len(refs), err)
+		}
 		return fmt.Errorf("deleted nothing — the %d deletes apply together or not at all: %w", len(refs), err)
 	}
 	pos := ""

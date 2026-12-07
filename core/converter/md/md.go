@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/schema"
 	"github.com/anyproto/anytype-heart/pkg/lib/schema/yaml"
+	textutil "github.com/anyproto/anytype-heart/util/text"
 	"github.com/anyproto/anytype-heart/util/uri"
 )
 
@@ -30,6 +31,16 @@ var log = logging.Logger("md-export")
 
 type FileNamer interface {
 	Get(path, hash, title, ext string) (name string)
+}
+
+// UnresolvedObjectLinker is a FileNamer that can still link an object the
+// export holds no details for (not synced here, or never was). A namer that
+// links objects by id alone, like the single-object deep-link export, needs
+// none, so an inline link keeps its target in the text instead of reducing
+// to its label. Namers that write files do not implement it: a file for an
+// object the export does not have would be a dangling path.
+type UnresolvedObjectLinker interface {
+	UnresolvedObjectLink(objectId string) string
 }
 
 type ObjectResolver interface {
@@ -864,6 +875,17 @@ func (h *MD) getObjectInfo(objectId string) (details *domain.Details, isIncluded
 	return details, false
 }
 
+// unresolvedObjectLink is the namer's link to an object getLinkInfo could
+// not resolve, when the namer can link one (UnresolvedObjectLinker).
+func (h *MD) unresolvedObjectLink(docId string) (string, bool) {
+	linker, ok := h.fn.(UnresolvedObjectLinker)
+	if !ok || docId == "" {
+		return "", false
+	}
+	link := linker.UnresolvedObjectLink(docId)
+	return link, link != ""
+}
+
 func (h *MD) getLinkInfo(docId string) (title, filename string, ok bool) {
 	info, _ := h.getObjectInfo(docId)
 	if info == nil {
@@ -1070,6 +1092,9 @@ func (mw *marksWriter) writeMarks(buf writer, pos int) {
 			}
 		case model.BlockContentTextMark_Mention, model.BlockContentTextMark_Object:
 			_, filename, ok := mw.h.getLinkInfo(m.Param)
+			if !ok {
+				filename, ok = mw.h.unresolvedObjectLink(m.Param)
+			}
 			if ok {
 				if start {
 					buf.WriteString("[")
@@ -1148,6 +1173,7 @@ func (mw *marksWriter) Init(text *model.BlockContentText) *marksWriter {
 	mw.open = mw.open[:0]
 	mw.codeSpans = nil
 	mw.codeRanges = mw.codeRanges[:0]
+	text = withRuneRanges(text)
 	if text.Marks != nil && len(text.Marks.Marks) > 0 {
 		marks := splitCodeSpanMarks(text)
 		mw.initCodeSpans(text, marks)
@@ -1173,6 +1199,53 @@ func (mw *marksWriter) Init(text *model.BlockContentText) *marksWriter {
 		mw.breakpoints = nil
 	}
 	return mw
+}
+
+// withRuneRanges returns text with its mark ranges counted in runes, the
+// positions the writer walks. Stored ranges count UTF-16 units, so every
+// character outside the BMP (an emoji) before or inside a mark shifted the
+// mark by one per character, and a mark ending past the last rune was never
+// closed. Text without such characters is returned as it is.
+func withRuneRanges(text *model.BlockContentText) *model.BlockContentText {
+	if text.GetMarks() == nil || len(text.Marks.Marks) == 0 {
+		return text
+	}
+	runes := []rune(text.Text)
+	if len(runes) == textutil.UTF16RuneCountString(text.Text) {
+		return text
+	}
+	// runeAt[u] is the rune index at UTF-16 unit u; a unit inside a
+	// surrogate pair maps to its rune
+	runeAt := make([]int32, 0, len(runes)*2+1)
+	for i, r := range runes {
+		runeAt = append(runeAt, int32(i))
+		if r > 0xFFFF {
+			runeAt = append(runeAt, int32(i))
+		}
+	}
+	runeAt = append(runeAt, int32(len(runes))) //nolint:gosec // a block's text, like its marks' int32 ranges, is far below 2^31 runes
+	toRune := func(u int32) int32 {
+		switch {
+		case u < 0:
+			return 0
+		case int(u) >= len(runeAt):
+			return int32(len(runes)) //nolint:gosec // as above
+		}
+		return runeAt[u]
+	}
+	out := *text
+	marks := make([]*model.BlockContentTextMark, len(text.Marks.Marks))
+	for i, m := range text.Marks.Marks {
+		if m == nil || m.Range == nil {
+			marks[i] = m
+			continue
+		}
+		clone := *m
+		clone.Range = &model.Range{From: toRune(m.Range.From), To: toRune(m.Range.To)}
+		marks[i] = &clone
+	}
+	out.Marks = &model.BlockContentTextMarks{Marks: marks}
+	return &out
 }
 
 type sortedMarks []*model.BlockContentTextMark

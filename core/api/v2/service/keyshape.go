@@ -43,7 +43,8 @@ func ParseKeysShape(raw string) (names bool, err error) {
 		return true, nil
 	default:
 		return false, v2model.ValidationFailed("invalid keys value",
-			v2model.Issue{Path: "keys", Message: fmt.Sprintf("unknown value %q", raw), Hint: "allowed: slug, name"})
+			enumIssue("keys", raw, "a keys value", []string{V2KeysSlug, V2KeysName},
+				v2model.Issue{Path: "keys", Message: fmt.Sprintf("unknown value %q", raw), Hint: "allowed: slug, name"}))
 	}
 }
 

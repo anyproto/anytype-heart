@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -545,6 +546,34 @@ func TestTemplateSchemaMembers(t *testing.T) {
 		assert.Contains(t, props, "template")
 	})
 
+	t.Run("both create schemas tell a caller that a body skips the type's default", func(t *testing.T) {
+		for _, kind := range []string{"shortcut", "object"} {
+			// when — the text a caller reads, as get_schema serves it
+			entry, err := schemaKind(kind)
+			require.NoError(t, err, kind)
+			var schema struct {
+				Properties map[string]struct {
+					Description string `json:"description"`
+				} `json:"properties"`
+			}
+			require.NoError(t, json.Unmarshal(entry.Schema, &schema), kind)
+
+			// then: the default is qualified by the absence of a body, a
+			// body is named as the alternative, and so is none
+			description := schema.Properties["template"].Description
+			var clause string
+			for _, sentence := range strings.Split(description, ". ") {
+				if strings.Contains(sentence, "default_template") {
+					clause = sentence
+				}
+			}
+			require.NotEmpty(t, clause, "%s: no sentence names the default", kind)
+			assert.Contains(t, clause, "no non-empty markdown or blocks", "%s: the default must be conditioned on sending no body", kind)
+			assert.Contains(t, clause, "body alone", "%s: and a body must be what replaces it", kind)
+			assert.Contains(t, description, `"none"`, kind)
+		}
+	})
+
 	t.Run("the object kind's narrowed document schema declares template, and the template kind does not", func(t *testing.T) {
 		// when
 		object := apiV2KindSchema("object")
@@ -580,11 +609,11 @@ func TestCreateObjectTemplateHardening(t *testing.T) {
 		assert.Equal(t, "/template", apiErr.Issues[0].Path)
 	})
 
-	t.Run("a template of another type is refused for a type this space has not installed", func(t *testing.T) {
-		// given — `task` is bundled, so it resolves as a type key while
-		// holding no store row; its id is still derivable, and it is what any
-		// template of that type carries as its target
+	t.Run("a template of another type is refused for a built-in type", func(t *testing.T) {
+		// given — the space has the built-in task, at the id any template
+		// of that type carries as its target
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addTemplateType(t)
 		fx.addMemoType(t)
 		fx.addTemplate(t, "tpl-memo", "Weekly memo", testMemoTypeId)
@@ -600,9 +629,28 @@ func TestCreateObjectTemplateHardening(t *testing.T) {
 		assert.Contains(t, apiErr.Issues[0].Message, "memo")
 	})
 
-	t.Run("a template of the derived type applies for a type this space has not installed", func(t *testing.T) {
+	t.Run("a create with a built-in type the space does not have is refused before its template is looked at", func(t *testing.T) {
+		// given — no row for task; the template exists at the derived id.
+		// No creator expectation: a create fails the test.
+		fx := newV2Fixture(t)
+		fx.addTemplateType(t)
+		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
+
+		// when
+		_, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"task","name":"Monday","template":"tpl-task"}`), false, false)
+
+		// then
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/type", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `"task" is the built-in type "Task", which this space does not have`)
+	})
+
+	t.Run("a template of a built-in type the space has applies", func(t *testing.T) {
 		// given — the fixture derives type ids as drv-ot-<key>
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addTemplateType(t)
 		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
 		applied := fx.expectCreateWithTemplate("newObj")
@@ -846,22 +894,29 @@ func TestListTemplatesHardening(t *testing.T) {
 func TestCreateObjectTemplateReportsComposition(t *testing.T) {
 	t.Run("a request that sent content is told its body holds the template's too", func(t *testing.T) {
 		// given — the object's blocks are the template's followed by these,
-		// which is the one thing a caller cannot infer from its own request
+		// which is the one thing a caller cannot infer from its own request.
+		// Only a template the request names stacks under a body: the type's
+		// default does not (TestCreateObjectBodySkipsTheTypeDefault). The
+		// named one is not the default, so the test sees which one applied
 		fx := newV2Fixture(t)
 		fx.addTemplateType(t)
 		fx.addMemoType(t, "tpl-weekly")
 		fx.addTemplate(t, "tpl-weekly", "Weekly memo", testMemoTypeId)
-		applied := fx.expectCreateWithTemplate("newObj", 4)
+		fx.addTemplate(t, "tpl-daily", "Daily memo", testMemoTypeId)
+		applied, captured := fx.expectCreateCapture("newObj", 4)
 		fx.expectEtagRead("newObj")
 
 		// when
 		result, err := fx.CreateObject(context.Background(), testSpaceId,
-			[]byte(`{"type":"memo","name":"Monday","markdown":"# Notes\n\nfirst"}`), false, false)
+			[]byte(`{"type":"memo","name":"Monday","template":"tpl-daily","markdown":"# Notes\n\nfirst"}`), false, false)
 
 		// then
 		require.NoError(t, err)
-		assert.Equal(t, "tpl-weekly", *applied, "the composition describes a template the create actually started from")
+		assert.Equal(t, "tpl-daily", *applied, "the composition describes a template the create actually started from")
+		assert.Equal(t, []string{"Notes", "first"}, snapshotTexts(*captured), "and the caller's body is what follows it")
 		require.NotNil(t, result.Template)
+		assert.Equal(t, "tpl-daily", result.Template.Id)
+		assert.Equal(t, "request", result.Template.Source)
 		assert.True(t, result.Template.Combined)
 		require.NotNil(t, result.Template.BlocksAdded)
 		assert.Equal(t, 4, *result.Template.BlocksAdded)
@@ -896,14 +951,16 @@ func TestCreateObjectTemplateReportsComposition(t *testing.T) {
 		fx.addTemplateType(t)
 		fx.addMemoType(t, "tpl-weekly")
 		fx.addTemplate(t, "tpl-weekly", "Weekly memo", testMemoTypeId)
+		fx.addTemplate(t, "tpl-daily", "Daily memo", testMemoTypeId)
 
 		// when
 		result, err := fx.CreateObject(context.Background(), testSpaceId,
-			[]byte(`{"type":"memo","name":"Monday","markdown":"# Notes"}`), true, false)
+			[]byte(`{"type":"memo","name":"Monday","template":"tpl-daily","markdown":"# Notes"}`), true, false)
 
 		// then
 		require.NoError(t, err)
 		require.NotNil(t, result.Template)
+		assert.Equal(t, "tpl-daily", result.Template.Id)
 		assert.True(t, result.Template.Combined)
 		assert.Nil(t, result.Template.BlocksAdded, "a dry run does not build the template, so the count is not known")
 	})
@@ -920,6 +977,234 @@ func TestCreateObjectTemplateReportsComposition(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Nil(t, result.Template)
+	})
+}
+
+// TestCreateObjectBodySkipsTheTypeDefault pins who chooses what an object
+// starts from when the create sends a body. A body is a choice of content:
+// the type's default template is for an object the caller left empty, and
+// stacked under a body it added sections the body then repeated. A template
+// the request names is the caller's choice and still applies.
+func TestCreateObjectBodySkipsTheTypeDefault(t *testing.T) {
+	newMemoFixture := func(t *testing.T, defaultTemplate string) *v2Fixture {
+		fx := newV2Fixture(t)
+		fx.addTemplateType(t)
+		fx.addMemoType(t, defaultTemplate)
+		fx.addTemplate(t, "tpl-weekly", "Weekly memo", testMemoTypeId)
+		fx.addTemplate(t, "tpl-daily", "Daily memo", testMemoTypeId)
+		return fx
+	}
+
+	t.Run("a markdown body without template starts from the body alone", func(t *testing.T) {
+		// given
+		fx := newMemoFixture(t, "tpl-weekly")
+		applied, captured := fx.expectCreateCapture("newObj", 4)
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","name":"Monday","markdown":"## Notes\n\nfirst"}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, *applied, "the create must not start from the type's default")
+		assert.Equal(t, []string{"Notes", "first"}, snapshotTexts(*captured), "the body is the object's whole content")
+		assert.Nil(t, result.Template, "no template applied, so none is named")
+		assert.Empty(t, result.Warnings)
+	})
+
+	t.Run("a blocks body without template starts from the body alone", func(t *testing.T) {
+		// given
+		fx := newMemoFixture(t, "tpl-weekly")
+		applied, captured := fx.expectCreateCapture("newObj", 4)
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","properties":{"name":"Monday"},"blocks":[{"type":"paragraph","text":"first"}]}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, *applied)
+		assert.Equal(t, []string{"first"}, snapshotTexts(*captured))
+		assert.Nil(t, result.Template)
+	})
+
+	t.Run("a dry run with a markdown body names no template either", func(t *testing.T) {
+		// given — no create expectation: a dry run writes nothing
+		fx := newMemoFixture(t, "tpl-weekly")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","name":"Monday","markdown":"## Notes"}`), true, false)
+
+		// then
+		require.NoError(t, err)
+		assert.True(t, result.DryRun)
+		assert.Nil(t, result.Template, "the rehearsal says what the create would do")
+	})
+
+	t.Run("a dry run with a blocks body names no template either", func(t *testing.T) {
+		// given
+		fx := newMemoFixture(t, "tpl-weekly")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","properties":{"name":"Monday"},"blocks":[{"type":"paragraph","text":"first"}]}`), true, false)
+
+		// then
+		require.NoError(t, err)
+		assert.True(t, result.DryRun)
+		assert.Nil(t, result.Template)
+	})
+
+	// markdown that is only the title leaves no blocks once the title is
+	// lifted, and the caller still chose its content: the object starts
+	// empty, not from the type's default
+	for _, tc := range []struct {
+		name, body, wantName string
+	}{
+		{"a title-only body that repeats the name", `{"type":"memo","name":"Monday","markdown":"# Monday"}`, "Monday"},
+		{"a title-only body that becomes the name", `{"type":"memo","markdown":"# Monday"}`, "Monday"},
+	} {
+		t.Run(tc.name+" skips the default", func(t *testing.T) {
+			// given
+			fx := newMemoFixture(t, "tpl-weekly")
+			applied, captured := fx.expectCreateCapture("newObj", 4)
+			fx.expectEtagRead("newObj")
+
+			// when
+			result, err := fx.CreateObject(context.Background(), testSpaceId, []byte(tc.body), false, false)
+
+			// then
+			require.NoError(t, err)
+			assert.Empty(t, *applied, "a body the title lift emptied is still the caller's body")
+			assert.Nil(t, result.Template)
+			assert.Empty(t, snapshotTexts(*captured))
+			assert.Equal(t, tc.wantName, pbtypes.GetString((*captured).Details, bundle.RelationKeyName.String()))
+			require.Len(t, result.Warnings, 1, "the title notice, and nothing about a template")
+			assert.Equal(t, "/markdown[0]", result.Warnings[0].Path, "the title notice")
+		})
+
+		t.Run(tc.name+" skips the default on a dry run too", func(t *testing.T) {
+			// given
+			fx := newMemoFixture(t, "tpl-weekly")
+
+			// when
+			result, err := fx.CreateObject(context.Background(), testSpaceId, []byte(tc.body), true, false)
+
+			// then
+			require.NoError(t, err)
+			assert.Nil(t, result.Template)
+			require.Len(t, result.Warnings, 1)
+			assert.Equal(t, "/markdown[0]", result.Warnings[0].Path, "the title notice")
+		})
+	}
+
+	t.Run("a create without a body still starts from the type's default", func(t *testing.T) {
+		// given
+		fx := newMemoFixture(t, "tpl-weekly")
+		applied := fx.expectCreateWithTemplate("newObj", 4)
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","name":"Monday"}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, "tpl-weekly", *applied)
+		require.NotNil(t, result.Template)
+		assert.Equal(t, "type_default", result.Template.Source)
+		assert.False(t, result.Template.Combined)
+	})
+
+	t.Run("an empty blocks array is no body, so the default applies", func(t *testing.T) {
+		// given
+		fx := newMemoFixture(t, "tpl-weekly")
+		applied := fx.expectCreateWithTemplate("newObj")
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","properties":{"name":"Monday"},"blocks":[]}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, "tpl-weekly", *applied)
+		require.NotNil(t, result.Template)
+	})
+
+	t.Run("an empty blocks array with none starts from nothing, where without it the default applies", func(t *testing.T) {
+		// given — the empty array is no body, so only the word none keeps
+		// the default off
+		fx := newMemoFixture(t, "tpl-weekly")
+		applied := fx.expectCreateWithTemplate("newObj")
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","template":"none","properties":{"name":"Monday"},"blocks":[]}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, *applied)
+		assert.Nil(t, result.Template)
+	})
+
+	t.Run("a template the body names still applies, the body after its blocks", func(t *testing.T) {
+		// given — the named template is not the default
+		fx := newMemoFixture(t, "tpl-weekly")
+		applied, captured := fx.expectCreateCapture("newObj", 4)
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","name":"Monday","template":"tpl-daily","markdown":"## Notes"}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, "tpl-daily", *applied)
+		assert.Equal(t, []string{"Notes"}, snapshotTexts(*captured))
+		require.NotNil(t, result.Template)
+		assert.Equal(t, "tpl-daily", result.Template.Id)
+		assert.Equal(t, "request", result.Template.Source)
+		assert.True(t, result.Template.Combined)
+	})
+
+	t.Run("none with a body starts from the body, as before", func(t *testing.T) {
+		// given
+		fx := newMemoFixture(t, "tpl-weekly")
+		applied, captured := fx.expectCreateCapture("newObj", 0)
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","name":"Monday","template":"none","markdown":"## Notes"}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, *applied)
+		assert.Equal(t, []string{"Notes"}, snapshotTexts(*captured))
+		assert.Nil(t, result.Template)
+	})
+
+	t.Run("a stale default is not warned about when a body skipped it", func(t *testing.T) {
+		// given — the default points at a template that is gone; a create
+		// that never consults it has nothing to warn about
+		fx := newMemoFixture(t, "tpl-gone")
+		applied := fx.expectCreateWithTemplate("newObj")
+		fx.expectEtagRead("newObj")
+
+		// when
+		result, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"memo","name":"Monday","markdown":"## Notes"}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, *applied)
+		assert.Nil(t, result.Template)
+		assert.Empty(t, result.Warnings)
 	})
 }
 
@@ -1402,10 +1687,16 @@ func TestCreateObjectMarkdownTitleRoundFour(t *testing.T) {
 		assert.Empty(t, result.Warnings)
 	})
 
-	t.Run("a bundled note this space has not installed is exempt too", func(t *testing.T) {
-		// given — no store row for `note`, so the layout comes from the
-		// bundle the create is about to install
+	t.Run("the built-in note is exempt too", func(t *testing.T) {
+		// given — the space has the built-in note, whose layout has no title
 		fx := newV2Fixture(t)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                domain.String("drv-ot-note"),
+			bundle.RelationKeyUniqueKey:         domain.String("ot-note"),
+			bundle.RelationKeyApiObjectKey:      domain.String("note"),
+			bundle.RelationKeyName:              domain.String("Note"),
+			bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_note)),
+		})
 		captured := fx.expectCreate("newObj")
 		fx.expectEtagRead("newObj")
 
@@ -1540,10 +1831,10 @@ func TestCreateObjectMarkdownTitleRoundFive(t *testing.T) {
 }
 
 func TestListTemplatesAcceptsTheTypesCreateAccepts(t *testing.T) {
-	t.Run("a bundled type this space has not installed lists its templates", func(t *testing.T) {
-		// given — the create path derives the id; a listing that refused
-		// would hide templates a create would then accept
+	t.Run("a built-in type the space has lists its templates", func(t *testing.T) {
+		// given
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addTemplateType(t)
 		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
 
@@ -1555,5 +1846,38 @@ func TestListTemplatesAcceptsTheTypesCreateAccepts(t *testing.T) {
 		require.Len(t, rows, 1)
 		assert.Equal(t, "tpl-task", rows[0].Id)
 		assert.Equal(t, 1, total)
+	})
+
+	t.Run("a built-in type the space does not have is refused, as create refuses it", func(t *testing.T) {
+		// given — a template row exists at the id task would derive; the
+		// space has no task, and create with it is refused
+		fx := newV2Fixture(t)
+		fx.addTemplateType(t)
+		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
+
+		// when
+		_, _, _, err := fx.ListTemplates(context.Background(), testSpaceId, "task", 0, 25)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "type", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `"task" is the built-in type "Task", which this space does not have`)
+	})
+
+	t.Run("a system type without a row still lists its templates", func(t *testing.T) {
+		// given — page is the system's own: every space has it, indexed or not
+		fx := newV2Fixture(t)
+		fx.addTemplateType(t)
+		fx.addTemplate(t, "tpl-page", "Weekly page", "drv-ot-page")
+
+		// when
+		rows, _, _, err := fx.ListTemplates(context.Background(), testSpaceId, "page", 0, 25)
+
+		// then
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, "tpl-page", rows[0].Id)
 	})
 }

@@ -27,6 +27,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -197,19 +198,51 @@ func (s *Service) updateTypeOps(ctx context.Context, spaceId string, typeObject 
 		return nil, err
 	}
 
-	resolvers := s.newCreatingResolvers(ctx, spaceId, dryRun, createMissingOptions)
 	// the echo baseline: an entry the type ALREADY references resolves as an
 	// identity even when its relation was removed from the space, so a batch
 	// that names one is not forced to delete the reference
 	before := s.recommendedRelationIds(spaceId, typeObject.Id)
-	resolvers.echoPropertyIds = before
-	resolvers.rememberCorpses(s.referencedCorpses(spaceId, before))
-	if err := plan.mint(resolvers); err != nil {
+	newResolvers := func(dryRun bool) (*creatingResolvers, error) {
+		resolvers := s.newCreatingResolvers(ctx, spaceId, dryRun, createMissingOptions)
+		resolvers.echoPropertyIds = before
+		resolvers.rememberCorpses(s.referencedCorpses(spaceId, before))
+		if err := plan.mint(resolvers); err != nil {
+			return nil, err
+		}
+		if err := s.applyDeclaredOptionsAt(optionDefs, resolvers,
+			func(i int) string { return optionPaths[i] + "/options" }); err != nil {
+			return nil, err
+		}
+		return resolvers, nil
+	}
+	// the view half, checked before the first write: the view ops run on a
+	// private copy of the type against the batch's planned properties and
+	// options (a dry-run resolver's plan), so a batch the real run would
+	// refuse at its view half creates and writes nothing. View ops alone are
+	// one mutation that fails whole — but with consent, the option names
+	// their filters carry are created before it (resolveViewOpOptions), so
+	// then they are checked first too.
+	writesFirst := plan.touchedLists || len(plan.mints) > 0 || len(optionDefs) > 0 || createMissingOptions
+	if !dryRun && writesFirst && len(plan.viewOps) > 0 {
+		preview, err := newResolvers(true)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.previewTypeViewOps(ctx, spaceId, typeObject.Id, plan, preview); err != nil {
+			return nil, err
+		}
+	}
+	resolvers, err := newResolvers(dryRun)
+	if err != nil {
 		return nil, err
 	}
-	if err := s.applyDeclaredOptionsAt(optionDefs, resolvers,
-		func(i int) string { return optionPaths[i] + "/options" }); err != nil {
-		return nil, err
+	if !dryRun && len(plan.viewOps) > 0 {
+		// the option names the view ops' filters and sort orders carry, as
+		// the object channel resolves them: before the writes, created only
+		// with consent (a dry run previews them in previewTypeViewOps)
+		if err := s.resolveViewOpOptions(plan, resolvers); err != nil {
+			return nil, err
+		}
 	}
 
 	result := &v2model.CreateResult{Id: typeObject.Id, Key: typeKey, Created: resolvers.created()}
@@ -229,6 +262,12 @@ func (s *Service) updateTypeOps(ctx context.Context, spaceId string, typeObject 
 		return nil, err
 	}
 
+	if dryRun && len(plan.viewOps) > 0 {
+		// the view half, previewed on the dry run's own plan
+		if err := s.previewTypeViewOps(ctx, spaceId, typeObject.Id, plan, resolvers); err != nil {
+			return nil, err
+		}
+	}
 	if dryRun {
 		result.Warnings = append(result.Warnings, typePruneWarnings(prune, "/ops", s.servedKeySpeller(spaceId), true)...)
 		result.DryRun = true
@@ -277,6 +316,61 @@ func (s *Service) updateTypeOps(ctx context.Context, spaceId string, typeObject 
 		result.Etag = ComputeEtag(read.Heads)
 	}
 	return result, nil
+}
+
+// previewTypeViewOps runs the view family on a private copy of the type's
+// live state with a dry-run resolver, committing nothing: the refusal the
+// real run would give, before the batch writes anything.
+func (s *Service) previewTypeViewOps(ctx context.Context, spaceId, typeId string, plan *typeOpsPlan, resolvers *creatingResolvers) error {
+	if err := s.resolveViewOpOptions(plan, resolvers); err != nil {
+		return err
+	}
+	read, err := s.reader.ReadObject(ctx, spaceId, typeId)
+	if err != nil {
+		return mapReadError(spaceId, typeId, err)
+	}
+	edit, err := editFromRead(typeId, read)
+	if err != nil {
+		return err
+	}
+	// the real run prunes the removed properties' columns before its view
+	// half (pruneTypeDataviewColumns), so the preview's views lose them too
+	if keys := plan.removedKeys(); len(keys) > 0 {
+		if block := typeDataviewBlock(edit.State); block != nil {
+			edited := block.Copy()
+			dv := edited.Model().GetDataview()
+			template.PruneTypeDataviewColumns(dv, keys)
+			for _, key := range keys {
+				template.DropUnreferencedTypeDataviewLink(dv, key)
+			}
+			edit.State.Set(edited)
+		}
+	}
+	applier := newV2StateApplier(s, spaceId, typeId, model.SmartBlockType_STType, edit.State, resolvers, errKeysFor(ctx))
+	for i, raw := range plan.viewOps {
+		if err := applier.applyAt(raw, plan.viewPaths[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// resolveViewOpOptions resolves the option names the batch's view ops carry
+// in filters and custom sort orders (prewarmViewOptionValues): an existing or
+// planned option resolves, a new name is created only with consent (a dry
+// run plans it), and anything else is refused here.
+func (s *Service) resolveViewOpOptions(plan *typeOpsPlan, resolvers *creatingResolvers) error {
+	for i, raw := range plan.viewOps {
+		var probe struct {
+			Op  string                     `json:"op"`
+			Set map[string]json.RawMessage `json:"set"`
+		}
+		if json.Unmarshal(raw, &probe) != nil || (probe.Op != "insert_view" && probe.Op != "update_view") {
+			continue
+		}
+		s.prewarmViewOptionValues(probe.Set, plan.viewPaths[i]+".set", resolvers, nil)
+	}
+	return resolvers.err()
 }
 
 // applyTypeViewOps runs the view family against the type's own dataview,
@@ -348,10 +442,14 @@ func (s *Service) planTypeOps(spaceId, typeId string, ops []json.RawMessage, ent
 				v2model.Issue{Path: opPath + "/op", Message: "missing op",
 					Hint: "allowed ops: " + strings.Join(v2TypeOpNames, ", ")})
 		default:
-			err = v2model.ValidationFailed(fmt.Sprintf("unknown op %q on a type", probe.Op),
-				v2model.Issue{Path: opPath + "/op",
-					Message: fmt.Sprintf("a type takes %s", strings.Join(v2TypeOpNames, ", ")),
-				}.Hintf("blocks, views and property values are edited on the object surface through %s", v2model.NewRef(v2model.OpPatchObject, "space_id", spaceId)))
+			issue := v2model.Issue{Path: opPath + "/op",
+				Message: fmt.Sprintf("a type takes %s", strings.Join(v2TypeOpNames, ", ")),
+			}.Hintf("blocks, views and property values are edited on the object surface through %s", v2model.NewRef(v2model.OpPatchObject, "space_id", spaceId))
+			if !slices.Contains(v2OpNames, probe.Op) {
+				// an object op is refused for its surface, not as a typo
+				issue = enumIssue(opPath+"/op", probe.Op, "a type op", v2TypeOpNames, issue)
+			}
+			err = v2model.ValidationFailed(fmt.Sprintf("unknown op %q on a type", probe.Op), issue)
 		}
 		if err != nil {
 			return nil, err
@@ -440,6 +538,15 @@ func (s *Service) planAddProperty(plan *typeOpsPlan, raw json.RawMessage, opPath
 	// on the bundled key with the wrong format — derived from that key, so
 	// every device resolves it and no v2 call undoes it. The whole-type body
 	// refuses the same request one door over (validateTypePropertyFormats).
+	// A built-in the space does not have is no existing property: the op
+	// declares one of the space's own, with the format it states.
+	if resolved && absentBuiltInProperty(entries, entry.Key) {
+		if op.Format == "" && pending == nil {
+			// no format to declare it with, and none is guessed
+			return formatlessAbsentBuiltInError(op.Property, opPath+"/property")
+		}
+		resolved = false
+	}
 	if resolved && op.Format != "" && entry.Format != declared {
 		return v2model.ValidationFailed("property format conflict",
 			v2model.Issue{Path: opPath + "/format",
@@ -672,9 +779,10 @@ func (p typePlacement) validate(opPath string, required bool) error {
 	}
 	if p.position != "" && p.position != "first" && p.position != "last" {
 		return v2model.ValidationFailed("unknown position",
-			v2model.Issue{Path: opPath + "/position",
-				Message: fmt.Sprintf("%q is not a position", p.position),
-				Hint:    `position is "first" or "last"`})
+			positionIssue(opPath+"/position", p.position,
+				v2model.Issue{Path: opPath + "/position",
+					Message: fmt.Sprintf("%q is not a position", p.position),
+					Hint:    `position is "first" or "last"`}))
 	}
 	return nil
 }
@@ -701,9 +809,10 @@ func typeOpSection(raw json.RawMessage, opPath string) (section string, stated b
 		}
 	}
 	return "", false, v2model.ValidationFailed("unknown section",
-		v2model.Issue{Path: opPath + "/section",
-			Message: fmt.Sprintf("%q is not a section this channel writes", name),
-			Hint:    "use " + strings.Join(v2TypeAuthorableSections, " or ") + ", or null for the plain field list"})
+		enumIssue(opPath+"/section", name, "a section this channel writes", v2TypeAuthorableSections,
+			v2model.Issue{Path: opPath + "/section",
+				Message: fmt.Sprintf("%q is not a section this channel writes", name),
+				Hint:    "use " + strings.Join(v2TypeAuthorableSections, " or ") + ", or null for the plain field list"}))
 }
 
 //

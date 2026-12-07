@@ -27,7 +27,7 @@ func collectKeysFromVariants(variants []*storage.FileInfo) map[string]string {
 }
 
 func (s *service) getFileVariantBySourceChecksum(ctx context.Context, mill string, sourceChecksum string, options string) (*existingFile, error) {
-	recs, err := s.objectStore.QueryCrossSpace(ctx, database.Query{
+	rec, err := s.objectStore.QueryCrossSpaceFirst(ctx, database.Query{
 		Filters: []database.FilterRequest{
 			{
 				RelationKey: bundle.RelationKeyFileVariantMills,
@@ -52,16 +52,15 @@ func (s *service) getFileVariantBySourceChecksum(ctx context.Context, mill strin
 				Value:       domain.Bool(true),
 			},
 		},
-		Limit: 1,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query file by source checksum: %w", err)
 	}
-	if len(recs) == 0 {
+	if rec == nil {
 		return nil, fmt.Errorf("variant not found")
 	}
 
-	variants, err := filemodels.GetFileInfosFromDetails(recs[0].Details)
+	variants, err := filemodels.GetFileInfosFromDetails(rec.Details)
 	for _, info := range variants {
 		if info.Path == filemodels.OriginalImagePath {
 			if pbtypes.GetInt64(info.Meta, "height") == 0 {
@@ -78,13 +77,13 @@ func (s *service) getFileVariantBySourceChecksum(ctx context.Context, mill strin
 		return nil, fmt.Errorf("get file info from details: %w", err)
 	}
 	return &existingFile{
-		fileId:   domain.FileId(recs[0].Details.GetString(bundle.RelationKeyFileId)),
+		fileId:   domain.FileId(rec.Details.GetString(bundle.RelationKeyFileId)),
 		variants: variants,
 	}, nil
 }
 
 func (s *service) getFileVariantByChecksum(ctx context.Context, mill string, variantChecksum string) (*existingFile, *storage.FileInfo, error) {
-	recs, err := s.objectStore.QueryCrossSpace(ctx, database.Query{
+	rec, err := s.objectStore.QueryCrossSpaceFirst(ctx, database.Query{
 		Filters: []database.FilterRequest{
 			{
 				RelationKey: bundle.RelationKeyFileVariantMills,
@@ -104,23 +103,22 @@ func (s *service) getFileVariantByChecksum(ctx context.Context, mill string, var
 				Value:       domain.Bool(true),
 			},
 		},
-		Limit: 1,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("query file by variant checksum: %w", err)
 	}
-	if len(recs) == 0 {
+	if rec == nil {
 		return nil, nil, fmt.Errorf("variant not found")
 	}
 
-	variants, err := filemodels.GetFileInfosFromDetails(recs[0].Details)
+	variants, err := filemodels.GetFileInfosFromDetails(rec.Details)
 	if err != nil {
 		return nil, nil, fmt.Errorf("get file info from details: %w", err)
 	}
 	for _, info := range variants {
 		if info.Mill == mill && info.Checksum == variantChecksum {
 			return &existingFile{
-				fileId:   domain.FileId(recs[0].Details.GetString(bundle.RelationKeyFileId)),
+				fileId:   domain.FileId(rec.Details.GetString(bundle.RelationKeyFileId)),
 				variants: variants,
 			}, info, nil
 		}

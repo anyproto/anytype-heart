@@ -18,12 +18,14 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/editor/template"
 	"github.com/anyproto/anytype-heart/core/block/import/common"
 	"github.com/anyproto/anytype-heart/core/block/object/objectcreator"
+	"github.com/anyproto/anytype-heart/core/block/object/objectcreator/mock_objectcreator"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/domain/objectorigin"
 	"github.com/anyproto/anytype-heart/core/relationutils/mock_relationutils"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	coresb "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+	"github.com/anyproto/anytype-heart/space/clientspace"
 	"github.com/anyproto/anytype-heart/space/clientspace/mock_clientspace"
 	"github.com/anyproto/anytype-heart/space/mock_space"
 )
@@ -502,5 +504,35 @@ func TestObjectCreator_replaceInCollection(t *testing.T) {
 		// then
 		finalObjects := st.GetStoreSlice(template.CollectionStoreKey)
 		assert.Equal(t, []string{newID1}, finalObjects)
+	})
+}
+
+// An import reproduces the identities of its source, so the built-ins it
+// references are installed under the explicit keep-identity policy and not
+// under the default guard.
+func TestObjectCreator_installBundledRelationsAndTypes(t *testing.T) {
+	t.Run("built-ins of an import are installed with the keep-identity policy", func(t *testing.T) {
+		// given
+		installer := mock_objectcreator.NewMockService(t)
+		spc := mock_clientspace.NewMockSpace(t)
+		spaces := mock_space.NewMockService(t)
+		spaces.EXPECT().Get(mock.Anything, "space").Return(spc, nil)
+		want := []string{bundle.RelationKeyAuthor.BundledURL(), bundle.TypeKeyBook.BundledURL()}
+		var gotPolicies []domain.BundledInstallPolicy
+		installer.EXPECT().InstallBundledObjects(mock.Anything, spc, want).RunAndReturn(
+			func(ctx context.Context, _ clientspace.Space, _ []string) ([]string, []*domain.Details, error) {
+				gotPolicies = append(gotPolicies, domain.BundledInstallPolicyFromContext(ctx))
+				return nil, nil, nil
+			}).Once()
+		creator := &ObjectCreator{spaceService: spaces, objectCreator: installer}
+
+		// when
+		err := creator.installBundledRelationsAndTypes(context.Background(), "space",
+			[]domain.RelationKey{bundle.RelationKeyAuthor, "68b1c0aa4e1f0d0011223344"},
+			[]domain.TypeKey{bundle.TypeKeyBook})
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, []domain.BundledInstallPolicy{domain.KeepBundledIdentity}, gotPolicies)
 	})
 }

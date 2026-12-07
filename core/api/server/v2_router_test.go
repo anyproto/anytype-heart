@@ -82,6 +82,7 @@ func newV2ServerFixture(t *testing.T) *fixture {
 		widgetsMock:          widgetsMock,
 		objectStore:          store,
 		readerMock:           readerMock,
+		creatorMock:          creatorMock,
 		objectSearchMock:     objectSearchMock,
 	}
 }

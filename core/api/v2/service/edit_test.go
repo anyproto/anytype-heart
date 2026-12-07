@@ -3271,7 +3271,7 @@ func TestInvalidPayloadErrorAddressesTheCallersField(t *testing.T) {
 			"/blocks/0", "ops[0].set", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			apiErr := v2Err(t, invalidPayloadError(tt.base, tt.scaffold, tt.sent, codecErr(tt.path)))
+			apiErr := v2Err(t, invalidPayloadError(tt.base, tt.scaffold, tt.sent, codecErr(tt.path), nil))
 
 			require.Len(t, apiErr.Issues, 1)
 			assert.Equal(t, tt.wantPath, apiErr.Issues[0].Path)

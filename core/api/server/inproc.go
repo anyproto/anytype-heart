@@ -26,6 +26,8 @@ import (
 	"io"
 	"net/http"
 	"sync"
+
+	"github.com/anyproto/anytype-heart/core/api/wrapper"
 )
 
 // InProcessBaseURL is the base URL a client over the in-process transport
@@ -34,9 +36,10 @@ import (
 const InProcessBaseURL = "http://127.0.0.1"
 
 // inProcessRemoteAddr is the RemoteAddr stamped on every in-process
-// request: the write rate limiter keys on it, and loopback is the honest
-// answer — an /mcp caller is a loopback caller and shares the budget with
-// the other loopback callers by design.
+// request: loopback is the honest answer, since an /mcp caller is a
+// loopback caller. The write rate limiter does not key on it: the inner
+// call carries the caller's key, and its writes draw on that key's budget,
+// the one the key's direct /v1 and /v2 writes draw on too.
 const inProcessRemoteAddr = "127.0.0.1:0"
 
 // InProcessMaxResponseBytes caps one buffered response. It equals the
@@ -76,12 +79,14 @@ type inProcessTransport struct {
 // runs.
 func (t *inProcessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	// the two refusals before a handler starts are marked so: the client
+	// then knows nothing ran
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("in-process api: %w", err)
+		return nil, wrapper.NotDispatched(fmt.Errorf("in-process api: %w", err))
 	}
 	handler, err := t.resolve()
 	if err != nil {
-		return nil, fmt.Errorf("in-process api: %w", err)
+		return nil, wrapper.NotDispatched(fmt.Errorf("in-process api: %w", err))
 	}
 	served := req.Clone(ctx)
 	served.RemoteAddr = inProcessRemoteAddr

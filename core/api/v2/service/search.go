@@ -126,22 +126,40 @@ func (s *Service) SearchObjects(ctx context.Context, spaceId string, req v2model
 		return nil, 0, false, nil, err
 	}
 
-	records, total, err := s.runSearchQuery(spaceId, plan, offset, limit)
+	var typeRows []v2model.ObjectRow
+	if servesTypeRows(req) {
+		// a single space: a failed read of its types is the search's error
+		if typeRows, _, err = s.matchingTypeRows(ctx, req.Query, spaceId, []spaceRef{{id: spaceId}}); err != nil {
+			return nil, 0, false, nil, err
+		}
+	}
+	typePage, objectOffset, objectLimit := typeRowsPage(typeRows, offset, limit)
+
+	records, objectTotal, err := s.runSearchQuery(spaceId, plan, objectOffset, objectLimit)
 	if err != nil {
 		return nil, 0, false, nil, err
+	}
+	if len(typeRows) > 0 && len(records) > objectLimit {
+		// a page the type rows fill asks the full-text query for no object,
+		// and the query still reads its one-record lookahead: total learns
+		// from it that object rows follow, the page does not serve it
+		records = records[:objectLimit]
 	}
 
 	builder, err := s.newSearchRowBuilder(spaceId, req.Fields)
 	if err != nil {
 		return nil, 0, false, nil, err
 	}
-	rows := make([]v2model.ObjectRow, 0, len(records))
+	rows := make([]v2model.ObjectRow, 0, len(typePage)+len(records))
+	rows = append(rows, typePage...)
 	for _, record := range records {
 		rows = append(rows, builder.row(record))
 	}
+	total := len(typeRows) + objectTotal
 	// a store read: it never waits for a loading space, it says so
 	warnings := slices.Concat(plan.warnings, s.LoadingSpaceWarnings(ctx, spaceId))
-	return rows, total, offset+len(records) < total, warnings, nil
+	// offset+len(rows) < total, spelled so an offset near MaxInt cannot wrap
+	return rows, total, offset < total-len(rows), warnings, nil
 }
 
 // runSearchQuery executes one space's plan with C10 pagination. Full-text
@@ -164,7 +182,9 @@ func (s *Service) runSearchQuery(spaceId string, plan *searchPlan, offset, limit
 			TextQuery: plan.textQuery,
 			Filters:   plan.filters,
 			Sorts:     sorts,
-			Limit:     offset + limit + 1,
+			// saturating: an offset near MaxInt must not wrap to a negative
+			// limit, which the store reads as unbounded
+			Limit: saturatingAdd(saturatingAdd(offset, limit), 1),
 		})
 		if err != nil {
 			return nil, 0, fmt.Errorf("search space %s: %w", spaceId, err)
@@ -707,13 +727,25 @@ func parseSearchFilter(filter string, opts filterstring.Options, advertised []st
 // with the property it belongs to.
 var filterNoOptionMessage = regexp.MustCompile(`^property "([^"]+)" has no option named`)
 
+// unexpectedBareWordPrefix opens the parser's verdict on an unquoted word
+// in a value position.
+const unexpectedBareWordPrefix = "unexpected bare word "
+
+// bareWordInstruction is the repair for a bare word in a value position:
+// the compact form's writing rules, each a way a bare word arises.
+const bareWordInstruction = "quote text values, write a date preset as a call like currentWeek(), join conditions with AND or OR, and separate list items with commas"
+
 // filterStringError maps a filterstring parse error to the C6 shape: one
 // issue at /filter carrying the offset-addressed message and a hint with the
 // reference the fault calls for (F6). The parser is a library that knows no
 // space and no operation table — it composes a did-you-mean and spells a
 // raw route for the fallback — so the hint is re-composed here: an unknown
 // key points at the property list, an unknown option name at the option
-// list, and every other parse error at the grammar.
+// list, and every other parse error at the grammar. A bare word in a value
+// position gets the compact form's writing rules as its instruction
+// (bareWordInstruction): which of them the caller broke — a text value left
+// unquoted, a preset written without its call, a missing AND or comma — is
+// the caller's to see, so no rewrite of the filter is offered.
 func filterStringError(spaceId string, err error) error {
 	var pe *filterstring.Error
 	if !errors.As(err, &pe) {
@@ -750,6 +782,9 @@ func filterStringError(spaceId string, err error) error {
 	} else if before, after, found := strings.Cut(guess, "? — "); found {
 		guess, steer = before+"?", after
 	}
+	if strings.HasPrefix(pe.Message, unexpectedBareWordPrefix) {
+		steer = bareWordInstruction
+	}
 	text := repair.Text
 	if guess != "" {
 		text = guess + " — if not, " + text
@@ -775,8 +810,10 @@ func mapFilterCodecError(err error, fromString bool) error {
 		if fromString {
 			path = "/filter"
 		}
-		issues = append(issues, v2model.Issue{Path: path, Message: iss.Message}.
-			Hintf("the filter node shape is on %s", v2model.RefGetSchema("filters")))
+		// the codec's unknown-condition verdict names the value refused, so
+		// it gets its did-you-mean without the filters at hand
+		issues = append(issues, enumTipIssue(v2model.Issue{Path: path, Message: iss.Message}.
+			Hintf("the filter node shape is on %s", v2model.RefGetSchema("filters")), nil))
 	}
 	return v2model.ValidationFailed("invalid filters", issues...)
 }
@@ -1221,6 +1258,8 @@ var relevanceSorts = database.WithIdTieBreak([]database.SortRequest{{
 // GlobalSearchObjects resolves names per space, then uses one-shot cross-space
 // search. Spaces with the same resolved filters and sorts share a query, so full-text
 // normally runs once across the account. total is a lower bound when clipped.
+// A text query's matching types lead the rows and count toward total, offset
+// and limit (typeRowsPage), as on the space search.
 func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchRequest, offset, limit int) ([]v2model.ObjectRow, int, bool, []v2model.Issue, error) {
 	if err := validateSearchShape(req); err != nil {
 		return nil, 0, false, nil, err
@@ -1243,7 +1282,7 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 		total    int
 		warnings []v2model.Issue
 		firstErr error
-		resolved int
+		resolved []spaceRef
 	)
 	var groups []*globalQueryGroup
 	need := offset + limit
@@ -1281,7 +1320,7 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 			}
 			return nil, 0, false, nil, err
 		}
-		resolved++
+		resolved = append(resolved, space)
 		// every space's candidates and the merge below share one total order
 		sorts := database.WithIdTieBreak(plan.sorts)
 		var group *globalQueryGroup
@@ -1298,18 +1337,34 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 		group.spaceIds = append(group.spaceIds, space.id)
 		warnings = append(warnings, plan.warnings...)
 	}
-	if resolved == 0 && firstErr != nil && !hasUnloadedSpaces {
+	if len(resolved) == 0 && firstErr != nil && !hasUnloadedSpaces {
 		// the request resolved nowhere — the per-space error is the answer,
 		// not an empty result
 		return nil, 0, false, nil, firstErr
 	}
+	// the types whose names match lead the rows, over the spaces the
+	// objects' query runs on; the objects fill what the page has left. A
+	// space whose types could not be read makes the result partial, which
+	// the incomplete-results warning says, as for a skipped store
+	var typeRows []v2model.ObjectRow
+	if servesTypeRows(req) {
+		var typesIncomplete bool
+		if typeRows, typesIncomplete, err = s.matchingTypeRows(ctx, req.Query, "", resolved); err != nil {
+			return nil, 0, false, nil, err
+		}
+		if typesIncomplete {
+			warnings = append(warnings, incompleteSearchIssue())
+		}
+	}
+	typePage, objectOffset, objectLimit := typeRowsPage(typeRows, offset, limit)
+	objectNeed := objectOffset + objectLimit
 	fulltext := req.Query != ""
 	for _, group := range groups {
 		// a full-text group is cut in relevance order, deep enough for the
 		// head the merge orders by the requested sorts
-		sorts, groupLimit := group.sorts, need+1
+		sorts, groupLimit := group.sorts, objectNeed+1
 		if fulltext {
-			sorts, groupLimit = relevanceSorts, max(need, globalFulltextHead)+1
+			sorts, groupLimit = relevanceSorts, max(objectNeed, globalFulltextHead)+1
 		}
 		// the request is proto, which has no form for the id tie-break: ctx
 		// carries it to the store
@@ -1339,7 +1394,8 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 	case len(groups) > 1:
 		s.mergeGlobalGroups(merged, func(record globalRecord) []database.SortRequest { return record.group.sorts })
 	}
-	page := merged[minInt(offset, len(merged)):minInt(need, len(merged))]
+	page := merged[minInt(objectOffset, len(merged)):minInt(objectNeed, len(merged))]
+	total += len(typeRows)
 
 	// the row's space_id field is served in the §8.35 short form, minted over
 	// the SAME visible set the fan-out ran on — a global-search row is the
@@ -1349,7 +1405,8 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 		shortRefs[space.id] = space.short
 	}
 	builders := map[string]*objectRowBuilder{}
-	rows := make([]v2model.ObjectRow, 0, len(page))
+	rows := make([]v2model.ObjectRow, 0, len(typePage)+len(page))
+	rows = append(rows, typePage...)
 	for _, entry := range page {
 		builder, ok := builders[entry.spaceId]
 		if !ok {

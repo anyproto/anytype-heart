@@ -809,6 +809,53 @@ func (_c *MockWallet_UpdateAppLinkGrant_Call) RunAndReturn(run func(string, *wal
 	return _c
 }
 
+// UpdateAppLinkLastUsed provides a mock function with given fields: appHash, lastUsedAt
+func (_m *MockWallet) UpdateAppLinkLastUsed(appHash string, lastUsedAt int64) error {
+	ret := _m.Called(appHash, lastUsedAt)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateAppLinkLastUsed")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(string, int64) error); ok {
+		r0 = rf(appHash, lastUsedAt)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockWallet_UpdateAppLinkLastUsed_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateAppLinkLastUsed'
+type MockWallet_UpdateAppLinkLastUsed_Call struct {
+	*mock.Call
+}
+
+// UpdateAppLinkLastUsed is a helper method to define mock.On call
+//   - appHash string
+//   - lastUsedAt int64
+func (_e *MockWallet_Expecter) UpdateAppLinkLastUsed(appHash interface{}, lastUsedAt interface{}) *MockWallet_UpdateAppLinkLastUsed_Call {
+	return &MockWallet_UpdateAppLinkLastUsed_Call{Call: _e.mock.On("UpdateAppLinkLastUsed", appHash, lastUsedAt)}
+}
+
+func (_c *MockWallet_UpdateAppLinkLastUsed_Call) Run(run func(appHash string, lastUsedAt int64)) *MockWallet_UpdateAppLinkLastUsed_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockWallet_UpdateAppLinkLastUsed_Call) Return(_a0 error) *MockWallet_UpdateAppLinkLastUsed_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockWallet_UpdateAppLinkLastUsed_Call) RunAndReturn(run func(string, int64) error) *MockWallet_UpdateAppLinkLastUsed_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockWallet creates a new instance of MockWallet. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockWallet(t interface {

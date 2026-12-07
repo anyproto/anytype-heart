@@ -586,7 +586,7 @@ func (r *Runner) runCreateType(ctx context.Context, session *Session, args map[s
 			// model told only "the type was NOT created" has no way to know
 			// whether re-running duplicates them (it does not — a re-run
 			// reuses what is there)
-			return nil, suffixToolError(err, mintResidueNote(minted))
+			return nil, suffixToolError(err, residueNote(err, minted))
 		}
 		if key == "" {
 			// An empty stored slug is an authoritative server outcome, not a
@@ -611,7 +611,7 @@ func (r *Runner) runCreateType(ctx context.Context, session *Session, args map[s
 		// distinct from the pre-flight's failure, which leaves NOTHING: by
 		// here the mints above are permanent, and the two used to read
 		// identically
-		return nil, suffixToolError(createTypeNameRepair(name, err), mintResidueNote(minted))
+		return nil, suffixToolError(createTypeNameRepair(name, err), residueNote(err, minted))
 	}
 	return createTypeReceipt(name, plans, result, false), nil
 }
@@ -652,6 +652,16 @@ func (r *Runner) createTypeRequest(ctx context.Context, session *Session, spaceI
 		return nil, err
 	}
 	return &result, nil
+}
+
+// residueNote is mintResidueNote for a failed write: when that write got
+// no answer, its own text says it may yet be applied, so "nothing was
+// created" is no longer known.
+func residueNote(err error, minted []string) string {
+	if len(minted) == 0 && unconfirmedWrite(err) {
+		return ""
+	}
+	return mintResidueNote(minted)
 }
 
 // mintResidueNote names the properties this call created before it failed.
@@ -739,9 +749,10 @@ func prefixToolError(err error, format string, a ...any) error {
 //
 // The bundled case is the one worth spelling out, and it is not rare: a
 // dozen everyday type names (Recipe, Book, Movie, Project, Contact…) are
-// reserved by the bundle and absent from every listing until something uses
-// them. The repair is the discovery: `create` with that type name installs
-// the built-in type on first use, which is what the caller wanted anyway.
+// reserved by the bundle whether or not the space has the type, and nothing
+// adds a built-in type to a space. What is reserved is the KEY; this tool
+// derives the key from the name, so here the repair is the listing of what
+// the space has and a different name for a type of the caller's own.
 func createTypeNameRepair(name string, err error) error {
 	var te *ToolError
 	if !errors.As(err, &te) || te.Status != http.StatusBadRequest {
@@ -766,8 +777,17 @@ func createTypeNameRepair(name string, err error) error {
 
 	// the bundled wording is the server's; the fallback below is correct for
 	// either case, so a reworded server message degrades rather than breaks
-	if strings.Contains(te.Text, "bundled type") {
-		te.Text += fmt.Sprintf(" — the built-in type %q already exists: use it as it is (create with type %q installs it on first use, and describe then lists its properties). Pick a different name if you need a type of your own.", name, name)
+	if strings.Contains(te.Text, "built-in type") || strings.Contains(te.Text, "bundled type") {
+		// the server's repair names type_settings.api_key, an argument this
+		// tool does not take: here the key comes from the name alone, so
+		// only the different-name repair below is offered
+		for i := range te.Issues {
+			if hint := te.Issues[i].Hint; te.Issues[i].Path == "/properties/name" && hint != "" {
+				te.Text = strings.Replace(te.Text, " ("+hint+")", "", 1)
+				te.Issues[i].Hint = ""
+			}
+		}
+		te.Text += fmt.Sprintf(" — the name %q gives the key of a built-in type, which stays reserved whether or not this space has that type: run list_types to see the types the space has, and pick a different name for a type of your own (this tool derives the key from the name).", name)
 		return te
 	}
 	te.Text += fmt.Sprintf(" — a type named %q is already in this space: run describe on it to see its properties, or pick a different name. This surface cannot rename or delete a type.", name)

@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/didip/tollbooth/v8"
-	"github.com/didip/tollbooth/v8/limiter"
 	"github.com/gin-gonic/gin"
 
 	apicore "github.com/anyproto/anytype-heart/core/api/core"
@@ -273,6 +271,12 @@ func (srv *Server) ensureAuthenticated(mw apicore.ClientCommands) gin.HandlerFun
 		ctx = domain.CtxWithIntegrationName(ctx, apiSession.AppName)
 		c.Request = c.Request.WithContext(ctx)
 		srv.emitKeyStatusSignals(c, apiSession)
+		// Every authenticated request counts as a use of its key, cached
+		// session or fresh mint alike: the cache serves most requests, so
+		// the mint alone would miss them.
+		if srv.keyUsed != nil && apiSession.KeyId != "" {
+			srv.keyUsed(apiSession.KeyId)
+		}
 		c.Next()
 	}
 }
@@ -420,29 +424,6 @@ func ensureAnalyticsEvent(code string, eventService apicore.EventService) gin.Ha
 				Payload: payload,
 			},
 		}))
-	}
-}
-
-// ensureRateLimit creates shared write-rate limiter middleware.
-func ensureRateLimit(rate float64, burst int, isRateLimitDisabled bool) gin.HandlerFunc {
-	lmt := tollbooth.NewLimiter(rate, nil)
-	lmt.SetBurst(burst)
-	lmt.SetIPLookup(limiter.IPLookup{
-		Name:           "RemoteAddr",
-		IndexFromRight: 0,
-	})
-
-	return func(c *gin.Context) {
-		if isRateLimitDisabled {
-			c.Next()
-			return
-		}
-		if httpError := tollbooth.LimitByRequest(lmt, c.Writer, c.Request); httpError != nil {
-			apiErr := util.CodeToApiError(httpError.StatusCode, httpError.Message)
-			c.AbortWithStatusJSON(httpError.StatusCode, apiErr)
-			return
-		}
-		c.Next()
 	}
 }
 

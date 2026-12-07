@@ -493,6 +493,30 @@ func TestV2TypeOpsAddPutsTheColumnInEveryView(t *testing.T) {
 		assert.Equal(t, []string{"name"}, viewColumnKeys(t, *committed, "v-a"))
 	})
 
+	t.Run("the flat body's replacement is reported at the member it sent", func(t *testing.T) {
+		// given: the same type and view; the flat body has property_definitions
+		// at its root, and a warning addressed to /type_settings/… points at
+		// a member this caller never wrote
+		fx := newTypeOpsFixture(t)
+		fx.captureTypeDetails()
+		fx.expectTypeViewEdit(typeReadWithViews(
+			viewWithColumns("v-a", "All", "name", "location"),
+		))
+		body := []byte(`{"property_definitions":[{"property":"sun_needs"},{"property":"water_needs"}]}`)
+
+		for _, dryRun := range []bool{true, false} {
+			// when
+			result, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "", body, dryRun, false)
+
+			// then: the replace warning and the column report alike
+			require.NoError(t, err, "dryRun=%v", dryRun)
+			require.Len(t, result.Warnings, 2, "dryRun=%v", dryRun)
+			for _, warning := range result.Warnings {
+				assert.Equal(t, "/property_definitions", warning.Path, "dryRun=%v: %s", dryRun, warning.Message)
+			}
+		}
+	})
+
 	// The half-consistent type a client's own three-call add leaves behind:
 	// the property is listed, but no view shows it. Naming it again heals it,
 	// which is what makes this op safe to retry.
@@ -1018,13 +1042,28 @@ func TestV2TypeOpsRefuseBeforeMinting(t *testing.T) {
 }
 
 // TestV2TypeOpsDeclaredOptionsNeedConsent: the select vocabulary an op
-// declares is created under the same consent as everywhere else, and the
-// refusal arrives before the mint.
+// declares for a property the batch CREATES is part of its definition and
+// needs no consent; a new name on a property that exists is created under the
+// same consent as everywhere else, and that refusal arrives before the mint.
 func TestV2TypeOpsDeclaredOptionsNeedConsent(t *testing.T) {
 	body := opsBody(`{"op":"add_property","property":"Harvest Season","format":"select",` +
 		`"options":[{"name":"Early summer"}]}`)
 
-	t.Run("without consent the batch is refused and nothing is created", func(t *testing.T) {
+	t.Run("a new property's vocabulary needs no consent", func(t *testing.T) {
+		// given
+		fx := newTypeOpsFixture(t)
+
+		// when: a dry run, consent withheld
+		result, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "", body, true, false)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, result.Created)
+		require.Len(t, result.Created.Options, 1)
+		assert.Equal(t, "Early summer", result.Created.Options[0].Name)
+	})
+
+	t.Run("a new name on an existing property is refused and nothing is created", func(t *testing.T) {
 		// given
 		fx := newTypeOpsFixture(t)
 		created := 0
@@ -1035,14 +1074,16 @@ func TestV2TypeOpsDeclaredOptionsNeedConsent(t *testing.T) {
 					Error: &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL}}
 			}).Maybe()
 
-		// when
-		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "", body, false, false)
+		// when: the batch also mints a property, ahead of the refused op
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant", "",
+			opsBody(`{"op":"add_property","property":"Harvest Season","format":"select"}`,
+				`{"op":"add_property","property":"location","options":[{"name":"Greenhouse"}]}`), false, false)
 
 		// then
 		apiErr := v2Err(t, err)
 		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
 		require.NotEmpty(t, apiErr.Issues)
-		assert.Equal(t, "/ops/0/options", apiErr.Issues[0].Path,
+		assert.Equal(t, "/ops/1/options", apiErr.Issues[0].Path,
 			"the refusal must point at the op the caller wrote")
 		assert.Zero(t, created, "a refused batch must mint nothing")
 	})
@@ -1335,27 +1376,94 @@ func TestV2TypeOpsCompose(t *testing.T) {
 // with the wrong format — resolvable on every device and undoable by no v2
 // call. The whole-type body refuses the same request.
 func TestV2TypeOpsBundledFormatConflict(t *testing.T) {
-	// given: audioAlbum is bundled (text) and not installed in this space
-	fx := newTypeOpsFixture(t)
-	minted := 0
-	fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
-		RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
-			minted++
-			return &pb.RpcObjectCreateRelationResponse{
-				Error:    &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
-				ObjectId: "rel-bad",
-			}
-		}).Maybe()
+	t.Run("a format that contradicts a live built-in is refused", func(t *testing.T) {
+		// given: the space has the built-in audioAlbum (text). No relation
+		// create is expected: a call fails the test.
+		fx := newTypeOpsFixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("drv-rel-audioAlbum"),
+			bundle.RelationKeyRelationKey:    domain.String("audioAlbum"),
+			bundle.RelationKeyName:           domain.String("Album"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(bundle.MustGetRelation(bundle.RelationKeyAudioAlbum).Format)),
+		})
 
-	// when: a format that contradicts the bundled one
-	_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
-		"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), true, false)
+		// when
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), true, false)
 
-	// then
-	require.Error(t, err, "a format that disagrees with the bundled one must be refused")
-	apiErr := v2Err(t, err)
-	assert.Contains(t, apiErr.Message, "format conflict")
-	assert.Zero(t, minted, "and nothing may be created on the bundled key")
+		// then
+		require.Error(t, err, "a format that disagrees with the built-in's must be refused")
+		assert.Contains(t, v2Err(t, err).Message, "format conflict")
+	})
+
+	t.Run("a built-in the space does not have is never created on the built-in key", func(t *testing.T) {
+		// given: audioAlbum is not in this space. The op declares a property
+		// of the space's own with the format it states; whatever it creates
+		// must not carry the built-in's stored key, which would install it.
+		fx := newTypeOpsFixture(t)
+		require.True(t, absentBuiltInProperty(nil, "audioAlbum"))
+		var minted []*pb.RpcObjectCreateRelationRequest
+		fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
+				minted = append(minted, req)
+				return &pb.RpcObjectCreateRelationResponse{
+					Error:    &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
+					ObjectId: "rel-own-album",
+				}
+			}).Maybe()
+
+		// when: a dry run
+		result, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), true, false)
+
+		// then
+		require.NoError(t, err)
+		assert.True(t, result.DryRun)
+		assert.Empty(t, minted, "a dry run creates nothing")
+	})
+
+	t.Run("committed, it creates exactly one property of the space's own and lists it", func(t *testing.T) {
+		// given
+		fx := newTypeOpsFixture(t)
+		var minted []*pb.RpcObjectCreateRelationRequest
+		fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
+				minted = append(minted, req)
+				return &pb.RpcObjectCreateRelationResponse{
+					Error:    &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
+					ObjectId: "rel-own-album", Key: "6a8f2c1d9e4b7a3f5c2d8e99",
+				}
+			}).Once()
+		captured := fx.captureTypeDetails()
+		fx.expectTypeViewEdit(typeReadWithViews(viewWithColumns("v-a", "All", "name", "location", "sun_needs", "water_needs")))
+
+		// when
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		require.Len(t, minted, 1)
+		assert.Empty(t, pbtypes.GetString(minted[0].Details, bundle.RelationKeyRelationKey.String()),
+			"a built-in key here would install the built-in")
+		assert.Equal(t, int64(model.RelationFormat_number), pbtypes.GetInt64(minted[0].Details, bundle.RelationKeyRelationFormat.String()))
+		assert.Contains(t, (*captured)[bundle.RelationKeyRecommendedRelations.String()], "rel-own-album")
+	})
+
+	t.Run("without a format it is refused: none is guessed", func(t *testing.T) {
+		// given: no relation-create expectation
+		fx := newTypeOpsFixture(t)
+
+		// when
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum"}`), false, false)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, "is a built-in property this space does not have; to declare your own, state its format")
+	})
 }
 
 // TestV2TypeOpsRefusalsAreDistinguishable covers two mistakes that must not

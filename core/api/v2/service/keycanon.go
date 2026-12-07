@@ -12,6 +12,7 @@ package v2service
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
@@ -31,6 +32,15 @@ type keyCanon struct {
 	// scope is the request's type, when it names one: its listed property
 	// ids settle a term two properties answer to (resolvePropertyInputIn)
 	scope map[string]bool
+	// refuseAbsent makes canonOrErr refuse a built-in property the space
+	// does not have (absentBuiltInProperty): set where the keys are
+	// references the caller INTRODUCES — the blocks of a new document or of
+	// an insert — and left off where a slot may be one the object already
+	// carries
+	refuseAbsent bool
+	// carried are stored keys exempt from refuseAbsent: references the
+	// content being replaced already holds (blockKeys.carry)
+	carried map[string]bool
 }
 
 func (s *Service) newKeyCanon(spaceId string) (*keyCanon, error) {
@@ -191,6 +201,11 @@ func (k *keyCanon) canonOrErr(input, path string) (string, error) {
 	if len(ambiguous) > 0 {
 		return "", ambiguousKeyError("property key", input, path, ambiguous)
 	}
+	if k.refuseAbsent && !k.carried[canonical] && absentBuiltInProperty(k.entries, canonical) {
+		v := errKeys{}
+		return "", v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
+			propertyRefusalIssue(k.entries, k.spaceId, input, path, v))
+	}
 	return canonical, nil
 }
 
@@ -263,7 +278,7 @@ func (k *keyCanon) rewriteViews(views []any, path string) error {
 		// a board's cover and a timeline's end are property slots too
 		for _, slot := range []string{"cover_property", "end_property"} {
 			prop, ok := view[slot].(string)
-			if !ok || prop == "" {
+			if !ok || prop == "" || (slot == "cover_property" && prop == viewCoverFromObject) {
 				continue
 			}
 			canonical, err := k.canonOrErr(prop, prefix+"/"+slot)
@@ -361,15 +376,5 @@ func ambiguousInputIssue(what, input, path string, candidates []string) v2model.
 }
 
 func joinAnd(parts []string) string {
-	switch len(parts) {
-	case 0:
-		return ""
-	case 1:
-		return parts[0]
-	}
-	out := parts[0]
-	for _, p := range parts[1:] {
-		out += " and " + p
-	}
-	return out
+	return strings.Join(parts, " and ")
 }

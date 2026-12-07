@@ -142,8 +142,8 @@ const spaceIdArgDescription = "space id"
 // blockArgDescription is the shared block-reference contract text.
 const blockArgDescription = "a block label from read (5 chars) or a full block id"
 
-// Tools returns the task-tool set — 14 tools, deliberately under the
-// >15-tool small-model cliff. Order is the documentation order.
+// Tools returns the task-tool set — 15 tools, at the edge of the >15-tool
+// small-model cliff. Order is the documentation order.
 func Tools() []Tool {
 	return []Tool{
 		{
@@ -153,6 +153,22 @@ func Tools() []Tool {
 				{Name: "limit", Type: ArgInteger, Min: 1, Max: 100, Description: "max spaces (default 25)"},
 			},
 			Example:  map[string]any{"limit": 25},
+			Tier:     TierSmall,
+			ReadOnly: true,
+		},
+		{
+			// the types a space HAS are the only ones create, find and
+			// set_properties accept: nothing adds a built-in type on first
+			// use, so the listing is how a caller learns what there is —
+			// including types that have no objects yet, which find cannot show
+			Name:        "list_types",
+			Description: "List the types a space has (name and key), including types with no objects yet. Run it before create, find or set_properties when unsure a type exists: only the types listed here can be used, besides system types such as relation_option, which keep their keys. Pass a type's key from the listing, not its name, as type to create, find, describe and set_properties.",
+			Args: []Arg{
+				{Name: "space", Type: ArgString, Required: true, MaxLen: maxKeyLen, Description: spaceIdArgDescription},
+				{Name: "offset", Type: ArgInteger, Min: 0, Description: "types to skip (default 0)"},
+				{Name: "limit", Type: ArgInteger, Min: 1, Max: 100, Description: "max types (default 50)"},
+			},
+			Example:  map[string]any{"space": "space1"},
 			Tier:     TierSmall,
 			ReadOnly: true,
 		},

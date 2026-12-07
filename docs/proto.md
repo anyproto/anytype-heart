@@ -35979,6 +35979,7 @@ Contains basic information about a user account
 | scope | [Account.Auth.LocalApiScope](#anytype-model-Account-Auth-LocalApiScope) |  |  |
 | isActive | [bool](#bool) |  |  |
 | grant | [Account.Auth.AppGrant](#anytype-model-Account-Auth-AppGrant) |  | unset means an unscoped (legacy) key; only JsonAPI-scope keys may carry one |
+| lastUsedAt | [int64](#int64) |  | unix timestamp in seconds of the key&#39;s last authenticated use; 0 means no use recorded yet |
 
 
 

@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/cheggaaa/mb/v3"
 
@@ -17,23 +18,28 @@ import (
 )
 
 func (s *Service) InitializeAllCaches() error {
-	// Initialize the cross-space subscriptions for types, properties, tags, and participants
-	if err := s.subscribeToCrossSpaceProperties(); err != nil {
-		return fmt.Errorf("failed to subscribe to cross-space properties: %w", err)
-	}
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
 
-	if err := s.subscribeToCrossSpaceTypes(); err != nil {
-		return fmt.Errorf("failed to subscribe to cross-space types: %w", err)
+	// Initialize the cross-space subscriptions for types, properties, tags, and
+	// participants. A stopped service starts none, and one stopped meanwhile
+	// starts no more: the cleanup removes what already started.
+	for _, step := range []struct {
+		kind      string
+		subscribe func() error
+	}{
+		{"properties", s.subscribeToCrossSpaceProperties},
+		{"types", s.subscribeToCrossSpaceTypes},
+		{"tags", s.subscribeToCrossSpaceTags},
+		{"participants", s.subscribeToCrossSpaceParticipants},
+	} {
+		if s.stopRequested.Load() {
+			return nil
+		}
+		if err := step.subscribe(); err != nil {
+			return fmt.Errorf("failed to subscribe to cross-space %s: %w", step.kind, err)
+		}
 	}
-
-	if err := s.subscribeToCrossSpaceTags(); err != nil {
-		return fmt.Errorf("failed to subscribe to cross-space tags: %w", err)
-	}
-
-	if err := s.subscribeToCrossSpaceParticipants(); err != nil {
-		return fmt.Errorf("failed to subscribe to cross-space participants: %w", err)
-	}
-
 	return nil
 }
 
@@ -76,7 +82,7 @@ func (s *Service) subscribeToCrossSpaceProperties() error {
 	s.subscriptions.properties.queue = mb.New[*pb.EventMessage](0)
 
 	resp, err := s.crossSpaceSubService.Subscribe(subscription.SubscribeRequest{
-		SubId:   "api.properties.crossspace",
+		SubId:   s.cacheSubId("properties"),
 		Filters: crossSpacePropertyFilters(),
 		Keys: []string{
 			bundle.RelationKeyId.String(),
@@ -135,7 +141,7 @@ func (s *Service) subscribeToCrossSpaceTypes() error {
 	}
 
 	resp, err := s.crossSpaceSubService.Subscribe(subscription.SubscribeRequest{
-		SubId:   "api.types.crossspace",
+		SubId:   s.cacheSubId("types"),
 		Filters: filters,
 		Keys: []string{
 			bundle.RelationKeyId.String(),
@@ -202,7 +208,7 @@ func (s *Service) subscribeToCrossSpaceTags() error {
 	}
 
 	resp, err := s.crossSpaceSubService.Subscribe(subscription.SubscribeRequest{
-		SubId:   "api.tags.crossspace",
+		SubId:   s.cacheSubId("tags"),
 		Filters: filters,
 		Keys: []string{
 			bundle.RelationKeyId.String(),
@@ -263,7 +269,7 @@ func (s *Service) subscribeToCrossSpaceParticipants() error {
 	}
 
 	resp, err := s.crossSpaceSubService.Subscribe(subscription.SubscribeRequest{
-		SubId:   "api.participants.crossspace",
+		SubId:   s.cacheSubId("participants"),
 		Filters: filters,
 		Keys: []string{
 			bundle.RelationKeyId.String(),
@@ -485,40 +491,62 @@ func (s *Service) createParticipantSubscriptionParams() objectsubscription.Subsc
 	}
 }
 
-// Stop unsubscribes from all cross-space subscriptions and cleans up
+// cacheSubId is the id of one cache's cross-space subscription: unique to
+// this service (see subIdSuffix).
+func (s *Service) cacheSubId(kind string) string {
+	return "api." + kind + ".crossspace." + s.subIdSuffix
+}
+
+// Stop removes the caches' cross-space subscriptions, and every cache
+// initialization after it does nothing. It waits for the cleanup at most
+// stopWait: an initialization in flight (or a slow unsubscribe) can hold it,
+// and past that wait the cleanup finishes in the background. The caches
+// themselves are left as they are, stale from now on: a request still
+// running on a stopped server keeps reading and writing them (a property
+// rename checks its new key against them), and they go away with the
+// service. Calling Stop again does nothing.
 func (s *Service) Stop() {
+	s.stopOnce.Do(func() {
+		s.stopRequested.Store(true)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.subMu.Lock()
+			defer s.subMu.Unlock()
+			s.stopLocked()
+		}()
+		select {
+		case <-done:
+		case <-time.After(stopWait):
+			log.Warn("api cache cleanup is still running; it finishes in the background")
+		}
+	})
+}
+
+// stopLocked does the cleanup of Stop. The caller holds subMu.
+func (s *Service) stopLocked() {
 	if s.componentCtxCancel != nil {
 		s.componentCtxCancel()
 	}
 
-	// Close all subscriptions
+	// The producers are removed first: closing a queue a subscription still
+	// feeds only makes it log a write error per message.
+	for _, sub := range []struct {
+		kind    string
+		tracker *subscriptionTracker
+	}{
+		{"properties", s.subscriptions.properties},
+		{"types", s.subscriptions.types},
+		{"tags", s.subscriptions.tags},
+		{"participants", s.subscriptions.participants},
+	} {
+		if sub.tracker.subId == "" {
+			continue
+		}
+		if err := s.crossSpaceSubService.Unsubscribe(sub.tracker.subId); err != nil {
+			log.Errorf("Failed to unsubscribe from cross-space %s: %v", sub.kind, err)
+		}
+	}
+
 	s.subscriptions.close()
-
-	// Unsubscribe from cross-space subscriptions
-	if s.subscriptions.properties.subId != "" {
-		if err := s.crossSpaceSubService.Unsubscribe(s.subscriptions.properties.subId); err != nil {
-			log.Errorf("Failed to unsubscribe from cross-space properties: %v", err)
-		}
-	}
-
-	if s.subscriptions.types.subId != "" {
-		if err := s.crossSpaceSubService.Unsubscribe(s.subscriptions.types.subId); err != nil {
-			log.Errorf("Failed to unsubscribe from cross-space types: %v", err)
-		}
-	}
-
-	if s.subscriptions.tags.subId != "" {
-		if err := s.crossSpaceSubService.Unsubscribe(s.subscriptions.tags.subId); err != nil {
-			log.Errorf("Failed to unsubscribe from cross-space tags: %v", err)
-		}
-	}
-
-	if s.subscriptions.participants.subId != "" {
-		if err := s.crossSpaceSubService.Unsubscribe(s.subscriptions.participants.subId); err != nil {
-			log.Errorf("Failed to unsubscribe from cross-space participants: %v", err)
-		}
-	}
-
-	// Clear cache
-	s.cache.clear()
 }

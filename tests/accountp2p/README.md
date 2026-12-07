@@ -8,10 +8,9 @@ Use the Go version from the repository and populate the native libraries under `
 
 Heart uses the released `github.com/anyproto/any-sync v0.13.9`. Its standard Object reader handles sync from the selected peer. Recovery from an interrupted or incomplete Object stream by switching sources is a separate issue.
 
-The go-iroh revision `43aa82919d10` restricts WebSocket redirects to the configured relay origin. It is an independent change on top of `v0.3.0`. Until it is available from the upstream module path, obtain that revision from the review bundle or module proxy. In the review worktree the prepared module proxy is under `deps/account-device-dependencies/proxy`. Run from the Heart checkout:
+Heart uses the released `github.com/tmc/go-iroh v0.3.0` transport. Run these commands from the Heart checkout.
 
 ```sh
-export GOPROXY="file://$PWD/deps/account-device-dependencies/proxy,$(go env GOPROXY)"
 go test -tags integration -count=1 -timeout 25m -v ./tests/accountp2p
 go test -tags integration -count=5 -timeout 45m -v -run '^TestAccountP2PSourcePriority$' ./tests/accountp2p
 ```

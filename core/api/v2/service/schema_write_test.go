@@ -188,7 +188,7 @@ func TestV2CreateType(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "/type_settings/api_key", apiErr.Issues[0].Path)
-		assert.Contains(t, apiErr.Issues[0].Message, "bundled")
+		assert.Contains(t, apiErr.Issues[0].Message, `the built-in type "Task"`)
 	})
 
 	t.Run("existing type key is rejected with PATCH steering", func(t *testing.T) {

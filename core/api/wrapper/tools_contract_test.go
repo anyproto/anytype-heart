@@ -49,6 +49,90 @@ func TestSpacesTool(t *testing.T) {
 	})
 }
 
+func TestListTypesTool(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("lists the name and key of the types the space has", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.stub("GET /v2/spaces/space1/types", 200,
+			`{"data":[{"key":"page","name":"Page"},{"key":"cookbook_entry","name":"Cookbook entry"}],"total":2,"offset":0,"limit":50,"has_more":false}`)
+		want := listTypesResult{
+			Types: []v2model.TypeRow{{Key: "page", Name: "Page"}, {Key: "cookbook_entry", Name: "Cookbook entry"}},
+			Total: 2,
+		}
+
+		// when
+		result, err := fx.Run(ctx, "list_types", map[string]any{"space": "space1"})
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, result.JSON)
+		assert.Contains(t, result.Text, "Page — page")
+		assert.Contains(t, result.Text, "Cookbook entry — cookbook_entry")
+		assert.Contains(t, result.Text, "2 types")
+		assert.Contains(t, result.Text, "these are the types this space has: pass a type's key (the word after the dash), not its name",
+			"a name can spell another type's key, so the listing steers by key as find does")
+		sent := fx.sent("GET /v2/spaces/space1/types")
+		require.Len(t, sent, 1)
+		assert.Equal(t, "50", sent[0].Query.Get("limit"), "default limit")
+		assert.Equal(t, "0", sent[0].Query.Get("offset"))
+		assert.Empty(t, sent[0].Header.Get("Idempotency-Key"), "a read carries no idempotency key")
+	})
+
+	t.Run("a cut listing says where to continue", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.stub("GET /v2/spaces/space1/types", 200,
+			`{"data":[{"key":"task","name":"Task"}],"total":40,"offset":10,"limit":1,"has_more":true}`)
+
+		// when
+		result, err := fx.Run(ctx, "list_types", map[string]any{"space": "space1", "offset": 10, "limit": 1})
+
+		// then
+		require.NoError(t, err)
+		assert.Contains(t, result.Text, "40 types — showing 1; continue with offset 11")
+		sent := fx.sent("GET /v2/spaces/space1/types")
+		require.Len(t, sent, 1)
+		assert.Equal(t, "10", sent[0].Query.Get("offset"))
+		assert.Equal(t, "1", sent[0].Query.Get("limit"))
+	})
+
+	t.Run("a space without types says so", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.stub("GET /v2/spaces/space1/types", 200, `{"data":[],"total":0,"offset":0,"limit":50,"has_more":false}`)
+
+		// when
+		result, err := fx.Run(ctx, "list_types", map[string]any{"space": "space1"})
+
+		// then
+		require.NoError(t, err)
+		assert.Contains(t, result.Text, "no types")
+	})
+}
+
+// A refusal's repair names only the tools the caller's tier serves:
+// create_type is a large-tier tool.
+func TestAbsentBuiltInTypeSteerNamesTheTiersTools(t *testing.T) {
+	hint := func(tier Tier) string {
+		issue := v2model.Issue{Path: "/type", Message: `"book" is the built-in type "Book", which this space does not have`}.
+			Hintf("use one of this space's types (%s), or create a type of your own with %s under a key other than %q",
+				v2model.RefListTypes("space1"), v2model.RefCreateType("space1"), "book")
+		return deRestIssue(issue, tier).Hint
+	}
+
+	t.Run("the large tier is pointed at list_types and create_type", func(t *testing.T) {
+		want := "use one of this space's types (`list_types`), or create a type of your own with `create_type` under a key other than \"book\""
+		assert.Equal(t, want, hint(TierLarge))
+	})
+
+	t.Run("the small tier is pointed at list_types and told type creation is not served", func(t *testing.T) {
+		want := "use one of this space's types (`list_types`), or create a type of your own with type creation (not in this tool set) under a key other than \"book\""
+		assert.Equal(t, want, hint(TierSmall))
+	})
+}
+
 func TestEmptyStringArgs(t *testing.T) {
 	ctx := context.Background()
 

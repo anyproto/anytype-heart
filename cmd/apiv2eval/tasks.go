@@ -21,6 +21,8 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -89,6 +91,11 @@ type task struct {
 	// client, so it can read back whatever the intent actually produced.
 	// Exactly one of Check/CheckAPI must be set.
 	CheckAPI func(ctx context.Context, client *apiClient, spaceId string, fx *fixture) checkResult
+	// Prepare runs once per run, before the first attempt, and gives the
+	// space what the task cannot be completed without. The API adds no
+	// built-in type or property to a space, so a task that names one a
+	// fresh space lacks has to seed its own.
+	Prepare func(ctx context.Context, client *apiClient, spaceId string) error
 }
 
 func (t task) runsOnArm(arm string) bool {
@@ -383,9 +390,14 @@ func tasks() []task {
 			// re-spells `due_date` back to `dueDate` from its training prior
 			// still succeeds (the fold layer forgives it), but a SERVER that
 			// stops advertising the slug fails the check.
+			//
+			// The API refuses a built-in the space does not have instead of
+			// adding it, so in a space with no Due date the task first seeds
+			// a date property of the space's own under that key.
 			Id:       "set-multiword-property",
-			Intent:   "set a bundled property whose key re-spells on the wire",
+			Intent:   "set a date property whose key re-spells on the wire",
 			Requires: []capability{capSetProperties},
+			Prepare:  ensureDueDateProperty,
 			Markdown: "## Scope\n" +
 				"The ops review is due at the end of the week.\n",
 			Prompt: func(fx *fixture) string {
@@ -822,6 +834,46 @@ func newFixtureFor(title string) *fixture {
 		Extra:    map[string]string{"typeName": title + " Recipe"},
 		Siblings: map[string]*document{},
 	}
+}
+
+// ensureDueDateProperty gives the space a date property served as due_date
+// when it has none. A space that already serves the key — the built-in Due
+// date, or a property of its own — is left alone; otherwise one of the
+// space's own is created, which takes the key while the built-in is absent.
+func ensureDueDateProperty(ctx context.Context, client *apiClient, spaceId string) error {
+	base := "/v2/spaces/" + url.PathEscape(spaceId) + "/properties"
+	const pageSize = 200
+	for offset := 0; ; offset += pageSize {
+		var page struct {
+			Data []struct {
+				Key string `json:"key"`
+			} `json:"data"`
+			HasMore bool `json:"has_more"`
+		}
+		query := url.Values{"limit": {fmt.Sprint(pageSize)}, "offset": {fmt.Sprint(offset)}}
+		if _, err := client.call(ctx, http.MethodGet, base, query, nil, &page); err != nil {
+			return fmt.Errorf("list properties: %w", err)
+		}
+		for _, p := range page.Data {
+			if p.Key == "due_date" {
+				return nil
+			}
+		}
+		if !page.HasMore || len(page.Data) == 0 {
+			break
+		}
+	}
+	var created struct {
+		Key string `json:"key"`
+	}
+	body := map[string]string{"key": "due_date", "name": "Due date", "format": "date"}
+	if _, err := client.call(ctx, http.MethodPost, base, nil, body, &created); err != nil {
+		return fmt.Errorf("create the due_date property: %w", err)
+	}
+	if created.Key != "due_date" {
+		return fmt.Errorf("create the due_date property: the space served it as %q", created.Key)
+	}
+	return nil
 }
 
 // setupFixture creates one attempt's object, plus any siblings the task

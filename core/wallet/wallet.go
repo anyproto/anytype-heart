@@ -232,6 +232,7 @@ type Wallet interface {
 	ReadAppLink(appKey string) (*AppLinkInfo, error)
 	PersistAppLink(name string, scope model.AccountAuthLocalApiScope, expireAt int64, grant *AppLinkGrant) (appInfo *AppLinkInfo, err error)
 	UpdateAppLinkGrant(appHash string, grant *AppLinkGrant) error
+	UpdateAppLinkLastUsed(appHash string, lastUsedAt int64) error
 	ListAppLinks() ([]*AppLinkInfo, error)
 	RevokeAppLink(appHash string) error
 

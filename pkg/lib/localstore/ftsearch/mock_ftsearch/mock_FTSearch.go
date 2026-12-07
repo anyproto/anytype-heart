@@ -473,6 +473,66 @@ func (_c *MockFTSearch_NamePrefixSearch_Call) RunAndReturn(run func(string, stri
 	return _c
 }
 
+// SearchNames provides a mock function with given fields: spaceId, query, limit
+func (_m *MockFTSearch) SearchNames(spaceId string, query string, limit int) ([]*ftsearch.DocumentMatch, error) {
+	ret := _m.Called(spaceId, query, limit)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SearchNames")
+	}
+
+	var r0 []*ftsearch.DocumentMatch
+	var r1 error
+	if rf, ok := ret.Get(0).(func(string, string, int) ([]*ftsearch.DocumentMatch, error)); ok {
+		return rf(spaceId, query, limit)
+	}
+	if rf, ok := ret.Get(0).(func(string, string, int) []*ftsearch.DocumentMatch); ok {
+		r0 = rf(spaceId, query, limit)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*ftsearch.DocumentMatch)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(string, string, int) error); ok {
+		r1 = rf(spaceId, query, limit)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockFTSearch_SearchNames_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SearchNames'
+type MockFTSearch_SearchNames_Call struct {
+	*mock.Call
+}
+
+// SearchNames is a helper method to define mock.On call
+//   - spaceId string
+//   - query string
+//   - limit int
+func (_e *MockFTSearch_Expecter) SearchNames(spaceId interface{}, query interface{}, limit interface{}) *MockFTSearch_SearchNames_Call {
+	return &MockFTSearch_SearchNames_Call{Call: _e.mock.On("SearchNames", spaceId, query, limit)}
+}
+
+func (_c *MockFTSearch_SearchNames_Call) Run(run func(spaceId string, query string, limit int)) *MockFTSearch_SearchNames_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string), args[1].(string), args[2].(int))
+	})
+	return _c
+}
+
+func (_c *MockFTSearch_SearchNames_Call) Return(results []*ftsearch.DocumentMatch, err error) *MockFTSearch_SearchNames_Call {
+	_c.Call.Return(results, err)
+	return _c
+}
+
+func (_c *MockFTSearch_SearchNames_Call) RunAndReturn(run func(string, string, int) ([]*ftsearch.DocumentMatch, error)) *MockFTSearch_SearchNames_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewAutoBatcher provides a mock function with given fields:
 func (_m *MockFTSearch) NewAutoBatcher() ftsearch.AutoBatcher {
 	ret := _m.Called()

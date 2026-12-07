@@ -196,6 +196,12 @@ func (s *Service) listViews(ctx context.Context, spaceId, listId string, want li
 	if len(fragment.Blocks) > 0 {
 		views = fragment.Blocks[0].Views
 	}
+	// a select board's column order in the names update_view takes back
+	// (the document form spells option ids); before the relabel below,
+	// which rewrites the full view ids nameViewGroups matches on
+	if views, err = s.nameViewGroups(spaceId, target.dataview, views); err != nil {
+		return nil, 0, false, fmt.Errorf("name view groups of %s: %w", listId, err)
+	}
 	if !fullIdsRequested(ctx) {
 		// Fragments preserve full IDs. Ask AnyBlock for the entire object's
 		// label plan so collisions outside this dataview are respected too.

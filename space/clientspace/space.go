@@ -195,7 +195,9 @@ func BuildSpace(ctx context.Context, deps SpaceDeps) (Space, error) {
 			return nil, fmt.Errorf("unmark space created: %w", err)
 		}
 		ids := getBundledObjectsToInstall()
-		if _, _, err = sp.installer.InstallBundledObjects(ctx, sp, ids); err != nil {
+		// provisioning installs the system's own set as it is
+		installCtx := domain.WithBundledInstallPolicy(ctx, domain.KeepBundledIdentity)
+		if _, _, err = sp.installer.InstallBundledObjects(installCtx, sp, ids); err != nil {
 			return nil, fmt.Errorf("install bundled objects: %w", err)
 		}
 	}
@@ -226,7 +228,9 @@ func (s *space) tryLoadBundledAndInstallIfMissing(disableRemoteLoad bool) {
 		log.Warn("missing bundled objects", zap.Strings("ids", missingSourceIds))
 	}
 
-	_, _, err = s.installer.InstallBundledObjects(s.loadMissingBundledObjectsCtx, s, missingSourceIds)
+	// provisioning installs the system's own set as it is
+	installCtx := domain.WithBundledInstallPolicy(s.loadMissingBundledObjectsCtx, domain.KeepBundledIdentity)
+	_, _, err = s.installer.InstallBundledObjects(installCtx, s, missingSourceIds)
 	if err != nil {
 		log.Error("failed to install bundled objects", zap.Error(err))
 	}

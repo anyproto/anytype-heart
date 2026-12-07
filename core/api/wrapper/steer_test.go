@@ -294,12 +294,12 @@ func TestRestVocabulary(t *testing.T) {
 			{
 				name:  "type keys (R9 create/search)",
 				issue: v2model.Issue{}.Hintf("list all with %s", v2model.RefListTypes("space1")),
-				want:  "list all with a type listing (not in this tool set; `find` results show each object's type)",
+				want:  "list all with `list_types`",
 			},
 			{
 				name:  "type keys, parameter unbound (placeholder route)",
 				issue: v2model.Issue{}.Hintf("list keys with %s", v2model.NewRef(v2model.OpListTypes)),
-				want:  "list keys with a type listing (not in this tool set; `find` results show each object's type)",
+				want:  "list keys with `list_types`",
 			},
 			{
 				name: "property keys — the create half is not on this surface, and says so by name",
@@ -364,7 +364,7 @@ func TestRestVocabulary(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				issues := []v2model.Issue{tc.issue}
 				te := &ToolError{Status: 400, Message: "refused", Issues: issues, Text: renderErrorText("refused", issues)}
-				deRest(te)
+				deRest(te, TierLarge)
 				assert.Equal(t, tc.want, te.Issues[0].Hint)
 				assert.Contains(t, te.Text, tc.want, "the rendered text is rewritten in place by the same references")
 				assert.NotContains(t, te.Text, "/v2/",
@@ -382,7 +382,7 @@ func TestRestVocabulary(t *testing.T) {
 			Message: `unknown property key "prio" — known keys: status`,
 		}.Hintf("list all with %s", v2model.RefListProperties("space1"))}
 		te := &ToolError{Status: 400, Message: "unknown property keys", Issues: issues, Text: renderErrorText("unknown property keys", issues)}
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.Equal(t, "list all with `describe` on the type (its property listing may be truncated)", te.Issues[0].Hint)
 		assert.Equal(t, "unknown property keys\n  /properties/prio: unknown property key \"prio\" — known keys: status (list all with `describe` on the type (its property listing may be truncated))", te.Text)
 	})
@@ -393,7 +393,7 @@ func TestRestVocabulary(t *testing.T) {
 			Message: `property "GET /v2/spaces/space1/properties" has no option named "a"`,
 		}.Hintf("list them with %s", v2model.RefListProperties("space1"))}
 		te := &ToolError{Status: 400, Message: "refused", Issues: issues, Text: renderErrorText("refused", issues)}
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.NotContains(t, te.Issues[0].Message, "`describe`",
 			"only the catch-all touches a message — a quoted value is never re-spelled as a tool")
 		assert.Contains(t, te.Issues[0].Message, "the HTTP API")
@@ -411,7 +411,7 @@ func TestRestVocabulary(t *testing.T) {
 		require.NoError(t, err)
 
 		te := decodeAPIError(http.StatusNotFound, body).(*ToolError)
-		deRest(te)
+		deRest(te, TierLarge)
 
 		assert.Equal(t, "space \"bafyreiabc.28y6mgnwgodt7\" not found\n  space_id: no space with this id is open on this account (list spaces with the `spaces` tool)", te.Text)
 		assert.Nil(t, te.Issues[0].SeeAlso)
@@ -420,12 +420,12 @@ func TestRestVocabulary(t *testing.T) {
 	t.Run("a bound value that looks like a route is not redacted by the catch-all — in the text either", func(t *testing.T) {
 		issue := v2model.Issue{Path: "/x", Message: "m"}.Hintf("check the names against %s", v2model.RefListPropertyOptions("space1", "GET /v2/spaces/space1/properties"))
 		want := "check the names against `describe` with options=GET /v2/spaces/space1/properties"
-		assert.Equal(t, want, deRestIssue(issue).Hint,
+		assert.Equal(t, want, deRestIssue(issue, TierLarge).Hint,
 			"the catch-all sees only the prose between the renderings, never a tool spelling")
 
 		issues := []v2model.Issue{issue}
 		te := &ToolError{Status: 400, Message: "refused", Issues: issues, Text: renderErrorText("refused", issues)}
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.Equal(t, "refused\n  /x: m ("+want+")", te.Text)
 	})
 
@@ -433,10 +433,10 @@ func TestRestVocabulary(t *testing.T) {
 		hint := v2model.Issue{}.Hintf("list all with %s", v2model.RefListTypes("s")).Hint
 		issues := []v2model.Issue{v2model.Issue{Path: "/type", Message: `unknown type "` + hint + `"`}.Hintf("list all with %s", v2model.RefListTypes("s"))}
 		te := &ToolError{Status: 400, Message: `type "` + hint + `" not found`, Issues: issues, Text: renderErrorText(`type "`+hint+`" not found`, issues)}
-		deRest(te)
-		assert.NotContains(t, te.Message, "a type listing", "the quoted input is the caller's value, redacted by the catch-all only")
+		deRest(te, TierLarge)
+		assert.NotContains(t, te.Message, "list_types", "the quoted input is the caller's value, redacted by the catch-all only")
 		assert.Contains(t, te.Message, `type "list all with the HTTP API`)
-		assert.Equal(t, 1, strings.Count(te.Text, "a type listing (not in this tool set"), "only the rendered hint span is re-spelled")
+		assert.Equal(t, 1, strings.Count(te.Text, "`list_types`"), "only the rendered hint span is re-spelled")
 	})
 
 	t.Run("an executor's edit to the text survives the hint substitution", func(t *testing.T) {
@@ -444,7 +444,7 @@ func TestRestVocabulary(t *testing.T) {
 			Hintf("list keys with %s", v2model.RefListProperties("space1"))}
 		te := &ToolError{Status: 404, Message: "refused", Issues: issues, Text: renderErrorText("refused", issues)}
 		te.Text = strings.Replace(te.Text, "ops[0].id", "block", 1) + " — wrote 1 of 3"
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.Equal(t, "refused\n  block: not found (list keys with `describe` on the type (its property listing may be truncated)) — wrote 1 of 3", te.Text)
 	})
 
@@ -453,14 +453,14 @@ func TestRestVocabulary(t *testing.T) {
 		// method + route for restRoute, no see_also to look up — the
 		// parameter still must not reach a caller whose tools take none
 		te := &ToolError{Status: 404, Text: "GET the object with ?outline=true to list them"}
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.Equal(t, "GET the object with a parameter these tools do not take to list them", te.Text)
 		assert.NotContains(t, te.Text, "?outline=true")
 	})
 
 	t.Run("prose that merely mentions a version prefix is untouched", func(t *testing.T) {
 		te := &ToolError{Status: 400, Text: "the /v2 surface accepts ops only"}
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.Equal(t, "the /v2 surface accepts ops only", te.Text,
 			"the rule matches a METHOD + route, not the string /v2")
 	})
@@ -473,13 +473,13 @@ func TestRestVocabulary(t *testing.T) {
 		// invisible to every fixture because they all used the dot-free
 		// `space1` (§8.41-9).
 		te := &ToolError{Status: 404, Text: `list them with GET /v2/spaces/bafyreiabc.28y6mgnwgodt7/objects`}
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.Equal(t, "list them with the HTTP API", te.Text,
 			"the whole dotted route is replaced, tail included")
 
 		// and a sentence-ending dot still terminates the route
 		te = &ToolError{Status: 404, Text: `use GET /v2/spaces/bafyreiabc.28y6mgnwgodt7/objects. Then retry.`}
-		deRest(te)
+		deRest(te, TierLarge)
 		assert.Equal(t, "use the HTTP API. Then retry.", te.Text,
 			"a dot followed by whitespace is prose, not route")
 	})

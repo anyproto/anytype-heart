@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/gogo/protobuf/types"
 	"github.com/stretchr/testify/assert"
@@ -19,7 +18,6 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
-	coresb "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
@@ -56,18 +54,6 @@ func (fx *v2Fixture) addLayoutTypes(t *testing.T) {
 		bundle.RelationKeyApiObjectKey:      domain.String("shelf"),
 		bundle.RelationKeyName:              domain.String("Shelf"),
 		bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_collection)),
-	})
-}
-
-// installTask is what the real InstallBundledType leaves behind: a readable
-// type row for task.
-func (fx *v2Fixture) installTask(t *testing.T) {
-	fx.addType(t, testSpaceId, objectstore.TestObject{
-		bundle.RelationKeyId:                domain.String("type-task"),
-		bundle.RelationKeyUniqueKey:         domain.String("ot-task"),
-		bundle.RelationKeyApiObjectKey:      domain.String("task"),
-		bundle.RelationKeyName:              domain.String("Task"),
-		bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_todo)),
 	})
 }
 
@@ -199,55 +185,58 @@ func TestPatchObjectSetType(t *testing.T) {
 		assert.Empty(t, result.Warnings)
 	})
 
-	t.Run("a bundled type the space has not installed is installed before the lock", func(t *testing.T) {
-		fx := newV2Fixture(t)
-		// no live types at all: task resolves through the bundle alone
-		installed := false
-		fx.creatorMock.EXPECT().InstallBundledType(mock.Anything, testSpaceId, bundle.TypeKeyTask).
-			RunAndReturn(func(context.Context, string, domain.TypeKey) error {
-				installed = true
-				fx.installTask(t) // the install makes the type readable, as the real one does
-				return nil
-			}).Once()
-		read := editRead(t, editBaseDoc)
-		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
-		var hooked []domain.TypeKey
-		fx.mutatorMock.EXPECT().MutateObject(mock.Anything, testSpaceId, "obj1", mock.Anything, mock.Anything).
-			RunAndReturn(func(ctx context.Context, spaceId, objectId string, needs apicore.EditNeeds, apply func(apicore.ObjectEdit) error) ([]string, error) {
-				require.True(t, installed, "the install is its own object create and must not run under the object lock")
-				st, err := state.NewDocFromSnapshot(objectId, &pb.ChangeSnapshot{Data: read.Snapshot})
-				if err != nil {
-					return nil, err
-				}
-				return []string{"headB"}, apply(apicore.ObjectEdit{SbType: read.SbType, Heads: read.Heads, State: st,
-					SetObjectType: func(st *state.State, key domain.TypeKey) error {
-						hooked = append(hooked, key)
-						st.SetObjectTypeKeys([]domain.TypeKey{key})
-						return nil
-					}})
+	t.Run("a built-in type the space does not have is refused before the lock and before any option", func(t *testing.T) {
+		for _, dryRun := range []bool{false, true} {
+			fx := newV2Fixture(t)
+			// the space has its own types, none of them task; nothing
+			// installs one. No creator, mutator or option-create expectation:
+			// any of those calls fails the test
+			fx.addType(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:                domain.String("type-page"),
+				bundle.RelationKeyUniqueKey:         domain.String("ot-page"),
+				bundle.RelationKeyApiObjectKey:      domain.String("page"),
+				bundle.RelationKeyName:              domain.String("Page"),
+				bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_basic)),
 			})
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String("rel-severity"),
+				bundle.RelationKeyRelationKey:    domain.String("severity"),
+				bundle.RelationKeyName:           domain.String("Severity"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+			})
+			fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
 
-		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
-			patchBody(`{"op":"set_type","type":"task"}`), "", false, false)
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+				patchBody(`{"op":"set_properties","set":{"severity":["Brand new"]}}`, `{"op":"set_type","type":"task"}`), "", dryRun, true)
 
-		require.NoError(t, err)
-		assert.Equal(t, []domain.TypeKey{bundle.TypeKeyTask}, hooked)
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+			assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+			require.Len(t, apiErr.Issues, 1)
+			issue := apiErr.Issues[0]
+			assert.Equal(t, "ops[1].type", issue.Path)
+			assert.Contains(t, issue.Message, `"task" is the built-in type "Task", which this space does not have`)
+			assert.Contains(t, issue.Message, "known type keys: page")
+			assert.NotContains(t, issue.Message+issue.Hint, "install")
+			assert.Contains(t, issue.Hint, "GET /v2/spaces/"+testSpaceId+"/types")
+			assert.Contains(t, issue.Hint, "POST /v2/spaces/"+testSpaceId+"/types")
+		}
 	})
 
-	t.Run("a set_type the service can refuse up front installs nothing", func(t *testing.T) {
+	t.Run("a set_type the service can refuse up front changes nothing", func(t *testing.T) {
 		fx := newV2Fixture(t)
-		// no InstallBundledType and no mutator expectation: either call
-		// would fail the test
+		fx.addLayoutTypes(t)
+		// no mutator expectation: a call would fail the test
 		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
 
 		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
 			patchBody(`{"op":"set_type","type":"task","typo":true}`), "", false, false)
-		require.Error(t, err, "an unknown member is refused before anything is installed")
+		require.Error(t, err, "an unknown member is refused before the lock")
 
 		_, err = fx.PatchObject(ctx, testSpaceId, "obj1",
 			patchBody(`{"op":"set_type","type":"collection"}`), "", false, false)
 		apiErr := v2Err(t, err)
-		assert.Equal(t, http.StatusBadRequest, apiErr.Status, "a page cannot become a collection: refused before the install")
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status, "a page cannot become a collection: refused before the lock")
 		assert.Contains(t, apiErr.Message, "collection layout")
 	})
 
@@ -265,7 +254,7 @@ func TestPatchObjectSetType(t *testing.T) {
 			bundle.RelationKeyName:           domain.String("Severity"),
 			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
 		})
-		// no ObjectCreateRelationOption, no install, no mutator expectation:
+		// no ObjectCreateRelationOption and no mutator expectation:
 		// the removed type must be refused before the option is minted
 		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
 
@@ -279,24 +268,11 @@ func TestPatchObjectSetType(t *testing.T) {
 		assert.Contains(t, apiErr.Issues[0].Message, "removed")
 	})
 
-	t.Run("a return to the original type later in the batch still installs it", func(t *testing.T) {
+	t.Run("a return to the original type later in the batch is applied", func(t *testing.T) {
 		fx := newV2Fixture(t)
-		// the object IS a page, but the space has no page row (never
-		// installed); [task, page] must install page for the second op —
-		// read from the original snapshot alone, the second op looks like
-		// a no-op and the editor would fail under the lock
-		fx.installTask(t)
-		fx.creatorMock.EXPECT().InstallBundledType(mock.Anything, testSpaceId, bundle.TypeKeyPage).
-			RunAndReturn(func(context.Context, string, domain.TypeKey) error {
-				fx.addType(t, testSpaceId, objectstore.TestObject{
-					bundle.RelationKeyId:                domain.String("type-page"),
-					bundle.RelationKeyUniqueKey:         domain.String("ot-page"),
-					bundle.RelationKeyApiObjectKey:      domain.String("page"),
-					bundle.RelationKeyName:              domain.String("Page"),
-					bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_basic)),
-				})
-				return nil
-			}).Once()
+		// [task, page] on a page: read from the original snapshot alone the
+		// second op looks like a no-op; it starts from what the first made
+		fx.addLayoutTypes(t)
 		rec := fx.expectMutateTyped(editRead(t, editBaseDoc), "headB")
 
 		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
@@ -304,75 +280,6 @@ func TestPatchObjectSetType(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, []domain.TypeKey{bundle.TypeKeyTask, bundle.TypeKeyPage}, rec.keys)
-	})
-
-	t.Run("an install the store reports a moment later is waited for", func(t *testing.T) {
-		fx := newV2Fixture(t)
-		fx.creatorMock.EXPECT().InstallBundledType(mock.Anything, testSpaceId, bundle.TypeKeyTask).
-			RunAndReturn(func(context.Context, string, domain.TypeKey) error {
-				go func() {
-					time.Sleep(80 * time.Millisecond)
-					fx.installTask(t)
-				}()
-				return nil
-			}).Once()
-		read := editRead(t, editBaseDoc)
-		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
-		taskKey, err := domain.NewUniqueKey(coresb.SmartBlockTypeObjectType, bundle.TypeKeyTask.String())
-		require.NoError(t, err)
-		var hooked []domain.TypeKey
-		fx.mutatorMock.EXPECT().MutateObject(mock.Anything, testSpaceId, "obj1", mock.Anything, mock.Anything).
-			RunAndReturn(func(ctx context.Context, spaceId, objectId string, needs apicore.EditNeeds, apply func(apicore.ObjectEdit) error) ([]string, error) {
-				// the editor's own lookup under the lock: it must already succeed
-				_, lookupErr := fx.objectStore.SpaceIndex(testSpaceId).GetObjectByUniqueKey(taskKey)
-				require.NoError(t, lookupErr, "the mutator must not start before the installed type is readable")
-				st, err := state.NewDocFromSnapshot(objectId, &pb.ChangeSnapshot{Data: read.Snapshot})
-				if err != nil {
-					return nil, err
-				}
-				return []string{"headB"}, apply(apicore.ObjectEdit{SbType: read.SbType, Heads: read.Heads, State: st,
-					SetObjectType: func(st *state.State, key domain.TypeKey) error {
-						hooked = append(hooked, key)
-						st.SetObjectTypeKeys([]domain.TypeKey{key})
-						return nil
-					}})
-			})
-
-		_, err = fx.PatchObject(ctx, testSpaceId, "obj1",
-			patchBody(`{"op":"set_type","type":"task"}`), "", false, false)
-
-		require.NoError(t, err)
-		assert.Equal(t, []domain.TypeKey{bundle.TypeKeyTask}, hooked)
-	})
-
-	t.Run("a read-only space is a 403 up front, not a wait", func(t *testing.T) {
-		fx := newV2Fixture(t)
-		fx.creatorMock.EXPECT().InstallBundledType(mock.Anything, testSpaceId, bundle.TypeKeyTask).Return(apicore.ErrSpaceReadOnly).Once()
-		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
-		started := time.Now()
-
-		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
-			patchBody(`{"op":"set_type","type":"task"}`), "", false, false)
-
-		apiErr := v2Err(t, err)
-		assert.Equal(t, http.StatusForbidden, apiErr.Status)
-		assert.Less(t, time.Since(started), time.Second, "no readability wait for a space that cannot be written")
-	})
-
-	t.Run("an install that never becomes readable is an error, not a 500 under the lock", func(t *testing.T) {
-		fx := newV2Fixture(t)
-		fx.creatorMock.EXPECT().InstallBundledType(mock.Anything, testSpaceId, bundle.TypeKeyTask).Return(nil).Once()
-		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
-		// no mutator expectation: the wait fails first
-		previous := v2InstalledTypeVisibleTimeout
-		v2InstalledTypeVisibleTimeout = 100 * time.Millisecond
-		defer func() { v2InstalledTypeVisibleTimeout = previous }()
-
-		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
-			patchBody(`{"op":"set_type","type":"task"}`), "", false, false)
-
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not readable yet")
 	})
 
 	t.Run("a probe pass never edits the read it was built from", func(t *testing.T) {
@@ -389,7 +296,7 @@ func TestPatchObjectSetType(t *testing.T) {
 		assert.Len(t, read.Snapshot.Blocks, blocksBefore)
 	})
 
-	t.Run("a removed bundled type is refused, not resurrected by the install", func(t *testing.T) {
+	t.Run("a removed bundled type is refused as removed", func(t *testing.T) {
 		fx := newV2Fixture(t)
 		fx.addType(t, testSpaceId, objectstore.TestObject{
 			bundle.RelationKeyId:            domain.String("type-task"),
@@ -397,8 +304,7 @@ func TestPatchObjectSetType(t *testing.T) {
 			bundle.RelationKeyName:          domain.String("Task"),
 			bundle.RelationKeyIsUninstalled: domain.Bool(true),
 		})
-		// no InstallBundledType expectation (reinstalling is exactly the
-		// bug) and no mutator expectation (the refusal precedes the lock)
+		// no mutator expectation: the refusal precedes the lock
 		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
 
 		for _, dryRun := range []bool{false, true} {
@@ -436,26 +342,24 @@ func TestPatchObjectSetType(t *testing.T) {
 		assert.True(t, v2OpRebuildsView["set_type"], "the conversion adds and moves blocks; the next op must re-render")
 	})
 
-	t.Run("an installed type is not reinstalled, and a dry run installs nothing", func(t *testing.T) {
+	t.Run("a live built-in type is a set_type target like any other", func(t *testing.T) {
 		fx := newV2Fixture(t)
 		fx.addLayoutTypes(t)
-		// no InstallBundledType expectation: a call would fail the test
-		fx.expectMutateTyped(editRead(t, editBaseDoc), "headB")
+		// no creator expectation: an install call would fail the test
+		rec := fx.expectMutateTyped(editRead(t, editBaseDoc), "headB")
+
 		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
 			patchBody(`{"op":"set_type","type":"task"}`), "", false, false)
-		require.NoError(t, err)
 
-		bare := newV2Fixture(t)
-		bare.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
-		_, err = bare.PatchObject(ctx, testSpaceId, "obj1",
-			patchBody(`{"op":"set_type","type":"task"}`), "", true, false)
 		require.NoError(t, err)
+		assert.Equal(t, []domain.TypeKey{bundle.TypeKeyTask}, rec.keys)
 	})
 
 	t.Run("an unknown type is a did-you-mean 400 at the op's type", func(t *testing.T) {
 		fx := newV2Fixture(t)
 		fx.addLayoutTypes(t)
-		fx.expectMutateTyped(editRead(t, editBaseDoc))
+		// no mutator expectation: the refusal precedes the lock
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editBaseDoc), nil)
 
 		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
 			patchBody(`{"op":"set_type","type":"tsak"}`), "", false, false)
