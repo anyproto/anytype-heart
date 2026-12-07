@@ -8,14 +8,16 @@ package server
 // against a hostile client. So a write over the budget first waits a little
 // for its slot, and only a write that would wait longer is refused: an agent
 // reads a refusal as a failure and retries, which is the loop the limit is
-// there to stop. The refusal says that nothing was applied and when the same
-// request may be sent again.
+// there to stop. Every refusal says that this write was not applied and when
+// to send it again.
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,16 +27,24 @@ import (
 	"github.com/anyproto/anytype-heart/core/api/util"
 )
 
-// msgWriteWaitEnded answers a write whose request ended while it waited for
-// its slot. Nobody is left to read it; it is written so the request ends
-// the way every other refusal does.
-const msgWriteWaitEnded = "the request ended while this write waited for its slot under the write rate limit: this write was not applied"
+// The reasons a write is refused, each followed by the limit and the advice
+// (writeLimiter.refuse).
+const (
+	reasonWriteRateExceeded = "write rate limit exceeded for this API key"
+	reasonEndedBeforeSlot   = "the request ended before this write was given a slot under the write rate limit"
+	reasonEndedWhileWaiting = "the request ended while this write waited for its slot under the write rate limit"
+)
 
 // writeLimiter holds the write budget of every API key.
 //
 // A budget nobody used for idle is forgotten. idle must be longer than a
 // bucket takes to refill (burst / limit), or forgetting a bucket would hand
 // its key a fresh burst early.
+//
+// Every time the limiter books or gives back a slot is read under mu, so the
+// buckets see their times in order: x/time/rate counts the refill from the
+// last time it was given, and a time older than that would count a stretch
+// twice.
 type writeLimiter struct {
 	limit   rate.Limit
 	burst   int
@@ -44,6 +54,10 @@ type writeLimiter struct {
 	mu        sync.Mutex
 	buckets   map[string]*writeBucket
 	lastSweep time.Time
+
+	// afterWait, when set, runs when a write's wait for its slot ends,
+	// before the write is let through: a test seam, nil in production
+	afterWait func()
 }
 
 // writeBucket is one key's budget and when the key last drew on it.
@@ -59,16 +73,29 @@ func newWriteLimiter(limit rate.Limit, burst int, maxWait, idle time.Duration) *
 	return &writeLimiter{limit: limit, burst: burst, maxWait: maxWait, idle: idle, buckets: map[string]*writeBucket{}}
 }
 
-// reserve books key's next write slot at now, and returns the booking with
-// the wait until the slot. A slot further away than maxWait is not kept: it
-// is given back at once, and reserve returns no booking, only the wait the
-// write would have had.
+// booking is what reserve decided for one write.
+type booking struct {
+	// reservation is the write's slot; nil when the write is refused and
+	// nothing stays booked
+	reservation *rate.Reservation
+	// wait is how long the write had to wait for its slot when it was booked
+	wait time.Duration
+	// remaining is the whole writes left in the key's budget after this one,
+	// never below zero; zero for a refused write
+	remaining int
+}
+
+// reserve books key's next write slot. A slot further away than maxWait, or
+// not before deadline (zero for none), is not kept: it is given back at
+// once, and the booking carries no reservation, only the wait the write
+// would have had.
 //
 // Booking and giving back happen under one lock, so no other booking of the
 // key comes in between and the whole slot goes back.
-func (l *writeLimiter) reserve(key string, now time.Time) (*rate.Reservation, time.Duration) {
+func (l *writeLimiter) reserve(key string, deadline time.Time) booking {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := time.Now()
 	l.sweepLocked(now)
 	bucket, ok := l.buckets[key]
 	if !ok {
@@ -79,22 +106,31 @@ func (l *writeLimiter) reserve(key string, now time.Time) (*rate.Reservation, ti
 	reservation := bucket.limiter.ReserveN(now, 1)
 	if !reservation.OK() {
 		// unreachable: a burst of at least one always books one slot
-		return nil, rate.InfDuration
+		return booking{wait: rate.InfDuration}
 	}
-	delay := reservation.DelayFrom(now)
-	if delay > l.maxWait {
+	wait := reservation.DelayFrom(now)
+	if wait > l.maxWait || (!deadline.IsZero() && !deadline.After(now.Add(wait))) {
+		// a write that cannot wait for its slot, or whose request ends
+		// first, is refused now, while its caller can still read why
 		reservation.CancelAt(now)
-		return nil, delay
+		return booking{wait: wait}
 	}
-	return reservation, delay
+	remaining := int(bucket.limiter.TokensAt(now))
+	return booking{reservation: reservation, wait: wait, remaining: max(remaining, 0)}
 }
 
 // cancel gives back the slot of a write that will not run, so the next
 // write of the key does not wait behind it.
-func (l *writeLimiter) cancel(reservation *rate.Reservation, now time.Time) {
+//
+// x/time/rate gives back only what no later booking already counted on: a
+// slot whose time has come is spent, and an earlier waiter's slot stays
+// spent while later writes of the key are booked behind it, so a newcomer
+// does not inherit it. That errs toward refusing a write, never toward
+// letting one more through.
+func (l *writeLimiter) cancel(reservation *rate.Reservation) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	reservation.CancelAt(now)
+	reservation.CancelAt(time.Now())
 }
 
 // sweepLocked forgets the buckets nobody drew on for l.idle. It walks the
@@ -112,18 +148,40 @@ func (l *writeLimiter) sweepLocked(now time.Time) {
 	}
 }
 
-// refusal is the message of a write refused for its key's budget. It says
-// the write was not applied, so a client that reports writes whose reply was
-// lost as unconfirmed cannot read it as one of those.
-func (l *writeLimiter) refusal(retryAfter int) string {
-	return fmt.Sprintf("write rate limit exceeded for this API key (%g writes per second, bursts of up to %d): this write was not applied; it is safe to retry it after %d s",
-		float64(l.limit), l.burst, retryAfter)
+// refuse answers a write that was not run: 429, Retry-After in whole
+// seconds, and the shared error envelope. The advice is about this write
+// alone: it was not applied, which says nothing of an earlier send of the
+// same request whose reply was lost.
+func (l *writeLimiter) refuse(c *gin.Context, reason string, wait time.Duration) {
+	retryAfter := retryAfterSeconds(wait)
+	c.Header("Retry-After", strconv.Itoa(retryAfter))
+	message := fmt.Sprintf("%s (%g writes per second, bursts of up to %d): this write was not applied; retry it after %d s",
+		reason, float64(l.limit), l.burst, retryAfter)
+	c.AbortWithStatusJSON(http.StatusTooManyRequests, util.CodeToApiError(http.StatusTooManyRequests, message))
 }
 
-// retryAfterSeconds is a wait in whole seconds, rounded up: retrying after
-// it, the write's slot has come.
+// setPacingHeaders sends the budget headers the limiter has always sent
+// (it used to be tollbooth's), under the same names and with the same
+// meanings, for the key's budget: the sustained rate per second, a one
+// second window, and the whole writes left, zero on a refusal. The
+// X-Rate-Limit-Request-* pair echoes the request's own addresses.
+func (l *writeLimiter) setPacingHeaders(c *gin.Context, remaining int) {
+	header := c.Writer.Header()
+	header.Set("X-Rate-Limit-Limit", fmt.Sprintf("%.2f", float64(l.limit)))
+	header.Set("X-Rate-Limit-Duration", "1")
+	if forwardedFor := c.GetHeader("X-Forwarded-For"); strings.TrimSpace(forwardedFor) != "" {
+		header.Set("X-Rate-Limit-Request-Forwarded-For", forwardedFor)
+	}
+	header.Set("X-Rate-Limit-Request-Remote-Addr", c.Request.RemoteAddr)
+	header.Set("RateLimit-Limit", strconv.Itoa(int(math.Round(float64(l.limit)))))
+	header.Set("RateLimit-Reset", "1")
+	header.Set("RateLimit-Remaining", strconv.Itoa(remaining))
+}
+
+// retryAfterSeconds is a wait in whole seconds, rounded up and at least
+// one: retrying after it, the write's slot has come.
 func retryAfterSeconds(d time.Duration) int {
-	return int((d + time.Second - 1) / time.Second)
+	return max(int((d+time.Second-1)/time.Second), 1)
 }
 
 // writeRateKey names the budget a write draws on: its API key's. On every
@@ -152,9 +210,11 @@ func writeRateKey(c *gin.Context) string {
 
 // ensureRateLimit holds every write to its key's budget. A write within the
 // budget runs at once; one over it waits for its slot if the slot is at most
-// limiter.maxWait away, and gives the slot back if its request ends first.
-// A write whose slot is further away is refused with 429 and a Retry-After
-// in whole seconds; the handler never runs.
+// limiter.maxWait away and before the request's deadline. Any other write
+// is refused with 429 and Retry-After, and the handler never runs: one whose
+// slot is too far or past its deadline, one whose request had already
+// ended, and one whose request ends while it waits, which gives its slot
+// back.
 //
 // isRateLimitDisabled (ANYTYPE_API_DISABLE_RATE_LIMIT=1) lets every write
 // through.
@@ -164,25 +224,37 @@ func ensureRateLimit(limiter *writeLimiter, isRateLimitDisabled bool) gin.Handle
 			c.Next()
 			return
 		}
-		reservation, delay := limiter.reserve(writeRateKey(c), time.Now())
-		if reservation == nil {
-			retryAfter := retryAfterSeconds(delay)
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-			c.AbortWithStatusJSON(http.StatusTooManyRequests,
-				util.CodeToApiError(http.StatusTooManyRequests, limiter.refusal(retryAfter)))
+		ctx := c.Request.Context()
+		if ctx.Err() != nil {
+			limiter.refuse(c, reasonEndedBeforeSlot, 0)
 			return
 		}
-		if delay > 0 {
-			timer := time.NewTimer(delay)
+		deadline, _ := ctx.Deadline()
+		booked := limiter.reserve(writeRateKey(c), deadline)
+		limiter.setPacingHeaders(c, booked.remaining)
+		if booked.reservation == nil {
+			limiter.refuse(c, reasonWriteRateExceeded, booked.wait)
+			return
+		}
+		// the wait left now, not when the slot was booked: the time since
+		// counts against it
+		if wait := booked.reservation.Delay(); wait > 0 {
+			timer := time.NewTimer(wait)
 			select {
 			case <-timer.C:
-			case <-c.Request.Context().Done():
-				timer.Stop()
-				limiter.cancel(reservation, time.Now())
-				c.AbortWithStatusJSON(http.StatusTooManyRequests,
-					util.CodeToApiError(http.StatusTooManyRequests, msgWriteWaitEnded))
-				return
+			case <-ctx.Done():
 			}
+			timer.Stop()
+			if limiter.afterWait != nil {
+				limiter.afterWait()
+			}
+		}
+		// checked whichever way the wait ended: when the slot and the end of
+		// the request arrive together, select may pick the slot
+		if ctx.Err() != nil {
+			limiter.cancel(booked.reservation)
+			limiter.refuse(c, reasonEndedWhileWaiting, booked.reservation.Delay())
+			return
 		}
 		c.Next()
 	}
