@@ -250,10 +250,7 @@ func (s *apiService) accountId() string {
 }
 
 func (s *apiService) Close(ctx context.Context) error {
-	if s.srv != nil {
-		s.srv.Stop()
-	}
-
+	// shutdownLocked also stops the server's caches
 	err := s.shutdownHTTP(ctx)
 	// After the server is down a new request can no longer record a use, so
 	// this is the last save of the run. A request still finishing its
@@ -389,25 +386,44 @@ func (s *apiService) publishStatus(status *pb.EventAccountJsonApiStatus) {
 // starts may not have run yet by the time this is called — without this,
 // that still-unregistered listener would keep accepting connections
 // indefinitely. The open spaces streams of the server being closed are
-// ended first (Server.CloseStreams).
+// ended first (Server.CloseStreams), and its caches' subscriptions are
+// removed last (Server.Stop), so every shutdown and every rebind cleans up
+// the old server.
 func (s *apiService) shutdownLocked(ctx context.Context) error {
 	httpSrv := s.httpSrv
 	listener := s.listener
+	srv := s.srv
 	s.httpSrv = nil
 	s.listener = nil
+	s.srv = nil
 
-	if httpSrv == nil {
-		return nil
+	if httpSrv != nil {
+		shutdownHTTPServer(ctx, httpSrv, listener, srv)
 	}
+	// The replaced server's v1 caches hold cross-space subscriptions. They
+	// are removed here, after the HTTP shutdown (no new request reaches the
+	// old server) and before the caller binds a new server. Stop waits a
+	// bounded time for a cache initialization a request on the old server
+	// still runs; past that the cleanup finishes in the background. That is
+	// safe because the subscription ids are unique to each server: a late
+	// cleanup of the old one cannot touch the new one's subscriptions.
+	if srv != nil {
+		srv.Stop()
+	}
+	return nil
+}
 
+// shutdownHTTPServer ends the streams of srv and shuts down its HTTP server
+// and listener. Called by shutdownLocked, under s.lock.
+func shutdownHTTPServer(ctx context.Context, httpSrv *http.Server, listener net.Listener, srv *server.Server) {
 	// Shutdown does not interrupt an active connection, and its deadline
 	// here is a millisecond: an open spaces stream would outlive the server
 	// it was accepted by. RevokeToken reaches only the server bound NEXT
 	// (it reads s.srv under this same lock), so such a stream would never
 	// hear its key revoked. The streams of the server being replaced are
 	// told to end first — a revoke either reaches them or arrives after.
-	if s.srv != nil {
-		s.srv.CloseStreams()
+	if srv != nil {
+		srv.CloseStreams()
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(ctx, shutdownTimeout)
@@ -426,7 +442,6 @@ func (s *apiService) shutdownLocked(ctx context.Context) error {
 	if listener != nil {
 		_ = listener.Close()
 	}
-	return nil
 }
 
 func (s *apiService) shutdownHTTP(ctx context.Context) error {

@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -103,10 +104,16 @@ func (srv *Server) NewRouter(mw apicore.ClientCommands, eventService apicore.Eve
 }
 
 // setupMiddleware configures the base middleware for the router
+// ginModeOnce sets gin's mode once per process: the mode is a package-level
+// variable gin reads without a lock, so setting it again for every new server
+// (each rebind of the API builds one) races with requests still running on
+// the old server. The environment it depends on does not change.
+var ginModeOnce sync.Once
+
 func (srv *Server) setupMiddleware() *gin.Engine {
 	isDebug := os.Getenv("ANYTYPE_API_DEBUG") == "1"
 	if !isDebug {
-		gin.SetMode(gin.ReleaseMode)
+		ginModeOnce.Do(func() { gin.SetMode(gin.ReleaseMode) })
 	}
 
 	router := gin.New()

@@ -215,13 +215,3 @@ func (c *cacheManager) removeParticipant(spaceId, identity string) {
 		delete(spaceCache, identity)
 	}
 }
-
-func (c *cacheManager) clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.properties = nil
-	c.types = nil
-	c.tags = nil
-	c.participants = nil
-}
