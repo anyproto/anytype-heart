@@ -1248,6 +1248,13 @@ func (s *dsObjectStore) QueryCrossSpaceFirst(ctx context.Context, q database.Que
 			if gctx.Err() != nil {
 				return nil
 			}
+			// A store marked opened is initialized, so this returns at once. It
+			// guards the rare stale mark: a space index deleted and registered
+			// again can have a fresh store that is not initialized yet.
+			if err := store.Init(); err != nil {
+				log.Warn("cross-space first: init store", zap.String("spaceId", store.SpaceId()), zap.Error(err))
+				return nil
+			}
 			perSpaceQuery := q
 			// the per-space filter compilation mutates nested filters in
 			// place: give every space its own copy

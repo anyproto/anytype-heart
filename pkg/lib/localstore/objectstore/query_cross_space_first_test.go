@@ -96,11 +96,34 @@ func TestQueryCrossSpaceFirst(t *testing.T) {
 		}
 	})
 
+	t.Run("a stale opened mark on a store that is not initialized does not crash", func(t *testing.T) {
+		// given: a fresh store registered for a space whose opened mark is left
+		// over, as after the space index is deleted and registered again
+		fx := NewStoreFixture(t)
+		require.NoError(t, fx.WaitStoresLoaded(context.Background()))
+		fx.lock.Lock()
+		_, ok := fx.getOrInitSpaceIndex("space1")
+		fx.lock.Unlock()
+		require.True(t, ok)
+		fx.spaceOpenedLock.Lock()
+		fx.openedSpaceIds["space1"] = struct{}{}
+		fx.spaceOpenedLock.Unlock()
+
+		// when
+		rec, err := fx.QueryCrossSpaceFirst(context.Background(), checksumQuery("checksum-1"))
+
+		// then
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+	})
+
 	t.Run("skips a store that has not finished opening", func(t *testing.T) {
 		// given: a registered store that is not marked opened yet, as while
 		// its first open (and a possible migration) is still running
 		fx := NewStoreFixture(t)
 		fx.AddObjects(t, "space1", []TestObject{fileObject("file-1", "checksum-1")})
+		// the warm-up runs in the background and would mark the space again
+		require.NoError(t, fx.WaitStoresLoaded(context.Background()))
 		fx.spaceOpenedLock.Lock()
 		delete(fx.openedSpaceIds, "space1")
 		fx.spaceOpenedLock.Unlock()
