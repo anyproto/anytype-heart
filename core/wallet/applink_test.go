@@ -1091,7 +1091,223 @@ func TestUpdateAppLinkGrant(t *testing.T) {
 		err = w.UpdateAppLinkGrant(appHash, testGrant())
 
 		// then
-		require.ErrorContains(t, err, "does not support grant updates")
+		require.ErrorIs(t, err, ErrAppLinkNotRewritable)
+	})
+}
+
+func TestUpdateAppLinkLastUsed(t *testing.T) {
+	newTestWallet := func(t *testing.T) (*wallet, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		pk, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		return &wallet{repoPath: tmp, accountKey: pk}, filepath.Join(tmp, appLinkKeysDirectory)
+	}
+
+	t.Run("scoped key keeps its key, expiry, grant and ver 2 envelope", func(t *testing.T) {
+		// given
+		w, dir := newTestWallet(t)
+		grant := testGrant()
+		expireAt := time.Now().Add(time.Hour).Unix()
+		info, err := w.PersistAppLink("scoped", model.AccountAuth_JsonAPI, expireAt, grant)
+		require.NoError(t, err)
+		want := &AppLinkInfo{
+			AppHash:    info.AppHash,
+			AppKey:     info.AppKey,
+			AppName:    "scoped",
+			CreatedAt:  info.CreatedAt,
+			ExpireAt:   expireAt,
+			Scope:      int(model.AccountAuth_JsonAPI),
+			Grant:      grant,
+			LastUsedAt: 1_800_000_000,
+		}
+
+		// when
+		err = w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000)
+
+		// then: the same key string still authenticates, to the same record
+		require.NoError(t, err)
+		got, err := w.ReadAppLink(info.AppKey)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+		assert.Equal(t, ver2, envelopeVersionOnDisk(t, dir, info.AppHash))
+	})
+
+	t.Run("unscoped key stays in a ver 1 envelope", func(t *testing.T) {
+		// given: a downgraded heart must still read an unscoped key
+		w, dir := newTestWallet(t)
+		info, err := w.PersistAppLink("unscoped", model.AccountAuth_JsonAPI, 0, nil)
+		require.NoError(t, err)
+
+		// when
+		err = w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000)
+
+		// then
+		require.NoError(t, err)
+		got, err := w.ReadAppLink(info.AppKey)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1_800_000_000), got.LastUsedAt)
+		assert.Nil(t, got.Grant)
+		assert.Equal(t, ver1, envelopeVersionOnDisk(t, dir, info.AppHash))
+	})
+
+	t.Run("a ver 2 envelope without a grant stays ver 2", func(t *testing.T) {
+		// given: the reader accepts ver 2 without a grant; the rewrite must
+		// keep the version it read, not recompute it from the grant
+		w, dir := newTestWallet(t)
+		info, err := w.PersistAppLink("ver2-no-grant", model.AccountAuth_JsonAPI, 0, nil)
+		require.NoError(t, err)
+		err = rewriteAppLink(dir, info.AppHash, w.accountKey, func(*AppLinkInfo, int) (int, bool, error) {
+			return ver2, true, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, ver2, envelopeVersionOnDisk(t, dir, info.AppHash))
+
+		// when
+		err = w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, ver2, envelopeVersionOnDisk(t, dir, info.AppHash))
+		got, err := w.ReadAppLink(info.AppKey)
+		require.NoError(t, err)
+		assert.Nil(t, got.Grant)
+		assert.Equal(t, int64(1_800_000_000), got.LastUsedAt)
+	})
+
+	t.Run("an older time leaves the file untouched", func(t *testing.T) {
+		// given
+		w, dir := newTestWallet(t)
+		info, err := w.PersistAppLink("monotonic", model.AccountAuth_JsonAPI, 0, nil)
+		require.NoError(t, err)
+		require.NoError(t, w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000))
+		path := filepath.Join(dir, info.AppHash+".json")
+		before, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		// when
+		err = w.UpdateAppLinkLastUsed(info.AppHash, 1_700_000_000)
+
+		// then
+		require.NoError(t, err)
+		after, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+	})
+
+	t.Run("a grant edit keeps the saved time", func(t *testing.T) {
+		// given
+		w, _ := newTestWallet(t)
+		info, err := w.PersistAppLink("edited", model.AccountAuth_JsonAPI, 0, nil)
+		require.NoError(t, err)
+		require.NoError(t, w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000))
+
+		// when
+		err = w.UpdateAppLinkGrant(info.AppHash, testGrant())
+
+		// then
+		require.NoError(t, err)
+		got, err := w.ReadAppLink(info.AppKey)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1_800_000_000), got.LastUsedAt)
+		assert.Equal(t, testGrant(), got.Grant)
+	})
+
+	t.Run("a tampered signature is refused and the file left as it is", func(t *testing.T) {
+		// given
+		w, dir := newTestWallet(t)
+		info, err := w.PersistAppLink("tampered", model.AccountAuth_JsonAPI, 0, testGrant())
+		require.NoError(t, err)
+		path := filepath.Join(dir, info.AppHash+".json")
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var file fileV1
+		require.NoError(t, json.Unmarshal(raw, &file))
+		file.Signature[0] ^= 0xff
+		raw, err = json.Marshal(&file)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+
+		// when
+		err = w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000)
+
+		// then
+		require.Error(t, err)
+		after, readErr := os.ReadFile(path)
+		require.NoError(t, readErr)
+		assert.Equal(t, raw, after)
+	})
+
+	t.Run("a file copied under another hash is refused and left as it is", func(t *testing.T) {
+		// given: a valid record copied under another name; a rewrite must not
+		// re-sign it there
+		w, dir := newTestWallet(t)
+		info, err := w.PersistAppLink("copied", model.AccountAuth_JsonAPI, 0, nil)
+		require.NoError(t, err)
+		raw, err := os.ReadFile(filepath.Join(dir, info.AppHash+".json"))
+		require.NoError(t, err)
+		otherHash := strings.Repeat("ab", 32)
+		otherPath := filepath.Join(dir, otherHash+".json")
+		require.NoError(t, os.WriteFile(otherPath, raw, 0o600))
+
+		// when
+		err = w.UpdateAppLinkLastUsed(otherHash, 1_800_000_000)
+
+		// then
+		require.Error(t, err)
+		after, readErr := os.ReadFile(otherPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, raw, after)
+	})
+
+	t.Run("list shows the saved time", func(t *testing.T) {
+		// given
+		w, _ := newTestWallet(t)
+		info, err := w.PersistAppLink("listed", model.AccountAuth_JsonAPI, 0, nil)
+		require.NoError(t, err)
+		require.NoError(t, w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000))
+
+		// when
+		links, err := w.ListAppLinks()
+
+		// then
+		require.NoError(t, err)
+		require.Len(t, links, 1)
+		assert.Equal(t, int64(1_800_000_000), links[0].LastUsedAt)
+	})
+
+	t.Run("a revoked key is not recreated", func(t *testing.T) {
+		// given
+		w, dir := newTestWallet(t)
+		info, err := w.PersistAppLink("revoked", model.AccountAuth_JsonAPI, 0, nil)
+		require.NoError(t, err)
+		require.NoError(t, w.RevokeAppLink(info.AppHash))
+
+		// when
+		err = w.UpdateAppLinkLastUsed(info.AppHash, 1_800_000_000)
+
+		// then
+		require.ErrorIs(t, err, ErrAppLinkNotFound)
+		_, statErr := os.Stat(filepath.Join(dir, info.AppHash+".json"))
+		assert.True(t, os.IsNotExist(statErr))
+	})
+
+	t.Run("v0 envelopes cannot be updated", func(t *testing.T) {
+		// given
+		w, dir := newTestWallet(t)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		appKey, err := writeAppLinkFileV0(w.accountKey, dir, &AppLinkInfo{
+			AppName: "ancient",
+			Scope:   int(model.AccountAuth_JsonAPI),
+		})
+		require.NoError(t, err)
+		appHash := fmt.Sprintf("%x", sha256.Sum256(mustDecodeBase64(t, appKey)))
+
+		// when
+		err = w.UpdateAppLinkLastUsed(appHash, 1_800_000_000)
+
+		// then
+		require.ErrorIs(t, err, ErrAppLinkNotRewritable)
 	})
 }
 
@@ -1122,7 +1338,12 @@ func TestUpdateRacingRevoke(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			updateErr = w.UpdateAppLinkGrant(info.AppHash, testGrant())
+			// both in-place edits share rewriteAppLink; alternate them
+			if i%2 == 0 {
+				updateErr = w.UpdateAppLinkGrant(info.AppHash, testGrant())
+			} else {
+				updateErr = w.UpdateAppLinkLastUsed(info.AppHash, time.Now().Unix())
+			}
 		}()
 		go func() {
 			defer wg.Done()

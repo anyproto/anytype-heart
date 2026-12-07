@@ -102,8 +102,19 @@ type Server struct {
 	// now is the wall clock key expiry is checked against; nil means
 	// time.Now. Tests set it.
 	now func() time.Time
+	// keyUsed is told the key id (app hash) of every authenticated request,
+	// so the key's last use can be shown (core/api/keyusage). nil records
+	// nothing. Set once by SetKeyUseHook before the server serves.
+	keyUsed func(keyId string)
 
 	initOnce sync.Once
+}
+
+// SetKeyUseHook installs fn to be called with the key id (app hash) of every
+// authenticated request. It must be called before the server starts serving:
+// the field is read without a lock.
+func (srv *Server) SetKeyUseHook(fn func(keyId string)) {
+	srv.keyUsed = fn
 }
 
 // V2Deps carries the API v2 dependencies (APIV2.md §8: live smartblock
