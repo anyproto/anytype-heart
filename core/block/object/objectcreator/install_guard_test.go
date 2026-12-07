@@ -362,7 +362,9 @@ func TestInstallBundledObjects_AllowedInstalls(t *testing.T) {
 		}).Once()
 		// the index of this fixture does not follow the object, so the install
 		// loop still sees no live row and tries to create the tree that exists
-		f.spc.EXPECT().DeriveTreeObject(mock.Anything, mock.Anything).Return(nil, treestorage.ErrTreeExists).Once()
+		f.spc.EXPECT().DeriveTreeObject(mock.Anything, mock.MatchedBy(func(params objectcache.TreeDerivationParams) bool {
+			return params.Key.Marshal() == key.URL()
+		})).Return(nil, treestorage.ErrTreeExists).Once()
 		type unarchive struct {
 			id         string
 			isArchived bool
