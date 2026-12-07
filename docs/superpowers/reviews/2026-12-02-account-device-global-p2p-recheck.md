@@ -1,5 +1,7 @@
 # Recheck of Heart 7d478f18c and Any-Sync eb75230e
 
+This review records the earlier candidate with patched Any-Sync. The current [design](../specs/2026-12-02-account-device-global-p2p-design.md) uses released Any-Sync and defers switching sources during a full Object read.
+
 The four original reviewers rechecked their fixes. The coordinator verified the remaining paths in the source and reran targeted regressions. Use this list for the next correction pass.
 
 1. **P1. Protect modern restoration in every mode.** Heart `space/service.go:352–379` checks for existing Tech Space storage only when global P2P is enabled. A modern account that has both Spaces can enter legacy creation on a timeout in default/off mode. A quarantined Tech Space is moved away from its normal path by `space/spacecore/storage/anystorage/storageservice.go:218–229`, so even with P2P enabled it can be mistaken for a pre-Tech repository. Check for durable prior Tech Space evidence (including existing metadata/known quarantines) across modes and distinguish legitimate offline pre-Tech accounts. The global-off Tech Space pull still accepts the first replica's `SpaceMissing` at Any-Sync `commonspace/spaceservice.go:338,379–407`. Ask remaining responsible replicas before triggering legacy creation. Keep local-only free of global traffic. Exercise both modern cases, a lagging first replica and a real legacy layout.

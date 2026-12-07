@@ -1,5 +1,7 @@
 # Account-device global P2P implementation review
 
+This review records the earlier candidate with patched Any-Sync. The current [design](../specs/2026-12-02-account-device-global-p2p-design.md) uses released Any-Sync and defers switching sources during a full Object read.
+
 The reviews cover Heart `c323f7bd8..5b2e7ff98`, Any-Sync `76a618a80e..1b5231528b` and go-iroh `22573d69a2..43aa82919d`. File references and line numbers below refer to those revisions. Each row describes a failure and the check needed to close it. The four lenses are account isolation and discovery, cold recovery and persistence, file access and download policy, and transport lifecycle and integration.
 
 The coordinator confirmed and consolidated the four independent, read-only Astra 6.2 xhigh reviews. The frozen candidate requires changes before merge.
