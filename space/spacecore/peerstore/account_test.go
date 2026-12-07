@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
@@ -105,4 +106,78 @@ func TestUnknownHoldingsRemainUncertainAfterDiscoveryTimeout(t *testing.T) {
 	_, err := r.More(t.Context(), "tech", nil, true, c)
 	require.ErrorIs(t, err, accountp2p.ErrSiblingUnavailable)
 	require.NotErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
+}
+
+type blockedProofDiscovery struct {
+	p       peer.Peer
+	waiting chan struct{}
+}
+
+func (*blockedProofDiscovery) Enabled() bool { return true }
+func (c *blockedProofDiscovery) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, error) {
+	if !skip[c.p.Id()] {
+		return c.p, nil
+	}
+	close(c.waiting)
+	<-ctx.Done()
+	return nil, errors.Join(ctx.Err(), accountp2p.ErrDiscoveryIncomplete)
+}
+
+func TestProofCompletedDuringSupplementalDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		holds, callerCancels, callerDeadline bool
+	}{
+		{name: "proven Space", holds: true},
+		{name: "definitive empty proof"},
+		{name: "caller canceled", holds: true, callerCancels: true},
+		{name: "caller deadline", holds: true, callerDeadline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				routes := NewAccountRoutes()
+				p := &devicePeer{id: "first"}
+				routes.Track(p)
+				routes.ProbeFinished(p)
+				c := &blockedProofDiscovery{p: p, waiting: make(chan struct{})}
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.callerDeadline {
+					var stop context.CancelFunc
+					parent, stop = context.WithTimeout(parent, time.Second)
+					defer stop()
+				}
+				ctx, stop := context.WithTimeoutCause(parent, 3*time.Second, accountp2p.ErrDiscoveryIncomplete)
+				defer stop()
+				go func() {
+					<-c.waiting
+					var spaces []string
+					if tc.holds {
+						spaces = []string{"space"}
+					}
+					routes.Proof(p, spaces, "")
+					if tc.callerCancels {
+						cancel()
+					}
+				}()
+				peers, err := routes.More(ctx, "space", nil, true, c)
+				switch {
+				case tc.callerCancels:
+					require.Empty(t, peers)
+					require.ErrorIs(t, err, context.Canceled)
+				case tc.callerDeadline:
+					require.Empty(t, peers)
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.NotErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
+				case tc.holds:
+					require.NoError(t, err)
+					require.Equal(t, []peer.Peer{p}, peers)
+				default:
+					require.Empty(t, peers)
+					require.ErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
+					require.NotErrorIs(t, err, accountp2p.ErrSiblingUnavailable)
+				}
+			})
+		})
+	}
 }

@@ -155,6 +155,10 @@ func (r *AccountRoutes) notifyLocked() { close(r.changed); r.changed = make(chan
 func (r *AccountRoutes) Peers(space string, pull bool) ([]peer.Peer, <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.peersLocked(space, pull), r.changed
+}
+
+func (r *AccountRoutes) peersLocked(space string, pull bool) []peer.Peer {
 	var out []peer.Peer
 	for _, route := range r.byID {
 		if route.peer.IsClosed() {
@@ -165,7 +169,7 @@ func (r *AccountRoutes) Peers(space string, pull bool) ([]peer.Peer, <-chan stru
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Id() < out[j].Id() })
-	return out, r.changed
+	return out
 }
 
 func (r *AccountRoutes) All() []peer.Peer {
@@ -215,26 +219,33 @@ func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string
 	}
 	var uncertain []peer.Peer
 	for ctx.Err() == nil {
-		eligible, changed := r.Peers(space, pull)
+		eligible, _ := r.Peers(space, pull)
 		eligible = slices.DeleteFunc(eligible, func(p peer.Peer) bool { return tried[p.Id()] })
 		if len(eligible) > 0 {
 			return eligible, nil
 		}
 		p, err := connector.Demand(ctx, skip)
-		if errors.Is(err, accountp2p.ErrNoSibling) {
-			pending := false
-			for _, candidate := range uncertain {
-				if candidate.IsClosed() {
-					return nil, accountp2p.ErrSiblingUnavailable
-				}
-				done, failed, _ := r.probeStatus(candidate)
-				pending = pending || !done || failed
+		exhausted := errors.Is(err, accountp2p.ErrNoSibling)
+		incomplete := errors.Is(err, accountp2p.ErrDiscoveryIncomplete)
+		if exhausted || incomplete {
+			if ctx.Err() != nil && context.Cause(ctx) != accountp2p.ErrDiscoveryIncomplete {
+				return nil, ctx.Err()
+			}
+			// A previously failed proof can finish while discovery is blocked.
+			// Recheck both the live holdings and the proof state in one snapshot.
+			ready, pending, changed, statusErr := r.remainingAfterDemand(space, pull, tried, uncertain)
+			if len(ready) > 0 || statusErr != nil {
+				return ready, statusErr
 			}
 			if !pending {
-				return nil, nil
+				if exhausted {
+					return nil, nil
+				}
+				return nil, err
 			}
-			// A failed V2 request supplies no evidence about holdings. Wait
-			// for its retry, or return the caller's transient timeout.
+			if incomplete {
+				return nil, accountp2p.ErrSiblingUnavailable
+			}
 			select {
 			case <-changed:
 				continue
@@ -243,9 +254,6 @@ func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string
 			}
 		}
 		if err != nil {
-			if len(uncertain) != 0 && errors.Is(err, accountp2p.ErrDiscoveryIncomplete) {
-				return nil, accountp2p.ErrSiblingUnavailable
-			}
 			return nil, err
 		}
 		for {
@@ -266,6 +274,24 @@ func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string
 		skip[p.Id()] = true
 	}
 	return nil, ctx.Err()
+}
+
+func (r *AccountRoutes) remainingAfterDemand(space string, pull bool, tried map[string]bool, uncertain []peer.Peer) (ready []peer.Peer, pending bool, changed <-chan struct{}, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ready = slices.DeleteFunc(r.peersLocked(space, pull), func(p peer.Peer) bool { return tried[p.Id()] })
+	if len(ready) == 0 {
+		for _, candidate := range uncertain {
+			if candidate.IsClosed() {
+				return nil, false, r.changed, accountp2p.ErrSiblingUnavailable
+			}
+			route := r.byID[candidate.Id()]
+			if route == nil || route.peer != candidate || !route.probed || route.proofFailed {
+				pending = true
+			}
+		}
+	}
+	return ready, pending, r.changed, nil
 }
 
 func (r *AccountRoutes) Has(space string, p peer.Peer) bool {

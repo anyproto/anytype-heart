@@ -877,7 +877,7 @@ func (n *clientPeerManager) MoreSpacePullPeers(ctx context.Context, tried map[st
 	}
 	// Once a source answered, unfinished relay discovery is inconclusive.
 	// An initial cold wait for the first available donor still uses the caller's context.
-	call, cancel := context.WithTimeout(ctx, 3*time.Second)
+	call, cancel := context.WithTimeoutCause(ctx, 3*time.Second, accountp2p.ErrDiscoveryIncomplete)
 	defer cancel()
 	peers, err := n.p.accounts.More(call, n.spaceId, skip, true, n.p.connector)
 	if ctx.Err() == nil && call.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
