@@ -58,6 +58,10 @@ func (s *service) createRelation(ctx context.Context, space clientspace.Space, d
 			if err := s.checkBundledPropertyKeysFree(space.Id(), []domain.RelationKey{key}); err != nil {
 				return "", nil, fmt.Errorf("check bundled property: %w", err)
 			}
+			// the api key that will be written, when the caller supplied one
+			if err := s.checkBundledPropertyApiKeyFree(space.Id(), key, object.GetString(bundle.RelationKeyApiObjectKey)); err != nil {
+				return "", nil, fmt.Errorf("check bundled property api key: %w", err)
+			}
 		}
 		object.SetString(bundle.RelationKeySourceObject, string(addr.BundledRelationURLPrefix+key))
 	}

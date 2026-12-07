@@ -71,7 +71,8 @@ func BundledInstallPolicyFromContext(ctx context.Context) BundledInstallPolicy {
 
 // BundledPropertyKeyHeldError is the refusal of GuardBundledInstall: the
 // built-in property Key was not installed because a live property of the
-// space's own answers to its key. Nothing was written.
+// space's own answers to its key, or to the api key it was to be created
+// under. Nothing was written.
 type BundledPropertyKeyHeldError struct {
 	Key        RelationKey // the built-in property that was not installed
 	HolderId   string
@@ -80,6 +81,6 @@ type BundledPropertyKeyHeldError struct {
 }
 
 func (e *BundledPropertyKeyHeldError) Error() string {
-	return fmt.Sprintf("built-in property %q is not installed: its key is held by property %q (key %q, id %s) of this space",
+	return fmt.Sprintf("built-in property %q is not installed: property %q (key %q, id %s) of this space already answers to its key",
 		e.Key, e.HolderName, e.HolderKey, e.HolderId)
 }

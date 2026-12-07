@@ -42,12 +42,15 @@ func (s *service) createObjectType(ctx context.Context, space clientspace.Space,
 		object.SetInt64(bundle.RelationKeyRecommendedLayout, int64(model.ObjectType_basic))
 	}
 
+	// read before the fill: afterwards an entry the caller named and a
+	// default look the same (install_guard.go)
+	explicit := explicitRecommendedRelations(object)
 	keys, isAlreadyFilled, err := relationutils.FillRecommendedRelations(ctx, space, object, domain.TypeKey(uniqueKey.InternalKey()))
 	if err != nil {
 		return "", nil, fmt.Errorf("fill recommended relations: %w", err)
 	}
 	if !isAlreadyFilled {
-		keys, err = s.dropHeldRecommendedRelations(ctx, space, object, keys)
+		keys, err = s.dropHeldRecommendedRelations(ctx, space, object, keys, explicit)
 		if err != nil {
 			return "", nil, fmt.Errorf("check recommended relations: %w", err)
 		}
