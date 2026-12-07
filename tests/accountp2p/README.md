@@ -1,26 +1,17 @@
 # Account-device P2P acceptance tests
 
-The integration package starts a separate Heart process and repository for each device. Discovery and relay traffic stays on loopback. The cold receiver uses the public wallet and account APIs. The tests check the recovered SpaceView, open a replicated Object, decrypt the attachment and verify the bytes in both directions. The file test also cancels a public download after the donor has accepted the block request. The empty-device test connects two recovering clients before their full sibling comes online. The restart test terminates a disposable receiver after its second verified frame of a multi-megabyte file Object and reopens the same repository. The LAN recovery test joins a Space owned by a different account and decrypts the attachment while the donor has global P2P disabled.
+The integration package starts a separate Heart process and repository for each device. Discovery and relay traffic stays on loopback. The cold receiver uses the public wallet and account APIs. The tests check the recovered SpaceView, open a replicated Object, decrypt the attachment and verify the bytes in both directions. The file test also cancels a public download after the donor has accepted the block request. The empty-device test connects two recovering clients before their full sibling comes online. The restart test terminates a receiver when its public account-fetch event fires, starts it again with the same repository and verifies the recovered Object and attachment. The LAN recovery test joins a Space owned by a different account and decrypts the attachment while the donor has global P2P disabled.
 
 ## Running the tests
 
 Use the Go version from the repository and populate the native libraries under `deps/libs` for the host, as in the normal desktop build.
 
-The reviewed dependency stack includes these local commits.
+Heart uses the released `github.com/anyproto/any-sync v0.13.9`. Its standard Object reader handles sync from the selected peer. Recovery from an interrupted or incomplete Object stream by switching sources is a separate issue.
 
-| Module | Baseline | Review commit |
-| --- | --- | --- |
-| any-sync | `v0.13.9`, `76a618a80e541782f1551e3735e3eeaffa29327a` | `b01453a26dbfdb468b94ef31ca68e7df3b902530` |
-| go-iroh | `v0.3.0`, `22573d69a206b949d7730ed69ad3efc376387af0` | `43aa82919d10b662827b9aa1bb8252052f1c33df` |
-
-Before these revisions are published, check out the review commits locally. Create a Go workspace in a separate directory, supplying the absolute paths to the three checkouts.
+The go-iroh revision `43aa82919d10` restricts WebSocket redirects to the configured relay origin. It is an independent change on top of `v0.3.0`. Until it is available from the upstream module path, obtain that revision from the review bundle or module proxy. In the review worktree the prepared module proxy is under `deps/account-device-dependencies/proxy`. Run from the Heart checkout:
 
 ```sh
-export GOWORK="$PWD/go.work"
-go work init "$HEART" "$ANY_SYNC" "$GO_IROH"
-go work edit -replace=github.com/anyproto/any-sync@v0.13.10-0.20261202162654-b01453a26dbf="$ANY_SYNC"
-go work edit -replace=github.com/tmc/go-iroh@v0.3.1-0.20261202110245-43aa82919d10="$GO_IROH"
-cd "$HEART"
+export GOPROXY="file://$PWD/deps/account-device-dependencies/proxy,$(go env GOPROXY)"
 go test -tags integration -count=1 -timeout 25m -v ./tests/accountp2p
 go test -tags integration -count=5 -timeout 45m -v -run '^TestAccountP2PSourcePriority$' ./tests/accountp2p
 ```
@@ -35,7 +26,7 @@ The joined-Space, live-node convergence and source-order tests need the followin
 
 ## Comparing routes
 
-The comparison tests all six permutations of a configured node, a LAN connection and an authenticated iroh connection. The LAN and iroh routes reach the same donor. Each route is exercised on direct iroh and again with IP transports disabled. Each test invocation records three samples for each order, workload and condition. Five invocations give 15 samples per cell.
+The comparison tests all six permutations of a configured node, a LAN connection and an authenticated iroh connection. The LAN and iroh routes reach the same donor. On macOS, one run allows iroh to choose a path and a second run blocks outbound UDP in the child processes to force relay traffic. On other platforms, iroh negotiates the path for both runs. Each test invocation records three samples for each order, workload and condition. Five invocations give 15 samples per cell.
 
 The cold Space workload times the SpacePull response and checks the requested header. The Object workload replays the remote change stream into an empty store and validates its heads against the receiver’s Space ACL. The file workload verifies each distinct CID, reconstructs the file in an empty block store and compares the decrypted payload with the source bytes. The separately timed public recovery flows also exercise Space initialization and the ObjectOpen and FileDownload APIs.
 
