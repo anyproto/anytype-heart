@@ -68,6 +68,7 @@ func TestV2ObjectDeepLinkMember(t *testing.T) {
 			fx := newV2Fixture(t)
 			fx.addSelectProperty(t)
 			fx.addTaskType(t)
+			fx.addBuiltInTask(t)
 			fx.expectCreate("newObj")
 			fx.expectEtagRead("newObj")
 
@@ -99,6 +100,7 @@ func TestV2ObjectDeepLinkMember(t *testing.T) {
 			fx := newV2Fixture(t)
 			fx.addSelectProperty(t)
 			fx.addTaskType(t)
+			fx.addBuiltInTask(t)
 
 			// when
 			result, err := create(fx)

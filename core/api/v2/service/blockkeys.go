@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 )
 
@@ -27,6 +28,10 @@ type blockKeys struct {
 	sourceScope map[string]bool
 	// changed reports whether any slot was respelled
 	changed bool
+	// introduced marks blocks the caller is adding (a new document, an
+	// insert): their key slots are new references, so a built-in property
+	// the space does not have is refused there (keyCanon.refuseAbsent)
+	introduced bool
 }
 
 func (s *Service) newBlockKeys(spaceId string, objectScope, sourceScope map[string]bool) *blockKeys {
@@ -39,6 +44,7 @@ func (b *blockKeys) canon() (*keyCanon, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load property keys: %w", err)
 		}
+		kc.refuseAbsent = b.introduced
 		b.kc = kc
 	}
 	return b.kc, nil
@@ -85,6 +91,10 @@ func (b *blockKeys) rewriteBlock(block map[string]any, path string) error {
 			return err
 		}
 		b.set(block, "property", prop, canonical)
+	case "link":
+		if err := b.checkLinkProperties(block, path); err != nil {
+			return err
+		}
 	case "dataview":
 		kc, err := b.canon()
 		if err != nil {
@@ -129,6 +139,156 @@ func (b *blockKeys) rewriteBlock(block map[string]any, path string) error {
 		}
 	}
 	return b.rewriteCells(block, path)
+}
+
+// checkLinkProperties resolves the properties a link card the caller is adding
+// shows, as its other key slots are: a built-in property the space does not
+// have is refused, and a spelling that names a property the space has is
+// written back as its stored key — left as written, the codec would read a
+// display name against the built-in table before the space's own property.
+// An entry that names no live property stays as it is.
+func (b *blockKeys) checkLinkProperties(block map[string]any, path string) error {
+	shown, ok := block["properties"].([]any)
+	if !ok || !b.introduced {
+		return nil
+	}
+	kc, err := b.canon()
+	if err != nil {
+		return err
+	}
+	kc.scope = b.objectScope
+	for j, raw := range shown {
+		key, ok := raw.(string)
+		if !ok || key == "" {
+			continue
+		}
+		entry, resolved, ambiguous := b.s.resolvePropertyInputIn(key, kc.entries, kc.scope)
+		if len(ambiguous) > 0 {
+			// refused here, before the import writes a single option: the
+			// importer refuses the card too, but only after it has created
+			// the options the request's values ask for
+			return ambiguousKeyError("property key", key, fmt.Sprintf("%s/properties/%d", path, j), ambiguous)
+		}
+		if !resolved {
+			continue
+		}
+		if entry.Id != "" {
+			if entry.Key != key {
+				shown[j] = entry.Key
+				b.changed = true
+			}
+			continue
+		}
+		if kc.carried[entry.Key] || !absentBuiltInProperty(kc.entries, entry.Key) {
+			continue
+		}
+		v := errKeys{}
+		return v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
+			propertyRefusalIssue(kc.entries, b.spaceId, key, fmt.Sprintf("%s/properties/%d", path, j), v))
+	}
+	return nil
+}
+
+// carry exempts the property references blocks already hold from the
+// introduced-reference refusal: content the caller sends back unchanged is
+// not a new reference. Called before a rewrite of the content replacing them.
+func (b *blockKeys) carry(blocks ...any) error {
+	kc, err := b.canon()
+	if err != nil {
+		return err
+	}
+	kc.scope = b.objectScope
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case []any:
+			for _, child := range node {
+				walk(child)
+			}
+		case map[string]any:
+			var terms []string
+			if prop, ok := node["property"].(string); ok {
+				terms = append(terms, prop)
+			}
+			if shown, ok := node["properties"].([]any); ok && node["type"] == "link" {
+				for _, raw := range shown {
+					if term, ok := raw.(string); ok {
+						terms = append(terms, term)
+					}
+				}
+			}
+			// a dataview's property list and its views' slots are
+			// references too, read in the scope the rewrite gives them
+			if node["type"] == "dataview" {
+				terms = dataviewKeyTerms(node)
+				kc.scope = b.dataviewScope(node)
+			}
+			for _, term := range terms {
+				if canonical, ambiguous := kc.canon(term); len(ambiguous) == 0 {
+					if kc.carried == nil {
+						kc.carried = map[string]bool{}
+					}
+					kc.carried[canonical] = true
+				}
+			}
+			kc.scope = b.objectScope
+			for _, member := range []string{"children", "rows", "cells"} {
+				walk(node[member])
+			}
+		}
+	}
+	for _, block := range blocks {
+		walk(block)
+	}
+	return nil
+}
+
+// dataviewKeyTerms lists the property spellings a dataview block states, in
+// the slots rewriteBlock and keyCanon.rewriteViews resolve: its property
+// list, and each view's group, cover and end slots, sorts, columns and
+// filters.
+func dataviewKeyTerms(block map[string]any) []string {
+	var terms []string
+	add := func(v any) {
+		if term, ok := v.(string); ok && term != "" {
+			terms = append(terms, term)
+		}
+	}
+	slotOf := func(list any) {
+		entries, _ := list.([]any)
+		for _, raw := range entries {
+			if entry, ok := raw.(map[string]any); ok {
+				add(entry["property"])
+			}
+		}
+	}
+	var filters func(list any)
+	filters = func(list any) {
+		nodes, _ := list.([]any)
+		for _, raw := range nodes {
+			if node, ok := raw.(map[string]any); ok {
+				add(node["property"])
+				filters(node["filters"])
+			}
+		}
+	}
+	slotOf(block["properties"])
+	views, _ := block["views"].([]any)
+	for _, raw := range views {
+		view, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		add(view["group_by"])
+		add(view["end_property"])
+		if cover, ok := view["cover_property"].(string); ok && cover != viewCoverFromObject {
+			add(cover)
+		}
+		slotOf(view["sorts"])
+		slotOf(view["columns"])
+		filters(view["filters"])
+	}
+	return terms
 }
 
 // rewriteCells walks a table's cells: a cell is a string, null, one block

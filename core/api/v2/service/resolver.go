@@ -632,14 +632,29 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 		}
 		if probe.Op == "set_type" {
 			if !typeEntriesLoaded {
+				entries, err := s.liveTypes(resolvers.spaceId)
+				if err != nil {
+					// the type the object moves to is unknown, and so is
+					// the scope of every op after this one
+					resolvers.errs = append(resolvers.errs, fmt.Errorf("ops[%d]: list the space's types: %w", i, err))
+					return
+				}
 				typeEntriesLoaded = true
-				typeEntries = s.prewarmTypes(resolvers.spaceId)
+				typeEntries = entries
 			}
 			props, err := resolvers.liveProps()
 			if err != nil {
 				props = nil
 			}
-			if scope, ok := s.setTypeScope(resolvers.spaceId, probe.Type, typeEntries, props); ok {
+			scope, ok, err := s.setTypeScope(resolvers.spaceId, probe.Type, typeEntries, props)
+			if err != nil {
+				// the ops after this one resolve in the new type's scope: with
+				// that list unread, an option would be created on a property
+				// of the type the object is leaving
+				resolvers.errs = append(resolvers.errs, fmt.Errorf("ops[%d]: %w", i, err))
+				return
+			}
+			if ok {
 				resolvers.scope = scope
 			}
 			continue
@@ -678,6 +693,21 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 				// key here too, or the prewarm would miss the channel AND a
 				// later create would bind the option to the slug string
 				key := resolvers.canonicalPropertyKey(rawKey)
+				// a spelling that names both a built-in value the object
+				// carries and a property its type does not list is refused
+				// by the apply: say so before an option name is probed, or
+				// the caller is steered to a consent that cannot help
+				if resolvers.patch != nil {
+					if entries, err := resolvers.liveProps(); err == nil {
+						held := resolvers.patch.details.GetFields()
+						b, collides := collidingBuiltIn(propertyBindings(entries, resolvers.scope), entries, key, rawKey,
+							func(k string) bool { _, ok := held[k]; return ok })
+						if collides {
+							resolvers.errs = append(resolvers.errs, unlistedCollisionError(b, rawKey, fmt.Sprintf("ops[%d].%s.%s", i, field, rawKey)))
+							return
+						}
+					}
+				}
 				format, err := bundle.GetRelationFormat(domain.RelationKey(key))
 				if err != nil {
 					var ok bool
@@ -732,17 +762,6 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 // or an option the prewarm did not mint. The caller retries against the
 // object as it is now (PatchObject answers with the etag mismatch).
 var errPlanDrift = errors.New("the object changed after this request read it")
-
-// prewarmTypes is the live type set the prewarm follows a set_type with.
-// Lenient: an unread set keeps the scope it had, and the apply reads the
-// types again and fails closed on the same error.
-func (s *Service) prewarmTypes(spaceId string) []typeEntry {
-	entries, err := s.liveTypes(spaceId)
-	if err != nil {
-		return nil
-	}
-	return entries
-}
 
 // retargetScope is the scope a template takes on once a set_properties op
 // leaves ids in its targetObjectType: the new target's, resolved as
@@ -994,8 +1013,10 @@ func (r *creatingResolvers) PropertyById(id string) (anyblockjson.PropertyDefini
 // every other channel walks (exact stored key, live slug, bundled, fold),
 // corpse-aware and ambiguity-loud — so this path can never diverge from
 // the route/op channels again (the review's unification demand). Only a
-// full chain miss creates. A BUNDLED key keeps the derived install path
-// (convergence is the install mechanism, §2.4-1); a custom key mints a
+// full chain miss creates. A built-in key the space does not have is such a
+// miss too, unless it is the system's own (absentBuiltInProperty): only
+// those keep the derived install path (convergence is the install
+// mechanism, §2.4-1); a custom key mints a
 // BSON internal key and the document's key becomes the apiObjectKey slug —
 // never the stored relation key, whose derivation is what made concurrent
 // same-key creates merge silently and delete-then-recreate a dead end.
@@ -1061,6 +1082,15 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 				removedPropertyIssue(r.spaceId, entry.Key, bundle.ApiSlug(entry.Key), "/type_settings/property_definitions", r.v)))
 			return "", false
 		}
+		// A built-in the space never had is not installed for a reference:
+		// the definition is treated like any other term nothing answers to,
+		// and declares a property of the space's own under that spelling —
+		// what creating a property with that name does in the app.
+		if absentBuiltInProperty(entries, entry.Key) {
+			isBundled = false
+		}
+	}
+	if isBundled {
 		// storeresolver still resolves system relations by their bundled
 		// definition (synthetic listing entries) and legacy index gaps by
 		// point lookup (anomaly #9) — prefer that to firing an install RPC
@@ -1108,6 +1138,12 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 		if format == 0 {
 			format = entry.Format
 		}
+	} else if ok && entry.Id == "" && name == "" {
+		// a built-in the space does not have: the property of the space's
+		// own takes its display name ("Due date", not the stored key), and
+		// the format the definition states — text when it states none, as
+		// for any other new property
+		name = entry.Name
 	}
 	if name == "" {
 		name = docKey
@@ -1134,11 +1170,31 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 		// the mint loudly (the union check ships WITH the mint, §7.6-3).
 		slug := sanitizeApiSlug(bundle.ApiSlug(docKey))
 		if slug != "" && slug != docKey {
+			// the request is at fault in each refusal below, not the server:
+			// a typed one, at the definition that named the key
+			path, ok := r.definitionPaths[docKey]
+			if !ok {
+				path = "/type_settings/property_definitions"
+			}
 			if _, taken, amb := r.svc.resolvePropertyInput(slug, entries); len(amb) > 0 {
-				r.errs = append(r.errs, fmt.Errorf("create property %q: its key %q is ambiguous — held by %s", docKey, slug, strings.Join(amb, " and ")))
+				r.errs = append(r.errs, v2model.AmbiguousInput(
+					fmt.Sprintf("%s %q is ambiguous", r.v.propertyWord(), docKey),
+					v2model.Issue{
+						Path:    path,
+						Message: fmt.Sprintf("%q would be created under the key %q, which matches %s", docKey, slug, strings.Join(amb, " and ")),
+						Hint:    "reference the intended property by its exact key, or declare the new one under a different key",
+					}))
 				return "", false
-			} else if taken {
-				r.errs = append(r.errs, fmt.Errorf("create property %q: its key %q is already taken — reference the existing property by that key, or use a different key", docKey, slug))
+			} else if holder, held := r.svc.propertySlugConflict(slug, entries); taken && held {
+				// (a built-in the space does not have holds nothing:
+				// propertySlugConflict)
+				served := orDefault(holder.Served, slug)
+				r.errs = append(r.errs, v2model.ValidationFailed("property key already exists",
+					v2model.Issue{
+						Path:    path,
+						Message: fmt.Sprintf("%q would be created under the key %q, which %s %q of this space already holds", docKey, slug, holder.Kind, holder.Name),
+						Hint:    fmt.Sprintf("reference the existing property as %q, or declare the new one under a different key", served),
+					}))
 				return "", false
 			}
 		}
@@ -1148,7 +1204,16 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 			// document would both reach here — the second is refused, not
 			// silently minted as a permanent twin
 			if prev, taken := r.mintedSlugs[slug]; taken {
-				r.errs = append(r.errs, fmt.Errorf("typeProperties declares %q and %q — two spellings of one key %q; keep one", prev, docKey, slug))
+				path, ok := r.definitionPaths[docKey]
+				if !ok {
+					path = "/type_settings/property_definitions"
+				}
+				r.errs = append(r.errs, v2model.ValidationFailed("one property declared twice",
+					v2model.Issue{
+						Path:    path,
+						Message: fmt.Sprintf("%q and %q are two spellings of one key, %q", prev, docKey, slug),
+						Hint:    "keep one of the two definitions",
+					}))
 				return "", false
 			}
 			r.mintedSlugs[slug] = docKey
@@ -1238,7 +1303,36 @@ func (r *creatingResolvers) PropertyStoredKey(docKey string) (string, bool) {
 	if len(ambiguous) > 0 || !ok || entry.Key == "" {
 		return "", false
 	}
+	if entry.Id == "" && absentBuiltInProperty(entries, entry.Key) {
+		// a built-in the space does not have is nobody's stored key. The
+		// definition that named it minted a property of the space's own,
+		// cached under the canonical spelling the codec handed PropertyId;
+		// a caller's other spelling of it (due_date for dueDate) lands
+		// there, never on the built-in's key.
+		if key, minted := r.createdPropKeys[entry.Key]; minted && key != "" {
+			return key, true
+		}
+		return "", false
+	}
 	return entry.Key, true
+}
+
+// mintedAs is the spelling this request's mint of docKey is recorded under:
+// docKey itself, or the canonical key the chain spells it as when that is a
+// built-in the space does not have (PropertyStoredKey).
+func (r *creatingResolvers) mintedAs(docKey string) string {
+	if _, ok := r.mintedSlugByKey[docKey]; ok {
+		return docKey
+	}
+	entries, err := r.liveProps()
+	if err != nil {
+		return docKey
+	}
+	if entry, ok, ambiguous := r.svc.resolvePropertyInputIn(docKey, entries, r.scope); ok && len(ambiguous) == 0 &&
+		entry.Id == "" && absentBuiltInProperty(entries, entry.Key) {
+		return entry.Key
+	}
+	return docKey
 }
 
 // CreateMissingConsent reports the caller's ?create_missing_options=true.
@@ -1260,8 +1354,12 @@ func (r *creatingResolvers) PlanOption(property, name string) {
 // MintingProperty reports whether this request is creating the property, so a
 // caller can tell "has no stored key yet" from "does not resolve at all".
 func (r *creatingResolvers) MintingProperty(docKey string) bool {
+	docKey = r.mintedAs(docKey)
 	if _, minted := r.createdProps[docKey]; minted {
 		return true
+	}
+	if _, minted := r.mintedSlugByKey[docKey]; minted {
+		return true // a dry run's planned mint included
 	}
 	for _, row := range r.sideEffects.Properties {
 		if row.Key == docKey || row.Name == docKey {

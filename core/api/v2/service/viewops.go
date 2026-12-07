@@ -655,7 +655,7 @@ func (a *v2StateApplier) applyViewSetField(field, kind string, raw json.RawMessa
 				Message: fmt.Sprintf("%d characters — the cap is %d (the advertised maxLength)", length, max)})
 			return nil
 		}
-		if kind == "propertyKey" {
+		if kind == "propertyKey" && !(field == "cover_property" && s == viewCoverFromObject) {
 			canonical, ambiguous := a.canonicalViewKey(s)
 			if len(ambiguous) > 0 {
 				*issues = append(*issues, v2model.Issue{Path: path,
@@ -1103,6 +1103,16 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 					*issues = append(*issues, removedPropertyIssue(a.spaceId, use.key, use.key, use.path, a.v))
 					continue
 				}
+				// a built-in the space never had: a view does not take a
+				// column, filter or sort on a property that is not here. One
+				// the dataview already carries stays (preKnown).
+				if absentBuiltInProperty(entries, use.key) {
+					if known == nil {
+						known = knownPropertyKeysIn(entries, a.v)
+					}
+					*issues = append(*issues, propertyRefusalIssue(entries, a.spaceId, use.key, use.path, a.v))
+					continue
+				}
 			}
 			props = append(props, map[string]any{
 				"property": use.key,
@@ -1148,7 +1158,7 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 		if known == nil {
 			known = knownPropertyKeysIn(entries, a.v)
 		}
-		*issues = append(*issues, unknownPropertyIssue(use.key, use.path, known, propertyListHint(a.spaceId), a.v))
+		*issues = append(*issues, propertyRefusalIssue(entries, a.spaceId, use.key, use.path, a.v))
 	}
 	edited["properties"] = props
 }

@@ -386,8 +386,12 @@ func (s *Service) guardFormatlessOptions(spaceId string, defs []map[string]any, 
 			}
 			properties = loaded
 		}
-		if _, resolved, ambiguous := s.resolvePropertyInput(spelling, properties); resolved && len(ambiguous) == 0 {
-			continue // an existing or bundled property brings its format
+		if entry, resolved, ambiguous := s.resolvePropertyInput(spelling, properties); resolved && len(ambiguous) == 0 &&
+			!absentBuiltInProperty(properties, entry.Key) {
+			// an existing property brings its format; a built-in the space
+			// does not have brings none: the definition declares a property
+			// of the space's own and has to state its format like any other
+			continue
 		}
 		return formatlessOptionsError(spelling, fmt.Sprintf("%s/%d", path, i))
 	}

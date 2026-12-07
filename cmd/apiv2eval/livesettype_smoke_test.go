@@ -24,7 +24,6 @@ import (
 
 	"github.com/anyproto/anytype-heart/cmd/apiv2eval/heartboot"
 	"github.com/anyproto/anytype-heart/core/api/wrapper"
-	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 )
 
 // typedDocument is the envelope member the eval's document struct leaves out.
@@ -106,20 +105,34 @@ func TestLiveSetType(t *testing.T) {
 		assert.Contains(t, doc.allText(), "First paragraph of the plan.")
 	})
 
-	t.Run("a bundled type the space never installed is installed and taken", func(t *testing.T) {
-		// Human (profile layout) is not part of a fresh space; the change
-		// has to install it before the editor reads it from the store
-		_, err := api.patchOps(ctx, spaceId, objectId, []any{map[string]any{"op": "set_type", "type": "Human"}})
+	t.Run("a built-in type the space does not have is refused and the object is unchanged", func(t *testing.T) {
+		// Human (profile layout) is not part of a fresh space, and the API
+		// adds no built-in type to one: the change is refused before
+		// anything is written
+		_, err := api.call(ctx, http.MethodGet, "/v2/spaces/"+url.PathEscape(spaceId)+"/types/profile", nil, nil, nil)
+		var missing *apiError
+		require.ErrorAs(t, err, &missing)
+		require.Equal(t, http.StatusNotFound, missing.Status, "the space must not have Human for this check to mean anything")
+		_, before, err := api.getDocument(ctx, spaceId, objectId)
 		require.NoError(t, err)
 
-		_, raw, err := api.getDocument(ctx, spaceId, objectId)
-		require.NoError(t, err)
-		t.Logf("after human:\n%s", raw)
-		assert.Equal(t, bundle.TypeApiSlug(string(bundle.TypeKeyProfile)), readTyped(t, raw).Type,
-			"the bundled Human type carries the profile key")
+		_, err = api.patchOps(ctx, spaceId, objectId, []any{map[string]any{"op": "set_type", "type": "Human"}})
+		var refusal *apiError
+		require.ErrorAs(t, err, &refusal)
+		t.Logf("set_type Human -> %d %s %s\n%+v", refusal.Status, refusal.Code, refusal.Message, refusal.Issues)
+		assert.Equal(t, http.StatusBadRequest, refusal.Status)
+		assert.Equal(t, "validation_failed", refusal.Code)
+		require.NotEmpty(t, refusal.Issues)
+		assert.Equal(t, "ops[0].type", refusal.Issues[0].Path)
+		assert.Contains(t, refusal.Issues[0].Message, "the API does not add built-in types to a space")
+		assert.Contains(t, refusal.Issues[0].Hint, "use one of this space's types")
 
-		_, err = api.patchOps(ctx, spaceId, objectId, []any{map[string]any{"op": "set_type", "type": "page"}})
+		_, after, err := api.getDocument(ctx, spaceId, objectId)
 		require.NoError(t, err)
+		assert.JSONEq(t, string(before), string(after), "a refused type change must leave the object as it was")
+		_, err = api.call(ctx, http.MethodGet, "/v2/spaces/"+url.PathEscape(spaceId)+"/types/profile", nil, nil, nil)
+		require.ErrorAs(t, err, &missing)
+		assert.Equal(t, http.StatusNotFound, missing.Status, "the refusal must not have installed the type")
 	})
 
 	t.Run("a block edit before a note-to-page change keeps the block's children", func(t *testing.T) {

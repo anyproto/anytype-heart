@@ -71,6 +71,23 @@ prompt with the user, or use a key the user created in **Settings → Local API*
   hold is **refused** — check it against `GET …/properties/{key}/options`,
   or resend with **`?create_missing_options=true`** to create it (a PATCH caps that
   at 64). Unknown property keys are rejected with a did-you-mean.
+- **Built-ins are never added for you.** Anytype ships built-in types and
+  properties (`task`, `book`, `due_date`, `author`), and a space has only
+  some. A write that needs an EXISTING one and names a built-in the space
+  lacks — create `type`, `set_type`, a property key in `properties` or
+  `set_properties`, a template target, a query source, a view column/
+  filter/sort — is a 400 `validation_failed`, nothing created or changed.
+  Read `GET …/types` / `GET …/properties` and use what is there, or create
+  your own (`POST …/types`, `POST …/properties`) and use the key it returns.
+  A type's `property_definitions` DECLARE: `{"property":"due_date",
+  "format":"date"}` in a space that NEVER HAD Due date creates the space's
+  own date property under that key; the same entry without `format` is a
+  400. A built-in the space had and REMOVED is refused everywhere, in a
+  definition too ("was removed"): values objects already hold stay
+  editable in place; restore it in the app to use it again.
+  Only a built-in type's KEY is reserved on `POST …/types`, not its name. The
+  types and properties every space has (`page`, `collection`, `set`,
+  `name`, `description`, …) always keep their keys.
 - **Blocks** are a FLAT array in pre-order with an integer `indent`
   (absent = 0) — no `children` key. Inline formatting is markdown inside
   `text`. Use block ids exactly as a read served them.
@@ -128,7 +145,10 @@ prompt with the user, or use a key the user created in **Settings → Local API*
   `?format=md` is a read-only markdown rendering.
 - Echo block ids back exactly as a read served them; if one is rejected as
   unknown, re-read and use the fresh ids. `?ids=full` is the backup/export
-  shape — the read to archive or clone from, not needed for editing.
+  shape — the read to archive or clone from, not needed for editing. It
+  omits a built-in value kept apart from the space's own property (see
+  "A key shared with a built-in"; the read warns) — for a complete copy of
+  such an object use the app's export.
 - List/search rows are minimal `{id, name, type}`; add columns with
   `fields=` (property keys) instead of GETting each object. Search rows also
   carry `discussion` (the object's comment-thread chat id) when it has one.
@@ -161,6 +181,29 @@ prompt with the user, or use a key the user created in **Settings → Local API*
   (select/multiSelect/objects/files) — appending one tag never rewrites
   the array. `remove` never creates the option it names. `set: {"k": []}`
   = present-but-empty; `unset` removes presence.
+- **`set_type`** `{"op":"set_type","type":"chore"}` changes the object's
+  type (same layout family only; the refusal lists what it can become).
+  Every op AFTER it in the batch — `set_properties` keys, option names,
+  block ops — resolves against the NEW type, on a dry run and a commit
+  alike. View ops do not follow it: a view with a query source resolves in
+  its source, and a view without one has no type preference (a display name
+  two properties share is a 400 `ambiguous_input` there).
+- **A key shared with a built-in.** The space's own property can hold a
+  built-in's key (its own `due_date`) while an object still stores a value
+  under the built-in. If the object's type lists the space's property, GET
+  and PATCH read the key as THAT property: only a built-in value of the
+  same format → shown as the space's property, and the first write that
+  changes it moves it there (GET never rewrites); both values, another
+  format, or a select/multi_select → the space's property is shown and
+  edited, the built-in value is kept as stored with a `warnings` entry, and
+  is neither shown nor editable — clearing the space's property is then a
+  400 (set another value instead). Type lists neither and the object holds
+  the built-in value → 400 `ambiguous_input` listing both addresses (for a
+  built-in stored under the very key it is served under, like `genre`, only
+  the space's property has an address there — its stored key, named in the
+  refusal). List
+  rows, search, streams and saved queries do NOT apply this yet: they can
+  still show the built-in value.
 - **`update_block`** is THE block-field op (merge; explicit `null` clears a
   field) — checkbox, color, language, retype, or full text rewrite.
 - **`match` addresses the block by its TEXT** on `update_block` and

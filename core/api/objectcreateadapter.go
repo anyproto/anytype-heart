@@ -18,7 +18,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
-	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
+	"github.com/anyproto/anytype-heart/pkg/lib/database"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/space"
@@ -63,13 +63,11 @@ func (a *objectCreateAdapter) CreateObjectFromSnapshot(ctx context.Context, spac
 	if err != nil {
 		return outcome, fmt.Errorf("get space %s: %w", spaceId, err)
 	}
-	// A document may reference bundled types/relations not yet present in the
-	// space (a fresh space has only a few installed); install them so the
-	// created object's type and relations resolve (mirrors the import path).
-	if ids := bundledIdsToInstall(createState.AllRelationKeys(), typeKeys); len(ids) > 0 {
-		if _, _, err := a.creator.InstallBundledObjects(ctx, spc, ids); err != nil {
-			return outcome, fmt.Errorf("install bundled objects: %w", err)
-		}
+	// The API never adds a built-in type or property to a space: the v2
+	// resolvers bind a document to the space's live definitions, and what
+	// they let through is checked once more here (ensureSystemBuiltIns).
+	if err := a.ensureSystemBuiltIns(ctx, spc, createState.AllRelationKeys(), typeKeys); err != nil {
+		return outcome, err
 	}
 
 	if templateId != "" {
@@ -330,30 +328,6 @@ func (a *objectCreateAdapter) TypeIdByKey(ctx context.Context, spaceId string, k
 	return id, nil
 }
 
-// InstallBundledType is the create path's bundled install for ONE type, for
-// the set_type op: basic.SetObjectTypesInState reads the target type from
-// the space's store, so a bundled type the space never installed has to be
-// installed before the edit takes the object lock.
-func (a *objectCreateAdapter) InstallBundledType(ctx context.Context, spaceId string, key domain.TypeKey) error {
-	ids := bundledIdsToInstall(nil, []domain.TypeKey{key})
-	if len(ids) == 0 {
-		return nil
-	}
-	spc, err := a.spaces.Get(ctx, spaceId)
-	if err != nil {
-		return fmt.Errorf("get space %s: %w", spaceId, err)
-	}
-	// the installer answers a read-only space with silent success; say so
-	// instead, or the caller waits for a row that never comes
-	if spc.IsReadOnly() {
-		return apicore.ErrSpaceReadOnly
-	}
-	if _, _, err := a.creator.InstallBundledObjects(ctx, spc, ids); err != nil {
-		return fmt.Errorf("install bundled type %s: %w", key, err)
-	}
-	return nil
-}
-
 func (a *objectCreateAdapter) RelationIdByKey(ctx context.Context, spaceId string, key domain.RelationKey) (string, error) {
 	spc, err := a.spaces.Get(ctx, spaceId)
 	if err != nil {
@@ -380,10 +354,121 @@ func snapshotRootId(snapshot *model.SmartBlockSnapshotBase) string {
 	return ""
 }
 
-// bundledIdsToInstall lists the bundled-object source ids for every bundled
-// relation key and type key referenced by the state (the same set the import
-// path installs; InstallBundledObjects skips already-installed ids).
-func bundledIdsToInstall(relationKeys []domain.RelationKey, typeKeys []domain.TypeKey) []string {
+// ensureSystemBuiltIns is the create path's last check of the built-ins a
+// document references. A built-in the space has live needs nothing. One the
+// space does not have is installed only when it is the system's own — a
+// system type (bundle.SystemTypes), or a property that keeps its key in
+// every space — which provisioning normally has put there already. Any other is refused with
+// *apicore.BuiltInAbsentError before anything is written: the API does not
+// add built-in types or properties to a space.
+func (a *objectCreateAdapter) ensureSystemBuiltIns(ctx context.Context, spc clientspace.Space, relationKeys []domain.RelationKey, typeKeys []domain.TypeKey) error {
+	var builtInRelations []domain.RelationKey
+	for _, key := range relationKeys {
+		if bundle.HasRelation(key) {
+			builtInRelations = append(builtInRelations, key)
+		}
+	}
+	var builtInTypes []domain.TypeKey
+	for _, key := range typeKeys {
+		if bundle.HasObjectTypeByKey(key) {
+			builtInTypes = append(builtInTypes, key)
+		}
+	}
+	if len(builtInRelations)+len(builtInTypes) == 0 {
+		return nil
+	}
+	live, err := a.liveBuiltIns(spc.Id(), builtInRelations, builtInTypes)
+	if err != nil {
+		return fmt.Errorf("list live built-ins: %w", err)
+	}
+	var system []string
+	for _, key := range typeKeys {
+		id := key.BundledURL()
+		if !bundle.HasObjectTypeByKey(key) || live[id] {
+			continue
+		}
+		if !bundle.IsSystemType(key) {
+			return &apicore.BuiltInAbsentError{TypeKey: key}
+		}
+		system = append(system, id)
+	}
+	for _, key := range relationKeys {
+		id := key.BundledURL()
+		if !bundle.HasRelation(key) || live[id] {
+			continue
+		}
+		if !bundle.RelationKeepsApiSlug(key) {
+			return &apicore.BuiltInAbsentError{PropertyKey: key}
+		}
+		system = append(system, id)
+	}
+	if len(system) == 0 {
+		return nil
+	}
+	if _, _, err := a.creator.InstallBundledObjects(ctx, spc, system); err != nil {
+		return fmt.Errorf("install system objects: %w", err)
+	}
+	return nil
+}
+
+// liveBuiltIns reports which of the built-in source ids the space has live,
+// by the criteria the v2 service resolves a document with (its live type and
+// property sets): a type is live when a type object that is not removed
+// stores its unique key, a property when a property object that is not
+// removed stores its key. Where the object came from is not asked: a type
+// the service lists as live, and so lets a dry run through, is live here.
+func (a *objectCreateAdapter) liveBuiltIns(spaceId string, relationKeys []domain.RelationKey, typeKeys []domain.TypeKey) (map[string]bool, error) {
+	live := map[string]bool{}
+	notRemoved := database.FilterRequest{
+		RelationKey: bundle.RelationKeyIsUninstalled,
+		Condition:   model.BlockContentDataviewFilter_NotEqual,
+		Value:       domain.Bool(true),
+	}
+	index := a.store.SpaceIndex(spaceId)
+	if len(relationKeys) > 0 {
+		stored := make([]string, 0, len(relationKeys))
+		for _, key := range relationKeys {
+			stored = append(stored, key.String())
+		}
+		records, err := index.Query(database.Query{Filters: []database.FilterRequest{
+			{RelationKey: bundle.RelationKeyResolvedLayout, Condition: model.BlockContentDataviewFilter_Equal, Value: domain.Int64(model.ObjectType_relation)},
+			{RelationKey: bundle.RelationKeyRelationKey, Condition: model.BlockContentDataviewFilter_In, Value: domain.StringList(stored)},
+			notRemoved,
+		}})
+		if err != nil {
+			return nil, fmt.Errorf("query properties of space %s: %w", spaceId, err)
+		}
+		for _, record := range records {
+			live[domain.RelationKey(record.Details.GetString(bundle.RelationKeyRelationKey)).BundledURL()] = true
+		}
+	}
+	if len(typeKeys) > 0 {
+		byUniqueKey := make(map[string]domain.TypeKey, len(typeKeys))
+		uniqueKeys := make([]string, 0, len(typeKeys))
+		for _, key := range typeKeys {
+			byUniqueKey[key.URL()] = key
+			uniqueKeys = append(uniqueKeys, key.URL())
+		}
+		records, err := index.Query(database.Query{Filters: []database.FilterRequest{
+			{RelationKey: bundle.RelationKeyResolvedLayout, Condition: model.BlockContentDataviewFilter_Equal, Value: domain.Int64(model.ObjectType_objectType)},
+			{RelationKey: bundle.RelationKeyUniqueKey, Condition: model.BlockContentDataviewFilter_In, Value: domain.StringList(uniqueKeys)},
+			notRemoved,
+		}})
+		if err != nil {
+			return nil, fmt.Errorf("query types of space %s: %w", spaceId, err)
+		}
+		for _, record := range records {
+			if key, ok := byUniqueKey[record.Details.GetString(bundle.RelationKeyUniqueKey)]; ok {
+				live[key.BundledURL()] = true
+			}
+		}
+	}
+	return live, nil
+}
+
+// bundledSourceIds lists the built-in source ids of every built-in relation
+// key and type key a state references.
+func bundledSourceIds(relationKeys []domain.RelationKey, typeKeys []domain.TypeKey) []string {
 	ids := make([]string, 0, len(relationKeys)+len(typeKeys))
 	for _, key := range relationKeys {
 		if bundle.HasRelation(key) {
@@ -392,7 +477,7 @@ func bundledIdsToInstall(relationKeys []domain.RelationKey, typeKeys []domain.Ty
 	}
 	for _, key := range typeKeys {
 		if bundle.HasObjectTypeByKey(key) {
-			ids = append(ids, addr.BundledObjectTypeURLPrefix+string(key))
+			ids = append(ids, key.BundledURL())
 		}
 	}
 	return ids

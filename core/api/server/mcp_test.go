@@ -231,7 +231,7 @@ func TestMCPCuratedSessions(t *testing.T) {
 	t.Run("the session serves its tier", func(t *testing.T) {
 		w := fx.mcpDo(t, mcpCall{tier: "small", key: "keyA", session: sid, body: list})
 		result := rpcResult(t, w)
-		assert.Len(t, result["tools"], 8)
+		assert.Len(t, result["tools"], 9)
 	})
 	t.Run("a call runs as the caller", func(t *testing.T) {
 		w := fx.mcpDo(t, mcpCall{tier: "small", key: "keyA", session: sid, body: toolCall(t, 3, "spaces", nil)})

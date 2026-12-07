@@ -246,8 +246,13 @@ func (oc *ObjectCreator) installBundledRelationsAndTypes(
 	if err != nil {
 		return fmt.Errorf("get space %s: %w", spaceID, err)
 	}
-	_, _, err = oc.objectCreator.InstallBundledObjects(ctx, spc, idsToCheck)
-	return err
+	// an import reproduces the identities of its source: the built-ins it
+	// references are installed as they are
+	ctx = domain.WithBundledInstallPolicy(ctx, domain.KeepBundledIdentity)
+	if _, _, err = oc.objectCreator.InstallBundledObjects(ctx, spc, idsToCheck); err != nil {
+		return fmt.Errorf("install bundled objects: %w", err)
+	}
+	return nil
 }
 
 func (oc *ObjectCreator) createNewObject(

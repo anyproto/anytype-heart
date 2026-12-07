@@ -2,6 +2,7 @@ package v2service
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -48,12 +49,19 @@ func TestPropertyNotFoundInventoryDoesNotOverpromisePublicList(t *testing.T) {
 }
 
 // TestPropertyNotFoundNamesAnUninstalledBuiltIn: a built-in property the
-// space has not installed is not an unknown key — the refusal names the
-// property and how it gets installed.
+// space does not have is not an unknown key — the refusal names the
+// property, says nothing adds it, and points at creating one of the
+// caller's own.
 func TestPropertyNotFoundNamesAnUninstalledBuiltIn(t *testing.T) {
 	fx := newV2Fixture(t)
 
 	apiErr := v2Err(t, fx.propertyNotFoundError(testSpaceId, "priority", errKeys{}))
 
-	assert.Equal(t, fmt.Sprintf(`property "priority" is the built-in property "Priority" (format number), not installed in space %q: a type's property_definitions naming it installs it`, testSpaceId), apiErr.Message)
+	assert.Equal(t, http.StatusNotFound, apiErr.Status)
+	assert.Equal(t, fmt.Sprintf(`property "priority" is the built-in property "Priority" (format number), which space %q does not have`, testSpaceId), apiErr.Message)
+	require.Len(t, apiErr.Issues, 1)
+	issue := apiErr.Issues[0]
+	assert.Equal(t, "the API does not add built-in properties to a space", issue.Message)
+	assert.Equal(t, []v2model.Ref{v2model.RefCreateProperty(testSpaceId), v2model.RefListProperties(testSpaceId)}, issue.SeeAlso)
+	assert.NotContains(t, apiErr.Message+issue.Message+issue.Hint, "install")
 }

@@ -101,7 +101,7 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 				return nil, err
 			}
 		}
-		return nil, s.unknownTypeKeyError(spaceId, req.Type, "/type", errKeysFor(ctx))
+		return nil, s.unknownTypeKeyErrorCtx(ctx, spaceId, req.Type, "/type", errKeysFor(ctx))
 	}
 	typeId := entry.Id
 	// downstream builders derive `ot-` URLs from the type term — hand them
@@ -397,6 +397,11 @@ type viewKeyRef struct {
 	key     string
 	spelled string
 	path    string
+	// anyLive marks a slot that takes any live property of the space, listed
+	// on the type or not: a gallery's cover and a calendar's end, which
+	// develop never checked against the type. Only a property the space does
+	// not have is refused there.
+	anyLive bool
 }
 
 // filterNodeProbe decodes the §6.2 filter tree just deep enough to collect
@@ -418,11 +423,18 @@ type sortProbe struct {
 }
 
 type viewProbe struct {
-	GroupBy string            `json:"group_by"`
-	Sorts   []sortProbe       `json:"sorts"`
-	Filters []filterNodeProbe `json:"filters"`
-	Columns []sortProbe       `json:"columns"` // columns carry `property` too
+	GroupBy       string            `json:"group_by"`
+	CoverProperty string            `json:"cover_property"`
+	EndProperty   string            `json:"end_property"`
+	Sorts         []sortProbe       `json:"sorts"`
+	Filters       []filterNodeProbe `json:"filters"`
+	Columns       []sortProbe       `json:"columns"` // columns carry `property` too
 }
+
+// viewCoverFromObject is the value of a view's cover slot that names no
+// property: each card shows its object's own cover. The clients write it, so
+// a view may state it and it is never checked as a property key.
+const viewCoverFromObject = "pageCover"
 
 // collectViewPropertyKeys gathers every property key the request's filters,
 // sorts and views address, each with its JSON path. req carries the caller's
@@ -460,6 +472,13 @@ func collectViewPropertyKeys(req v2model.CreateQueryRequest, canon func(string) 
 			prefix := fmt.Sprintf("/views/%d", i)
 			if view.GroupBy != "" {
 				refs = append(refs, viewKeyRef{key: canon(view.GroupBy), spelled: view.GroupBy, path: prefix + "/group_by"})
+			}
+			// a gallery's cover and a calendar's end are property slots too
+			if view.CoverProperty != "" && view.CoverProperty != viewCoverFromObject {
+				refs = append(refs, viewKeyRef{key: canon(view.CoverProperty), spelled: view.CoverProperty, path: prefix + "/cover_property", anyLive: true})
+			}
+			if view.EndProperty != "" {
+				refs = append(refs, viewKeyRef{key: canon(view.EndProperty), spelled: view.EndProperty, path: prefix + "/end_property", anyLive: true})
 			}
 			for j, sort := range view.Sorts {
 				if sort.Property != "" {
@@ -554,6 +573,9 @@ func (s *Service) validateViewKeys(ctx context.Context, spaceId, typeId, typeKey
 					continue
 				}
 			}
+			continue
+		}
+		if ref.anyLive && propertyKeyInstalledIn(entries, ref.key) {
 			continue
 		}
 		if ref.key == "type" {

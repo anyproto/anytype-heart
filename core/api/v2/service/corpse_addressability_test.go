@@ -772,25 +772,32 @@ func TestV2UninstalledBundledPropertyRefusesWrites(t *testing.T) {
 		})
 	})
 
-	t.Run("a NEVER-installed bundled property still works", func(t *testing.T) {
-		// the whole distinction: no relation object exists for dueDate here —
-		// not even a tombstone at the derived id — so install-on-write is
-		// untouched, the common case in a fresh space. Both slug classes: a
-		// slug≠key relation (dueDate) and a slug==key one (description),
-		// because the removal probes consult per-class code paths (§8.41-2).
+	t.Run("a NEVER-installed bundled property is refused as absent, not as removed", func(t *testing.T) {
+		// the distinction from the removed case: no relation object exists
+		// for dueDate here — not even a tombstone at the derived id. Nothing
+		// installs it on write, so a value does not land on it; the refusal
+		// says the space does not have it and points at creating one. A
+		// property that is the system's own (description) still resolves
+		// without a row. No creator expectation: a create fails the test.
 		fx := newV2Fixture(t)
-		captured := fx.expectCreate("obj-due")
-		fx.expectEtagRead("obj-due")
 
-		_, err := fx.CreateObject(ctx, testSpaceId,
-			[]byte(`{"formatVersion":"2.0","type":"page","properties":{"name":"n","due_date":"2027-01-01","description":"d"}}`), false, true)
+		for _, dryRun := range []bool{false, true} {
+			_, err := fx.CreateObject(ctx, testSpaceId,
+				[]byte(`{"formatVersion":"2.0","type":"page","properties":{"name":"n","due_date":"2027-01-01","description":"d"}}`), dryRun, true)
 
-		require.NoError(t, err)
-		require.NotNil(t, *captured)
-		_, landed := (*captured).Details.Fields["dueDate"]
-		assert.True(t, landed, "a bundled property nobody removed installs on write")
-		_, landedSame := (*captured).Details.Fields["description"]
-		assert.True(t, landedSame, "the slug==key class installs on write too")
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+			assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+			require.Len(t, apiErr.Issues, 1, "description is the system's own and is not refused")
+			issue := apiErr.Issues[0]
+			assert.Equal(t, "/properties/due_date", issue.Path)
+			assert.Contains(t, issue.Message, `"due_date" is the built-in property "Due date", which this space does not have`)
+			assert.Contains(t, issue.Message, "create one of your own and use the key it returns")
+			assert.NotContains(t, issue.Message, "removed")
+			assert.NotContains(t, issue.Message+issue.Hint, "install")
+			assert.Contains(t, issue.SeeAlso, v2model.RefCreateProperty(testSpaceId))
+			assert.Contains(t, issue.SeeAlso, v2model.RefListProperties(testSpaceId))
+		}
 	})
 
 	t.Run("an ARCHIVED bundled property refuses writes the same way", func(t *testing.T) {
@@ -1346,19 +1353,28 @@ func TestV2RemovedBundledTypeRefusesWrites(t *testing.T) {
 		})
 	})
 
-	t.Run("a NEVER-installed bundled type still creates", func(t *testing.T) {
-		// install-on-write is the common case in a fresh space — no type
-		// object, not even a tombstone, exists for task here
+	t.Run("a NEVER-installed bundled type is refused as absent, not as removed", func(t *testing.T) {
+		// no type object, not even a tombstone, exists for task here, and
+		// nothing installs it on write. No creator expectation: a create
+		// fails the test.
 		fx := newV2Fixture(t)
-		captured := fx.expectCreate("obj-task")
-		fx.expectEtagRead("obj-task")
 
-		_, err := fx.CreateObject(ctx, testSpaceId,
-			[]byte(`{"formatVersion":"2.0","type":"task","properties":{"name":"n"}}`), false, true)
+		for _, dryRun := range []bool{false, true} {
+			_, err := fx.CreateObject(ctx, testSpaceId,
+				[]byte(`{"formatVersion":"2.0","type":"task","properties":{"name":"n"}}`), dryRun, true)
 
-		require.NoError(t, err)
-		require.NotNil(t, *captured)
-		assert.Equal(t, []string{"ot-task"}, (*captured).ObjectTypes)
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+			assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+			require.Len(t, apiErr.Issues, 1)
+			issue := apiErr.Issues[0]
+			assert.Equal(t, "/type", issue.Path)
+			assert.Contains(t, issue.Message, `"task" is the built-in type "Task", which this space does not have`)
+			assert.NotContains(t, issue.Message, "removed")
+			assert.NotContains(t, issue.Message+issue.Hint, "install")
+			assert.Contains(t, issue.SeeAlso, v2model.RefListTypes(testSpaceId))
+			assert.Contains(t, issue.SeeAlso, v2model.RefCreateType(testSpaceId))
+		}
 	})
 
 	t.Run("an ARCHIVED bundled type refuses too", func(t *testing.T) {
