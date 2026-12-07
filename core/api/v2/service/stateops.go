@@ -1012,7 +1012,11 @@ func rootTarget(doc *v2EditDoc, pos string, skipFrom, skipEnd int) (anchorId str
 func (a *v2StateApplier) fragmentBlocks(base string, run []map[string]any, newContent bool) ([]*model.Block, []string, error) {
 	// key slots resolve against the object's type (property blocks) and the
 	// queried type (dataviews) before the codec, which knows neither
-	if err := a.s.newBlockKeys(a.spaceId, a.resolvers.scope, a.viewScope()).rewriteMaps(run, base); err != nil {
+	keys := a.s.newBlockKeys(a.spaceId, a.resolvers.scope, a.viewScope())
+	// an insert's blocks are new references; a replace_subtree rebuilds
+	// content the object may already carry
+	keys.introduced = newContent
+	if err := keys.rewriteMaps(run, base); err != nil {
 		return nil, nil, err
 	}
 	raws := make([]json.RawMessage, len(run))
@@ -1195,6 +1199,13 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			if !inDoc {
 				_, inDoc = doc.properties[spelling]
 			}
+			if !inDoc && a.st != nil && bundle.HasRelation(domain.RelationKey(key)) {
+				// and, for a built-in key, by the stored key the object
+				// holds the value under, whatever the rendered document
+				// spells it as (a space-minted property's bson key is no
+				// address: only its served spelling is)
+				inDoc = a.st.Details().Has(domain.RelationKey(key))
+			}
 			if !inDoc {
 				if !propertyKeyExistsIn(entries, key) {
 					// a REMOVED space-minted property, by the slug its values
@@ -1206,7 +1217,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 					if known == nil {
 						known = knownPropertyKeysIn(entries, a.v)
 					}
-					issues = append(issues, unknownPropertyIssue(key, path, known, propertyListHint(a.spaceId), a.v))
+					issues = append(issues, propertyRefusalIssue(entries, a.spaceId, key, path, a.v))
 					return false
 				}
 				// the key exists only through the bundled table and this space
@@ -1228,7 +1239,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 					if known == nil {
 						known = knownPropertyKeysIn(entries, a.v)
 					}
-					issues = append(issues, unknownPropertyIssue(spelling, path, known, propertyListHint(a.spaceId), a.v))
+					issues = append(issues, propertyRefusalIssue(entries, a.spaceId, spelling, path, a.v))
 					return false
 				}
 			}

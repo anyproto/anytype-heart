@@ -1631,6 +1631,7 @@ func (s *Service) canonicalizeDocumentKeys(spaceId string, body []byte) ([]byte,
 
 	if raw, ok := fields["blocks"]; ok {
 		blocks := s.newBlockKeys(spaceId, scope, s.querySourceScope(spaceId, fields["query_source"]))
+		blocks.introduced = true // a new document's blocks are all the caller's
 		rewritten, err := blocks.rewriteRaw(raw, "/blocks")
 		if err != nil {
 			return nil, nil, err

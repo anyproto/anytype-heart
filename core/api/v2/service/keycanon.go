@@ -32,6 +32,12 @@ type keyCanon struct {
 	// scope is the request's type, when it names one: its listed property
 	// ids settle a term two properties answer to (resolvePropertyInputIn)
 	scope map[string]bool
+	// refuseAbsent makes canonOrErr refuse a built-in property the space
+	// does not have (absentBuiltInProperty): set where the keys are
+	// references the caller INTRODUCES — the blocks of a new document or of
+	// an insert — and left off where a slot may be one the object already
+	// carries
+	refuseAbsent bool
 }
 
 func (s *Service) newKeyCanon(spaceId string) (*keyCanon, error) {
@@ -191,6 +197,11 @@ func (k *keyCanon) canonOrErr(input, path string) (string, error) {
 	canonical, ambiguous := k.canon(input)
 	if len(ambiguous) > 0 {
 		return "", ambiguousKeyError("property key", input, path, ambiguous)
+	}
+	if k.refuseAbsent && absentBuiltInProperty(k.entries, canonical) {
+		v := errKeys{}
+		return "", v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
+			propertyRefusalIssue(k.entries, k.spaceId, input, path, v))
 	}
 	return canonical, nil
 }

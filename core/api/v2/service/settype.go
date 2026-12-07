@@ -373,7 +373,7 @@ func (s *Service) checkSetTypeTargets(ctx context.Context, spaceId string, ops [
 			return ambiguousKeyError(v.typeWord(), op.Type, opPath+".type", ambiguous)
 		}
 		if !ok {
-			return s.unknownTypeKeyError(spaceId, op.Type, opPath+".type", v)
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, op.Type, opPath+".type", v)
 		}
 		key := domain.TypeKey(entry.Key)
 		if len(current) > 0 && current[0] == key {

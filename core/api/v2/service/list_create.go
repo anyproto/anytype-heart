@@ -101,7 +101,7 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 				return nil, err
 			}
 		}
-		return nil, s.unknownTypeKeyError(spaceId, req.Type, "/type", errKeysFor(ctx))
+		return nil, s.unknownTypeKeyErrorCtx(ctx, spaceId, req.Type, "/type", errKeysFor(ctx))
 	}
 	typeId := entry.Id
 	// downstream builders derive `ot-` URLs from the type term — hand them
@@ -418,10 +418,12 @@ type sortProbe struct {
 }
 
 type viewProbe struct {
-	GroupBy string            `json:"group_by"`
-	Sorts   []sortProbe       `json:"sorts"`
-	Filters []filterNodeProbe `json:"filters"`
-	Columns []sortProbe       `json:"columns"` // columns carry `property` too
+	GroupBy       string            `json:"group_by"`
+	CoverProperty string            `json:"cover_property"`
+	EndProperty   string            `json:"end_property"`
+	Sorts         []sortProbe       `json:"sorts"`
+	Filters       []filterNodeProbe `json:"filters"`
+	Columns       []sortProbe       `json:"columns"` // columns carry `property` too
 }
 
 // collectViewPropertyKeys gathers every property key the request's filters,
@@ -460,6 +462,13 @@ func collectViewPropertyKeys(req v2model.CreateQueryRequest, canon func(string) 
 			prefix := fmt.Sprintf("/views/%d", i)
 			if view.GroupBy != "" {
 				refs = append(refs, viewKeyRef{key: canon(view.GroupBy), spelled: view.GroupBy, path: prefix + "/group_by"})
+			}
+			// a board's cover and a timeline's end are property slots too
+			if view.CoverProperty != "" {
+				refs = append(refs, viewKeyRef{key: canon(view.CoverProperty), spelled: view.CoverProperty, path: prefix + "/cover_property"})
+			}
+			if view.EndProperty != "" {
+				refs = append(refs, viewKeyRef{key: canon(view.EndProperty), spelled: view.EndProperty, path: prefix + "/end_property"})
 			}
 			for j, sort := range view.Sorts {
 				if sort.Property != "" {

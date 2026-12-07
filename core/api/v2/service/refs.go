@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -140,6 +141,16 @@ func (s *Service) knownTypeKeys(spaceId string, v errKeys) []string {
 
 // unknownTypeKeyError is the R9 did-you-mean 400 for a type reference.
 func (s *Service) unknownTypeKeyError(spaceId, typeKey, path string, v errKeys) error {
+	// a caller without a request context: the probes below are bounded
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.unknownTypeKeyErrorCtx(ctx, spaceId, typeKey, path, v)
+}
+
+// unknownTypeKeyErrorCtx is unknownTypeKeyError under the request's context:
+// telling a removed built-in from one the space never had reads the space,
+// which may still be loading.
+func (s *Service) unknownTypeKeyErrorCtx(ctx context.Context, spaceId, typeKey, path string, v errKeys) error {
 	// the spelling a read served for a REMOVED space-minted type (its
 	// objects keep it — R4-1): say removed, not unknown with a guess; and a
 	// lookup that failed is neither — an infrastructure error, not a bad
@@ -152,7 +163,7 @@ func (s *Service) unknownTypeKeyError(spaceId, typeKey, path string, v errKeys) 
 		return v2model.ValidationFailed(fmt.Sprintf("removed %s", v.typeWord()), issue)
 	}
 	known := s.knownTypeKeys(spaceId, v)
-	builtIn, found, builtInRemoved, err := s.builtInTypeState(context.Background(), spaceId, typeKey)
+	builtIn, found, builtInRemoved, err := s.builtInTypeState(ctx, spaceId, typeKey)
 	if err != nil {
 		return unverifiableTypeError(typeKey, spaceId, err)
 	}
@@ -272,7 +283,7 @@ func (s *Service) builtInCreateRefusal(spaceId string, err error, v errKeys) err
 		spelled := bundle.ApiSlug(absent.PropertyKey.String())
 		return v2model.ValidationFailed(
 			fmt.Sprintf("%s %q not found in space %q", v.propertyWord(), spelled, spaceId),
-			unknownPropertyIssue(spelled, "/properties", s.knownPropertyKeys(spaceId, v), propertyListHint(spaceId), v))
+			s.propertyRefusalIssueOf(spaceId, spelled, "/properties", v))
 	}
 	var held *domain.BundledPropertyKeyHeldError
 	if errors.As(err, &held) {
@@ -286,6 +297,12 @@ func (s *Service) builtInCreateRefusal(spaceId string, err error, v errKeys) err
 			}.Hintf("use this space's own; list them with %s", v2model.RefListProperties(spaceId)))
 	}
 	return nil
+}
+
+// propertyRefusalIssueOf is propertyRefusalIssue with the live entries loaded.
+func (s *Service) propertyRefusalIssueOf(spaceId, term, path string, v errKeys) v2model.Issue {
+	entries, _ := s.liveProperties(spaceId) // hint-grade: no entries means no known list
+	return propertyRefusalIssue(entries, spaceId, term, path, v)
 }
 
 // bundledTypeNamed finds the built-in type a term names, by key, api key or
@@ -652,20 +669,28 @@ func knownPropertyKeysIn(entries []propertyEntry, v errKeys) []string {
 // unknownPropertyIssue builds one path-addressed did-you-mean issue for an
 // unknown property key.
 func unknownPropertyIssue(key, path string, known []string, list v2model.Hint, v errKeys) v2model.Issue {
-	// a built-in property the space does not have (a live one would have
-	// resolved): nothing adds it, so the repair is a property of the
-	// caller's own, which the hint's create operation makes
-	if builtIn, ok := bundledPropertyNamed(key); ok {
-		return v2model.Issue{
-			Path: path,
-			Message: fmt.Sprintf("%q is the built-in property %q, which this space does not have — the API does not add built-in properties to a space; create one of your own and use the key it returns, or use one of this space's: %s",
-				key, bundle.MustGetRelation(domain.RelationKey(builtIn)).Name, listKnown(v.propertiesWord(), known)),
-		}.WithHint(didYouMean(key, known, list))
-	}
 	return v2model.Issue{
 		Path:    path,
 		Message: fmt.Sprintf("unknown %s %q — %s", v.propertyWord(), key, listKnown(v.propertiesWord(), known)),
 	}.WithHint(didYouMean(key, known, list))
+}
+
+// propertyRefusalIssue is the refusal of a property term a write cannot
+// use: when the term names a built-in property this space really does not
+// have (absentBuiltInProperty over the space's live entries), it says so —
+// nothing adds it, and the repair is a property of the caller's own;
+// anything else is the unknown-key did-you-mean.
+func propertyRefusalIssue(entries []propertyEntry, spaceId, term, path string, v errKeys) v2model.Issue {
+	known := knownPropertyKeysIn(entries, v)
+	list := propertyListHint(spaceId)
+	if builtIn, ok := bundledPropertyNamed(term); ok && absentBuiltInProperty(entries, builtIn) {
+		return v2model.Issue{
+			Path: path,
+			Message: fmt.Sprintf("%q is the built-in property %q, which this space does not have — the API does not add built-in properties to a space; create one of your own and use the key it returns, or use one of this space's: %s",
+				term, bundle.MustGetRelation(domain.RelationKey(builtIn)).Name, listKnown(v.propertiesWord(), known)),
+		}.WithHint(didYouMean(term, known, list))
+	}
+	return unknownPropertyIssue(term, path, known, list, v)
 }
 
 // propertyListHint is the repair every unknown-property refusal ends on:

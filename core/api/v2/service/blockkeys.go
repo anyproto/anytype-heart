@@ -27,6 +27,10 @@ type blockKeys struct {
 	sourceScope map[string]bool
 	// changed reports whether any slot was respelled
 	changed bool
+	// introduced marks blocks the caller is adding (a new document, an
+	// insert): their key slots are new references, so a built-in property
+	// the space does not have is refused there (keyCanon.refuseAbsent)
+	introduced bool
 }
 
 func (s *Service) newBlockKeys(spaceId string, objectScope, sourceScope map[string]bool) *blockKeys {
@@ -39,6 +43,7 @@ func (b *blockKeys) canon() (*keyCanon, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load property keys: %w", err)
 		}
+		kc.refuseAbsent = b.introduced
 		b.kc = kc
 	}
 	return b.kc, nil

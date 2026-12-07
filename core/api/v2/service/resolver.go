@@ -1257,7 +1257,36 @@ func (r *creatingResolvers) PropertyStoredKey(docKey string) (string, bool) {
 	if len(ambiguous) > 0 || !ok || entry.Key == "" {
 		return "", false
 	}
+	if entry.Id == "" && absentBuiltInProperty(entries, entry.Key) {
+		// a built-in the space does not have is nobody's stored key. The
+		// definition that named it minted a property of the space's own,
+		// cached under the canonical spelling the codec handed PropertyId;
+		// a caller's other spelling of it (due_date for dueDate) lands
+		// there, never on the built-in's key.
+		if key, minted := r.createdPropKeys[entry.Key]; minted && key != "" {
+			return key, true
+		}
+		return "", false
+	}
 	return entry.Key, true
+}
+
+// mintedAs is the spelling this request's mint of docKey is recorded under:
+// docKey itself, or the canonical key the chain spells it as when that is a
+// built-in the space does not have (PropertyStoredKey).
+func (r *creatingResolvers) mintedAs(docKey string) string {
+	if _, ok := r.mintedSlugByKey[docKey]; ok {
+		return docKey
+	}
+	entries, err := r.liveProps()
+	if err != nil {
+		return docKey
+	}
+	if entry, ok, ambiguous := r.svc.resolvePropertyInputIn(docKey, entries, r.scope); ok && len(ambiguous) == 0 &&
+		entry.Id == "" && absentBuiltInProperty(entries, entry.Key) {
+		return entry.Key
+	}
+	return docKey
 }
 
 // CreateMissingConsent reports the caller's ?create_missing_options=true.
@@ -1279,8 +1308,12 @@ func (r *creatingResolvers) PlanOption(property, name string) {
 // MintingProperty reports whether this request is creating the property, so a
 // caller can tell "has no stored key yet" from "does not resolve at all".
 func (r *creatingResolvers) MintingProperty(docKey string) bool {
+	docKey = r.mintedAs(docKey)
 	if _, minted := r.createdProps[docKey]; minted {
 		return true
+	}
+	if _, minted := r.mintedSlugByKey[docKey]; minted {
+		return true // a dry run's planned mint included
 	}
 	for _, row := range r.sideEffects.Properties {
 		if row.Key == docKey || row.Name == docKey {

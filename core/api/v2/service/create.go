@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 
@@ -46,6 +48,15 @@ type docEnvelope struct {
 	// anyblockjson.Unmarshal and the snapshot, never through this struct.
 	TypeSettings *typeSettingsEnvelope `json:"type_settings"`
 	Items        []string              `json:"collection_items"`
+	// QuerySource is a query document's source: the types it queries, or the
+	// properties whose holders it lists. Both are references to what the
+	// space has (validateQuerySource).
+	QuerySource *querySourceEnvelope `json:"query_source"`
+}
+
+type querySourceEnvelope struct {
+	Types      []string `json:"types"`
+	Properties []string `json:"properties"`
 }
 
 // typeSettingsEnvelope is the slice of §2a's type_settings the API's own
@@ -1129,6 +1140,11 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		}
 	}
 
+	// 1b. an option object names the property it belongs to by value
+	if body, err = s.canonicalizeOptionOwner(ctx, spaceId, body, &envelope); err != nil {
+		return nil, err
+	}
+
 	// 2. referential validation (R9) — reject before anything is created
 	if err := s.validateDocumentRefs(ctx, spaceId, &envelope, opts, spellings, sent); err != nil {
 		return nil, err
@@ -1549,7 +1565,7 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 
 	if envelope.Type != "" && envelope.Type != string(bundle.TypeKeyTemplate) {
 		if !s.typeKeyExists(spaceId, envelope.Type) {
-			return s.unknownTypeKeyError(spaceId, envelope.Type, "/type", v)
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, envelope.Type, "/type", v)
 		}
 		if err := rejectRestrictedType(envelope.Type, sentType); err != nil {
 			return err
@@ -1565,7 +1581,7 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 	}
 	if envelope.TemplateFor != "" {
 		if !s.typeKeyExists(spaceId, envelope.TemplateFor) {
-			return s.unknownTypeKeyError(spaceId, envelope.TemplateFor, "/template_for", v)
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, envelope.TemplateFor, "/template_for", v)
 		}
 		if err := s.refuseRemovedType(ctx, spaceId, envelope.TemplateFor, orDefault(sent.TemplateFor, envelope.TemplateFor), "/template_for"); err != nil {
 			return err
@@ -1578,8 +1594,117 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 			v2model.Issue{Path: "/collection_items", Message: fmt.Sprintf("collection_items requires type \"collection\", got %q", sentType)}.Hintf("create a collection with %s", v2model.RefCreateCollection(spaceId)))
 	}
 
+	if err := s.validateQuerySource(ctx, spaceId, envelope.QuerySource, v); err != nil {
+		return err
+	}
+
 	// property keys must exist — did-you-mean, never silent create (R9)
 	return s.validatePropertyKeys(ctx, spaceId, envelope.Properties, spellings)
+}
+
+// canonicalizeOptionOwner resolves the property an option document belongs
+// to. `relation_key` is a property reference carried as a VALUE, so the key
+// passes never see it: it is resolved here to a property the space has live
+// and rewritten to that property's stored key, the only spelling the option
+// is found under. A property the space does not have — a built-in included,
+// which nothing installs — is refused: the option would belong to nothing.
+func (s *Service) canonicalizeOptionOwner(ctx context.Context, spaceId string, body []byte, envelope *docEnvelope) ([]byte, error) {
+	ownerKey := bundle.RelationKeyRelationKey.String()
+	raw, ok := envelope.Properties[ownerKey]
+	if envelope.Type != bundle.TypeKeyRelationOption.String() || !ok {
+		return body, nil
+	}
+	var term string
+	if err := json.Unmarshal(raw, &term); err != nil || term == "" {
+		return body, nil // the document validator owns a malformed value
+	}
+	v := errKeysFor(ctx)
+	path := propertiesPointer(bundle.ApiSlug(ownerKey))
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil, err
+	}
+	stored := term
+	if !propertyKeyInstalledIn(entries, term) {
+		entry, resolved, ambiguous := s.resolvePropertyInput(term, entries)
+		if len(ambiguous) > 0 {
+			return nil, ambiguousKeyError(v.propertyWord(), term, path, ambiguous)
+		}
+		if !resolved || entry.Id == "" {
+			return nil, v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
+				propertyRefusalIssue(entries, spaceId, term, path, v))
+		}
+		stored = entry.Key
+	}
+	if stored == term {
+		return body, nil
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	rewritten, err := rawJSON(stored)
+	if err != nil {
+		return nil, err
+	}
+	envelope.Properties[ownerKey] = rewritten
+	if fields["properties"], err = rawJSON(envelope.Properties); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
+}
+
+// validateQuerySource checks a full query document's source before the
+// import: the same gates POST /queries applies. A source type that is a
+// built-in the space does not have (or removed) is refused, and a source
+// property is a lookup — it names a property the space has and never creates
+// one.
+func (s *Service) validateQuerySource(ctx context.Context, spaceId string, source *querySourceEnvelope, v errKeys) error {
+	if source == nil {
+		return nil
+	}
+	if len(source.Types) > 0 {
+		typeEntries, err := s.liveTypes(spaceId)
+		if err != nil {
+			return err
+		}
+		for i, term := range source.Types {
+			path := fmt.Sprintf("/query_source/types/%d", i)
+			// a source names a type by id, or by key in its `ot-` spelling
+			key, named := bundledTypeNamed(strings.TrimPrefix(term, addr.ObjectTypeKeyToIdPrefix))
+			if !named || !dormantBundledType(key, typeEntries) {
+				continue
+			}
+			if err := s.refuseRemovedType(ctx, spaceId, key, term, path); err != nil {
+				return err
+			}
+		}
+	}
+	if len(source.Properties) > 0 {
+		entries, err := s.liveProperties(spaceId)
+		if err != nil {
+			return err
+		}
+		var issues []v2model.Issue
+		for i, term := range source.Properties {
+			if slices.ContainsFunc(entries, func(e propertyEntry) bool { return e.Id == term }) {
+				continue
+			}
+			entry, ok, ambiguous := s.resolvePropertyInput(term, entries)
+			path := fmt.Sprintf("/query_source/properties/%d", i)
+			if len(ambiguous) > 0 {
+				continue // settled by the document's type, in the import's own resolver
+			}
+			if ok && !absentBuiltInProperty(entries, entry.Key) {
+				continue
+			}
+			issues = append(issues, propertyRefusalIssue(entries, spaceId, term, path, v))
+		}
+		if len(issues) > 0 {
+			return v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertiesWord()), issues...)
+		}
+	}
+	return nil
 }
 
 // documentOptionSites addresses an option refusal on a create body at the
@@ -1745,7 +1870,7 @@ func (s *Service) validatePropertyKeys(ctx context.Context, spaceId string, prop
 					if known == nil {
 						known = knownPropertyKeysIn(entries, v)
 					}
-					issues = append(issues, unknownPropertyIssue(spelledAs(key), propertiesPointer(spelledAs(key)), known, propertyListHint(spaceId), v))
+					issues = append(issues, propertyRefusalIssue(entries, spaceId, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 				}
 			}
 			continue
@@ -1769,7 +1894,7 @@ func (s *Service) validatePropertyKeys(ctx context.Context, spaceId string, prop
 		if known == nil {
 			known = knownPropertyKeysIn(entries, v)
 		}
-		issues = append(issues, unknownPropertyIssue(key, propertiesPointer(spelledAs(key)), known, propertyListHint(spaceId), v))
+		issues = append(issues, propertyRefusalIssue(entries, spaceId, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 	}
 	if len(issues) > 0 {
 		// the envelope names what actually happened: "unknown" on a key the

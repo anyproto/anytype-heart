@@ -27,6 +27,7 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/storeresolver"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 
@@ -284,6 +285,12 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 		}
 	}
 
+	// the type's own value map, before anything is minted: it holds values,
+	// not declarations, so it names only what the space has
+	if err := s.guardTypeValueKeys(spaceId, envelope.Properties, errKeysFor(ctx)); err != nil {
+		return nil, err
+	}
+
 	// consent is decided BEFORE Unmarshal mints a single property: the gate
 	// used to fire after, so a refused request still left the properties it
 	// had created behind (the M5 rule this function's own comment states).
@@ -363,13 +370,31 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 	if err != nil {
 		return nil, err
 	}
-	if len(envelope.propertyDefinitions()) > 0 {
-		ensureRegularRecommendedList(details, resolvers)
-		if err := resolvers.err(); err != nil {
-			return nil, fmt.Errorf("resolve default recommended properties: %w", err)
+	if len(envelope.propertyDefinitions()) == 0 {
+		if err := s.fillDefaultRecommendedLists(spaceId, details); err != nil {
+			return nil, err
 		}
-	} else if err := s.fillDefaultRecommendedLists(spaceId, details); err != nil {
-		return nil, err
+	}
+	ensureRegularRecommendedList(details, resolvers)
+	if err := resolvers.err(); err != nil {
+		return nil, fmt.Errorf("resolve default recommended properties: %w", err)
+	}
+	// ObjectCreateObjectType fills the default lists itself — installing every
+	// built-in among them the space lacks — unless the regular list starts
+	// with an id of the space. The API never installs, so a type is not
+	// created until that holds: in a space whose system properties are not
+	// indexed yet the request is refused, to be retried.
+	if first := firstRecommendedId(details); first == "" || strings.HasPrefix(first, addr.BundledRelationURLPrefix) {
+		// the system's own bookkeeping properties are not indexed here yet.
+		// Their ids are a pure function of the space and the key, so the
+		// list can name them all the same: nothing is installed, and the
+		// rows fill in when they arrive.
+		s.seedRegularListWithDerivedIds(ctx, spaceId, details)
+	}
+	if first := firstRecommendedId(details); first == "" || strings.HasPrefix(first, addr.BundledRelationURLPrefix) {
+		return nil, v2model.NewError(http.StatusServiceUnavailable, v2model.CodeSpaceLoading,
+			fmt.Sprintf("space %q is not ready for a new type yet — retry", spaceId),
+			v2model.Issue{Message: "the space's own properties (created date, creator, links) are not indexed yet, and a type's default lists are built from them"})
 	}
 	resp := s.mw.ObjectCreateObjectType(ctx, &pb.RpcObjectCreateObjectTypeRequest{
 		SpaceId: spaceId,
@@ -429,6 +454,95 @@ func ensureRegularRecommendedList(details *types.Struct, resolvers *creatingReso
 	if len(ids) > 0 {
 		details.Fields[key] = pbtypes.StringList(ids)
 	}
+}
+
+// seedRegularListWithDerivedIds puts the derived ids of the system's default
+// sidebar properties at the head of the regular recommended list.
+func (s *Service) seedRegularListWithDerivedIds(ctx context.Context, spaceId string, details *types.Struct) {
+	if s.creator == nil {
+		return
+	}
+	var ids []string
+	for _, key := range []domain.RelationKey{bundle.RelationKeyCreatedDate, bundle.RelationKeyCreator, bundle.RelationKeyLinks} {
+		id, err := s.creator.RelationIdByKey(ctx, spaceId, key)
+		if err != nil || id == "" || strings.HasPrefix(id, addr.BundledRelationURLPrefix) {
+			return
+		}
+		ids = append(ids, id)
+	}
+	for _, id := range pbtypes.GetStringList(details, bundle.RelationKeyRecommendedRelations.String()) {
+		if !slices.Contains(ids, id) && !strings.HasPrefix(id, addr.BundledRelationURLPrefix) {
+			ids = append(ids, id)
+		}
+	}
+	details.Fields[bundle.RelationKeyRecommendedRelations.String()] = pbtypes.StringList(ids)
+}
+
+func firstRecommendedId(details *types.Struct) string {
+	ids := pbtypes.GetStringList(details, bundle.RelationKeyRecommendedRelations.String())
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[0]
+}
+
+// guardTypeValueKeys refuses, before a type create mints anything, what a
+// type document's own `properties` map must not carry:
+//
+//   - a value under a built-in property the space does not have
+//     (absentBuiltInProperty) — the same gate object create runs; a type's
+//     properties are DECLARED in type_settings.property_definitions, which
+//     is the channel that creates;
+//   - a raw recommended list that is not made of this space's live property
+//     ids. The middleware installs a built-in id it finds there, and the
+//     lists are what property_definitions builds.
+func (s *Service) guardTypeValueKeys(spaceId string, props map[string]json.RawMessage, v errKeys) error {
+	if len(props) == 0 {
+		return nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return err
+	}
+	listKeys := map[string]bool{}
+	for _, key := range typeRecommendedListKeys {
+		listKeys[key.String()] = true
+	}
+	var issues []v2model.Issue
+	var known []string
+	for _, key := range sortedKeys(props) {
+		entry, ok, ambiguous := s.resolvePropertyInput(key, entries)
+		if len(ambiguous) > 0 || !ok {
+			continue // the import's own refusals
+		}
+		if listKeys[entry.Key] {
+			var ids []string
+			if err := json.Unmarshal(props[key], &ids); err != nil {
+				continue // the document validator owns a malformed list
+			}
+			for _, id := range ids {
+				if !slices.ContainsFunc(entries, func(e propertyEntry) bool { return e.Id != "" && e.Id == id }) {
+					issues = append(issues, v2model.Issue{
+						Path:    propertiesPointer(key),
+						Message: fmt.Sprintf("%q is not the id of a %s this space has — this list takes ids of the space's own live properties only", id, v.propertyWord()),
+						Hint:    "declare the type's properties in type_settings.property_definitions instead, which resolves and creates them",
+					})
+					break
+				}
+			}
+			continue
+		}
+		if absentBuiltInProperty(entries, entry.Key) {
+			if known == nil {
+				known = knownPropertyKeysIn(entries, v)
+			}
+			issues = append(issues, propertyRefusalIssue(entries, spaceId, key, propertiesPointer(key), v))
+		}
+	}
+	if len(issues) > 0 {
+		return v2model.ValidationFailed("the type's properties name what this space does not have", issues...)
+	}
+	return nil
 }
 
 // fillDefaultRecommendedLists gives a type created without property
@@ -613,7 +727,32 @@ func (s *Service) validateTypePropertyFormats(spaceId string, props []anyblockjs
 			// property and kept it text, silently. Same identity, same guard.
 			term = norm.NFC.String(tp.Name)
 		}
-		if term == "" || tp.Format == "" {
+		if term == "" {
+			continue
+		}
+		if tp.Format == "" {
+			// a definition that states no format takes the property as it
+			// is. A built-in the space does not have is not there to take,
+			// and guessing a format for a property of the space's own —
+			// the built-in's, or text — would decide for the caller
+			if entries == nil {
+				var err error
+				if entries, err = s.liveProperties(spaceId); err != nil {
+					return err
+				}
+			}
+			if entry, ok, ambiguous := s.resolvePropertyInput(term, entries); ok && len(ambiguous) == 0 && absentBuiltInProperty(entries, entry.Key) {
+				// one this space REMOVED is the resolver's to refuse, as removed
+				removedSet, err := s.bundledRemovalSet(spaceId)
+				if err != nil {
+					return err
+				}
+				if isRemoved, err := s.bundledPropertyRemoved(context.Background(), spaceId, entries, removedSet, entry.Key); err != nil {
+					return err
+				} else if !isRemoved {
+					return formatlessAbsentBuiltInError(term, fmt.Sprintf("/type_settings/property_definitions/%d", i))
+				}
+			}
 			continue
 		}
 		// the value is unused — the comparison below is on format NAMES — but
@@ -656,6 +795,16 @@ func (s *Service) validateTypePropertyFormats(spaceId string, props []anyblockjs
 		}
 	}
 	return nil
+}
+
+// formatlessAbsentBuiltInError refuses a declaration that names a built-in
+// property the space does not have without stating a format.
+func formatlessAbsentBuiltInError(term, path string) error {
+	return v2model.ValidationFailed("the property needs a format",
+		v2model.Issue{
+			Path:    path,
+			Message: fmt.Sprintf("%q is a built-in property this space does not have; to declare your own, state its format", term),
+		}.Hintf("formats are listed on %s", v2model.RefGetSchema("property")))
 }
 
 // internalPropertyKeys is the format's internal set: export strips these

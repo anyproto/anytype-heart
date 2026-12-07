@@ -373,6 +373,46 @@ func TestV2PropertyIdResolutionChain(t *testing.T) {
 		assert.Equal(t, []v2model.PropertyRow{{Key: "due_date", Name: "Due date", Format: "date"}}, result.Created.Properties)
 	})
 
+	t.Run("options declared with a property of the space's own land on that property, by any spelling", func(t *testing.T) {
+		// due_date names a built-in the space does not have; the definition
+		// declares a select of the space's own with one option. The option
+		// must be created against the stored key the mint returned, never
+		// against the built-in's key.
+		const ownKey = "6a8f2c1d9e4b7a3f5c2d8e88"
+		fx := newV2Fixture(t)
+		fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
+			Return(&pb.RpcObjectCreateRelationResponse{
+				ObjectId: "rel-own-due", Key: ownKey,
+				Details: &types.Struct{Fields: map[string]*types.Value{
+					bundle.RelationKeyApiObjectKey.String(): pbtypes.String("due_date"),
+				}},
+				Error: &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
+			}).Once()
+		var optionOwners []string
+		fx.mwMock.EXPECT().ObjectCreateRelationOption(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationOptionRequest) *pb.RpcObjectCreateRelationOptionResponse {
+				optionOwners = append(optionOwners, pbtypes.GetString(req.Details, bundle.RelationKeyRelationKey.String()))
+				return &pb.RpcObjectCreateRelationOptionResponse{
+					ObjectId: "opt-soon",
+					Error:    &pb.RpcObjectCreateRelationOptionResponseError{Code: pb.RpcObjectCreateRelationOptionResponseError_NULL},
+				}
+			}).Once()
+		fx.mwMock.EXPECT().ObjectCreateObjectType(mock.Anything, mock.Anything).
+			Return(&pb.RpcObjectCreateObjectTypeResponse{
+				ObjectId: "type-y",
+				Error:    &pb.RpcObjectCreateObjectTypeResponseError{Code: pb.RpcObjectCreateObjectTypeResponseError_NULL},
+			})
+		fx.expectEtagRead("type-y")
+
+		// when
+		_, err := fx.CreateType(context.Background(), testSpaceId,
+			[]byte(`{"kind":"object_type","properties":{"name":"Errand"},"type_settings":{"api_key":"errand","property_definitions":[{"property":"due_date","format":"select","options":[{"name":"Soon"}]}]}}`), false, true)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, []string{ownKey}, optionOwners)
+	})
+
 	t.Run("an ambiguous slug fails loud, never by store order", func(t *testing.T) {
 		// two live holders of one slug (the concurrent-create artifact the
 		// (a) strategy accepts as its cost): resolution lists both and

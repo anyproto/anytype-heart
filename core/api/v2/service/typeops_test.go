@@ -1419,9 +1419,50 @@ func TestV2TypeOpsBundledFormatConflict(t *testing.T) {
 		// then
 		require.NoError(t, err)
 		assert.True(t, result.DryRun)
-		for _, req := range minted {
-			assert.Empty(t, pbtypes.GetString(req.Details, bundle.RelationKeyRelationKey.String()))
-		}
+		assert.Empty(t, minted, "a dry run creates nothing")
+	})
+
+	t.Run("committed, it creates exactly one property of the space's own and lists it", func(t *testing.T) {
+		// given
+		fx := newTypeOpsFixture(t)
+		var minted []*pb.RpcObjectCreateRelationRequest
+		fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
+				minted = append(minted, req)
+				return &pb.RpcObjectCreateRelationResponse{
+					Error:    &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
+					ObjectId: "rel-own-album", Key: "6a8f2c1d9e4b7a3f5c2d8e99",
+				}
+			}).Once()
+		captured := fx.captureTypeDetails()
+		fx.expectTypeViewEdit(typeReadWithViews(viewWithColumns("v-a", "All", "name", "location", "sun_needs", "water_needs")))
+
+		// when
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), false, false)
+
+		// then
+		require.NoError(t, err)
+		require.Len(t, minted, 1)
+		assert.Empty(t, pbtypes.GetString(minted[0].Details, bundle.RelationKeyRelationKey.String()),
+			"a built-in key here would install the built-in")
+		assert.Equal(t, int64(model.RelationFormat_number), pbtypes.GetInt64(minted[0].Details, bundle.RelationKeyRelationFormat.String()))
+		assert.Contains(t, (*captured)[bundle.RelationKeyRecommendedRelations.String()], "rel-own-album")
+	})
+
+	t.Run("without a format it is refused: none is guessed", func(t *testing.T) {
+		// given: no relation-create expectation
+		fx := newTypeOpsFixture(t)
+
+		// when
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum"}`), false, false)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, "is a built-in property this space does not have; to declare your own, state its format")
 	})
 }
 

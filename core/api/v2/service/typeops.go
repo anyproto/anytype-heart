@@ -219,8 +219,10 @@ func (s *Service) updateTypeOps(ctx context.Context, spaceId string, typeObject 
 	// private copy of the type against the batch's planned properties and
 	// options (a dry-run resolver's plan), so a batch the real run would
 	// refuse at its view half creates and writes nothing. View ops alone are
-	// one mutation that fails whole, and need no check first.
-	writesFirst := plan.touchedLists || len(plan.mints) > 0 || len(optionDefs) > 0
+	// one mutation that fails whole — but with consent, the option names
+	// their filters carry are created before it (resolveViewOpOptions), so
+	// then they are checked first too.
+	writesFirst := plan.touchedLists || len(plan.mints) > 0 || len(optionDefs) > 0 || createMissingOptions
 	if !dryRun && writesFirst && len(plan.viewOps) > 0 {
 		preview, err := newResolvers(true)
 		if err != nil {
@@ -539,6 +541,10 @@ func (s *Service) planAddProperty(plan *typeOpsPlan, raw json.RawMessage, opPath
 	// A built-in the space does not have is no existing property: the op
 	// declares one of the space's own, with the format it states.
 	if resolved && absentBuiltInProperty(entries, entry.Key) {
+		if op.Format == "" && pending == nil {
+			// no format to declare it with, and none is guessed
+			return formatlessAbsentBuiltInError(op.Property, opPath+"/property")
+		}
 		resolved = false
 	}
 	if resolved && op.Format != "" && entry.Format != declared {

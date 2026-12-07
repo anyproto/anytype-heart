@@ -778,6 +778,15 @@ func createTypeNameRepair(name string, err error) error {
 	// the bundled wording is the server's; the fallback below is correct for
 	// either case, so a reworded server message degrades rather than breaks
 	if strings.Contains(te.Text, "built-in type") || strings.Contains(te.Text, "bundled type") {
+		// the server's repair names type_settings.api_key, an argument this
+		// tool does not take: here the key comes from the name alone, so
+		// only the different-name repair below is offered
+		for i := range te.Issues {
+			if hint := te.Issues[i].Hint; te.Issues[i].Path == "/properties/name" && hint != "" {
+				te.Text = strings.Replace(te.Text, " ("+hint+")", "", 1)
+				te.Issues[i].Hint = ""
+			}
+		}
 		te.Text += fmt.Sprintf(" — the name %q gives the key of a built-in type, which stays reserved whether or not this space has that type: run list_types to see the types the space has, and pick a different name for a type of your own (this tool derives the key from the name).", name)
 		return te
 	}

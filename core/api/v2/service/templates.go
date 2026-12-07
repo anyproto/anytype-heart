@@ -551,7 +551,7 @@ func (s *Service) ListTemplates(ctx context.Context, spaceId, typeTerm string, o
 			// a built-in type the space does not have: create refuses it,
 			// and a listing that answered would show templates no create
 			// accepts
-			return nil, 0, false, s.unknownTypeKeyError(spaceId, typeTerm, "type", errKeysFor(ctx))
+			return nil, 0, false, s.unknownTypeKeyErrorCtx(ctx, spaceId, typeTerm, "type", errKeysFor(ctx))
 		}
 		if targetId == "" {
 			// a bundled type this space has not installed yet: its id is

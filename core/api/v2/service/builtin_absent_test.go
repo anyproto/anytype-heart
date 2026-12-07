@@ -303,21 +303,75 @@ func TestV2SystemBuiltInsAreNotAbsent(t *testing.T) {
 		}
 	})
 
-	t.Run("an option object is created with its system type and relation_key", func(t *testing.T) {
-		// given: nothing indexed for relationOption or relationKey
-		fx := newV2Fixture(t)
-		fx.addSelectProperty(t)
-
-		// when: a dry run reaches no creator, and must pass every gate
-		_, err := fx.CreateObject(context.Background(), testSpaceId,
-			[]byte(`{"formatVersion":"2.0","type":"relation_option","properties":{"name":"Blocker","relation_key":"severity"}}`), true, true)
-
-		// then: whatever this route answers, it is not the absent-built-in refusal
-		if err != nil {
-			apiErr := v2Err(t, err)
-			for _, issue := range apiErr.Issues {
-				assert.NotContains(t, issue.Message, "which this space does not have")
+	for _, withRows := range []bool{false, true} {
+		name := "without index rows"
+		if withRows {
+			name = "with hidden rows"
+		}
+		t.Run("an option object of a live property is created under its system type and relation_key "+name, func(t *testing.T) {
+			// given: severity is live; relationOption and relationKey are the
+			// system's own, hidden or not indexed at all
+			fx := newV2Fixture(t)
+			fx.addSelectProperty(t)
+			if withRows {
+				fx.addType(t, testSpaceId, hiddenType("type-relationOption", bundle.TypeKeyRelationOption))
+				fx.addRelation(t, testSpaceId, objectstore.TestObject{
+					bundle.RelationKeyId:          domain.String("rel-relationKey"),
+					bundle.RelationKeyRelationKey: domain.String("relationKey"),
+					bundle.RelationKeyName:        domain.String("Relation key"),
+					bundle.RelationKeyIsHidden:    domain.Bool(true),
+				})
 			}
+			captured := fx.expectCreate("opt-new")
+			fx.expectEtagRead("opt-new")
+
+			// when
+			result, err := fx.CreateObject(context.Background(), testSpaceId,
+				[]byte(`{"formatVersion":"2.0","type":"relation_option","properties":{"name":"Blocker","relation_key":"severity"}}`), false, true)
+
+			// then
+			require.NoError(t, err)
+			assert.Equal(t, "relation_option", result.Type)
+			require.NotNil(t, *captured)
+			assert.Equal(t, []string{"ot-relationOption"}, (*captured).ObjectTypes)
+			assert.Equal(t, "severity", pbtypes.GetString((*captured).Details, bundle.RelationKeyRelationKey.String()))
+		})
+	}
+
+	t.Run("an option's owner is stored by the property's stored key, whatever spelling named it", func(t *testing.T) {
+		// given: the space's own Stage is stored under a bson key and served as `stage`
+		const stageKey = "6a8f2c1d9e4b7a3f5c2d8e66"
+		fx := newV2Fixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-stage"),
+			bundle.RelationKeyRelationKey:    domain.String(stageKey),
+			bundle.RelationKeyApiObjectKey:   domain.String("stage"),
+			bundle.RelationKeyName:           domain.String("Stage"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+		})
+		captured := fx.expectCreate("opt-new")
+		fx.expectEtagRead("opt-new")
+
+		// when
+		_, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"relation_option","properties":{"name":"Ready","relation_key":"stage"}}`), false, true)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, stageKey, pbtypes.GetString((*captured).Details, bundle.RelationKeyRelationKey.String()))
+	})
+
+	t.Run("an option for a built-in property the space does not have is refused", func(t *testing.T) {
+		for _, dryRun := range []bool{false, true} {
+			// given: no creator expectation — a create fails the test
+			fx := newV2Fixture(t)
+
+			// when
+			_, err := fx.CreateObject(context.Background(), testSpaceId,
+				[]byte(`{"formatVersion":"2.0","type":"relation_option","properties":{"name":"Open","relation_key":"status"}}`), dryRun, true)
+
+			// then
+			requireAbsentBuiltIn(t, err, "/properties/relation_key", `"status" is the built-in property "Status"`, v2model.RefCreateProperty(testSpaceId))
 		}
 	})
 }
@@ -450,4 +504,166 @@ func TestV2AbsentBuiltInOnSearch(t *testing.T) {
 		require.NotEmpty(t, apiErr.Issues)
 		assert.Contains(t, apiErr.Issues[0].Message, "due_date")
 	})
+}
+
+// References a caller INTRODUCES in a full document or an insert are gated
+// like the properties map: a query source, a property block, a dataview's
+// own keys.
+func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a query document's source type that is a built-in the space does not have is refused", func(t *testing.T) {
+		// given: no creator expectation
+		fx := newV2Fixture(t)
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Books"},"query_source":{"types":["ot-book"]}}`), true, true)
+
+		// then
+		requireAbsentBuiltIn(t, err, "/query_source/types/0", `is the built-in type "Book"`, v2model.RefCreateType(testSpaceId))
+	})
+
+	t.Run("a query document's source property is a lookup: an absent built-in is refused, nothing is created", func(t *testing.T) {
+		// given: no relation-create expectation — a mint fails the test
+		fx := newV2Fixture(t)
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"By author"},"query_source":{"properties":["author"]}}`), false, true)
+
+		// then
+		requireAbsentBuiltIn(t, err, "/query_source/properties/0", `"author" is the built-in property "Author"`, v2model.RefCreateProperty(testSpaceId))
+	})
+
+	t.Run("a property block in a new document on an absent built-in is refused", func(t *testing.T) {
+		// given
+		fx := newV2Fixture(t)
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"page","properties":{"name":"Doc"},"blocks":[{"type":"property","property":"due_date"}]}`), true, true)
+
+		// then
+		requireAbsentBuiltIn(t, err, "/blocks/0/property", `"due_date" is the built-in property "Due date"`, v2model.RefCreateProperty(testSpaceId))
+	})
+
+	t.Run("an inserted property block on an absent built-in is refused and nothing is written", func(t *testing.T) {
+		// given
+		fx := newV2Fixture(t)
+		fx.expectMutate(editRead(t, editBaseDoc))
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"insert_blocks","blocks":[{"type":"property","property":"due_date"}]}`), "", false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Contains(t, apiErr.Issues[0].Message, `"due_date" is the built-in property "Due date", which this space does not have`)
+	})
+}
+
+func TestV2TypeDocumentValuesAndLists(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a value in a type document under an absent built-in is refused before anything is created", func(t *testing.T) {
+		for _, dryRun := range []bool{false, true} {
+			// given: no middleware expectation
+			fx := newV2Fixture(t)
+
+			// when
+			_, err := fx.CreateType(ctx, testSpaceId,
+				[]byte(`{"kind":"object_type","properties":{"name":"Sprint","due_date":"2027-01-01"}}`), dryRun, true)
+
+			// then
+			requireAbsentBuiltIn(t, err, "/properties/due_date", `"due_date" is the built-in property "Due date"`, v2model.RefCreateProperty(testSpaceId))
+		}
+	})
+
+	t.Run("a raw recommended list takes live property ids of the space only", func(t *testing.T) {
+		for _, dryRun := range []bool{false, true} {
+			// given: no middleware expectation — the built-in id must not reach it
+			fx := newV2Fixture(t)
+
+			// when
+			_, err := fx.CreateType(ctx, testSpaceId,
+				[]byte(`{"kind":"object_type","properties":{"name":"Sprint","recommendedRelations":["_brauthor"]}}`), dryRun, true)
+
+			// then
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+			require.Len(t, apiErr.Issues, 1)
+			assert.Equal(t, "/properties/recommendedRelations", apiErr.Issues[0].Path)
+			assert.Contains(t, apiErr.Issues[0].Message, `"_brauthor" is not the id of a`)
+			assert.Contains(t, apiErr.Issues[0].Hint, "type_settings.property_definitions")
+		}
+	})
+
+	t.Run("with nothing indexed yet, the regular list still starts with ids of the space, so the middleware installs nothing", func(t *testing.T) {
+		// given: no property row at all. An empty regular list, or one that
+		// starts with a built-in id, makes ObjectCreateObjectType fill the
+		// defaults itself and install the built-ins among them.
+		fx := newV2Fixture(t)
+		var sent *pb.RpcObjectCreateObjectTypeRequest
+		fx.mwMock.EXPECT().ObjectCreateObjectType(mock.Anything, mock.Anything).
+			RunAndReturn(func(_ context.Context, req *pb.RpcObjectCreateObjectTypeRequest) *pb.RpcObjectCreateObjectTypeResponse {
+				sent = req
+				return &pb.RpcObjectCreateObjectTypeResponse{
+					ObjectId: "type-new",
+					Error:    &pb.RpcObjectCreateObjectTypeResponseError{Code: pb.RpcObjectCreateObjectTypeResponseError_NULL},
+				}
+			}).Once()
+		fx.expectEtagRead("type-new")
+		want := []string{"drv-rel-createdDate", "drv-rel-creator", "drv-rel-links"}
+
+		// when
+		_, err := fx.CreateType(ctx, testSpaceId, []byte(`{"name":"Recipe card"}`), false, true)
+
+		// then: the derived ids of the system's own properties, no built-in id
+		require.NoError(t, err)
+		require.NotNil(t, sent)
+		assert.Equal(t, want, pbtypes.GetStringList(sent.Details, bundle.RelationKeyRecommendedRelations.String()))
+	})
+
+	t.Run("a formatless definition of an absent built-in is refused: no format is guessed", func(t *testing.T) {
+		// given: no middleware expectation
+		fx := newV2Fixture(t)
+
+		// when
+		_, err := fx.CreateType(ctx, testSpaceId,
+			[]byte(`{"kind":"object_type","properties":{"name":"Errand"},"type_settings":{"api_key":"errand","property_definitions":[{"property":"due_date"}]}}`), false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/type_settings/property_definitions/0", apiErr.Issues[0].Path)
+		assert.Equal(t, `"due_date" is a built-in property this space does not have; to declare your own, state its format`, apiErr.Issues[0].Message)
+	})
+}
+
+// A value the object holds is addressed by either spelling of its key.
+func TestV2CarriedValueByStoredSpelling(t *testing.T) {
+	holdingDoc := `{"formatVersion":"2.0","id":"obj1","type":"page","properties":{"name":"Doc","dueDate":"2026-01-01"},"blocks":[{"id":"blockOne1","type":"paragraph","text":"hi"}]}`
+	for _, spelling := range []string{"due_date", "dueDate"} {
+		t.Run("set by "+spelling, func(t *testing.T) {
+			// given
+			fx := newV2Fixture(t)
+			read := editRead(t, holdingDoc)
+			before := pbtypes.GetInt64(read.Snapshot.Details, bundle.RelationKeyDueDate.String())
+			captured := fx.expectMutate(read, "headB")
+
+			// when
+			_, err := fx.PatchObject(context.Background(), testSpaceId, "obj1",
+				patchBody(`{"op":"set_properties","set":{"`+spelling+`":"2030-12-31"}}`), "", false, true)
+
+			// then
+			require.NoError(t, err)
+			details := (*captured).CombinedDetails()
+			assert.NotEqual(t, before, details.GetInt64(bundle.RelationKeyDueDate))
+			assert.False(t, details.Has("due_date"))
+		})
+	}
 }

@@ -353,6 +353,7 @@ func TestCreateType(t *testing.T) {
 		assert.Contains(t, err.Error(), "run list_types to see the types the space has")
 		assert.Contains(t, err.Error(), "pick a different name for a type of your own")
 		assert.NotContains(t, err.Error(), "install")
+		assert.NotContains(t, err.Error(), "api_key", "the curated tool has no key argument to offer")
 	})
 
 	t.Run("an existing property with a different format is refused", func(t *testing.T) {

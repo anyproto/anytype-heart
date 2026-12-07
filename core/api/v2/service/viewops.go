@@ -1110,7 +1110,7 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 					if known == nil {
 						known = knownPropertyKeysIn(entries, a.v)
 					}
-					*issues = append(*issues, unknownPropertyIssue(use.key, use.path, known, propertyListHint(a.spaceId), a.v))
+					*issues = append(*issues, propertyRefusalIssue(entries, a.spaceId, use.key, use.path, a.v))
 					continue
 				}
 			}
@@ -1158,7 +1158,7 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 		if known == nil {
 			known = knownPropertyKeysIn(entries, a.v)
 		}
-		*issues = append(*issues, unknownPropertyIssue(use.key, use.path, known, propertyListHint(a.spaceId), a.v))
+		*issues = append(*issues, propertyRefusalIssue(entries, a.spaceId, use.key, use.path, a.v))
 	}
 	edited["properties"] = props
 }

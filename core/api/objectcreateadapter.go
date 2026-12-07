@@ -411,6 +411,13 @@ func (a *objectCreateAdapter) liveBuiltIns(spaceId string, sourceIds []string) (
 				Value:       domain.StringList(sourceIds),
 			},
 			{
+				// a removed built-in is not live (the service's live sets
+				// exclude it the same way)
+				RelationKey: bundle.RelationKeyIsUninstalled,
+				Condition:   model.BlockContentDataviewFilter_NotEqual,
+				Value:       domain.Bool(true),
+			},
+			{
 				Operator: model.BlockContentDataviewFilter_Or,
 				NestedFilters: []database.FilterRequest{
 					{
