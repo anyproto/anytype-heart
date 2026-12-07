@@ -2,6 +2,7 @@ package space
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient/mock_coordinatorclient"
+	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/testutil/accounttest"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/ipfs/go-cid"
@@ -908,23 +910,54 @@ func TestService_RecoveryObserver(t *testing.T) {
 		assert.Equal(t, 1, fx.recovery.ready, "the failed bounded load fires nothing; the retry fires once")
 	})
 
-	t.Run("existing account: create-for-old-accounts fallback fires once", func(t *testing.T) {
-		// given / when
-		fx := newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
-			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
-			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
-			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
-			fx.factory.EXPECT().NewPersonalSpace(mock.Anything, mock.Anything).Return(prCtrl, nil)
-			prCtrl.EXPECT().Close(mock.Anything).Return(nil)
-			fx.techSpace.EXPECT().StartSync()
-		})
+	for name, cause := range map[string]error{"legacy after initial wait": context.DeadlineExceeded, "legacy after all nodes answered and sibling discovery timed out": errors.Join(net.ErrUnableToConnect, spacedomain.ErrAccountSpaceNodesMissing)} {
+		t.Run(name, func(t *testing.T) {
+			// given / when
+			fx := newFixture(t, func(t *testing.T, fx *fixture) {
+				fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, cause).Times(1)
+				fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+				fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
+				fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
+				fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+				prCtrl := mock_spacecontroller.NewMockSpaceController(t)
+				fx.factory.EXPECT().NewPersonalSpace(mock.Anything, mock.Anything).Return(prCtrl, nil)
+				prCtrl.EXPECT().Close(mock.Anything).Return(nil)
+				fx.techSpace.EXPECT().StartSync()
+			})
 
-		// then
-		assert.Equal(t, 1, fx.recovery.ready)
-	})
+			// then
+			assert.Equal(t, 1, fx.recovery.ready)
+		})
+	}
+}
+
+type historicalSpaceCore struct {
+	*mock_spacecore.MockSpaceCoreService
+	prior bool
+}
+
+func (c historicalSpaceCore) HasPriorSpaceStorage(string) (bool, error) { return c.prior, nil }
+
+func TestIncompleteSiblingDiscoveryKeepsModernAndFreshAccountsRetryable(t *testing.T) {
+	cause := errors.Join(net.ErrUnableToConnect, spacedomain.ErrAccountSpaceNodesMissing)
+	for _, tc := range []struct {
+		name                  string
+		personal, tech, prior bool
+	}{
+		{"fresh", false, false, false},
+		{"modern", true, true, false},
+		{"quarantined", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := mock_spacecore.NewMockSpaceCoreService(t)
+			s := &service{spaceCore: historicalSpaceCore{core, tc.prior}, personalSpaceId: "personal", techSpaceId: "tech"}
+			core.EXPECT().StorageExistsLocally(mock.Anything, "personal").Return(tc.personal, nil)
+			if tc.personal {
+				core.EXPECT().StorageExistsLocally(mock.Anything, "tech").Return(tc.tech, nil)
+			}
+			require.ErrorIs(t, s.recoverTechAfterWait(t.Context(), cause), net.ErrUnableToConnect)
+		})
+	}
 }
 
 // TestNotifySpaceViewJoining pins that a pending join is routed to the seam

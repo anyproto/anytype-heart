@@ -407,10 +407,6 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 	if s.IsLoadForbidden(id) {
 		return nil, ErrSpaceOffloaded
 	}
-	if s.accountRoutes != nil && (!s.spaceStorageProvider.SpaceExists(id) || spacedomain.ExpectedACLHead(ctx) != "") {
-		done := s.accountRoutes.Pending(id)
-		defer done()
-	}
 	// about to pull: every proven account peer is a candidate for this space
 	if s.accountPeers != nil {
 		s.refreshProvenPeers(id)

@@ -2,6 +2,7 @@ package peermanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -269,7 +270,7 @@ type unresolvedDiscovery struct{}
 func (unresolvedDiscovery) Enabled() bool { return true }
 func (unresolvedDiscovery) Demand(ctx context.Context, _ map[string]bool) (peer.Peer, error) {
 	<-ctx.Done()
-	return nil, ctx.Err()
+	return nil, errors.Join(ctx.Err(), accountp2p.ErrDiscoveryIncomplete)
 }
 
 func TestSupplementalSpaceDiscoveryReturnsRetryableOnPublicContext(t *testing.T) {
@@ -282,6 +283,7 @@ func TestSupplementalSpaceDiscoveryReturnsRetryableOnPublicContext(t *testing.T)
 		_, err := f.cm.MoreSpacePullPeers(context.Background(), map[string]bool{"answered": true}, true)
 		require.ErrorIs(t, err, syncnet.ErrUnableToConnect)
 		require.NotErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
 	})
 }
 

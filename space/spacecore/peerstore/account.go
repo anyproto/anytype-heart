@@ -243,6 +243,9 @@ func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string
 			}
 		}
 		if err != nil {
+			if len(uncertain) != 0 && errors.Is(err, accountp2p.ErrDiscoveryIncomplete) {
+				return nil, accountp2p.ErrSiblingUnavailable
+			}
 			return nil, err
 		}
 		for {

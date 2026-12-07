@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 	"storj.io/drpc"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/net/rpcwatch"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/anyproto/anytype-heart/space/spacecore/storage"
@@ -143,6 +144,10 @@ func (b *accountSpaceStorage) WaitSpaceStorage(ctx context.Context, id string) (
 		if !repair {
 			return st, nil
 		}
+	}
+	if b.service.globalEnabled && b.service.accountRoutes != nil {
+		end := b.service.accountRoutes.Pending(id)
+		defer end()
 	}
 	var installed spacestorage.SpaceStorage
 	err = b.service.readBootstrapSpace(ctx, id, b.checkReplicas, func(call context.Context, candidate peer.Peer) error {
@@ -289,6 +294,9 @@ func (s *service) readBootstrapSpace(ctx context.Context, id string, checkReplic
 			return ctx.Err()
 		}
 		if err != nil {
+			if checkReplicas && last == nil && len(nodes) > 0 && len(missing) == len(nodes) && errors.Is(err, accountp2p.ErrDiscoveryIncomplete) {
+				err = errors.Join(err, spacedomain.ErrAccountSpaceNodesMissing)
+			}
 			last = err
 		}
 	}

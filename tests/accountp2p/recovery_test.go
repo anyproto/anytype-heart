@@ -39,6 +39,7 @@ import (
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
+	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/relayserver"
 	"gopkg.in/yaml.v3"
@@ -574,6 +575,10 @@ func device(t *testing.T, role string, sc scenario) {
 			network(model.DeviceNetworkType_WIFI)
 		}
 		reverse := awaitFile(t, ctx, dir, "reverse.id")
+		if sc.emptyFirst {
+			routes := app.MustComponent[*peerstore.AccountRoutes](mw.GetApp())
+			require.Eventually(t, func() bool { return len(routes.All()) == 1 }, 30*time.Second, 100*time.Millisecond)
+		}
 		checkDownload(t, ctx, mw, state.Space, string(reverse), responseAttachment)
 		require.Eventually(t, func() bool {
 			open := mw.ObjectOpen(ctx, &pb.RpcObjectOpenRequest{SpaceId: state.Space, ObjectId: state.File})
@@ -608,8 +613,9 @@ func device(t *testing.T, role string, sc scenario) {
 		require.Equal(t, pb.RpcAccountSelectResponseError_NULL, a.GetError().GetCode(), a.GetError().GetDescription())
 		require.Equal(t, state.Account, a.Account.Id)
 		if role == "empty" {
-			awaitFile(t, ctx, dir, "done")
+			awaitFile(t, ctx, dir, "original-restored")
 			stopAccount()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "empty-stopped"), nil, 0600))
 			return
 		}
 		if !localOnly && !priority && !sc.liveNode {
@@ -668,6 +674,14 @@ func device(t *testing.T, role string, sc scenario) {
 			require.Eventually(t, available, 25*time.Second, 100*time.Millisecond)
 		}
 		checkDownload(t, ctx, mw, state.Space, state.File, attachment)
+		if sc.emptyFirst {
+			// All three devices participate through restoration of the original bytes.
+			// The reverse Object is new and has only one holder when this leg starts.
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "original-restored"), nil, 0600))
+			awaitFile(t, ctx, dir, "empty-stopped")
+			routes := app.MustComponent[*peerstore.AccountRoutes](mw.GetApp())
+			require.Eventually(t, func() bool { return len(routes.All()) == 1 }, 30*time.Second, 100*time.Millisecond)
+		}
 		if reconnect {
 			network(model.DeviceNetworkType_WIFI)
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "receiver-warm"), nil, 0600))
@@ -779,7 +793,10 @@ func checkDownload(t *testing.T, ctx context.Context, mw *core.Middleware, space
 	deadline := time.Now().Add(90 * time.Second)
 	for !opened() {
 		if ctx.Err() != nil || time.Now().After(deadline) {
-			t.Fatalf("open replicated Object: %s", reason)
+			routes := app.MustComponent[*peerstore.AccountRoutes](mw.GetApp())
+			proven, _ := routes.Peers(space, false)
+			lan := app.MustComponent[peerstore.PeerStore](mw.GetApp()).LocalPeerIds(space)
+			t.Fatalf("open replicated Object: %s (global connections=%d, proven for Space=%d, LAN peers=%d)", reason, len(routes.All()), len(proven), len(lan))
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

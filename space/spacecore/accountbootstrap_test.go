@@ -3,14 +3,19 @@ package spacecore
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	anystore "github.com/anyproto/any-store"
+	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net"
@@ -19,11 +24,15 @@ import (
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/net/transport"
+	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"storj.io/drpc"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
+	"github.com/anyproto/anytype-heart/space/spacecore/storage/anystorage"
 	"github.com/anyproto/anytype-heart/space/spacecore/storage/mock_storage"
 	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
@@ -246,4 +255,126 @@ func TestQueuedAccountUpdateCannotMoveToReauthenticatedDevice(t *testing.T) {
 	peers, err := queue.queued(t.Context())
 	require.NoError(t, err)
 	require.Same(t, next, peers[0])
+}
+
+func TestProfileSupplierPrecedesPendingPoolDial(t *testing.T) {
+	supplier := &profileTestPeer{id: "supplier"}
+	cached := &profileTestPeer{id: "cached"}
+	base := mock_pool.NewMockService(gomock.NewController(t))
+	p := &spacePeerPool{Service: base, space: "tech", knownIDs: func(string) []string { return []string{"dialing", "cached"} }}
+	s := &AnySpace{Space: &testTechSpace{}, profilePool: p, accountSupplier: supplier}
+	require.NoError(t, s.fetchAccountProfile(t.Context(), func(ctx context.Context) error {
+		require.Same(t, supplier, ctx.Value(profileAttemptKey{}).(*profileAttempt).device)
+		return nil
+	}))
+
+	base.EXPECT().Pick(gomock.Any(), "dialing").DoAndReturn(func(ctx context.Context, _ string) (peer.Peer, error) {
+		require.ErrorIs(t, ctx.Err(), context.Canceled, "must not wait for the in-flight node dial")
+		return nil, ctx.Err()
+	})
+	base.EXPECT().Pick(gomock.Any(), "cached").Return(cached, nil)
+	require.NoError(t, s.fetchAccountProfile(t.Context(), func(ctx context.Context) error {
+		switch ctx.Value(profileAttemptKey{}).(*profileAttempt).device {
+		case supplier:
+			return treechangeproto.ErrGetTree
+		case cached:
+			return nil
+		default:
+			return errors.New("unexpected source")
+		}
+	}))
+}
+
+type bootstrapTestManager struct {
+	peermanager.PeerManager
+	initial func() ([]peer.Peer, error)
+	moreErr error
+}
+
+func (*bootstrapTestManager) Init(*app.App) error { return nil }
+func (*bootstrapTestManager) Name() string        { return peermanager.CName }
+func (m *bootstrapTestManager) GetSpacePullPeers(context.Context) ([]peer.Peer, error) {
+	return m.initial()
+}
+func (m *bootstrapTestManager) MoreSpacePullPeers(context.Context, map[string]bool, bool) ([]peer.Peer, error) {
+	return nil, m.moreErr
+}
+func (*bootstrapTestManager) OnSpacePullSuccess(peer.Peer) {}
+
+type bootstrapTestProvider struct{ manager *bootstrapTestManager }
+
+func (*bootstrapTestProvider) Init(*app.App) error { return nil }
+func (*bootstrapTestProvider) Name() string        { return "test.manager.provider" }
+func (p *bootstrapTestProvider) NewPeerManager(context.Context, string) (peermanager.PeerManager, error) {
+	return p.manager, nil
+}
+
+func TestPartialSpaceRequestsTechProofOnlyAfterStorageMiss(t *testing.T) {
+	for name, global := range map[string]bool{"global": true, "global disabled": false} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			const id = "partial"
+			require.NoError(t, os.Mkdir(filepath.Join(root, id), 0700))
+			store := anystorage.New(root, &anystore.Config{})
+			require.True(t, store.SpaceExists(id))
+			node := mock_nodeconf.NewMockService(gomock.NewController(t))
+			node.EXPECT().Configuration().Return(nodeconf.Configuration{})
+			node.EXPECT().IsResponsible(id).Return(false)
+			routes := peerstore.NewAccountRoutes()
+			donor := &rpctest.MockPeer{Ctx: t.Context()}
+			routes.Track(donor)
+			routes.Proof(donor, []string{"tech"}, "tech")
+			ready, _ := routes.Peers(id, true)
+			require.Empty(t, ready)
+			done := errors.New("checked candidates")
+			pm := &bootstrapTestManager{initial: func() ([]peer.Peer, error) {
+				ready, _ := routes.Peers(id, true)
+				if global {
+					require.Equal(t, []peer.Peer{donor}, ready)
+				} else {
+					require.Empty(t, ready)
+				}
+				ready, _ = routes.Peers(id, false)
+				require.Empty(t, ready, "a missing Space does not authorize ordinary Object sync")
+				return nil, done
+			}}
+			s := &service{globalEnabled: global, nodeConf: node, accountRoutes: routes, accountApp: new(app.App).Register(&bootstrapTestProvider{pm})}
+			b := &accountSpaceStorage{SpaceStorageProvider: store, service: s}
+			_, err := b.WaitSpaceStorage(t.Context(), id)
+			require.ErrorIs(t, err, done)
+			ready, _ = routes.Peers(id, true)
+			require.Empty(t, ready)
+		})
+	}
+}
+
+func TestAllResponsibleNodesMustReportMissingBeforeLocalLegacyCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		check    bool
+		second   error
+		eligible bool
+	}{
+		{"account all missing", true, spacesyncproto.ErrSpaceMissing, true},
+		{"account mixed answers", true, net.ErrUnableToConnect, false},
+		{"ordinary Space", false, spacesyncproto.ErrSpaceMissing, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := &profileTestPeer{id: "node-a"}, &profileTestPeer{id: "node-b"}
+			pm := &bootstrapTestManager{initial: func() ([]peer.Peer, error) { return []peer.Peer{first, second}, nil }, moreErr: errors.Join(net.ErrUnableToConnect, accountp2p.ErrDiscoveryIncomplete)}
+			node := mock_nodeconf.NewMockService(gomock.NewController(t))
+			node.EXPECT().IsResponsible("tech").Return(false)
+			node.EXPECT().NodeIds("tech").Return([]string{first.Id(), second.Id()})
+			s := &service{nodeConf: node, accountApp: new(app.App).Register(&bootstrapTestProvider{pm})}
+			err := s.readBootstrapSpace(t.Context(), "tech", tc.check, func(_ context.Context, p peer.Peer) error {
+				if p == first {
+					return spacesyncproto.ErrSpaceMissing
+				}
+				return tc.second
+			})
+			require.ErrorIs(t, err, net.ErrUnableToConnect)
+			require.NotErrorIs(t, err, spacesyncproto.ErrSpaceMissing)
+			require.Equal(t, tc.eligible, errors.Is(err, spacedomain.ErrAccountSpaceNodesMissing))
+		})
+	}
 }

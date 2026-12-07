@@ -880,8 +880,12 @@ func (n *clientPeerManager) MoreSpacePullPeers(ctx context.Context, tried map[st
 	call, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	peers, err := n.p.accounts.More(call, n.spaceId, skip, true, n.p.connector)
-	if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		err = syncnet.ErrUnableToConnect
+	if ctx.Err() == nil && call.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, accountp2p.ErrDiscoveryIncomplete) {
+			err = errors.Join(syncnet.ErrUnableToConnect, accountp2p.ErrDiscoveryIncomplete)
+		} else {
+			err = syncnet.ErrUnableToConnect
+		}
 	}
 	return peers, errors.Join(err, dialErr)
 }

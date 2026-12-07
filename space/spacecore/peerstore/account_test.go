@@ -2,6 +2,7 @@ package peerstore
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ func TestAccountRouteProofAndReplacement(t *testing.T) {
 type failedProofConnector struct {
 	p         peer.Peer
 	exhausted chan struct{}
+	err       error
 }
 
 func (*failedProofConnector) Enabled() bool { return true }
@@ -62,6 +64,9 @@ func (c *failedProofConnector) Demand(ctx context.Context, skip map[string]bool)
 	select {
 	case c.exhausted <- struct{}{}:
 	default:
+	}
+	if c.err != nil {
+		return nil, c.err
 	}
 	return nil, accountp2p.ErrNoSibling
 }
@@ -89,4 +94,15 @@ func TestReadWaitsForFailedProofRetry(t *testing.T) {
 	res := <-next
 	require.NoError(t, res.err)
 	require.Equal(t, []peer.Peer{p}, res.peers)
+}
+
+func TestUnknownHoldingsRemainUncertainAfterDiscoveryTimeout(t *testing.T) {
+	r := NewAccountRoutes()
+	p := &devicePeer{id: "unknown"}
+	r.Track(p)
+	r.ProbeFinished(p)
+	c := &failedProofConnector{p: p, err: errors.Join(context.DeadlineExceeded, accountp2p.ErrDiscoveryIncomplete)}
+	_, err := r.More(t.Context(), "tech", nil, true, c)
+	require.ErrorIs(t, err, accountp2p.ErrSiblingUnavailable)
+	require.NotErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
 }

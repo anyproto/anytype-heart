@@ -93,63 +93,73 @@ func (s *AnySpace) OpenAccountProfile(ctx context.Context, id string, open func(
 // Object, or a connection can fail before the request. An in-flight error or
 // invalid response may have touched storage and must be returned to the caller.
 func (s *AnySpace) fetchAccountProfile(ctx context.Context, open func(context.Context) error) error {
-	ready := func() []peer.Peer {
-		var candidates []peer.Peer
-		if s.profilePool.ready != nil {
-			candidates = append(candidates, s.profilePool.ready()...)
+	seen := map[peer.Peer]bool{}
+	var last error
+	var attempted bool
+	try := func(candidates []peer.Peer) bool {
+		for _, candidate := range candidates {
+			if ctx.Err() != nil {
+				last = ctx.Err()
+				return true
+			}
+			if candidate != nil && reflect.ValueOf(candidate).Comparable() {
+				if seen[candidate] {
+					continue
+				}
+				seen[candidate] = true
+			}
+			id := peer.CtxResponsiblePeers
+			if candidate != nil {
+				id = candidate.Id()
+			}
+			attempted = true
+			attempt := &profileAttempt{space: s.Id(), device: candidate}
+			call := context.WithValue(peer.CtxWithPeerId(ctx, id), profileAttemptKey{}, attempt)
+			last = open(call)
+			if ctx.Err() != nil {
+				last = ctx.Err()
+				return true
+			}
+			if last == nil || !attempt.preRequestFailure.Load() && !errors.Is(last, treechangeproto.ErrGetTree) {
+				return true
+			}
+		}
+		return false
+	}
+	if s.accountSupplier != nil && try([]peer.Peer{s.accountSupplier}) {
+		return last
+	}
+	tryReady := func() bool {
+		if s.profilePool.ready != nil && try(s.profilePool.ready()) {
+			return true
 		}
 		if s.profilePool.routes != nil {
 			devices, _ := s.profilePool.routes.Peers(s.Id(), false)
-			candidates = append(candidates, devices...)
+			if try(devices) {
+				return true
+			}
 		}
 		if s.profilePool.knownIDs != nil {
+			// Stock Pick returns cached peers immediately and can otherwise wait for
+			// an in-flight dial. Look only at the ready cache for the profile.
+			lookup, cancel := context.WithCancel(ctx)
+			cancel()
 			for _, id := range s.profilePool.knownIDs(s.Id()) {
-				p, err := s.profilePool.Service.Pick(ctx, id)
-				if err == nil && !p.IsClosed() && !isIrohContext(p.Context()) {
-					candidates = append(candidates, p)
+				p, err := s.profilePool.Service.Pick(lookup, id)
+				if err == nil && !p.IsClosed() && !isIrohContext(p.Context()) && try([]peer.Peer{p}) {
+					return true
 				}
 			}
 		}
-		return candidates
+		return false
 	}
-	var candidates []peer.Peer
-	if s.accountSupplier != nil {
-		candidates = append(candidates, s.accountSupplier)
+	if tryReady() {
+		return last
 	}
-	candidates = append(candidates, ready()...)
-	if len(candidates) == 0 {
-		// Wait for the first peer through stock selection.
-		candidates = append(candidates, nil)
-	}
-	seen := map[peer.Peer]bool{}
-	var last error
-	for len(candidates) > 0 {
-		candidate := candidates[0]
-		candidates = candidates[1:]
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if candidate != nil && reflect.ValueOf(candidate).Comparable() {
-			if seen[candidate] {
-				continue
-			}
-			seen[candidate] = true
-		}
-		id := peer.CtxResponsiblePeers
-		if candidate != nil {
-			id = candidate.Id()
-		}
-		attempt := &profileAttempt{space: s.Id(), device: candidate}
-		call := context.WithValue(peer.CtxWithPeerId(ctx, id), profileAttemptKey{}, attempt)
-		last = open(call)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if last == nil || !attempt.preRequestFailure.Load() && !errors.Is(last, treechangeproto.ErrGetTree) {
+	if !attempted {
+		// With no known peer, wait for the first through stock selection.
+		if try([]peer.Peer{nil}) || tryReady() {
 			return last
-		}
-		if candidate == nil {
-			candidates = append(candidates, ready()...)
 		}
 	}
 	return errors.Join(net.ErrUnableToConnect, last)

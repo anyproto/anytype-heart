@@ -77,6 +77,23 @@ func TestDemandCancellationAndUnresolvedRelays(t *testing.T) {
 	require.Empty(t, s.demands)
 }
 
+func TestDiscoveryTimeoutDistinguishesUntriedSibling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, s := New()
+		s.layer = &accountLayer{}
+		for _, known := range []bool{false, true} {
+			if known {
+				s.tickets["pending"] = "ticket"
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			_, err := s.Demand(ctx, nil)
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, !known, errors.Is(err, ErrDiscoveryIncomplete))
+		}
+	})
+}
+
 func TestConnectivityRecoveryClearsOldBackoff(t *testing.T) {
 	_, s := New()
 	s.tickets["sibling"] = "ticket"

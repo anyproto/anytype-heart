@@ -434,9 +434,10 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool, el
 }
 
 var (
-	errAdmissionCapacity  = errors.New("account connection capacity reached")
-	ErrNoSibling          = errors.New("no other account device available")
-	ErrSiblingUnavailable = errors.New("an untried account device is currently unavailable")
+	errAdmissionCapacity   = errors.New("account connection capacity reached")
+	ErrDiscoveryIncomplete = errors.New("account device discovery timed out without a known candidate")
+	ErrNoSibling           = errors.New("no other account device available")
+	ErrSiblingUnavailable  = errors.New("an untried account device is currently unavailable")
 )
 
 type persistentDemandKey struct{}
@@ -455,14 +456,18 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 	s.demands[d] = struct{}{}
 	defer func() { delete(s.demands, d); s.mu.Unlock() }()
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+		waitErr := ctx.Err()
 		if s.closed || s.layer == nil {
+			if waitErr != nil {
+				return nil, waitErr
+			}
 			return nil, ErrNoSibling
 		}
 		for id, p := range s.live {
 			if !skip[id] && !p.IsClosed() {
+				if waitErr != nil {
+					return nil, waitErr
+				}
 				return p, nil
 			}
 		}
@@ -483,6 +488,12 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 				break
 			}
 		}
+		if waitErr != nil {
+			if !known && !s.discoveryComplete && errors.Is(waitErr, context.DeadlineExceeded) {
+				return nil, errors.Join(waitErr, ErrDiscoveryIncomplete)
+			}
+			return nil, waitErr
+		}
 		if known && ((!haveCandidate && ctx.Value(persistentDemandKey{}) != true) || len(s.outbound)-len(s.extra) >= 4 && len(s.live)+len(s.pending) >= 8) {
 			return nil, ErrSiblingUnavailable
 		}
@@ -497,9 +508,6 @@ func (s *Service) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, 
 		case <-ctx.Done():
 		}
 		s.mu.Lock()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 	}
 }
 func (s *Service) ProvideStat() any {

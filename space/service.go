@@ -341,6 +341,33 @@ func (s *service) hadTechSpace(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// A pre-Tech installation has a usable local Space and no current or prior Tech storage.
+func (s *service) recoverTechAfterWait(ctx context.Context, cause error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	personal, err := s.spaceCore.StorageExistsLocally(ctx, s.personalSpaceId)
+	if err != nil {
+		return fmt.Errorf("check personal space: %w", err)
+	}
+	if personal {
+		prior, err := s.hadTechSpace(ctx)
+		if err != nil {
+			return fmt.Errorf("check existing tech space: %w", err)
+		}
+		if !prior {
+			if err = s.createTechSpaceForOldAccounts(ctx); err != nil {
+				return fmt.Errorf("create tech space for old accounts: %w", err)
+			}
+			return nil
+		}
+	}
+	if errors.Is(cause, spacedomain.ErrAccountSpaceNodesMissing) {
+		return cause
+	}
+	return s.loadTechSpace(ctx)
+}
+
 func (s *service) initAccount(ctx context.Context) (err error) {
 	err = s.initMarketplaceSpace(ctx)
 	if err != nil {
@@ -350,36 +377,8 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, loadTechSpaceDeadline)
 	err = s.loadTechSpace(timeoutCtx)
 	cancel()
-	// this crazy logic is needed if the person is restoring the old account locally with no connection and no tech space
-	// nolint:nestif
-	if errors.Is(err, context.DeadlineExceeded) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var personalExists bool
-		// checking if personal space exists locally
-		personalExists, err = s.spaceCore.StorageExistsLocally(ctx, s.personalSpaceId)
-		if err != nil {
-			return fmt.Errorf("check personal space: %w", err)
-		}
-		// ok no space locally, then we have to get a reply from server to know if we have a tech space
-		techExists := false
-		if personalExists {
-			techExists, err = s.hadTechSpace(ctx)
-			if err != nil {
-				return fmt.Errorf("check existing tech space: %w", err)
-			}
-		}
-		if !personalExists || techExists {
-			// trying again to load space with normal ctx
-			err = s.loadTechSpace(ctx)
-		} else {
-			// personal exists, then we have to create tech space
-			err = s.createTechSpaceForOldAccounts(ctx)
-			if err != nil {
-				return fmt.Errorf("create tech space for old accounts: %w", err)
-			}
-		}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, spacedomain.ErrAccountSpaceNodesMissing) {
+		err = s.recoverTechAfterWait(ctx, err)
 	}
 	if err != nil && !errors.Is(err, spacesyncproto.ErrSpaceMissing) {
 		return fmt.Errorf("init tech space: %w", err)

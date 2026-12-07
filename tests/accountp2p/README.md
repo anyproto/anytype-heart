@@ -26,7 +26,7 @@ The joined-Space, live-node convergence and source-order tests need the followin
 
 ## Comparing routes
 
-The comparison tests all six permutations of a configured node, a LAN connection and an authenticated iroh connection. The LAN and iroh routes reach the same donor. On macOS, one run allows iroh to choose a path and a second run blocks outbound UDP in the child processes to force relay traffic. On other platforms, iroh negotiates the path for both runs. Each test invocation records three samples for each order, workload and condition. Five invocations give 15 samples per cell.
+The comparison tests all six permutations of a configured node, a LAN connection and an authenticated iroh connection. The LAN and iroh routes reach the same donor. On macOS, one run allows iroh to choose a path and a second run blocks outbound UDP in the child processes to force relay traffic. The automatic-path run executes on every platform. Hosts without outbound UDP isolation skip the forced-relay subtest. Each test invocation records three samples for each order, workload and condition. Five invocations give 15 samples per cell.
 
 The cold Space workload times the SpacePull response and checks the requested header. The Object workload replays the remote change stream into an empty store and validates its heads against the receiver’s Space ACL. The file workload verifies each distinct CID, reconstructs the file in an empty block store and compares the decrypted payload with the source bytes. The separately timed public recovery flows also exercise Space initialization and the ObjectOpen and FileDownload APIs.
 
