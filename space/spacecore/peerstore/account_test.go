@@ -3,6 +3,7 @@ package peerstore
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,11 +17,11 @@ import (
 type devicePeer struct {
 	peer.Peer
 	id     string
-	closed bool
+	closed atomic.Bool
 }
 
 func (p *devicePeer) Id() string     { return p.id }
-func (p *devicePeer) IsClosed() bool { return p.closed }
+func (p *devicePeer) IsClosed() bool { return p.closed.Load() }
 
 func TestAccountRouteProofAndReplacement(t *testing.T) {
 	r := NewAccountRoutes()
@@ -111,38 +112,65 @@ func TestUnknownHoldingsRemainUncertainAfterDiscoveryTimeout(t *testing.T) {
 type blockedProofDiscovery struct {
 	p       peer.Peer
 	waiting chan struct{}
+	dialing bool
 }
 
 func (*blockedProofDiscovery) Enabled() bool { return true }
 func (c *blockedProofDiscovery) Demand(ctx context.Context, skip map[string]bool) (peer.Peer, error) {
-	if !skip[c.p.Id()] {
+	if c.p != nil && !skip[c.p.Id()] {
 		return c.p, nil
 	}
 	close(c.waiting)
 	<-ctx.Done()
+	if c.dialing {
+		return nil, ctx.Err()
+	}
 	return nil, errors.Join(ctx.Err(), accountp2p.ErrDiscoveryIncomplete)
 }
 
 func TestProofCompletedDuringSupplementalDiscovery(t *testing.T) {
 	for _, tc := range []struct {
-		name                                 string
-		holds, callerCancels, callerDeadline bool
+		name                           string
+		initial, later                 string
+		replace, dialing, otherPending bool
+		caller                         error
+		wantDonor                      bool
+		wantErr                        error
 	}{
-		{name: "proven Space", holds: true},
-		{name: "definitive empty proof"},
-		{name: "caller canceled", holds: true, callerCancels: true},
-		{name: "caller deadline", holds: true, callerDeadline: true},
+		{name: "late positive proof", initial: "failed", later: "positive", wantDonor: true},
+		{name: "late definitive empty proof", initial: "failed", later: "empty", wantErr: accountp2p.ErrDiscoveryIncomplete},
+		{name: "previously empty now pending on replacement", initial: "empty", replace: true, later: "pending", wantErr: accountp2p.ErrSiblingUnavailable},
+		{name: "previously failed now definitively empty on replacement", initial: "failed", replace: true, later: "empty", wantErr: accountp2p.ErrDiscoveryIncomplete},
+		{name: "replacement holds Space while another ticket dials", initial: "empty", replace: true, later: "positive", dialing: true, wantDonor: true},
+		{name: "separate dial remains inconclusive after empty proof", initial: "failed", later: "empty", dialing: true, wantErr: context.DeadlineExceeded},
+		{name: "another current untried device still awaiting proof", initial: "empty", later: "empty", otherPending: true, wantErr: accountp2p.ErrSiblingUnavailable},
+		{name: "assessed device removed", initial: "empty", later: "removed", wantErr: accountp2p.ErrSiblingUnavailable},
+		{name: "assessed device closed", initial: "empty", later: "closed", wantErr: accountp2p.ErrSiblingUnavailable},
+		{name: "no devices discovered", wantErr: accountp2p.ErrDiscoveryIncomplete},
+		{name: "caller canceled after replacement proof", initial: "empty", replace: true, later: "positive", caller: context.Canceled, wantErr: context.Canceled},
+		{name: "caller deadline after positive proof", initial: "failed", later: "positive", caller: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				routes := NewAccountRoutes()
-				p := &devicePeer{id: "first"}
-				routes.Track(p)
-				routes.ProbeFinished(p)
-				c := &blockedProofDiscovery{p: p, waiting: make(chan struct{})}
+				original := &devicePeer{id: "first"}
+				current := original
+				c := &blockedProofDiscovery{waiting: make(chan struct{}), dialing: tc.dialing}
+				if tc.initial != "" {
+					routes.Track(original)
+					c.p = original
+					if tc.initial == "failed" {
+						routes.ProbeFinished(original)
+					} else {
+						routes.Proof(original, nil, "")
+					}
+				}
+				if tc.replace {
+					current = &devicePeer{id: original.Id()}
+				}
 				parent, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				if tc.callerDeadline {
+				if tc.caller == context.DeadlineExceeded {
 					var stop context.CancelFunc
 					parent, stop = context.WithTimeout(parent, time.Second)
 					defer stop()
@@ -151,31 +179,38 @@ func TestProofCompletedDuringSupplementalDiscovery(t *testing.T) {
 				defer stop()
 				go func() {
 					<-c.waiting
-					var spaces []string
-					if tc.holds {
-						spaces = []string{"space"}
+					if tc.replace {
+						original.closed.Store(true)
+						routes.Track(current)
 					}
-					routes.Proof(p, spaces, "")
-					if tc.callerCancels {
+					switch tc.later {
+					case "positive":
+						routes.Proof(current, []string{"space"}, "")
+					case "empty":
+						routes.Proof(current, nil, "")
+					case "removed":
+						routes.Remove(current)
+					case "closed":
+						current.closed.Store(true)
+					}
+					if tc.otherPending {
+						routes.Track(&devicePeer{id: "other"})
+					}
+					if tc.caller == context.Canceled {
 						cancel()
 					}
 				}()
 				peers, err := routes.More(ctx, "space", nil, true, c)
-				switch {
-				case tc.callerCancels:
-					require.Empty(t, peers)
-					require.ErrorIs(t, err, context.Canceled)
-				case tc.callerDeadline:
-					require.Empty(t, peers)
-					require.ErrorIs(t, err, context.DeadlineExceeded)
-					require.NotErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
-				case tc.holds:
+				if tc.wantDonor {
 					require.NoError(t, err)
-					require.Equal(t, []peer.Peer{p}, peers)
-				default:
+					require.Len(t, peers, 1)
+					require.Same(t, current, peers[0])
+				} else {
 					require.Empty(t, peers)
-					require.ErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
-					require.NotErrorIs(t, err, accountp2p.ErrSiblingUnavailable)
+					require.ErrorIs(t, err, tc.wantErr)
+					if tc.wantErr != accountp2p.ErrDiscoveryIncomplete {
+						require.NotErrorIs(t, err, accountp2p.ErrDiscoveryIncomplete)
+					}
 				}
 			})
 		})

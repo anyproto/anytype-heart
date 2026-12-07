@@ -196,14 +196,14 @@ func (r *AccountRoutes) ProbeFinished(p peer.Peer) {
 	}
 }
 
-func (r *AccountRoutes) probeStatus(p peer.Peer) (done, failed bool, changed <-chan struct{}) {
+func (r *AccountRoutes) probeStatus(p peer.Peer) (done bool, changed <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	known := r.byID[p.Id()]
 	if known == nil || known.peer != p {
-		return true, true, r.changed
+		return true, r.changed
 	}
-	return known.probed, known.proofFailed, r.changed
+	return known.probed, r.changed
 }
 
 type AccountConnector interface {
@@ -217,81 +217,95 @@ func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string
 	if skip == nil {
 		skip = make(map[string]bool)
 	}
-	var uncertain []peer.Peer
-	for ctx.Err() == nil {
-		eligible, _ := r.Peers(space, pull)
-		eligible = slices.DeleteFunc(eligible, func(p peer.Peer) bool { return tried[p.Id()] })
-		if len(eligible) > 0 {
-			return eligible, nil
-		}
-		p, err := connector.Demand(ctx, skip)
-		exhausted := errors.Is(err, accountp2p.ErrNoSibling)
-		incomplete := errors.Is(err, accountp2p.ErrDiscoveryIncomplete)
-		if exhausted || incomplete {
-			if ctx.Err() != nil && context.Cause(ctx) != accountp2p.ErrDiscoveryIncomplete {
-				return nil, ctx.Err()
+	assessed := make(map[string]bool)
+	var err error
+	for {
+		if ctx.Err() == nil {
+			ready, _ := r.Peers(space, pull)
+			ready = slices.DeleteFunc(ready, func(p peer.Peer) bool { return tried[p.Id()] })
+			if len(ready) > 0 {
+				return ready, nil
 			}
-			// A previously failed proof can finish while discovery is blocked.
-			// Recheck both the live holdings and the proof state in one snapshot.
-			ready, pending, changed, statusErr := r.remainingAfterDemand(space, pull, tried, uncertain)
-			if len(ready) > 0 || statusErr != nil {
-				return ready, statusErr
-			}
-			if !pending {
-				if exhausted {
-					return nil, nil
+			var p peer.Peer
+			p, err = connector.Demand(ctx, skip)
+			if err == nil {
+				assessed[p.Id()] = true
+				r.waitForProof(ctx, p)
+				skip[p.Id()] = true
+				if ctx.Err() == nil {
+					continue
 				}
-				return nil, err
-			}
-			if incomplete {
-				return nil, accountp2p.ErrSiblingUnavailable
-			}
-			select {
-			case <-changed:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
 			}
 		}
-		if err != nil {
+
+		expired := ctx.Err() != nil
+		if expired {
+			if context.Cause(ctx) != accountp2p.ErrDiscoveryIncomplete {
+				return nil, ctx.Err()
+			}
+			if err == nil {
+				err = ctx.Err()
+			}
+		}
+		exhausted := errors.Is(err, accountp2p.ErrNoSibling)
+		if !expired && !exhausted && !errors.Is(err, accountp2p.ErrDiscoveryIncomplete) {
 			return nil, err
 		}
-		for {
-			done, failed, changed := r.probeStatus(p)
-			if done || p.IsClosed() {
-				if failed || p.IsClosed() {
-					uncertain = append(uncertain, p)
-				}
-				break
-			}
-			select {
-			case <-changed:
-			case <-p.CloseChan():
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+		// Discovery and proof acquisition run independently. Reconcile all
+		// assessed IDs against their current connections even if a separate
+		// ticket was dialing when the supplemental timeout expired.
+		ready, pending, changed, statusErr := r.remainingAfterDemand(space, pull, tried, assessed)
+		if len(ready) > 0 || statusErr != nil {
+			return ready, statusErr
 		}
-		skip[p.Id()] = true
+		if !pending {
+			if exhausted {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if expired || !exhausted {
+			return nil, accountp2p.ErrSiblingUnavailable
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
 	}
-	return nil, ctx.Err()
 }
 
-func (r *AccountRoutes) remainingAfterDemand(space string, pull bool, tried map[string]bool, uncertain []peer.Peer) (ready []peer.Peer, pending bool, changed <-chan struct{}, err error) {
+func (r *AccountRoutes) waitForProof(ctx context.Context, p peer.Peer) {
+	for ctx.Err() == nil {
+		done, changed := r.probeStatus(p)
+		if done || p.IsClosed() {
+			return
+		}
+		select {
+		case <-changed:
+		case <-p.CloseChan():
+		case <-ctx.Done():
+		}
+	}
+}
+
+func (r *AccountRoutes) remainingAfterDemand(space string, pull bool, tried, assessed map[string]bool) (ready []peer.Peer, pending bool, changed <-chan struct{}, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ready = slices.DeleteFunc(r.peersLocked(space, pull), func(p peer.Peer) bool { return tried[p.Id()] })
-	if len(ready) == 0 {
-		for _, candidate := range uncertain {
-			if candidate.IsClosed() {
-				return nil, false, r.changed, accountp2p.ErrSiblingUnavailable
-			}
-			route := r.byID[candidate.Id()]
-			if route == nil || route.peer != candidate || !route.probed || route.proofFailed {
-				pending = true
-			}
+	if len(ready) > 0 {
+		return ready, false, r.changed, nil
+	}
+	for id := range assessed {
+		if current := r.byID[id]; current == nil || current.peer.IsClosed() {
+			return nil, false, r.changed, accountp2p.ErrSiblingUnavailable
 		}
 	}
-	return ready, pending, r.changed, nil
+	for id, current := range r.byID {
+		if !tried[id] && !current.peer.IsClosed() && (!current.probed || current.proofFailed) {
+			return nil, true, r.changed, nil
+		}
+	}
+	return nil, false, r.changed, nil
 }
 
 func (r *AccountRoutes) Has(space string, p peer.Peer) bool {
