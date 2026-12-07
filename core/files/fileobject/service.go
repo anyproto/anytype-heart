@@ -38,15 +38,14 @@ Migration Flow (legacy files):
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
-	"github.com/anyproto/any-sync/net/peer"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/ipfs/go-cid"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"

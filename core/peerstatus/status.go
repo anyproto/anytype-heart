@@ -128,19 +128,19 @@ func (p *p2pStatus) Init(a *app.App) (err error) {
 
 	// we need to update status for all spaces that were either added or removed to some local peer
 	// because we start this observer on init we can be sure that the spaceIdsBefore is empty on the first run for peer
-	go p.worker()
-	p.accounts, _ = app.GetComponent[*peerstore.AccountRoutes](a)
-	if p.accounts != nil {
-		p.accounts.Subscribe(func(id string) { _ = p.refreshSpaces([]string{id}) })
-	}
-	p.peerStore.AddObserver(func(peerId string, spaceIdsBefore, spaceIdsAfter []string, peerRemoved bool) {
-		removed, added := lo.Difference(spaceIdsBefore, spaceIdsAfter)
-		err := p.refreshSpaces(lo.Union(removed, added))
-		if errors.Is(err, ErrClosed) {
-			return
-		} else if err != nil {
+	refresh := func(ids []string) {
+		if err := p.refreshSpaces(ids); err != nil && !errors.Is(err, ErrClosed) {
 			log.Errorf("refreshSpaces failed: %v", err)
 		}
+	}
+	if accounts, err := app.GetComponent[*peerstore.AccountRoutes](a); err == nil {
+		p.accounts = accounts
+		accounts.Subscribe(func(id string) { refresh([]string{id}) })
+	}
+	go p.worker()
+	p.peerStore.AddObserver(func(peerId string, spaceIdsBefore, spaceIdsAfter []string, peerRemoved bool) {
+		removed, added := lo.Difference(spaceIdsBefore, spaceIdsAfter)
+		refresh(lo.Union(removed, added))
 	})
 	return nil
 }

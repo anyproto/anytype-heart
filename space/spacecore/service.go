@@ -181,7 +181,9 @@ func (s *service) Init(a *app.App) (err error) {
 	s.poolManager = a.MustComponent(peermanager.CName).(PoolManager)
 	s.spaceStorageProvider = a.MustComponent(spacestorage.CName).(storage.ClientStorage)
 	s.discoveryKeys = newDiscoveryKeySource(s.spaceStorageProvider, s.accountKeys)
-	s.accountRoutes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+	if accountRoutes, err := app.GetComponent[*peerstore.AccountRoutes](a); err == nil {
+		s.accountRoutes = accountRoutes
+	}
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	s.peerService = a.MustComponent(peerservice.CName).(peerservice.PeerService)
 	localDiscovery := a.MustComponent(localdiscovery.CName).(localdiscovery.LocalDiscovery)

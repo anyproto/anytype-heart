@@ -195,6 +195,34 @@ func (c *conflictRelay) PublishAll(_ context.Context, p *account.SignedPacket, _
 	return []error{nil, nil}
 }
 
+func TestCacheUsesOpenedPacketAtLatestTimestamp(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	bad := httptest.NewServer(dnsserver.New())
+	defer bad.Close()
+	good := httptest.NewServer(dnsserver.New())
+	defer good.Close()
+	a := testLayer(t, identity, t.TempDir(), bad.URL, good.URL)
+	a.online(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	a.now = func() time.Time { return now }
+	stamp := account.Timestamp(now.Add(time.Minute).UnixMicro())
+	record := account.Record{Devices: []account.Device{{PeerId: a.id, Relay: homeRelay(a.ticket), LastSeen: now}}}
+	valid, err := account.SealAt(a.keys, record, stamp)
+	require.NoError(t, err)
+	invalid, err := account.SealRaw(a.keys, []byte{0}, stamp)
+	require.NoError(t, err)
+	require.Equal(t, valid.Timestamp(), invalid.Timestamp())
+	require.NoError(t, a.client.PublishAll(t.Context(), invalid, []bool{true, false})[0])
+	require.NoError(t, a.client.PublishAll(t.Context(), valid, []bool{false, true})[1])
+
+	require.ErrorIs(t, a.cycle(t.Context()), account.ErrBadRecord)
+	a.last = nil
+	a.loadCache()
+	require.NotNil(t, a.last)
+	require.Equal(t, valid.RelayPayload(), a.last.RelayPayload())
+}
+
 func TestSplitConflictRetry(t *testing.T) {
 	for _, future := range []bool{false, true} {
 		identity, _, err := crypto.GenerateRandomEd25519KeyPair()

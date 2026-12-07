@@ -173,7 +173,9 @@ func (n *clientPeerManager) Init(a *app.App) (err error) {
 	}
 	n.nodeStatus = app.MustComponent[NodeStatus](a)
 	n.streamPool = app.MustComponent[streampool.StreamPool](a)
-	n.accountStreams, _ = app.GetComponent[accountStreamSender](a)
+	if accountStreams, err := app.GetComponent[accountStreamSender](a); err == nil {
+		n.accountStreams = accountStreams
+	}
 	n.spaceSyncService = app.MustComponent[Updater](a)
 	n.peerToPeerStatus = app.MustComponent[PeerToPeerStatus](a)
 	// optional (absent in tests): used to kick an immediate diff round when the
@@ -300,13 +302,9 @@ func (n *clientPeerManager) OnSpacePullSuccess(p peer.Peer) {
 func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers []peer.Peer, err error) {
 	// Only reads may open extra connections. Periodic broadcasts share this
 	// manager and should stay within the background connection budget.
-	selector, _ := peer.CtxPeerId(ctx)
-	var stopDemand context.CancelFunc
-	defer func() {
-		if stopDemand != nil {
-			stopDemand()
-		}
-	}()
+	selector, selectorErr := peer.CtxPeerId(ctx)
+	allowDemand := pull || selectorErr == nil && selector == peer.CtxResponsiblePeers
+	demandStarted := false
 	for {
 		peers = nil
 		n.Lock()
@@ -336,9 +334,10 @@ func (n *clientPeerManager) responsible(ctx context.Context, pull bool) (peers [
 			}
 			ch := n.availableResponsiblePeers
 			n.Unlock()
-			if stopDemand == nil && (pull || selector == peer.CtxResponsiblePeers) && n.AccountSourcesEnabled() && n.p.accounts != nil {
-				var demandCtx context.Context
-				demandCtx, stopDemand = context.WithCancel(ctx)
+			if !demandStarted && allowDemand && n.AccountSourcesEnabled() && n.p.accounts != nil {
+				demandCtx, stopDemand := context.WithCancel(ctx)
+				defer stopDemand()
+				demandStarted = true
 				go n.waitForAccountSource(demandCtx, pull)
 			}
 			if err = n.waitResponsiblePeers(ctx, ch, changed); err != nil {
@@ -360,7 +359,9 @@ func (n *clientPeerManager) waitForAccountSource(ctx context.Context, pull bool)
 		if connector, ok := n.p.connector.(interface{ Changes() <-chan struct{} }); ok {
 			discoveryChanged = connector.Changes()
 		}
-		_, _ = n.p.accounts.More(ctx, n.spaceId, nil, pull, n.p.connector)
+		if _, err := n.p.accounts.More(ctx, n.spaceId, nil, pull, n.p.connector); err != nil && ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -880,7 +881,7 @@ func (n *clientPeerManager) MoreSpacePullPeers(ctx context.Context, tried map[st
 	call, cancel := context.WithTimeoutCause(ctx, 3*time.Second, accountp2p.ErrDiscoveryIncomplete)
 	defer cancel()
 	peers, err := n.p.accounts.More(call, n.spaceId, skip, true, n.p.connector)
-	if ctx.Err() == nil && call.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+	if ctx.Err() == nil && errors.Is(call.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
 		if errors.Is(err, accountp2p.ErrDiscoveryIncomplete) {
 			err = errors.Join(syncnet.ErrUnableToConnect, accountp2p.ErrDiscoveryIncomplete)
 		} else {

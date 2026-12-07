@@ -54,13 +54,11 @@ func (t *Tracker) ObserveAccountSpacePull(ev commonspace.PullEvent, sibling bool
 		// blocks until a peer appears: this is the only sign the wait began
 		t.account.fetchStarted = true
 		t.account.attempt++
-		t.account.fetchPeer = ""
 		t.markLocked(t.accountFetchStartedLocked(ev.SpaceId, ""), nil)
 	case commonspace.PullEventAttempt:
 		if sibling {
 			t.account.siblingAttempt = true
 		}
-		t.account.fetchPeer = ev.PeerId
 		t.markLocked(t.accountFetchStartedLocked(ev.SpaceId, ev.PeerId), nil)
 	case commonspace.PullEventResult:
 		if ev.Err == nil {
@@ -111,7 +109,6 @@ func (t *Tracker) OnAccountReady() {
 	}
 	now := t.clock.Now()
 	t.account.ready = true
-	t.account.readyAt = now
 	t.account.lastError = nil
 	t.markLocked(&pb.EventAccountRecoveryUpdatePayloadOfAccountReady{AccountReady: &pb.EventAccountRecoveryAccountReady{
 		DurationMs: now.Sub(t.run.startedAt).Milliseconds(),

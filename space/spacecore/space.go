@@ -62,7 +62,7 @@ type profileReadPeer struct {
 
 func (p profileReadPeer) DoDrpc(ctx context.Context, do func(drpc.Conn) error) error {
 	acquire, cancel := context.WithTimeout(ctx, 5*time.Second)
-	conn, err := p.Peer.AcquireDrpcConn(acquire)
+	conn, err := p.AcquireDrpcConn(acquire)
 	cancel()
 	if err != nil {
 		p.attempt.preRequestFailure.Store(true)
@@ -71,7 +71,7 @@ func (p profileReadPeer) DoDrpc(ctx context.Context, do func(drpc.Conn) error) e
 		}
 		return err
 	}
-	defer p.Peer.ReleaseDrpcConn(ctx, conn)
+	defer p.ReleaseDrpcConn(ctx, conn)
 	return do(conn)
 }
 
@@ -145,7 +145,7 @@ func (s *AnySpace) fetchAccountProfile(ctx context.Context, open func(context.Co
 			lookup, cancel := context.WithCancel(ctx)
 			cancel()
 			for _, id := range s.profilePool.knownIDs(s.Id()) {
-				p, err := s.profilePool.Service.Pick(lookup, id)
+				p, err := s.profilePool.Pick(lookup, id)
 				if err == nil && !p.IsClosed() && !isIrohContext(p.Context()) && try([]peer.Peer{p}) {
 					return true
 				}

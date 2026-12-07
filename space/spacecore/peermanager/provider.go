@@ -117,11 +117,12 @@ func (p *provider) Init(a *app.App) (err error) {
 	p.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	poolService := a.MustComponent(pool.CName).(pool.Service)
 	p.pool = poolService
-	p.accounts, _ = app.GetComponent[*peerstore.AccountRoutes](a)
-	p.connector, _ = app.GetComponent[interface {
-		Demand(context.Context, map[string]bool) (peer.Peer, error)
-		Enabled() bool
-	}](a)
+	if accounts, err := app.GetComponent[*peerstore.AccountRoutes](a); err == nil {
+		p.accounts = accounts
+	}
+	if connector, err := app.GetComponent[peerstore.AccountConnector](a); err == nil {
+		p.connector = connector
+	}
 	p.managers = make(map[*clientPeerManager]struct{})
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
 	// optional: absent in some test apps

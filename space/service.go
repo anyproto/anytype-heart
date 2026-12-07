@@ -28,10 +28,8 @@ Space startup flow:
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
-	"github.com/anyproto/any-sync/net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +40,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/ipfs/go-cid"
 	"github.com/samber/lo"

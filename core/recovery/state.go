@@ -59,11 +59,9 @@ type accountState struct {
 	techSpaceId    string
 	fetchStarted   bool
 	siblingAttempt bool
-	fetchPeer      string
 	attempt        int
 	lastError      *errInfo
 	ready          bool
-	readyAt        time.Time
 }
 
 type spaceState struct {

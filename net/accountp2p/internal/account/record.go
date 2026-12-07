@@ -48,9 +48,6 @@ const (
 	// padBucket is the plaintext size granularity: the ciphertext length
 	// then only reveals the device count to within a bucket.
 	padBucket = 256
-	// maxClockLead bounds how far ahead of now an entry may be dated;
-	// a later stamp is clamped to now when merging.
-	maxClockLead = 5 * time.Minute
 )
 
 var (
@@ -252,11 +249,11 @@ func Open(k *Keys, p *pkarr.SignedPacket) (Record, error) {
 	}
 	sealed, err := base64.RawURLEncoding.DecodeString(joined)
 	if err != nil {
-		return Record{}, fmt.Errorf("%w: %v", ErrBadRecord, err)
+		return Record{}, fmt.Errorf("%w: %w", ErrBadRecord, err)
 	}
 	plain, err := k.enc.Decrypt(sealed)
 	if err != nil {
-		return Record{}, fmt.Errorf("%w: %v", ErrBadRecord, err)
+		return Record{}, fmt.Errorf("%w: %w", ErrBadRecord, err)
 	}
 	return Decode(plain)
 }
@@ -310,30 +307,31 @@ func usableRelay(raw string) bool {
 // endpoint key, u8 relay index, u32 unix seconds). A device costs
 // 37 bytes.
 func Encode(r Record) ([]byte, error) {
-	if len(r.Devices) > MaxDevices {
+	deviceCount := len(r.Devices)
+	if deviceCount > MaxDevices {
 		return nil, ErrTooManyDevices
 	}
-	var relays []string
-	relayIdx := map[string]int{}
+	var relayCount byte
+	relayIdx := map[string]byte{}
+	out := []byte{RecordVersion, 0}
 	for _, d := range r.Devices {
 		if _, ok := relayIdx[d.Relay]; ok {
 			continue
 		}
-		if len(d.Relay) > maxRelayLen {
+		length := len(d.Relay)
+		if length > maxRelayLen {
 			return nil, fmt.Errorf("account record: relay url too long: %q", d.Relay)
 		}
-		relayIdx[d.Relay] = len(relays)
-		relays = append(relays, d.Relay)
+		relayIdx[d.Relay] = relayCount
+		relayCount++
+		out = binary.BigEndian.AppendUint16(out, uint16(length))
+		out = append(out, d.Relay...)
 	}
-	if len(relays) > MaxRelays {
+	if relayCount > MaxRelays {
 		return nil, ErrTooManyRelays
 	}
-	out := []byte{RecordVersion, byte(len(relays))}
-	for _, u := range relays {
-		out = binary.BigEndian.AppendUint16(out, uint16(len(u)))
-		out = append(out, u...)
-	}
-	out = append(out, byte(len(r.Devices)))
+	out[1] = relayCount
+	out = append(out, byte(deviceCount))
 	for _, d := range r.Devices {
 		id, err := iroh.EndpointIdFromPeerId(d.PeerId)
 		if err != nil {
@@ -341,7 +339,7 @@ func Encode(r Record) ([]byte, error) {
 		}
 		b := id.Bytes()
 		out = append(out, b[:]...)
-		out = append(out, byte(relayIdx[d.Relay]))
+		out = append(out, relayIdx[d.Relay])
 		seen := d.LastSeen.Unix()
 		if seen < 0 {
 			seen = 0
@@ -381,7 +379,7 @@ func Decode(b []byte) (Record, error) {
 	for i := 0; i < m; i++ {
 		id, err := key.EndpointIDFromSlice(rd.bytes(32))
 		if err != nil {
-			return Record{}, fmt.Errorf("%w: %v", ErrBadRecord, err)
+			return Record{}, fmt.Errorf("%w: %w", ErrBadRecord, err)
 		}
 		idx := int(rd.u8())
 		seen := rd.u32()
@@ -390,7 +388,7 @@ func Decode(b []byte) (Record, error) {
 		}
 		peerId, err := iroh.PeerIdFromEndpointId(id)
 		if err != nil {
-			return Record{}, fmt.Errorf("%w: %v", ErrBadRecord, err)
+			return Record{}, fmt.Errorf("%w: %w", ErrBadRecord, err)
 		}
 		devices = append(devices, Device{PeerId: peerId, Relay: relays[idx], LastSeen: time.Unix(int64(seen), 0).UTC()})
 	}

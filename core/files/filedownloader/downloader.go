@@ -316,12 +316,12 @@ func (s *downloader) runManager() {
 		case res := <-s.completed:
 			id := res.job.task.objectId
 			delete(active, id)
-			cancelled := res.job.ctx.Err() != nil
+			canceled := res.job.ctx.Err() != nil
 			res.job.cancel()
-			if res.err == nil && !cancelled && s.tasks[id] == res.job.task {
+			if res.err == nil && !canceled && s.tasks[id] == res.job.task {
 				remove(id)
 			} else if _, ok := s.tasks[id]; ok {
-				if !cancelled {
+				if !canceled {
 					retry[id] = time.Now().Add(30 * time.Second)
 				}
 				refresh(id)

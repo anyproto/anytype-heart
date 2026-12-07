@@ -78,7 +78,7 @@ func (s *store) readBlock(ctx context.Context, space string, id cid.Cid) ([]byte
 }
 
 func (s *store) readAccountBlock(ctx context.Context, space string, id cid.Cid, tried map[string]peer.Peer) ([]byte, error) {
-	var last error = errNoLocalPeers
+	last := errNoLocalPeers
 	for ctx.Err() == nil {
 		// Demand takes device IDs. Exclude only the connections that already
 		// failed this read, so a replacement can serve it after fresh proof.

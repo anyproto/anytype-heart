@@ -42,7 +42,9 @@ type service struct {
 
 func (s *service) Init(a *app.App) (err error) {
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
-	s.accounts, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+	if accounts, err := app.GetComponent[*peerstore.AccountRoutes](a); err == nil {
+		s.accounts = accounts
+	}
 	s.connector, _ = a.Component(accountp2p.CName).(peerstore.AccountConnector)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	return

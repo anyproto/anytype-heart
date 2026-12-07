@@ -179,7 +179,7 @@ func (b *accountSpaceStorage) WaitSpaceStorage(ctx context.Context, id string) (
 		} else if len(records) > 0 {
 			creator, ok := b.SpaceStorageProvider.(storage.ACLStorageCreator)
 			if !ok {
-				return errors.New("Space storage cannot install membership history atomically")
+				return errors.New("space storage cannot install membership history atomically")
 			}
 			installed, err = creator.CreateSpaceStorageWithACL(ctx, payload, records)
 		} else {

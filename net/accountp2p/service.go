@@ -97,10 +97,12 @@ func (s *Service) Init(a *app.App) error {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.transport.SetAccepter(s)
-	s.observer, _ = app.GetComponent[SpacePeerObserver](a)
-	s.stats, _ = app.GetComponent[debugstat.StatService](a)
-	if s.stats != nil {
-		s.stats.AddProvider(s)
+	if observer, err := app.GetComponent[SpacePeerObserver](a); err == nil {
+		s.observer = observer
+	}
+	if stats, err := app.GetComponent[debugstat.StatService](a); err == nil {
+		s.stats = stats
+		stats.AddProvider(s)
 	}
 	if nc, err := app.GetComponent[interface{ RegisterConnectivityHook(func(bool)) }](a); err == nil {
 		nc.RegisterConnectivityHook(s.connectivityChanged)
@@ -381,8 +383,11 @@ func (s *Service) track(ctx context.Context, p peer.Peer, out, onDemand bool, el
 	s.broadcastLocked()
 	s.wg.Add(1)
 	s.mu.Unlock()
-	version, _ := peer.CtxProtoVersion(p.Context())
-	s.connections.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, Inbound: !out, ProtoVersion: version, Dur: elapsed})
+	event := peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, Inbound: !out, Dur: elapsed}
+	if version, err := peer.CtxProtoVersion(p.Context()); err == nil {
+		event.ProtoVersion = version
+	}
+	s.connections.Notify(event)
 	if s.observer != nil {
 		s.observer.AccountPeerAdmitted(p)
 	}

@@ -123,7 +123,7 @@ func (c *Client) put(ctx context.Context, base *url.URL, target string, payload 
 		return relayError(base, err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPayloadSize))
+	drainResponse(resp.Body)
 	switch {
 	case resp.StatusCode == http.StatusConflict:
 		return ErrStale
@@ -144,11 +144,11 @@ func (c *Client) get(ctx context.Context, base *url.URL, target string, pub key.
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPayloadSize))
+		drainResponse(resp.Body)
 		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPayloadSize))
+		drainResponse(resp.Body)
 		return nil, fmt.Errorf("account record: %s: %s", base.Host, resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPayloadSize+1))
@@ -163,6 +163,12 @@ func (c *Client) get(ctx context.Context, base *url.URL, target string, pub key.
 		return nil, fmt.Errorf("account record: %s: %w", base.Host, err)
 	}
 	return p, nil
+}
+
+// These responses are determined by their HTTP status. Drain a bounded amount
+// for connection reuse, even when the response body is truncated.
+func drainResponse(body io.Reader) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxPayloadSize)) //nolint:errcheck // Draining is best effort.
 }
 
 // relayError strips the request URL (which carries the record address)

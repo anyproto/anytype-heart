@@ -514,7 +514,7 @@ func (s *storageService) CreateSpaceStorageWithACL(ctx context.Context, payload 
 }
 
 // The Space root and its validated membership history become visible together.
-func createWithACL(ctx context.Context, db anystore.DB, payload spacestorage.SpaceStorageCreatePayload, records []list.StorageRecord) (spacestorage.SpaceStorage, error) {
+func createWithACL(ctx context.Context, db anystore.DB, payload spacestorage.SpaceStorageCreatePayload, records []list.StorageRecord) (st spacestorage.SpaceStorage, err error) {
 	if len(records) == 0 {
 		return spacestorage.Create(ctx, db, payload)
 	}
@@ -522,8 +522,15 @@ func createWithACL(ctx context.Context, db anystore.DB, payload spacestorage.Spa
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	st, err := spacestorage.Create(tx.Context(), db, payload)
+	defer func() {
+		if tx.Done() {
+			return
+		}
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			err = errors.Join(err, rollbackErr)
+		}
+	}()
+	st, err = spacestorage.Create(tx.Context(), db, payload)
 	if err != nil {
 		return nil, err
 	}

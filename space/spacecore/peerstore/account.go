@@ -240,7 +240,7 @@ func (r *AccountRoutes) More(ctx context.Context, space string, tried map[string
 
 		expired := ctx.Err() != nil
 		if expired {
-			if context.Cause(ctx) != accountp2p.ErrDiscoveryIncomplete {
+			if !errors.Is(context.Cause(ctx), accountp2p.ErrDiscoveryIncomplete) {
 				return nil, ctx.Err()
 			}
 			if err == nil {

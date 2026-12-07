@@ -72,7 +72,10 @@ func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, 
 		for _, l := range lists {
 			slices.Sort(l)
 		}
-		b, _ := json.Marshal([]any{networkID, lists, keys.Z32()})
+		b, err := json.Marshal([]any{networkID, lists, keys.Z32()})
+		if err != nil {
+			return nil, err
+		}
 		scope := sha256.Sum256(b)
 		a.cachePath = filepath.Join(repo, "account-devices-"+hex.EncodeToString(scope[:])+".json")
 	}
@@ -147,20 +150,17 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	var failures []error
 	var reachable, withRecords int
 
-	collect := func(packet *account.SignedPacket) (account.Record, error) {
-		rec, err := account.Open(a.keys, packet)
-		if err != nil {
-			return rec, err
-		}
+	collect := func(packet *account.SignedPacket, rec account.Record) {
 		latest = max(latest, packet.Timestamp())
 		devices = append(devices, rec.Devices...)
 		if rec.Version > account.RecordVersion && (future == nil || packet.MoreRecentThan(future)) {
 			future = packet
 		}
-		return rec, nil
 	}
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
-		_, _ = collect(a.last)
+		if rec, err := account.Open(a.keys, a.last); err == nil {
+			collect(a.last, rec)
+		}
 	}
 	for i, result := range results {
 		if result.Err != nil {
@@ -168,11 +168,12 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			continue
 		}
 		if result.Packet != nil {
-			rec, err := collect(result.Packet)
+			rec, err := account.Open(a.keys, result.Packet)
 			if err != nil {
 				failures = append(failures, err)
 				continue
 			}
+			collect(result.Packet, rec)
 			records[i] = rec
 			withRecords++
 		}
@@ -229,15 +230,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		}
 	}
 	if !repair {
-		if withRecords > 0 {
-			for _, r := range results {
-				if r.Packet != nil && r.Packet.Timestamp() == latest {
-					if err = a.remember(r.Packet, now); err != nil {
-						return err
-					}
-					break
-				}
-			}
+		// All writable relays already contain the merged record.
+		if err := a.rememberLatest(results, writable, latest, now); err != nil {
+			return err
 		}
 		return errors.Join(failures...)
 	}
@@ -316,6 +311,15 @@ func (a *accountLayer) expose(rec account.Record, now time.Time, complete bool) 
 type recordCache struct {
 	ReadAt time.Time
 	Packet []byte
+}
+
+func (a *accountLayer) rememberLatest(results []account.RelayResult, writable []bool, latest account.Timestamp, now time.Time) error {
+	for i, result := range results {
+		if writable[i] && result.Packet != nil && result.Packet.Timestamp() == latest {
+			return a.remember(result.Packet, now)
+		}
+	}
+	return nil
 }
 
 func (a *accountLayer) rememberMerged(rec account.Record, ts account.Timestamp, now time.Time) error {

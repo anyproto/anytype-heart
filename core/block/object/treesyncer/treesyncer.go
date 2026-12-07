@@ -17,9 +17,10 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/nodeconf"
-	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
 var log = logger.NewNamed(treemanager.CName)
@@ -151,7 +152,9 @@ func (t *treeSyncer) Init(a *app.App) (err error) {
 	// optional: the recovery status tracker's tech-space completeness gate
 	if observer, err := app.GetComponent[HeadSyncObserver](a); err == nil {
 		t.headSync = observer
-		t.accountRoutes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+		if routes, err := app.GetComponent[*peerstore.AccountRoutes](a); err == nil {
+			t.accountRoutes = routes
+		}
 	}
 	return nil
 }

@@ -110,7 +110,9 @@ func (s *service) Init(a *app.App) error {
 	s.networkState = app.MustComponent[device.NetworkState](a)
 	s.networkState.RegisterHook(s.networkStateChanged)
 	if s.config.GlobalP2PConfig().Enabled {
-		s.routes, _ = app.GetComponent[*peerstore.AccountRoutes](a)
+		if routes, err := app.GetComponent[*peerstore.AccountRoutes](a); err == nil {
+			s.routes = routes
+		}
 	}
 	if s.routes != nil {
 		s.routes.Subscribe(func(spaceID string) {

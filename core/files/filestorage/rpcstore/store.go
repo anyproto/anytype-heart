@@ -21,7 +21,6 @@ import (
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/net/transport"
-	"github.com/anyproto/anytype-heart/net/rpcwatch"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
@@ -29,6 +28,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/net/rpcwatch"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 

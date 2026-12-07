@@ -19,7 +19,7 @@ import (
 	"storj.io/drpc"
 )
 
-var errMissingGrant = errors.New("Space ACL lacks the head recorded in the SpaceView")
+var errMissingGrant = errors.New("space ACL lacks the head recorded in the SpaceView")
 
 // Older LAN peers return only the ACL root in SpacePull. Their ACL sync
 // handler can supply the signed membership history on the same connection.
@@ -111,7 +111,7 @@ func validateSpaceGrant(ctx context.Context, id string, res *spacesyncproto.Spac
 	return payload, records, err
 }
 
-func extendGrantHistory(ctx context.Context, st spacestorage.SpaceStorage, root string, records []list.StorageRecord) error {
+func extendGrantHistory(ctx context.Context, st spacestorage.SpaceStorage, root string, records []list.StorageRecord) (err error) {
 	acl, err := st.AclStorage()
 	if err != nil {
 		return err
@@ -123,7 +123,14 @@ func extendGrantHistory(ctx context.Context, st spacestorage.SpaceStorage, root 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() {
+		if tx.Done() {
+			return
+		}
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			err = errors.Join(err, rollbackErr)
+		}
+	}()
 	head, err := acl.Head(tx.Context())
 	if err != nil {
 		return err
