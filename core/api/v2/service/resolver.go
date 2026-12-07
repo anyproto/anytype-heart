@@ -617,9 +617,10 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 	}
 	for i, raw := range ops {
 		var probe struct {
-			Op   string                     `json:"op"`
-			Type string                     `json:"type"`
-			Set  map[string]json.RawMessage `json:"set"`
+			Op    string                     `json:"op"`
+			Type  string                     `json:"type"`
+			Block string                     `json:"block"`
+			Set   map[string]json.RawMessage `json:"set"`
 			// add resolves option names with the same create-missing
 			// semantics as set (v0.3.5), so it prewarms too — otherwise
 			// option creation moves back inside the object lock
@@ -639,7 +640,15 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 			if err != nil {
 				props = nil
 			}
-			if scope, ok := s.setTypeScope(resolvers.spaceId, probe.Type, typeEntries, props); ok {
+			scope, ok, err := s.setTypeScope(resolvers.spaceId, probe.Type, typeEntries, props)
+			if err != nil {
+				// the ops after this one resolve in the new type's scope: with
+				// that list unread, an option would be created on a property
+				// of the type the object is leaving
+				resolvers.errs = append(resolvers.errs, fmt.Errorf("ops[%d]: %w", i, err))
+				return
+			}
+			if ok {
 				resolvers.scope = scope
 			}
 			continue
@@ -657,6 +666,8 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 				// the apply reads it (v2StateApplier.viewScope)
 				scope = resolvers.scope
 			}
+			// a dataview that names its own source resolves in it
+			scope = resolvers.patch.viewScopeFor(probe.Block, scope)
 			s.prewarmViewOptionValues(probe.Set, fmt.Sprintf("ops[%d].set", i), resolvers, scope)
 			continue
 		}
@@ -684,6 +695,21 @@ func (s *Service) prewarmCreateMissing(ops []json.RawMessage, resolvers *creatin
 				// key here too, or the prewarm would miss the channel AND a
 				// later create would bind the option to the slug string
 				key := resolvers.canonicalPropertyKey(rawKey)
+				// a spelling that names both a built-in value the object
+				// carries and a property its type does not list is refused
+				// by the apply: say so before an option name is probed, or
+				// the caller is steered to a consent that cannot help
+				if resolvers.patch != nil {
+					if entries, err := resolvers.liveProps(); err == nil {
+						held := resolvers.patch.details.GetFields()
+						b, collides := collidingBuiltIn(propertyBindings(entries, resolvers.scope), entries, key, rawKey,
+							func(k string) bool { _, ok := held[k]; return ok })
+						if collides {
+							resolvers.errs = append(resolvers.errs, unlistedCollisionError(b, rawKey, fmt.Sprintf("ops[%d].%s.%s", i, field, rawKey)))
+							return
+						}
+					}
+				}
 				format, err := bundle.GetRelationFormat(domain.RelationKey(key))
 				if err != nil {
 					var ok bool
@@ -849,6 +875,13 @@ func (s *Service) prewarmViewOptionValues(set map[string]json.RawMessage, setPat
 		// a view key is the query source's, as the apply resolves it
 		// (canonicalViewKey), never the object's own type's
 		key := resolvers.canonicalPropertyKeyIn(rawKey, viewScope)
+		// a spelling the codec finds ambiguous is the one candidate the
+		// scope lists, as the apply settles it (scopedKeySlots)
+		if entries, err := resolvers.liveProps(); err == nil {
+			if settled, ok := scopedCodecCandidate(resolvers.Options().Keys, rawKey, entries, viewScope); ok {
+				key = settled
+			}
+		}
 		format, err := bundle.GetRelationFormat(domain.RelationKey(key))
 		if err != nil {
 			var ok bool

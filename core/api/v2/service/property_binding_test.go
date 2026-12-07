@@ -756,17 +756,24 @@ func TestV2TypeDecidesSafety(t *testing.T) {
 		} {
 			// given: a memo carries the built-in value; the read serves it as due_date
 			fx := newBindingFixture(t)
-			fx.expectMutate(bindingRead(t, "memo", map[string]int64{builtIn.String(): storedDue}))
+			read := bindingRead(t, "memo", map[string]int64{builtIn.String(): storedDue})
+			if field == "set" {
+				// refused before the lock, with the option probe
+				fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
+			} else {
+				fx.expectMutate(read)
+			}
 
 			// when
 			_, err := fx.PatchObject(ctx, testSpaceId, "obj1", patchBody(op), "", false, true)
 
-			// then
+			// then: both usable addresses are named
 			apiErr := v2Err(t, err)
 			assert.Equal(t, http.StatusBadRequest, apiErr.Status, field)
 			assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code, field)
 			require.Len(t, apiErr.Issues, 1, field)
-			assert.Contains(t, apiErr.Issues[0].Message, ownDueKey, field)
+			assert.Contains(t, apiErr.Issues[0].Message, `"`+ownDueKey+`"`, field)
+			assert.Contains(t, apiErr.Issues[0].Message, `"dueDate"`, field)
 		}
 
 		// and the space's property is still addressed by its stored key
@@ -930,4 +937,275 @@ func TestV2SetTypeMovesTheScopeOfSourcelessViews(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{stageSprintKey}, columns, "the column is the new type's Stage")
+}
+
+// Review round two of the type-decides rule and of decision 7.
+func TestV2TypeDecidesRoundTwo(t *testing.T) {
+	ctx := context.Background()
+	builtIn := bundle.RelationKeyDueDate
+
+	t.Run("an edit that leaves a property block's key alone leaves its stored key alone", func(t *testing.T) {
+		// given: the block shows the built-in value; a read serves it as due_date
+		fx := newBindingFixture(t)
+		read := editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"article","properties":{"name":"Doc"},`+
+			`"blocks":[{"id":"blockProp1","type":"property","property":"dueDate"}]}`)
+		read.Snapshot.Details.Fields[bundle.RelationKeyType.String()] = pbtypes.String("type-article")
+		read.Snapshot.Details.Fields[builtIn.String()] = pbtypes.Int64(storedDue)
+		captured := fx.expectMutate(read, "headB")
+		want := []string{builtIn.String()}
+
+		// when: formatting only
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"update_block","id":"blockProp1","set":{"background_color":"yellow"}}`), "", false, true)
+
+		// then: the value did not move, so the block still names where it is
+		require.NoError(t, err)
+		st := *captured
+		var shown []string
+		for _, b := range st.Blocks() {
+			if rel := b.GetRelation(); rel != nil {
+				shown = append(shown, rel.Key)
+				assert.Equal(t, "yellow", b.BackgroundColor)
+			}
+		}
+		assert.Equal(t, want, shown)
+		assert.Equal(t, storedDue, st.CombinedDetails().GetInt64(builtIn))
+		assert.False(t, st.CombinedDetails().Has(domain.RelationKey(ownDueKey)))
+	})
+
+	t.Run("a name only the space's property answers to is not a collision", func(t *testing.T) {
+		// given: the space's own due_date is named "Deadline"; a memo, which
+		// lists nothing, carries the built-in value
+		fx := newV2Fixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-own-due"),
+			bundle.RelationKeyRelationKey:    domain.String(ownDueKey),
+			bundle.RelationKeyApiObjectKey:   domain.String("due_date"),
+			bundle.RelationKeyName:           domain.String("Deadline"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_date)),
+		})
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:        domain.String("type-memo"),
+			bundle.RelationKeyUniqueKey: domain.String("ot-memo"),
+			bundle.RelationKeyName:      domain.String("Memo"),
+		})
+		captured := fx.expectMutate(bindingRead(t, "memo", map[string]int64{builtIn.String(): storedDue}), "headB")
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","set":{"Deadline":"2026-12-31"}}`), "", false, true)
+
+		// then
+		require.NoError(t, err)
+		details := (*captured).CombinedDetails()
+		assert.Equal(t, changedDue, details.GetInt64(domain.RelationKey(ownDueKey)))
+		assert.Equal(t, storedDue, details.GetInt64(builtIn))
+	})
+
+	t.Run("the collision is said before an option name is probed", func(t *testing.T) {
+		// given: a memo carries the built-in Genre; the space's own select is
+		// served as genre too and memo does not list it. No consent given.
+		fx := newBindingFixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-own-genre"),
+			bundle.RelationKeyRelationKey:    domain.String("6a8f2c1d9e4b7a3f5c2d8eb6"),
+			bundle.RelationKeyApiObjectKey:   domain.String("genre"),
+			bundle.RelationKeyName:           domain.String("Genre"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_tag)),
+		})
+		read := bindingRead(t, "memo", nil)
+		read.Snapshot.Details.Fields[bundle.RelationKeyGenre.String()] = pbtypes.StringList([]string{"opt-x"})
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","set":{"genre":["Jazz"]}}`), "", false, false)
+
+		// then: not a steer to create the option
+		apiErr := v2Err(t, err)
+		assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
+	})
+}
+
+func TestV2ScopeLookupsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	const (
+		stageKey       = "6a8f2c1d9e4b7a3f5c2d8ed1"
+		ownAssigneeKey = "6a8f2c1d9e4b7a3f5c2d8eb7"
+	)
+
+	t.Run("a set_type whose target list cannot be read creates no option on the old type's property", func(t *testing.T) {
+		// given: backlog and sprint each list a select Stage of their own
+		// spelling; no option RPC and no mutator expectation
+		fx := newEffortFixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-stage"),
+			bundle.RelationKeyRelationKey:    domain.String(stageKey),
+			bundle.RelationKeyApiObjectKey:   domain.String("stage"),
+			bundle.RelationKeyName:           domain.String("Stage"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+		})
+		fx.addSprintType(t)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                   domain.String("type-backlog"),
+			bundle.RelationKeyUniqueKey:            domain.String("ot-backlog"),
+			bundle.RelationKeyName:                 domain.String("Backlog"),
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-effort-hours", "rel-stage"}),
+		})
+		read := editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"backlog","properties":{"name":"Doc"}}`)
+		read.Snapshot.Details.Fields[bundle.RelationKeyType.String()] = pbtypes.String("type-backlog")
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil).Maybe()
+		fx.store = &faultyStore{ObjectStore: fx.objectStore, failDetailsId: "type-sprint"}
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1", patchBody(
+			`{"op":"set_type","type":"sprint"}`,
+			`{"op":"set_properties","set":{"stage":"Ready"}}`), "", false, true)
+
+		// then
+		require.ErrorIs(t, err, errStoreFault)
+		fx.mwMock.AssertNotCalled(t, "ObjectCreateRelationOption", mock.Anything, mock.Anything)
+	})
+
+	t.Run("a bound property's list checks use the binding's format, not a second lookup", func(t *testing.T) {
+		// given: the definition reads fail; the binding was read from the listing
+		fx := newBindingFixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-own-assignee"),
+			bundle.RelationKeyRelationKey:    domain.String(ownAssigneeKey),
+			bundle.RelationKeyApiObjectKey:   domain.String("assignee"),
+			bundle.RelationKeyName:           domain.String("Assignee"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_object)),
+		})
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                   domain.String("type-ticket"),
+			bundle.RelationKeyUniqueKey:            domain.String("ot-ticket"),
+			bundle.RelationKeyName:                 domain.String("Ticket"),
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-own-assignee"}),
+		})
+		fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+			{bundle.RelationKeyId: domain.String("objB"), bundle.RelationKeyName: domain.String("B")},
+		})
+		read := bindingRead(t, "ticket", nil)
+		read.Snapshot.Details.Fields[bundle.RelationKeyAssignee.String()] = pbtypes.StringList([]string{"objA"})
+		captured := fx.expectMutate(read, "headB")
+		fx.store = &faultyStore{ObjectStore: fx.objectStore, failRelationReads: true}
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_properties","add":{"assignee":["objB"]}}`), "", false, true)
+
+		// then: add is accepted as a list op and lands
+		require.NoError(t, err)
+		assert.Equal(t, []string{"objA", "objB"}, (*captured).CombinedDetails().GetStringList(domain.RelationKey(ownAssigneeKey)))
+	})
+}
+
+// A view slot is settled by the view's scope only where the codec itself
+// found several candidates, and only among them.
+func TestV2ViewScopeSettlesOnlyCodecAmbiguity(t *testing.T) {
+	ctx := context.Background()
+	const (
+		stageOneKey = "6a8f2c1d9e4b7a3f5c2d8ee1"
+		stageTwoKey = "6a8f2c1d9e4b7a3f5c2d8ee2"
+	)
+	// two selects named "Stage", served as stage and stage_2; sprint lists
+	// the second, backlog the first. Only the second has an option "Ready".
+	setup := func(t *testing.T) *v2Fixture {
+		fx := newEffortFixture(t)
+		for _, stage := range []struct{ id, key, slug string }{
+			{"rel-stage-1", stageOneKey, "stage"},
+			{"rel-stage-2", stageTwoKey, "stage_2"},
+		} {
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String(stage.id),
+				bundle.RelationKeyRelationKey:    domain.String(stage.key),
+				bundle.RelationKeyApiObjectKey:   domain.String(stage.slug),
+				bundle.RelationKeyName:           domain.String("Stage"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+			})
+		}
+		fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{{
+			bundle.RelationKeyId:             domain.String("opt-ready"),
+			bundle.RelationKeyRelationKey:    domain.String(stageTwoKey),
+			bundle.RelationKeyName:           domain.String("Ready"),
+			bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
+		}})
+		fx.addSprintType(t, objectstore.TestObject{
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-effort-points", "rel-stage-2"}),
+		})
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                   domain.String("type-backlog"),
+			bundle.RelationKeyUniqueKey:            domain.String("ot-backlog"),
+			bundle.RelationKeyName:                 domain.String("Backlog"),
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-effort-hours", "rel-stage-1"}),
+		})
+		return fx
+	}
+	// a page of typeKey with an inline dataview; source, when given, is the
+	// dataview's own
+	pageRead := func(t *testing.T, typeKey string, source ...string) apicore.ObjectRead {
+		read := editRead(t, `{"formatVersion":"2.0","id":"obj1","type":"`+typeKey+`","properties":{"name":"Doc"},`+
+			`"blocks":[{"id":"dataview","type":"dataview","views":[{"id":"view1","name":"All"}]}]}`)
+		read.Snapshot.Details.Fields[bundle.RelationKeyType.String()] = pbtypes.String("type-" + typeKey)
+		for _, block := range read.Snapshot.Blocks {
+			if dv := block.GetDataview(); dv != nil {
+				dv.Source = source
+			}
+		}
+		return read
+	}
+	filterOn := func(t *testing.T, committed *state.State) string {
+		dv := committed.Pick(state.DataviewBlockID).Model().GetDataview()
+		require.Len(t, dv.Views, 1)
+		require.Len(t, dv.Views[0].Filters, 1)
+		return dv.Views[0].Filters[0].RelationKey
+	}
+	stageFilter := patchBody(`{"op":"update_view","block":"dataview","view":"view1","set":{"filters":[{"property":"Stage","condition":"equal","value":["Ready"]}]}}`)
+
+	t.Run("the name resolves to the candidate the scope lists, not to the one a fold reaches first", func(t *testing.T) {
+		// given: a sprint page; no option RPC expectation
+		fx := setup(t)
+		committed := fx.expectMutateState(pageRead(t, "sprint"), nil, "headB")
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1", stageFilter, "", false, false)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, stageTwoKey, filterOn(t, *committed))
+	})
+
+	t.Run("a dataview's own source decides before its host's type", func(t *testing.T) {
+		// given: a backlog page showing sprints
+		fx := setup(t)
+		committed := fx.expectMutateState(pageRead(t, "backlog", "type-sprint"), nil, "headB")
+
+		// when
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1", stageFilter, "", false, false)
+
+		// then: sprint's Stage, which is the one that has the option
+		require.NoError(t, err)
+		assert.Equal(t, stageTwoKey, filterOn(t, *committed))
+	})
+
+	for name, filters := range map[string]string{
+		"a member stated twice": `[{"property":"Stage","property":"created_date","condition":"not_empty"}]`,
+		"an invalid spelling":   `[{"property":"na\tme","condition":"not_empty"}]`,
+		"another codec refusal": `[{"property":"Stage","condition":"no_such_condition","value":["Ready"]}]`,
+	} {
+		t.Run("the codec's refusal stands: "+name, func(t *testing.T) {
+			// given
+			fx := setup(t)
+			fx.expectMutateState(pageRead(t, "sprint"), nil)
+
+			// when
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+				patchBody(`{"op":"update_view","block":"dataview","view":"view1","set":{"filters":`+filters+`}}`), "", false, false)
+
+			// then
+			apiErr := v2Err(t, err)
+			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		})
+	}
 }

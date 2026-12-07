@@ -177,26 +177,28 @@ func pendingTypeKeys(typeKey string) map[string]bool {
 // resolution, or for a system type without a live row the list its
 // provisioning writes (pendingTypeScope). ok=false leaves the scope as it was: a term
 // that resolves to nothing is the apply's to refuse.
-func (s *Service) setTypeScope(spaceId, term string, entries []typeEntry, props []propertyEntry) (map[string]bool, bool) {
+func (s *Service) setTypeScope(spaceId, term string, entries []typeEntry, props []propertyEntry) (map[string]bool, bool, error) {
 	if term == "" || entries == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	entry, ok, ambiguous, err := s.resolveTypeInput(spaceId, term, entries)
 	if err != nil || !ok || len(ambiguous) > 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	if entry.Id == "" {
 		// a built-in the batch installs: the list its install will write
 		if !bundle.HasObjectTypeByKey(domain.TypeKey(entry.Key)) || props == nil {
-			return nil, false
+			return nil, false, nil
 		}
-		return pendingTypeScope(entry.Key, props), true
+		return pendingTypeScope(entry.Key, props), true, nil
 	}
 	scope, err := s.typePropertyScopeOf(spaceId, entry.Id)
 	if err != nil {
-		return nil, false
+		// a type the batch moves the object to, whose list cannot be read:
+		// the scope of every later op is unknown
+		return nil, false, fmt.Errorf("read the properties of type %s: %w", entry.Id, err)
 	}
-	return scope, true
+	return scope, true, nil
 }
 
 // spellType is the receipt's spelling of a type: exactly what the caller's

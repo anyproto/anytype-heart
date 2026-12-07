@@ -155,6 +155,9 @@ type v2StateApplier struct {
 	// ignored date preset from an update_view filter edit);
 	// applyPatchOps surfaces them on the EditResult.
 	warnings []v2model.Issue
+	// viewEdited is the dataview block a view op is editing, in document
+	// form: its own source decides the scope of its slots (viewScope)
+	viewEdited map[string]any
 	// preservedWarned are the bound properties whose untouched built-in
 	// value this PATCH has already said (warnPreserved)
 	preservedWarned map[string]bool
@@ -1211,7 +1214,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 				issues = append(issues, boundFallbackIssue(b, spelling, path, a.boundSpelling(b)))
 				return false
 			}
-			if b, collides := a.unlistedCollision(bindings, entries, key); collides && spelling != key {
+			if b, collides := a.unlistedCollision(bindings, entries, key, spelling); collides {
 				if collision == nil {
 					collision = unlistedCollisionError(b, spelling, path)
 				}
@@ -1337,7 +1340,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			continue
 		}
 		if entries, err := a.propEntries(); err == nil {
-			if b, collides := a.unlistedCollision(bindings, entries, key); collides && spelling != key {
+			if b, collides := a.unlistedCollision(bindings, entries, key, spelling); collides {
 				if collision == nil {
 					collision = unlistedCollisionError(b, spelling, path)
 				}
@@ -1366,7 +1369,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 			if !claim(key, spelling, field, path) || !checkKey(key, spelling, path) {
 				continue
 			}
-			if format := a.propertyFormat(key); !v2ListShapedFormats[format] {
+			if format := a.valueFormat(bindings, key); !v2ListShapedFormats[format] {
 				issues = append(issues, v2model.Issue{Path: path,
 					Message: fmt.Sprintf("%q has format %q — %s only applies to list-shaped formats (%s); use set", spelling, anyblockjson.FormatName(format), field, v2ListShapedFormatNames)})
 				continue
@@ -1468,7 +1471,7 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 		// two-valued single-select the UI renders arbitrarily. Steer to set
 		// rather than silently breaking the invariant (v0.3.5 review).
 		held, _, moved := a.boundValue(bindings, key)
-		if a.propertyFormat(key) == model.RelationFormat_status &&
+		if a.valueFormat(bindings, key) == model.RelationFormat_status &&
 			len(held.WrapToStringList()) > 0 {
 			return v2model.ValidationFailed("add on a select property that already has a value",
 				v2model.Issue{
@@ -1917,6 +1920,10 @@ func (a *v2StateApplier) applyUpdateBlock(op opUpdateBlock, opPath string) error
 		// caller actually set is theirs to repair
 		return invalidPayloadError(opPath+".set", "/blocks/0",
 			func(member string) bool { _, ok := op.Set[member]; return ok }, err, blocksDoc(raw))
+	}
+	if _, repointed := op.Set["property"]; !repointed {
+		// an edit that leaves `property` alone leaves the stored key alone
+		a.keepBoundBlockKeys(blocks)
 	}
 	a.spaceLinks().ExpandBlocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".set" }); err != nil {
@@ -2836,6 +2843,9 @@ func (a *v2StateApplier) applySetCell(op opSetCell, opPath string) error {
 		return invalidPayloadError(opPath+".value",
 			fmt.Sprintf("/blocks/0/rows/%d/cells/%d", ri, ci), nil, err, blocksDoc(raw))
 	}
+	// the whole table was re-imported from the rendered document: a property
+	// block the op did not write keeps the key it is stored under
+	a.keepBoundBlockKeys(blocks)
 	a.spaceLinks().ExpandBlocks(blocks)
 	if err := a.claimPayloadIds(blocks, collectSubtreeIds(a.st, fullId), func(string) string { return opPath + ".value" }); err != nil {
 		return err

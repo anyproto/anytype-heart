@@ -328,10 +328,19 @@ func sameValue(format model.RelationFormat, a, b domain.Value) bool {
 
 // unlistedCollision reports the built-in whose value this object holds and
 // whose spelling a property of the space's own is served under, when the
-// object's type does not list that property: the spelling then names both,
-// and nothing decides.
-func (a *v2StateApplier) unlistedCollision(bindings map[string]propertyBinding, entries []propertyEntry, key string) (propertyBinding, bool) {
-	if _, bound := bindings[key]; bound {
+// object's type does not list that property and the spelling the caller
+// wrote addresses the built-in too: the spelling then names both, and
+// nothing decides. A spelling only the property answers to (its display
+// name, its stored key) is the property's.
+func (a *v2StateApplier) unlistedCollision(bindings map[string]propertyBinding, entries []propertyEntry, key, spelling string) (propertyBinding, bool) {
+	details := a.st.CombinedDetails()
+	return collidingBuiltIn(bindings, entries, key, spelling, func(k string) bool { return details.Has(domain.RelationKey(k)) })
+}
+
+// collidingBuiltIn is unlistedCollision over any view of the object's
+// details: has reports whether the object holds a value under a stored key.
+func collidingBuiltIn(bindings map[string]propertyBinding, entries []propertyEntry, key, spelling string, has func(string) bool) (propertyBinding, bool) {
+	if _, bound := bindings[key]; bound || spelling == key {
 		return propertyBinding{}, false
 	}
 	at := slices.IndexFunc(entries, func(e propertyEntry) bool { return e.Key == key && e.Id != "" })
@@ -339,7 +348,10 @@ func (a *v2StateApplier) unlistedCollision(bindings map[string]propertyBinding, 
 		return propertyBinding{}, false
 	}
 	b, would := propertyBindings(entries, map[string]bool{entries[at].Id: true})[key]
-	if !would || !a.st.CombinedDetails().Has(domain.RelationKey(b.fallback)) {
+	if !would || !has(b.fallback) {
+		return propertyBinding{}, false
+	}
+	if named, ok := bundledPropertyNamed(spelling); !ok || named != b.fallback {
 		return propertyBinding{}, false
 	}
 	return b, true
@@ -352,9 +364,37 @@ func unlistedCollisionError(b propertyBinding, spelling, path string) error {
 		name = rel.Name
 	}
 	return ambiguousKeyError("property key", spelling, path, []string{
-		fmt.Sprintf("the value this object holds under the built-in property %q", name),
-		fmt.Sprintf("this space's property %q (key %q), which this object's type does not list", b.Name, b.Key),
+		fmt.Sprintf("the value this object holds under the built-in property %q (address it as %q)", name, b.fallback),
+		fmt.Sprintf("this space's property %q, which this object's type does not list (address it as %q)", b.Name, b.Key),
 	})
+}
+
+// keepBoundBlockKeys restores, on blocks an op re-imported from the rendered
+// document, the stored key of a property block the op did not re-point: the
+// render shows a bound built-in's block under the type's property, and only
+// the value's move rewrites the block.
+func (a *v2StateApplier) keepBoundBlockKeys(blocks []*model.Block) {
+	bindings := a.bindings()
+	if len(bindings) == 0 {
+		return
+	}
+	for _, block := range blocks {
+		rel := block.GetRelation()
+		if rel == nil {
+			continue
+		}
+		live := a.st.Pick(block.Id)
+		if live == nil {
+			continue
+		}
+		stored := live.Model().GetRelation()
+		if stored == nil {
+			continue
+		}
+		if b, bound := boundFallback(bindings, stored.Key); bound && rel.Key == b.Key {
+			rel.Key = stored.Key
+		}
+	}
 }
 
 // warnPreserved says, once per PATCH and property, that an edit of key left
