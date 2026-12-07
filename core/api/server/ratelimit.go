@@ -92,6 +92,10 @@ type booking struct {
 //
 // Booking and giving back happen under one lock, so no other booking of the
 // key comes in between and the whole slot goes back.
+//
+// The wait is measured from when the lock is taken. Time spent waiting for
+// the lock, held only for map and bucket arithmetic, is not counted against
+// maxWait.
 func (l *writeLimiter) reserve(key string, deadline time.Time) booking {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -134,8 +138,9 @@ func (l *writeLimiter) cancel(reservation *rate.Reservation) {
 }
 
 // sweepLocked forgets the buckets nobody drew on for l.idle. It walks the
-// map at most once per l.idle, so a bucket lives at most twice that long
-// after its last use.
+// map at most once per l.idle and only when a write comes, so a bucket
+// lives up to twice that long after its last use, or until the next write.
+// A bucket idle that long is full again, so only its memory is at stake.
 func (l *writeLimiter) sweepLocked(now time.Time) {
 	if now.Sub(l.lastSweep) < l.idle {
 		return
@@ -148,11 +153,13 @@ func (l *writeLimiter) sweepLocked(now time.Time) {
 	}
 }
 
-// refuse answers a write that was not run: 429, Retry-After in whole
-// seconds, and the shared error envelope. The advice is about this write
-// alone: it was not applied, which says nothing of an earlier send of the
-// same request whose reply was lost.
+// refuse answers a write that was not run, whatever the reason: 429, the
+// pacing headers with none remaining, Retry-After in whole seconds, and the
+// shared error envelope. The advice is about this write alone: it was not
+// applied, which says nothing of an earlier send of the same request whose
+// reply was lost.
 func (l *writeLimiter) refuse(c *gin.Context, reason string, wait time.Duration) {
+	l.setPacingHeaders(c, 0)
 	retryAfter := retryAfterSeconds(wait)
 	c.Header("Retry-After", strconv.Itoa(retryAfter))
 	message := fmt.Sprintf("%s (%g writes per second, bursts of up to %d): this write was not applied; retry it after %d s",
@@ -229,15 +236,22 @@ func ensureRateLimit(limiter *writeLimiter, isRateLimitDisabled bool) gin.Handle
 			limiter.refuse(c, reasonEndedBeforeSlot, 0)
 			return
 		}
+		// Accepted: a request canceled between the check above and the
+		// booking below may spend a slot that cannot be given back.
 		deadline, _ := ctx.Deadline()
 		booked := limiter.reserve(writeRateKey(c), deadline)
-		limiter.setPacingHeaders(c, booked.remaining)
 		if booked.reservation == nil {
 			limiter.refuse(c, reasonWriteRateExceeded, booked.wait)
 			return
 		}
-		// the wait left now, not when the slot was booked: the time since
-		// counts against it
+		limiter.setPacingHeaders(c, booked.remaining)
+		// The wait left now, not when the slot was booked: the time since
+		// counts against it.
+		//
+		// Go's HTTP/1 server notices a client that hangs up only once the
+		// request body has been read to its end, which the handler does
+		// after this wait. So a write sent whole whose client leaves during
+		// the wait still runs, as it would without the limiter.
 		if wait := booked.reservation.Delay(); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
@@ -249,8 +263,14 @@ func ensureRateLimit(limiter *writeLimiter, isRateLimitDisabled bool) gin.Handle
 				limiter.afterWait()
 			}
 		}
-		// checked whichever way the wait ended: when the slot and the end of
-		// the request arrive together, select may pick the slot
+		// Checked whichever way the wait ended: when the slot and the end of
+		// the request arrive together, select may pick the slot. Accepted: a
+		// late wakeup past the deadline, before the context reports it, runs.
+		//
+		// Over the in-process transport, a caller that canceled may get
+		// its own context's error before this refusal, and the MCP client
+		// then reports the write as unconfirmed. Only a caller that
+		// canceled can see that.
 		if ctx.Err() != nil {
 			limiter.cancel(booked.reservation)
 			limiter.refuse(c, reasonEndedWhileWaiting, booked.reservation.Delay())

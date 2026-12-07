@@ -2637,7 +2637,10 @@ write would silently ignore (`core/api/wrapper/describe.go:52`).
   errors and 429/502/503/504 resend the same body under the same key, at most
   three attempts with 1s then 2s backoff, or the answer's `Retry-After` when
   that is longer; a `Retry-After` the call cannot wait out before its deadline
-  ends the retries with that answer (`core/api/wrapper/client.go`). The
+  ends the retries (`core/api/wrapper/client.go`). A refusal settles only its
+  own attempt: the call returns it when no earlier attempt may have reached a
+  handler, and a write an earlier attempt may have applied is reported as
+  unconfirmed instead. The
   server's write limit is per API key, five writes a second after a burst of
   60: a write over it waits up to one second for its slot, and a write whose
   slot is further away, or comes after its request's deadline, is refused with

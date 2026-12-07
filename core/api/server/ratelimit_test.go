@@ -119,12 +119,25 @@ func refusalText(reason string, retryAfter int) string {
 	return fmt.Sprintf("%s (5 writes per second, bursts of up to 60): this write was not applied; retry it after %d s", reason, retryAfter)
 }
 
+// assertPacingHeaders checks the pacing headers for the production numbers.
+func assertPacingHeaders(t *testing.T, got limitedWrite, remaining string) {
+	t.Helper()
+	assert.Equal(t, "5", got.header.Get("RateLimit-Limit"))
+	assert.Equal(t, "1", got.header.Get("RateLimit-Reset"))
+	assert.Equal(t, remaining, got.header.Get("RateLimit-Remaining"))
+	assert.Equal(t, "5.00", got.header.Get("X-Rate-Limit-Limit"))
+	assert.Equal(t, "1", got.header.Get("X-Rate-Limit-Duration"))
+	assert.NotEmpty(t, got.header.Get("X-Rate-Limit-Request-Remote-Addr"))
+}
+
 // assertWriteRefusal checks a refusal: 429 in the shared error shape, with
-// Retry-After, saying this write was not applied and when to send it again.
+// Retry-After and the pacing headers with none remaining, saying this write
+// was not applied and when to send it again.
 func assertWriteRefusal(t *testing.T, got limitedWrite, reason string, retryAfter int) {
 	t.Helper()
 	assert.Equal(t, http.StatusTooManyRequests, got.status)
 	assert.Equal(t, fmt.Sprint(retryAfter), got.header.Get("Retry-After"))
+	assertPacingHeaders(t, got, "0")
 	var body util.RateLimitError
 	require.NoError(t, json.Unmarshal([]byte(got.body), &body), got.body)
 	assert.Equal(t, "error", body.Object)
@@ -435,11 +448,7 @@ func TestWriteRateLimitPacingHeaders(t *testing.T) {
 		}
 		assertPacing := func(t *testing.T, got limitedWrite, remaining string) {
 			t.Helper()
-			assert.Equal(t, "5", got.header.Get("RateLimit-Limit"))
-			assert.Equal(t, "1", got.header.Get("RateLimit-Reset"))
-			assert.Equal(t, remaining, got.header.Get("RateLimit-Remaining"))
-			assert.Equal(t, "5.00", got.header.Get("X-Rate-Limit-Limit"))
-			assert.Equal(t, "1", got.header.Get("X-Rate-Limit-Duration"))
+			assertPacingHeaders(t, got, remaining)
 			assert.Equal(t, "127.0.0.1:50000", got.header.Get("X-Rate-Limit-Request-Remote-Addr"))
 		}
 
@@ -607,24 +616,58 @@ func createSpaceEngine(limiter *writeLimiter, ran *atomic.Int32) *gin.Engine {
 // What an MCP caller reads when the limiter refuses a tool's write: the
 // refusal, saying the write was not applied, never that it is unconfirmed.
 func TestWriteRateLimitRefusalAsAnMCPToolResult(t *testing.T) {
-	t.Run("a budget that stays spent across the client's retries", func(t *testing.T) {
+	t.Run("every attempt refused: the client's three tries, then the last refusal", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			// given: one write per 100 s, already spent
+			// given: one write per 10 s, spent at the start by another
+			// writer of the key, which also takes each next slot half a
+			// second before the client's retry would get it
+			limiter := newWriteLimiter(rate.Every(10*time.Second), 1, maxWriteRateLimitWait, writeRateLimitIdle)
 			var ran atomic.Int32
-			engine := createSpaceEngine(newWriteLimiter(rate.Every(100*time.Second), 1, maxWriteRateLimitWait, writeRateLimitIdle), &ran)
-			w := httptest.NewRecorder()
-			engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v2/spaces", strings.NewReader(`{"name":"first"}`)))
-			require.Equal(t, http.StatusCreated, w.Code)
+			var refusedAttempts atomic.Int32
+			gin.SetMode(gin.TestMode)
+			engine := gin.New()
+			engine.Use(func(c *gin.Context) {
+				c.Set(apiSessionContextKey, ApiSessionEntry{Token: "tok", KeyId: "idA"})
+				c.Next()
+				// the client's attempts carry its idempotency key; the other
+				// writer's do not
+				if c.GetHeader("Idempotency-Key") != "" && c.Writer.Status() == http.StatusTooManyRequests {
+					refusedAttempts.Add(1)
+				}
+			})
+			engine.POST("/v2/spaces", ensureRateLimit(limiter, false), func(c *gin.Context) {
+				ran.Add(1)
+				c.JSON(http.StatusCreated, gin.H{"id": "fc0001", "name": "Film Club"})
+			})
+			other := func() {
+				w := httptest.NewRecorder()
+				engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v2/spaces", strings.NewReader(`{"name":"other"}`)))
+				require.Equal(t, http.StatusCreated, w.Code)
+			}
+			other()
+			start := time.Now()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for _, at := range []time.Duration{9500 * time.Millisecond, 19500 * time.Millisecond} {
+					time.Sleep(time.Until(start.Add(at)))
+					other()
+				}
+			}()
 
 			// when
 			text := mcpToolText(t, context.Background(), engine, "create_space", map[string]any{"name": "Film Club"})
+			<-done
 
-			// then
-			assert.Regexp(t, regexp.MustCompile(`^write rate limit exceeded for this API key \(0\.01 writes per second, bursts of up to 1\): `+
+			// then: three attempts, each refused, 10 s apart as Retry-After
+			// asked, and the last refusal is what the model reads
+			assert.Equal(t, int32(3), refusedAttempts.Load())
+			assert.Equal(t, 20*time.Second, time.Since(start))
+			assert.Regexp(t, regexp.MustCompile(`^write rate limit exceeded for this API key \(0\.1 writes per second, bursts of up to 1\): `+
 				`this write was not applied; retry it after \d+ s$`), text)
 			assert.NotContains(t, text, "did not confirm")
 			assert.NotContains(t, text, "may have been applied")
-			assert.Equal(t, int32(1), ran.Load(), "the refused write never reached the handler")
+			assert.Equal(t, int32(3), ran.Load(), "only the other writer's writes reached the handler")
 		})
 	})
 
