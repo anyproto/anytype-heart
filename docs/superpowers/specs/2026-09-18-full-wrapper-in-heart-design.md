@@ -260,8 +260,9 @@ per request (a rebuilt engine after `ReassignAddress` is picked up without
 rebuilding the transport); it never supplies a bearer. The client sends the
 bearer taken from the `/mcp` request, so every inner `/v2` call is
 authenticated, scoped and grant-gated as the caller. The write rate limiter
-keys on the stamped loopback address, shared with real loopback callers by
-design. The engine runs on its own goroutine so the request context's end
+keys on the caller's API key, not on the stamped address, so the tools'
+writes draw on the same budget as that key's direct `/v1` and `/v2` writes.
+The engine runs on its own goroutine so the request context's end
 ends the wait; the runner's turn is a channel a waiter can abandon. The
 mobile bridge branch's variant of this transport forces a
 per-process internal key; when it merges it builds on this file and keeps

@@ -351,11 +351,28 @@ func ensureIdempotency(store *idempotencyStore) gin.HandlerFunc {
 				bodyHash:    bodyHash,
 				status:      status,
 				contentType: recorder.Header().Get("Content-Type"),
-				headers:     recorder.Header().Clone(),
+				headers:     replayableHeaders(recorder.Header()),
 				body:        append([]byte(nil), recorder.buf.Bytes()...),
 			}
 		}
 	}
+}
+
+// replayableHeaders is what a stored result keeps of its response headers:
+// all of them but the ones about the request that was served rather than
+// its result. Those are the write rate limit's pacing headers and
+// Retry-After, which the server's limiter sets on every write: a replay is
+// a request of its own, and carries the values the limiter gave it, not the
+// first request's.
+func replayableHeaders(header http.Header) http.Header {
+	kept := header.Clone()
+	for name := range kept {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "ratelimit-") || strings.HasPrefix(lower, "x-rate-limit-") || lower == "retry-after" {
+			delete(kept, name)
+		}
+	}
+	return kept
 }
 
 // dryRunKey is the context key ensureDryRun sets.

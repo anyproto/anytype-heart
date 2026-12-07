@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,44 @@ func TestEnsureIdempotency(t *testing.T) {
 		assert.Equal(t, first.Header().Get("ETag"), second.Header().Get("ETag"))
 		assert.Equal(t, `"abc123"`, second.Header().Get("ETag"))
 		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("a replay carries its own rate limit headers, not the first request's", func(t *testing.T) {
+		// given: a stand-in for the write limiter, which sets the pacing
+		// headers on every write before the idempotency store sees it
+		gin.SetMode(gin.TestMode)
+		writes := 0
+		router := gin.New()
+		router.POST("/v2/spaces/:space_id/things",
+			func(c *gin.Context) {
+				writes++
+				remaining := strconv.Itoa(60 - writes)
+				c.Header("RateLimit-Remaining", remaining)
+				c.Header("X-Rate-Limit-Request-Remote-Addr", "127.0.0.1:"+remaining)
+				c.Next()
+			},
+			ensureIdempotency(newIdempotencyStore(8)),
+			func(c *gin.Context) {
+				c.Header("ETag", `"abc123"`)
+				c.JSON(http.StatusCreated, gin.H{"id": "t1"})
+			})
+		post := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/v2/spaces/space1/things", strings.NewReader(`{"a":1}`))
+			req.Header.Set(IdempotencyKeyHeader, "key1")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			return w
+		}
+
+		// when
+		first, second := post(), post()
+
+		// then
+		assert.Equal(t, "59", first.Header().Get("RateLimit-Remaining"))
+		assert.Equal(t, "true", second.Header().Get("Idempotency-Replayed"))
+		assert.Equal(t, "58", second.Header().Get("RateLimit-Remaining"), "the replay's own budget")
+		assert.Equal(t, "127.0.0.1:58", second.Header().Get("X-Rate-Limit-Request-Remote-Addr"))
+		assert.Equal(t, `"abc123"`, second.Header().Get("ETag"), "the result's own headers still replay")
 	})
 
 	t.Run("keys are isolated per credential", func(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,13 +35,19 @@ const DefaultBaseURL = "http://127.0.0.1:31009"
 // clientMaxAttempts bounds the retry loop: 1 try + 2 retries.
 const clientMaxAttempts = 3
 
+// clientMaxRetryAfter bounds how long the client honors a server's
+// Retry-After before a retry: a call with no deadline of its own waits at
+// most this long, and a longer Retry-After ends the retries with the
+// server's refusal, which says when to try again.
+const clientMaxRetryAfter = time.Minute
+
 // Client speaks HTTP to the local API server.
 type Client struct {
 	BaseURL string
 	APIKey  string
 	HTTP    *http.Client
 	// Backoff returns the sleep before retry attempt n (1-based). Tests
-	// zero it.
+	// zero it. A refusal's Retry-After, when longer, is slept instead.
 	Backoff func(attempt int) time.Duration
 }
 
@@ -53,8 +60,8 @@ func NewClient(baseURL, apiKey string) *Client {
 		BaseURL: strings.TrimSuffix(baseURL, "/"),
 		APIKey:  apiKey,
 		HTTP:    &http.Client{Timeout: 60 * time.Second},
-		// 1s, 2s: the server's sustained write budget is 1 req/s, so a
-		// sub-second backoff would burn every retry inside one bucket
+		// 1s, 2s; a refusal's Retry-After is slept instead when longer
+		// (retryWait): the write limit sends 2 s, a loading space 5 s
 		Backoff: func(attempt int) time.Duration { return time.Duration(attempt) * time.Second },
 	}
 }
@@ -243,10 +250,20 @@ func (c *Client) do(ctx context.Context, r apiRequest) (int, []byte, error) {
 	// settled what it did
 	reached := false
 	for i := 1; i <= clientMaxAttempts; i++ {
-		if i > 1 && c.Backoff != nil {
-			select {
-			case <-time.After(c.Backoff(i - 1)):
-			case <-ctx.Done():
+		if i > 1 {
+			wait, ok := c.retryWait(ctx, i-1, last.retryAfter)
+			if !ok {
+				// the server asks for a longer wait than the call has
+				// left: its last answer stands
+				break
+			}
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+				}
+				timer.Stop()
 			}
 		}
 		if ctx.Err() != nil {
@@ -299,6 +316,44 @@ func (c *Client) do(ctx context.Context, r apiRequest) (int, []byte, error) {
 	return 0, nil, &NoAnswerError{Err: cause}
 }
 
+// retryWait is the sleep before retry attempt n: the backoff, or the
+// server's Retry-After from the last answer when that is longer. After an
+// answer that carried a Retry-After, a wait the call cannot see out (past
+// its deadline, or a Retry-After past clientMaxRetryAfter) is not slept: ok
+// is false, no retry follows, and that answer stands. Without one, the
+// backoff is slept as it always was, and the call's end cuts it short.
+func (c *Client) retryWait(ctx context.Context, n int, retryAfter time.Duration) (wait time.Duration, ok bool) {
+	if c.Backoff != nil {
+		wait = c.Backoff(n)
+	}
+	if retryAfter <= 0 {
+		return wait, true
+	}
+	if retryAfter > clientMaxRetryAfter {
+		return 0, false
+	}
+	wait = max(wait, retryAfter)
+	if deadline, has := ctx.Deadline(); has && time.Until(deadline) <= wait {
+		return 0, false
+	}
+	return wait, true
+}
+
+// parseRetryAfter reads a Retry-After header in whole seconds. The HTTP-date
+// form, which this server never sends, and anything unreadable count as
+// none.
+func parseRetryAfter(header http.Header) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(header.Get("Retry-After")))
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	if limit := int(clientMaxRetryAfter / time.Second); seconds > limit {
+		// past what the client waits for, without overflowing a Duration
+		return clientMaxRetryAfter + time.Second
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // maxResponseBytes bounds one response body.
 const maxResponseBytes = 32 << 20
 
@@ -317,6 +372,8 @@ type attempt struct {
 	// resent: the transport sent the request twice by itself, so the first
 	// send may have reached a handler
 	resent bool
+	// retryAfter is the answer's Retry-After, zero when it carries none
+	retryAfter time.Duration
 }
 
 func (c *Client) once(ctx context.Context, r apiRequest) attempt {
@@ -399,9 +456,9 @@ func (c *Client) once(ctx context.Context, r apiRequest) attempt {
 		return attempt{status: resp.StatusCode, body: body, whole: !cut && (len(body) == 0 || json.Valid(body)), resent: resent}
 	case cut:
 		// the status arrived and its explanation did not
-		return attempt{status: resp.StatusCode, body: refusalWithoutBody(resp.StatusCode), resent: resent}
+		return attempt{status: resp.StatusCode, body: refusalWithoutBody(resp.StatusCode), resent: resent, retryAfter: parseRetryAfter(resp.Header)}
 	}
-	return attempt{status: resp.StatusCode, body: body, resent: resent}
+	return attempt{status: resp.StatusCode, body: body, resent: resent, retryAfter: parseRetryAfter(resp.Header)}
 }
 
 // socketTransport reports whether the client sends over Go's own socket

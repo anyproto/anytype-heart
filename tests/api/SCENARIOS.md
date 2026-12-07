@@ -58,9 +58,9 @@ tests, a Bruno/Postman collection, or `hurl` files.
 | # | Scenario | Expected |
 |---|---|---|
 | 0.4.1 | 1 req/sec sustained for 60 s on `POST /v1/spaces` | all 200 |
-| 0.4.2 | Burst of 60 requests in <1 s | 60 of them 200, rest 429 |
+| 0.4.2 | 66 simultaneous writes from one key with its full burst | 60 succeed at once; 5 wait for their slots (200 ms apart, up to 1 s) and succeed; 1 gets 429 at once, with `Retry-After: 2` and a message saying this write was not applied |
 | 0.4.3 | After 429, wait 2 s, retry | 200 |
-| 0.4.4 | Rate limit applied per-token (two tokens, each at limit) | each gets its own bucket — or document shared if shared |
+| 0.4.4 | Budget is per API key: spend key A's burst, then send 60 writes with key B | key B's 60 all succeed at once; key A's next write still waits or is refused |
 | 0.4.5 | `ANYTYPE_API_DISABLE_RATE_LIMIT=1` | no 429 even under burst |
 
 ### 0.5 Routing & method
