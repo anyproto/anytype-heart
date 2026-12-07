@@ -467,6 +467,35 @@ func TestV2CreateTypeDefaultListsUseLivePropertiesOnly(t *testing.T) {
 		assert.NotContains(t, sent.Details.GetFields(), "pageCover")
 	})
 
+	t.Run("a pageCover value two properties answer to is refused, not stored under a key nobody owns", func(t *testing.T) {
+		// given: two properties named "pageCover"; no create expectation
+		fx := newV2Fixture(t)
+		live(fx, t, system...)
+		for _, cover := range []struct{ id, key, slug string }{
+			{"rel-cover-front", "6a8f2c1d9e4b7a3f5c2d8e46", "cover_front"},
+			{"rel-cover-back", "6a8f2c1d9e4b7a3f5c2d8e47", "cover_back"},
+		} {
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String(cover.id),
+				bundle.RelationKeyRelationKey:    domain.String(cover.key),
+				bundle.RelationKeyApiObjectKey:   domain.String(cover.slug),
+				bundle.RelationKeyName:           domain.String("pageCover"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_longtext)),
+			})
+		}
+
+		// when
+		_, err := fx.CreateType(context.Background(), testSpaceId,
+			[]byte(`{"kind":"object_type","properties":{"name":"Album","pageCover":"Front"},"type_settings":{"api_key":"album","layout":"basic"}}`), false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/properties/pageCover", apiErr.Issues[0].Path)
+	})
+
 	t.Run("a space without Tag gets the defaults without it, and no built-in id", func(t *testing.T) {
 		// given: Tag is not in this space
 		fx := newV2Fixture(t)
@@ -664,6 +693,78 @@ func TestV2AbsentBuiltInInIntroducedReferences(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, *captured)
 		assert.Equal(t, want, pbtypes.GetStringList((*captured).Details, bundle.RelationKeySetOf.String()))
+	})
+
+	// the space's own type is NAMED like another type's address
+	namedLike := func(t *testing.T, name string) *v2Fixture {
+		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:        domain.String("type-work-log"),
+			bundle.RelationKeyUniqueKey: domain.String("ot-worklog"),
+			bundle.RelationKeyName:      domain.String(name),
+		})
+		return fx
+	}
+
+	t.Run("a query document's source type given by an id form is not captured by a type of that name", func(t *testing.T) {
+		// given
+		fx := namedLike(t, "type-task")
+		captured := fx.expectCreate("set-new")
+		fx.expectEtagRead("set-new")
+		want := []string{"drv-ot-task"}
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Rows"},"query_source":{"types":["type-task"]}}`), false, true)
+
+		// then: the id form decodes to Task, as it did before the type was named so
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		assert.Equal(t, want, pbtypes.GetStringList((*captured).Details, bundle.RelationKeySetOf.String()))
+	})
+
+	t.Run("a query document's source type given by a system type's served key is not captured by a type of that name", func(t *testing.T) {
+		// given: no create expectation
+		fx := namedLike(t, "query")
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Rows"},"query_source":{"types":["query"]}}`), false, true)
+
+		// then: the term reaches the import as sent, which finds two types
+		// under it and says so; it is not rewritten to the named type
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Equal(t, "/query_source/types/0", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `"query" names 2 live types`)
+	})
+
+	t.Run("a query document's source type name two types share is refused", func(t *testing.T) {
+		// given: two types of the space's own named "book"; the built-in
+		// Book is not here. No create expectation.
+		fx := newV2Fixture(t)
+		for _, key := range []string{"readinglog", "ledger"} {
+			fx.addType(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:        domain.String("type-" + key),
+				bundle.RelationKeyUniqueKey: domain.String("ot-" + key),
+				bundle.RelationKeyName:      domain.String("book"),
+			})
+		}
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"set","properties":{"name":"Reading"},"query_source":{"types":["book"]}}`), false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/query_source/types/0", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, "readinglog")
+		assert.Contains(t, apiErr.Issues[0].Message, "ledger")
 	})
 
 	t.Run("a query document's source property two properties answer to is refused before anything is written", func(t *testing.T) {

@@ -80,8 +80,11 @@ prompt with the user, or use a key the user created in **Settings → Local API*
   Read `GET …/types` / `GET …/properties` and use what is there, or create
   your own (`POST …/types`, `POST …/properties`) and use the key it returns.
   A type's `property_definitions` DECLARE: `{"property":"due_date",
-  "format":"date"}` in a space without Due date creates the space's own
-  date property under that key; the same entry without `format` is a 400.
+  "format":"date"}` in a space that NEVER HAD Due date creates the space's
+  own date property under that key; the same entry without `format` is a
+  400. A built-in the space had and REMOVED is refused everywhere, in a
+  definition too ("was removed"): values objects already hold stay
+  editable in place; restore it in the app to use it again.
   Only a built-in type's KEY is reserved on `POST …/types`, not its name. The
   types and properties every space has (`page`, `collection`, `set`,
   `name`, `description`, …) always keep their keys.

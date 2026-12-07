@@ -186,7 +186,6 @@ var selectFormats = map[string]bool{"select": true, "multi_select": true}
 // times.
 func (r *Runner) prepareValues(ctx context.Context, session *Session, spaceId string, idx *propertyIndex, values map[string]any, guard bool) (map[string]any, error) {
 	out := make(map[string]any, len(values))
-	seen := make(map[string]bool, len(values))
 	// sorted: every refusal below picks the FIRST offending key it meets, and
 	// over a Go map that was a different message per run on the surface an
 	// agent reads back. A tool that says something different each time about
@@ -197,12 +196,11 @@ func (r *Runner) prepareValues(ctx context.Context, session *Session, spaceId st
 		if err != nil {
 			return nil, err
 		}
-		if seen[foldedKey] {
+		if _, dup := out[foldedKey]; dup {
 			// the refusal names the property as the surface spells it — its
 			// display name — not the resolved api key the caller never sent
 			return nil, fmt.Errorf("property %q is given more than once (several spellings resolve to one property) — pass it once", idx.displayName(foldedKey))
 		}
-		seen[foldedKey] = true
 		format := idx.formats[foldedKey]
 		resolved, err := r.resolveValue(ctx, session, spaceId, format, value)
 		if err != nil {
@@ -213,30 +211,9 @@ func (r *Runner) prepareValues(ctx context.Context, session *Session, spaceId st
 				return nil, err
 			}
 		}
-		out[idx.wireSpelling(key, foldedKey)] = resolved
+		out[foldedKey] = resolved
 	}
 	return out, nil
-}
-
-// wireSpelling is the spelling a resolved property goes on the wire under:
-// its api key, except when the caller named it by a display name that is
-// exactly one property's and does not fold onto that key. Such a name says
-// more than the key does. A property renamed "Deadline" keeps the key
-// `due_date`, which also spells the built-in Due date, and on an object that
-// still carries a built-in value the server cannot tell which of the two
-// `due_date` means, while "Deadline" names one property only. The resolved
-// key still drives everything this layer does with the value's format.
-func (idx *propertyIndex) wireSpelling(sent, resolved string) string {
-	if sent == resolved || idx.names[resolved] != sent ||
-		anyblockjson.FoldKeyTerm(sent) == anyblockjson.FoldKeyTerm(resolved) {
-		return resolved
-	}
-	for key, name := range idx.names {
-		if name == sent && key != resolved {
-			return resolved // a shared name is no better address
-		}
-	}
-	return sent
 }
 
 //

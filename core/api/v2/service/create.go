@@ -1750,20 +1750,31 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 		}
 		for i, term := range source.Types {
 			path := fmt.Sprintf("/query_source/types/%d", i)
-			// a type the space has, named exactly, is what it says: by id or
-			// stored key as it is, by served key or name as the stored key of
-			// the one type that spelling names
+			// 1. an exact address: a live type's id or stored key as it is,
+			// its served key as the stored key it stands for, and the key of
+			// a built-in the space has (a system type may have no row)
 			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == term || e.Key == term) }) {
 				continue
 			}
-			if key, matched := liveTypeKeyBySpelling(typeEntries, term); matched {
-				if key != "" {
-					source.Types[i] = key
-					source.rewritten = true
+			if keys := liveTypeKeysBy(typeEntries, func(e typeEntry) bool { return e.Slug == term }); len(keys) > 0 {
+				if len(keys) > 1 {
+					return ambiguousKeyError(v.typeWord(), term, path, keys)
 				}
+				source.Types[i] = keys[0]
+				source.rewritten = true
 				continue
 			}
-			// the reference the import stores: the id forms name a key
+			hasBuiltIn := func(key string) bool {
+				return bundle.HasObjectTypeByKey(domain.TypeKey(key)) && !dormantBundledType(key, typeEntries)
+			}
+			if hasBuiltIn(term) {
+				continue
+			}
+			if key, ok := bundle.TypeKeyByApiSlug(term); ok && hasBuiltIn(string(key)) {
+				continue
+			}
+			// 2. an id form that decodes to a type the space has: the
+			// reference the import stores
 			ref := term
 			for _, prefix := range []string{derivedTypeIdPrefix, addr.ObjectTypeKeyToIdPrefix, addr.BundledObjectTypeURLPrefix} {
 				if bare, ok := strings.CutPrefix(term, prefix); ok && bare != "" {
@@ -1771,9 +1782,21 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 					break
 				}
 			}
-			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == ref || e.Key == ref) }) {
+			if ref != term && (hasBuiltIn(ref) ||
+				slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == ref || e.Key == ref) })) {
 				continue
 			}
+			// 3. a display name, as the stored key of the one type it names:
+			// left as a name, the import would read it as a built-in's key
+			if keys := liveTypeKeysBy(typeEntries, func(e typeEntry) bool { return e.Name == term }); len(keys) > 0 {
+				if len(keys) > 1 {
+					return ambiguousKeyError(v.typeWord(), term, path, keys)
+				}
+				source.Types[i] = keys[0]
+				source.rewritten = true
+				continue
+			}
+			// 4. what the space does not have
 			// a property in the type list would be stored as the source
 			// verbatim: a query by a property this slot never resolved
 			isProperty := func(id string) bool {
@@ -1842,32 +1865,16 @@ func (s *Service) validateQuerySource(ctx context.Context, spaceId string, sourc
 	return nil
 }
 
-// liveTypeKeyBySpelling matches a query source's type term against the
-// served keys, then the names, of the space's live types. matched reports a
-// hit; key is the stored key of the one type hit, or empty when several
-// types share the spelling and the import's own resolution is left to say
-// so.
-func liveTypeKeyBySpelling(entries []typeEntry, term string) (key string, matched bool) {
-	for _, same := range []func(typeEntry) bool{
-		func(e typeEntry) bool { return e.Slug == term },
-		func(e typeEntry) bool { return e.Name == term },
-	} {
-		var keys []string
-		for _, e := range entries {
-			if e.Id != "" && same(e) {
-				keys = append(keys, e.Key)
-			}
-		}
-		switch len(keys) {
-		case 0:
-			continue
-		case 1:
-			return keys[0], true
-		default:
-			return "", true
+// liveTypeKeysBy lists the stored keys of the live types that match, in
+// entry order.
+func liveTypeKeysBy(entries []typeEntry, match func(typeEntry) bool) []string {
+	var keys []string
+	for _, e := range entries {
+		if e.Id != "" && match(e) {
+			keys = append(keys, e.Key)
 		}
 	}
-	return "", false
+	return keys
 }
 
 // derivedTypeIdPrefix is the format's derived type id, `type-<key>`: one of

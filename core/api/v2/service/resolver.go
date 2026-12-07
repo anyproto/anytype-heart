@@ -1170,17 +1170,24 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 		// the mint loudly (the union check ships WITH the mint, §7.6-3).
 		slug := sanitizeApiSlug(bundle.ApiSlug(docKey))
 		if slug != "" && slug != docKey {
+			// the request is at fault in each refusal below, not the server:
+			// a typed one, at the definition that named the key
+			path, ok := r.definitionPaths[docKey]
+			if !ok {
+				path = "/type_settings/property_definitions"
+			}
 			if _, taken, amb := r.svc.resolvePropertyInput(slug, entries); len(amb) > 0 {
-				r.errs = append(r.errs, fmt.Errorf("create property %q: its key %q is ambiguous — held by %s", docKey, slug, strings.Join(amb, " and ")))
+				r.errs = append(r.errs, v2model.AmbiguousInput(
+					fmt.Sprintf("%s %q is ambiguous", r.v.propertyWord(), docKey),
+					v2model.Issue{
+						Path:    path,
+						Message: fmt.Sprintf("%q would be created under the key %q, which matches %s", docKey, slug, strings.Join(amb, " and ")),
+						Hint:    "reference the intended property by its exact key, or declare the new one under a different key",
+					}))
 				return "", false
 			} else if holder, held := r.svc.propertySlugConflict(slug, entries); taken && held {
 				// (a built-in the space does not have holds nothing:
-				// propertySlugConflict). The request is at fault, not the
-				// server: a typed refusal at the definition that named it
-				path, ok := r.definitionPaths[docKey]
-				if !ok {
-					path = "/type_settings/property_definitions"
-				}
+				// propertySlugConflict)
 				served := orDefault(holder.Served, slug)
 				r.errs = append(r.errs, v2model.ValidationFailed("property key already exists",
 					v2model.Issue{
@@ -1197,7 +1204,16 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 			// document would both reach here — the second is refused, not
 			// silently minted as a permanent twin
 			if prev, taken := r.mintedSlugs[slug]; taken {
-				r.errs = append(r.errs, fmt.Errorf("typeProperties declares %q and %q — two spellings of one key %q; keep one", prev, docKey, slug))
+				path, ok := r.definitionPaths[docKey]
+				if !ok {
+					path = "/type_settings/property_definitions"
+				}
+				r.errs = append(r.errs, v2model.ValidationFailed("one property declared twice",
+					v2model.Issue{
+						Path:    path,
+						Message: fmt.Sprintf("%q and %q are two spellings of one key, %q", prev, docKey, slug),
+						Hint:    "keep one of the two definitions",
+					}))
 				return "", false
 			}
 			r.mintedSlugs[slug] = docKey

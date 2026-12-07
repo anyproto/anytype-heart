@@ -96,9 +96,15 @@ or properties and use one of those, or create your own and use the key the
 create returns.
 
 A type's property definitions are declarations, not references. A
-definition that names a built-in property the space does not have, with a
+definition that names a built-in property the space never had, with a
 `format`, creates a property of the space's own under that key. Without a
 `format` it is refused with `400`, because nothing says what to create.
+
+A built-in property the space had and then removed is different. It is
+refused with `400` on every write that would give it new data, a type's
+property definition included, and the refusal says it was removed. Values
+that objects already hold under it stay readable and can be edited or unset
+in place. Restore the property in the Anytype app to use it again.
 
 Creating a type reserves only a built-in type's key, not its name: a type of
 your own can be named `Task` under another key. The types and properties

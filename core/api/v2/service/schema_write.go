@@ -290,7 +290,7 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 	if err := s.guardTypeValueKeys(spaceId, envelope.Properties, errKeysFor(ctx)); err != nil {
 		return nil, err
 	}
-	if body, err = s.bindCoverSentinelValueKey(spaceId, body, &envelope); err != nil {
+	if body, err = s.bindCoverSentinelValueKey(spaceId, body, &envelope, errKeysFor(ctx)); err != nil {
 		return nil, err
 	}
 
@@ -566,7 +566,7 @@ func (s *Service) guardTypeValueKeys(spaceId string, props map[string]json.RawMe
 // ordinary spelling, and the import, asking the same vocabulary, would
 // store the value under the literal instead of the space's property served
 // as `page_cover`.
-func (s *Service) bindCoverSentinelValueKey(spaceId string, body []byte, envelope *docEnvelope) ([]byte, error) {
+func (s *Service) bindCoverSentinelValueKey(spaceId string, body []byte, envelope *docEnvelope, v errKeys) ([]byte, error) {
 	raw, ok := envelope.Properties[viewCoverFromObject]
 	if !ok {
 		return body, nil
@@ -576,7 +576,12 @@ func (s *Service) bindCoverSentinelValueKey(spaceId string, body []byte, envelop
 		return nil, err
 	}
 	entry, resolved, ambiguous := s.resolvePropertyInput(viewCoverFromObject, entries)
-	if len(ambiguous) > 0 || !resolved || entry.Id == "" || entry.Key == viewCoverFromObject {
+	if len(ambiguous) > 0 {
+		// the import would keep the word verbatim and store the value under
+		// a key no property owns
+		return nil, ambiguousKeyError(v.propertyWord(), viewCoverFromObject, propertiesPointer(viewCoverFromObject), ambiguous)
+	}
+	if !resolved || entry.Id == "" || entry.Key == viewCoverFromObject {
 		return body, nil // the import's own verdict
 	}
 	if _, taken := envelope.Properties[entry.Key]; taken {

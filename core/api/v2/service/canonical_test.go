@@ -151,8 +151,41 @@ func TestV2MintShadowingClosed(t *testing.T) {
 		_, err := fx.CreateType(context.Background(), testSpaceId,
 			[]byte(`{"kind":"object_type","properties":{"name":"Warrantied"},"type_settings":{"api_key":"warrantied","property_definitions":[{"property":"warranty_until","name":"W","format":"date"},{"property":"warrantyUntil","name":"W2","format":"date"}]}}`), false, true)
 
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "two spellings of one key")
+		// a refusal of the request, at the second definition
+		apiErr := v2Err(t, err)
+		assert.Equal(t, 400, apiErr.Status)
+		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/type_settings/property_definitions/1/property", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `two spellings of one key, "warranty_until"`)
+	})
+
+	t.Run("a spelling whose key several properties answer to is refused as ambiguous", func(t *testing.T) {
+		// "Stage!" folds past both properties named "Stage", so the chain
+		// misses, but the key it would be created under, stage, names both.
+		// No create expectation.
+		fx := newV2Fixture(t)
+		for _, stage := range []struct{ id, key, slug string }{
+			{"rel-stage-plan", "6a7663db61fab21cd4b9e2a1", "stage_plan"},
+			{"rel-stage-build", "6a7663db61fab21cd4b9e2a2", "stage_build"},
+		} {
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:           domain.String(stage.id),
+				bundle.RelationKeyRelationKey:  domain.String(stage.key),
+				bundle.RelationKeyApiObjectKey: domain.String(stage.slug),
+				bundle.RelationKeyName:         domain.String("Stage"),
+			})
+		}
+
+		_, err := fx.CreateType(context.Background(), testSpaceId,
+			[]byte(`{"kind":"object_type","properties":{"name":"Pipeline"},"type_settings":{"api_key":"pipeline","property_definitions":[{"property":"Stage!","name":"Stage!","format":"text"}]}}`), false, true)
+
+		apiErr := v2Err(t, err)
+		assert.Equal(t, 400, apiErr.Status)
+		assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/type_settings/property_definitions/0/property", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `would be created under the key "stage"`)
 	})
 
 	t.Run("a fold-colliding property mint is refused", func(t *testing.T) {

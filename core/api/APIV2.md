@@ -564,7 +564,8 @@ shadow the bundled property and normalized twins refuse loudly. A slug derived
 from the display name when no key is given is guarded identically. The refusal
 steers to the existing holder or to an explicit different key; auto-suffixing
 is deliberately not done, because explicit beats silent. A type's
-`property_definitions` naming a built-in property the space does not have
+`property_definitions` naming a built-in property the space never had
+(one it had and removed is refused as removed, §2)
 does not install it: the entry declares a property of the space's own under
 that spelling, so it must state a `format`, and a formatless one is refused
 (`core/api/v2/service/schema_write.go`, `formatlessAbsentBuiltInError`). For
