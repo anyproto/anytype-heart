@@ -45,7 +45,7 @@ Resolve from all configured pkarr relays and use the newest valid signed packet 
 | Direction | Enforcement point |
 |---|---|
 | Incoming | Install `SetIncomingFilter` and `SetHandshakeFilter`. The first allows a bounded number of unknown device IDs to attempt the handshake, so a restoring device can connect before its first publication. Copy the SDK budget of two unknown handshakes in flight and 30 distinct unknown IDs per minute. The second requires the verified account key to match for **every** peer, including known IDs. Reject missing identities. |
-| Outgoing | The pinned transport verifies the remote identity but invokes `SetHandshakeFilter` only on accept. Override `Dial` in the Heart transport adapter. After the inner dial succeeds, read `peer.CtxPubKey(mc.Context())`, require the same account key, and close the `MultiConn` on error or mismatch. Do this before returning it to `peerservice`. Checking after `peerservice.Dial` would be too late because `peer.NewPeer` starts serving streams. |
+| Outgoing | The pinned transport verifies the remote identity but invokes `SetHandshakeFilter` only on accept. Override `Dial` in the Heart transport adapter. After the inner dial succeeds, read `peer.CtxPubKey(mc.Context())`, require the same account key, and close the `MultiConn` on error or mismatch. The account connector calls `peer.NewPeer` only after this check succeeds. Peer construction starts serving streams. |
 
 These two checks use the existing Any-Sync signed handshake and fit entirely in Heart. [iroh handshake](https://github.com/anyproto/any-sync/blob/v0.13.9/net/transport/iroh/iroh.go) · [Peer construction](https://github.com/anyproto/any-sync/blob/v0.13.9/net/peer/peer.go)
 
