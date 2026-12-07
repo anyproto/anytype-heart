@@ -59,6 +59,13 @@ func (s *Service) CreateSession(req *pb.RpcWalletCreateSessionRequest) (*CreateS
 			return nil, err
 		}
 		log.Infof("appLink auth %s", appLink.AppName)
+		// A gRPC client (the web clipper) uses its key only here. The JSON
+		// API also counts each request in its own middleware, so its mints
+		// count twice, harmlessly. A spaces stream re-reading its key after a
+		// grant edit counts too: the open stream is the client's live use.
+		if apiService, ok := app.Component(api.CName).(api.Service); ok {
+			apiService.KeyUsed(appLink.AppHash)
+		}
 
 		return &CreateSessionResult{
 			Token:        token,
@@ -467,16 +474,21 @@ func (s *Service) LinkLocalUpdateApp(req *pb.RpcAccountLocalLinkUpdateAppRequest
 }
 
 func (s *Service) LinkLocalListApps() ([]*model.AccountAuthAppInfo, error) {
-	if s.app == nil {
+	// One snapshot, taken under the application lock: AccountStop can clear
+	// s.app while the key files are read below, and both components must
+	// come from the same account.
+	a := s.GetApp()
+	if a == nil {
 		return nil, ErrApplicationIsNotRunning
 	}
 
-	wallet := s.app.Component(walletComp.CName).(walletComp.Wallet)
+	wallet := a.Component(walletComp.CName).(walletComp.Wallet)
 	links, err := wallet.ListAppLinks()
 	if err != nil {
 		return nil, fmt.Errorf("list app links: %w", err)
 	}
 	appsList := make([]*model.AccountAuthAppInfo, len(links))
+	apiService, hasApiService := a.Component(api.CName).(api.Service)
 	s.appSessionsLock.Lock()
 	defer s.appSessionsLock.Unlock()
 
@@ -485,15 +497,22 @@ func (s *Service) LinkLocalListApps() ([]*model.AccountAuthAppInfo, error) {
 			app.AppName = app.AppHash
 		}
 		_, isActive := s.sessionsByAppHash[app.AppHash]
+		// The key file holds the last saved use; uses since then are in
+		// memory until the next save.
+		lastUsedAt := app.LastUsedAt
+		if hasApiService {
+			lastUsedAt = max(lastUsedAt, apiService.KeyLastUsed(app.AppHash))
+		}
 		appsList[i] = &model.AccountAuthAppInfo{
-			AppHash:   app.AppHash,
-			AppName:   app.AppName,
-			AppKey:    app.AppKey,
-			CreatedAt: app.CreatedAt,
-			ExpireAt:  app.ExpireAt,
-			Scope:     model.AccountAuthLocalApiScope(app.Scope), // nolint:gosec
-			IsActive:  isActive,
-			Grant:     app.Grant.Proto(),
+			AppHash:    app.AppHash,
+			AppName:    app.AppName,
+			AppKey:     app.AppKey,
+			CreatedAt:  app.CreatedAt,
+			ExpireAt:   app.ExpireAt,
+			Scope:      model.AccountAuthLocalApiScope(app.Scope), // nolint:gosec
+			IsActive:   isActive,
+			Grant:      app.Grant.Proto(),
+			LastUsedAt: lastUsedAt,
 		}
 	}
 	return appsList, nil

@@ -15,12 +15,14 @@ import (
 	"github.com/anyproto/anytype-heart/core/anytype/account"
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	apicore "github.com/anyproto/anytype-heart/core/api/core"
+	"github.com/anyproto/anytype-heart/core/api/keyusage"
 	"github.com/anyproto/anytype-heart/core/api/server"
 	"github.com/anyproto/anytype-heart/core/block/cache"
 	"github.com/anyproto/anytype-heart/core/block/chats/chatrepository"
 	"github.com/anyproto/anytype-heart/core/block/chats/chatsubscription"
 	"github.com/anyproto/anytype-heart/core/block/object/objectcreator"
 	"github.com/anyproto/anytype-heart/core/block/template"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/event"
 	"github.com/anyproto/anytype-heart/core/files/fileobject"
 	"github.com/anyproto/anytype-heart/core/files/filesync"
@@ -28,6 +30,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/subscription"
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub"
 	"github.com/anyproto/anytype-heart/core/syncstatus/spacesyncstatus"
+	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
@@ -38,7 +41,17 @@ const (
 	CName           = "api"
 	readTimeout     = 5 * time.Second
 	shutdownTimeout = time.Millisecond
+	// keyUsageFlushInterval is how often the last use of the API keys used
+	// since the previous save is written into their key files. Closing the
+	// app saves too, so the interval bounds only what a crash loses.
+	keyUsageFlushInterval = 10 * time.Minute
 )
+
+// closingFlushBudget bounds how long the closing signal waits for the save of
+// the keys' last use. The signal arrives before app.Close and its watchdog
+// start, so a stuck disk must not hold it; Close saves again under the
+// watchdog. A variable so a test can shorten it.
+var closingFlushBudget = 2 * time.Second
 
 var (
 	log = logging.Logger("api-service")
@@ -71,6 +84,14 @@ type Service interface {
 	// shutting down the previous listener).
 	ReassignAddress(ctx context.Context, listenAddr string) (*pb.EventAccountJsonApiStatus, error)
 	RevokeToken(token string)
+	// KeyUsed records a use of the API key with this app hash, for a use
+	// that does not pass the JSON API's own middleware (a gRPC session
+	// minted from the key).
+	KeyUsed(appHash string)
+	// KeyLastUsed returns the key's last use seen since this account started,
+	// in unix seconds, or 0. The time saved in the key file can be older:
+	// show the newer of the two.
+	KeyLastUsed(appHash string) int64
 }
 
 type apiService struct {
@@ -90,6 +111,7 @@ type apiService struct {
 	publisher            apicore.WebPublisher
 	syncStatus           apicore.SyncStatus
 	objectStore          objectstore.ObjectStore
+	keyUsage             *keyusage.Tracker
 
 	listenAddr string
 
@@ -127,6 +149,7 @@ func (s *apiService) Init(a *app.App) error {
 	s.listenAddr = a.MustComponent(config.CName).(*config.Config).JsonApiListenAddr
 	s.accountService = a.MustComponent(account.CName).(account.Service)
 	s.eventService = a.MustComponent(event.CName).(apicore.EventService)
+	s.keyUsage = keyusage.New(a.MustComponent(wallet.CName).(wallet.Wallet))
 	s.crossSpaceSubService = a.MustComponent(crossspacesub.CName).(apicore.CrossSpaceSubscriptionService)
 	// The adapters below (chatSubAdapter, objectRead/Create/Mutate) stay in
 	// package api on purpose, even though the object adapters serve /v2 only:
@@ -167,7 +190,45 @@ func (s *apiService) Run(ctx context.Context) error {
 	// accountJsonApiStatus event published from startServer, not via this
 	// return value.
 	s.startServer(s.listenAddr)
+	// after startServer: building the server can panic, and a recovered
+	// panic must not leave this account's timer running
+	if s.keyUsage != nil {
+		s.keyUsage.Start(keyUsageFlushInterval)
+	}
 	return nil
+}
+
+// StateChange saves the API keys' last use as soon as the app starts
+// closing, before the slower components close. It waits at most
+// closingFlushBudget; Close saves again whatever is still pending, including
+// requests that arrive after this.
+func (s *apiService) StateChange(state int) {
+	if domain.CompState(state) != domain.CompStateAppClosingInitiated || s.keyUsage == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.keyUsage.Flush()
+	}()
+	select {
+	case <-done:
+	case <-time.After(closingFlushBudget):
+		log.Warn("saving api key last use is slow; Close saves again")
+	}
+}
+
+func (s *apiService) KeyUsed(appHash string) {
+	if s.keyUsage != nil {
+		s.keyUsage.Touch(appHash)
+	}
+}
+
+func (s *apiService) KeyLastUsed(appHash string) int64 {
+	if s.keyUsage == nil {
+		return 0
+	}
+	return s.keyUsage.LastUsed(appHash)
 }
 
 // The accountId probe below is structural — if account.Service ever renamed
@@ -193,7 +254,18 @@ func (s *apiService) Close(ctx context.Context) error {
 		s.srv.Stop()
 	}
 
-	return s.shutdownHTTP(ctx)
+	err := s.shutdownHTTP(ctx)
+	// After the server is down a new request can no longer record a use, so
+	// this is the last save of the run. A request still finishing its
+	// authentication in the few milliseconds of shutdown can record after it;
+	// that time is lost, which is accepted for a value only shown in the UI.
+	if s.keyUsage != nil {
+		s.keyUsage.Close()
+	}
+	if err != nil {
+		return fmt.Errorf("shut down api server: %w", err)
+	}
+	return nil
 }
 
 // startServer attempts one bind of the JSON API to listenAddr and reports
@@ -256,6 +328,10 @@ func (s *apiService) bindLocked(listenAddr string) *pb.EventAccountJsonApiStatus
 			V2JSON: openapiV2JSON,
 		},
 	)
+	// before Serve below: the server reads the hook without a lock
+	if s.keyUsage != nil {
+		s.srv.SetKeyUseHook(s.keyUsage.Touch)
+	}
 
 	// httpSrv is captured by the goroutine below instead of read back off
 	// s.httpSrv: bindLocked returns (and the caller releases s.lock) before
