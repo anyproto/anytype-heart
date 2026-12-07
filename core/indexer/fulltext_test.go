@@ -93,10 +93,6 @@ func newFixture(t *testing.T) *fixture {
 	techSpaceIdProvider := mock_spacesyncstatus.NewMockSpaceIdGetter(t)
 	techSpaceIdProvider.EXPECT().TechSpaceId().Return("").Maybe()
 	runCtx, cancel := context.WithCancel(ctx)
-	// registered after the store fixture so it fires first on cleanup: reindex
-	// passes still queued on the limiter exit instead of running against the
-	// closed store and finished mocks
-	t.Cleanup(cancel)
 
 	chatRepo := chatrepository.New()
 	require.NoError(t, chatRepo.Init(testApp))
@@ -120,6 +116,11 @@ func newFixture(t *testing.T) *fixture {
 		techSpaceIdProvider: techSpaceIdProvider,
 		spaces:              make(map[string]struct{}),
 	}
+
+	// registered after the store fixture and the mocks so it runs first on cleanup: the background
+	// reindex passes stop and are waited for instead of running against the closed store and
+	// finished mocks
+	t.Cleanup(indxr.stopBackground)
 
 	indexerFx := &fixture{
 		indexer:               indxr,

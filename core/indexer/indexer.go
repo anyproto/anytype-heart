@@ -96,6 +96,12 @@ type indexer struct {
 	spacesLock          sync.RWMutex
 
 	ftConsistencyCheckDone atomic.Bool
+
+	// background is the work the indexer runs in its own goroutines; it uses the object store,
+	// which closes after the indexer, so Close stops it and waits for it
+	background       sync.WaitGroup
+	backgroundMu     sync.Mutex
+	backgroundClosed bool
 }
 
 func (i *indexer) Init(a *app.App) (err error) {
@@ -171,12 +177,39 @@ func (i *indexer) Close(ctx context.Context) (err error) {
 		delete(i.spaceIndexers, spaceId)
 	}
 	i.lock.Unlock()
-	if i.runCtxCancel != nil {
-		i.runCtxCancel()
+	i.stopBackground()
+	// nil when the full-text indexer was not started
+	if i.ftQueueFinished != nil {
 		// we need to wait for the ftQueue processing to be finished gracefully. Because we may be in the middle of badger transaction
 		<-i.ftQueueFinished
 	}
 	return nil
+}
+
+// goBackground runs f in its own goroutine, unless the indexer is closing. f must return soon
+// after the run context is canceled
+func (i *indexer) goBackground(f func()) {
+	i.backgroundMu.Lock()
+	defer i.backgroundMu.Unlock()
+	if i.backgroundClosed {
+		return
+	}
+	i.background.Add(1)
+	go func() {
+		defer i.background.Done()
+		f()
+	}()
+}
+
+// stopBackground cancels the run context and waits for the background work
+func (i *indexer) stopBackground() {
+	i.backgroundMu.Lock()
+	i.backgroundClosed = true
+	i.backgroundMu.Unlock()
+	if i.runCtxCancel != nil {
+		i.runCtxCancel()
+	}
+	i.background.Wait()
 }
 
 func (i *indexer) RemoveAclIndexes(spaceId string) (err error) {

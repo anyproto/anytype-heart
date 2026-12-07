@@ -537,6 +537,98 @@ func TestReindex_addSyncRelations(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, got2.Has(bundle.RelationKeySyncStatus), "id cached mid-run is skipped")
 	})
+
+	t.Run("stops between batches once the indexer is closing", func(t *testing.T) {
+		// given: two single-id batches; the indexer starts closing during the first
+		old := addSyncDetailsBatchSize
+		addSyncDetailsBatchSize = 1
+		t.Cleanup(func() { addSyncDetailsBatchSize = old })
+
+		fx := newFixture(t)
+		fx.config.NetworkMode = pb.RpcAccount_DefaultConfig
+		fx.objectStore.AddObjects(t, spaceId1, []objectstore.TestObject{
+			{bundle.RelationKeyId: domain.String("1"), bundle.RelationKeyName: domain.String("a")},
+			{bundle.RelationKeyId: domain.String("2"), bundle.RelationKeyName: domain.String("b")},
+		})
+		space1 := mock_space.NewMockSpace(t)
+		space1.EXPECT().Id().Return(spaceId1)
+		var batches int
+		space1.EXPECT().FilterNotExists(mock.Anything).RunAndReturn(func(ids []string) []string {
+			batches++
+			fx.runCtxCancel()
+			return ids
+		})
+
+		// when
+		fx.addSyncDetails(space1)
+
+		// then: the batch in progress is written, the next is left for the next start
+		assert.Equal(t, 1, batches)
+		written := 0
+		for _, id := range []string{"1", "2"} {
+			got, err := fx.objectStore.GetDetails(spaceId1, id)
+			require.NoError(t, err)
+			if got.Has(bundle.RelationKeySyncStatus) {
+				written++
+			}
+		}
+		assert.Equal(t, 1, written)
+	})
+}
+
+func TestIndexerClose(t *testing.T) {
+	t.Run("waits for the background work, and starts none after", func(t *testing.T) {
+		// given: background work that runs until released
+		runCtx, cancel := context.WithCancel(context.Background())
+		i := &indexer{runCtx: runCtx, runCtxCancel: cancel}
+		running := make(chan struct{})
+		release := make(chan struct{})
+		i.goBackground(func() {
+			close(running)
+			<-release
+		})
+		<-running
+
+		// when
+		closed := make(chan struct{})
+		go func() {
+			assert.NoError(t, i.Close(context.Background()))
+			close(closed)
+		}()
+
+		// then: the run context is canceled, and Close waits for the work to end
+		select {
+		case <-closed:
+			t.Fatal("closed while background work runs")
+		case <-time.After(50 * time.Millisecond):
+		}
+		assert.ErrorIs(t, runCtx.Err(), context.Canceled)
+		close(release)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("close did not return")
+		}
+		i.goBackground(func() { t.Error("background work started after Close") })
+	})
+
+	t.Run("close when the full-text indexer was not started", func(t *testing.T) {
+		// given
+		runCtx, cancel := context.WithCancel(context.Background())
+		i := &indexer{runCtx: runCtx, runCtxCancel: cancel}
+
+		// when
+		closed := make(chan error, 1)
+		go func() { closed <- i.Close(context.Background()) }()
+
+		// then
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("close did not return")
+		}
+	})
 }
 
 func (fx *fixture) queryDeletedObjectIds(t *testing.T, spaceId string) []string {
