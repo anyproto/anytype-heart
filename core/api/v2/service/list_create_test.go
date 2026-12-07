@@ -142,6 +142,66 @@ func TestV2CreateQuery(t *testing.T) {
 		assert.Equal(t, "/views/0/cover_property", apiErr.Issues[0].Path)
 	})
 
+	t.Run("a gallery's cover and a calendar's end may name a live property the type does not list", func(t *testing.T) {
+		// given: two properties of the space's own that type "chore" does not list
+		fx := setup(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-artwork"),
+			bundle.RelationKeyRelationKey:    domain.String("artwork"),
+			bundle.RelationKeyName:           domain.String("Artwork"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_file)),
+		})
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("rel-finish"),
+			bundle.RelationKeyRelationKey:    domain.String("finish"),
+			bundle.RelationKeyName:           domain.String("Finish"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_date)),
+		})
+		captured := fx.expectCreate("newSet")
+		fx.expectEtagRead("newSet")
+		wantCover := []string{"artwork", ""}
+		wantEnd := []string{"", "finish"}
+
+		// when
+		_, err := fx.CreateQuery(context.Background(), testSpaceId, v2model.CreateQueryRequest{
+			Name: "Chore cards",
+			Type: "chore",
+			Views: json.RawMessage(`[{"name":"Cards","type":"gallery","cover_property":"artwork"},` +
+				`{"name":"Plan","type":"calendar","end_property":"finish"}]`),
+		}, false, true)
+
+		// then
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		dv := (*captured).Blocks[1].GetDataview()
+		require.NotNil(t, dv)
+		var gotCover, gotEnd []string
+		for _, view := range dv.Views {
+			gotCover = append(gotCover, view.CoverRelationKey)
+			gotEnd = append(gotEnd, view.EndRelationKey)
+		}
+		assert.Equal(t, wantCover, gotCover)
+		assert.Equal(t, wantEnd, gotEnd)
+	})
+
+	t.Run("a view's cover naming a built-in property the space does not have is refused", func(t *testing.T) {
+		// given: the built-in Picture is not in the space
+		fx := setup(t)
+
+		// when
+		_, err := fx.CreateQuery(context.Background(), testSpaceId, v2model.CreateQueryRequest{
+			Name:  "Chore cards",
+			Type:  "chore",
+			Views: json.RawMessage(`[{"name":"Cards","type":"gallery","cover_property":"picture"}]`),
+		}, false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+		require.NotEmpty(t, apiErr.Issues)
+		assert.Equal(t, "/views/0/cover_property", apiErr.Issues[0].Path)
+	})
+
 	t.Run("filter naming a property the type lacks lists the actual keys (R9)", func(t *testing.T) {
 		// given
 		fx := setup(t)

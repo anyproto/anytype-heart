@@ -905,6 +905,37 @@ func TestV2AbsentBuiltInInLinkCardsAndCells(t *testing.T) {
 		assert.Equal(t, want, got)
 	})
 
+	t.Run("a link card showing a name two properties answer to is refused before any option is written", func(t *testing.T) {
+		// given: two properties named "Stage", and a select the document
+		// would mint an option on. No create and no option expectation.
+		fx := newV2Fixture(t)
+		fx.addSelectProperty(t)
+		for _, stage := range []struct{ id, key, slug string }{
+			{"rel-stage-one", "6a8f2c1d9e4b7a3f5c2d8ef1", "stage_plan"},
+			{"rel-stage-two", "6a8f2c1d9e4b7a3f5c2d8ef2", "stage_build"},
+		} {
+			fx.addRelation(t, testSpaceId, objectstore.TestObject{
+				bundle.RelationKeyId:             domain.String(stage.id),
+				bundle.RelationKeyRelationKey:    domain.String(stage.key),
+				bundle.RelationKeyApiObjectKey:   domain.String(stage.slug),
+				bundle.RelationKeyName:           domain.String("Stage"),
+				bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_longtext)),
+			})
+		}
+
+		// when
+		_, err := fx.CreateObject(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","type":"page","properties":{"name":"Doc","severity":"Brand new"},"blocks":[{"type":"link","object_id":"obj2","properties":["name","Stage"]}]}`), false, true)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/blocks/0/properties/1", apiErr.Issues[0].Path)
+		fx.mwMock.AssertNotCalled(t, "ObjectCreateRelationOption", mock.Anything, mock.Anything)
+	})
+
 	t.Run("a cell sent back with the reference it already holds is written", func(t *testing.T) {
 		// given: the cell holds a paragraph and a property block on a built-in
 		// the space does not have (any more)

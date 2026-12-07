@@ -163,7 +163,13 @@ func (b *blockKeys) checkLinkProperties(block map[string]any, path string) error
 			continue
 		}
 		entry, resolved, ambiguous := b.s.resolvePropertyInputIn(key, kc.entries, kc.scope)
-		if len(ambiguous) > 0 || !resolved {
+		if len(ambiguous) > 0 {
+			// refused here, before the import writes a single option: the
+			// importer refuses the card too, but only after it has created
+			// the options the request's values ask for
+			return ambiguousKeyError("property key", key, fmt.Sprintf("%s/properties/%d", path, j), ambiguous)
+		}
+		if !resolved {
 			continue
 		}
 		if entry.Id != "" {

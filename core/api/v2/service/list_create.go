@@ -397,6 +397,11 @@ type viewKeyRef struct {
 	key     string
 	spelled string
 	path    string
+	// anyLive marks a slot that takes any live property of the space, listed
+	// on the type or not: a gallery's cover and a calendar's end, which
+	// develop never checked against the type. Only a property the space does
+	// not have is refused there.
+	anyLive bool
 }
 
 // filterNodeProbe decodes the §6.2 filter tree just deep enough to collect
@@ -468,12 +473,12 @@ func collectViewPropertyKeys(req v2model.CreateQueryRequest, canon func(string) 
 			if view.GroupBy != "" {
 				refs = append(refs, viewKeyRef{key: canon(view.GroupBy), spelled: view.GroupBy, path: prefix + "/group_by"})
 			}
-			// a board's cover and a timeline's end are property slots too
+			// a gallery's cover and a calendar's end are property slots too
 			if view.CoverProperty != "" && view.CoverProperty != viewCoverFromObject {
-				refs = append(refs, viewKeyRef{key: canon(view.CoverProperty), spelled: view.CoverProperty, path: prefix + "/cover_property"})
+				refs = append(refs, viewKeyRef{key: canon(view.CoverProperty), spelled: view.CoverProperty, path: prefix + "/cover_property", anyLive: true})
 			}
 			if view.EndProperty != "" {
-				refs = append(refs, viewKeyRef{key: canon(view.EndProperty), spelled: view.EndProperty, path: prefix + "/end_property"})
+				refs = append(refs, viewKeyRef{key: canon(view.EndProperty), spelled: view.EndProperty, path: prefix + "/end_property", anyLive: true})
 			}
 			for j, sort := range view.Sorts {
 				if sort.Property != "" {
@@ -568,6 +573,9 @@ func (s *Service) validateViewKeys(ctx context.Context, spaceId, typeId, typeKey
 					continue
 				}
 			}
+			continue
+		}
+		if ref.anyLive && propertyKeyInstalledIn(entries, ref.key) {
 			continue
 		}
 		if ref.key == "type" {
