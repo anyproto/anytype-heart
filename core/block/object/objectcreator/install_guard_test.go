@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -207,6 +208,53 @@ func TestInstallBundledObjects_RefusesHeldProperty(t *testing.T) {
 		f.assertNothingWritten(t)
 	})
 
+	t.Run("a live built-in created under the api key is a holder", func(t *testing.T) {
+		// given: Genre was created with the api key author, which was free then
+		f := newInstallGuardFixture(t)
+		genre := liveBundledProperty(bundle.RelationKeyGenre)
+		genre[bundle.RelationKeyApiObjectKey] = domain.String("author")
+		genre[bundle.RelationKeyName] = domain.String("Genre")
+		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{genre})
+		want := &domain.BundledPropertyKeyHeldError{
+			Key:        bundle.RelationKeyAuthor,
+			HolderId:   bundle.RelationKeyGenre.URL(),
+			HolderKey:  bundle.RelationKeyGenre.String(),
+			HolderName: "Genre",
+		}
+
+		// when
+		_, _, err := f.creator.InstallBundledObjects(context.Background(), f.spc, []string{bundle.RelationKeyAuthor.BundledURL()})
+
+		// then
+		var got *domain.BundledPropertyKeyHeldError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, want, got)
+		f.assertNothingWritten(t)
+	})
+
+	t.Run("the api key the mint stores for the built-in is checked too", func(t *testing.T) {
+		// given: `_score` is stored with the api key `score`, which the
+		// space's own Score holds
+		f := newInstallGuardFixture(t)
+		key := domain.RelationKey("_score")
+		require.True(t, bundle.HasRelation(key))
+		require.Equal(t, "score", bundle.MintApiSlug(key.String()))
+		require.NotEqual(t, "score", bundle.ApiSlug(key.String()))
+		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{
+			ownProperty("own", "68b1c0aa4e1f0d0011223344", "score", "Score"),
+		})
+
+		// when
+		_, _, err := f.creator.InstallBundledObjects(context.Background(), f.spc, []string{key.BundledURL()})
+
+		// then
+		var got *domain.BundledPropertyKeyHeldError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, key, got.Key)
+		assert.Equal(t, "own", got.HolderId)
+		f.assertNothingWritten(t)
+	})
+
 	t.Run("an uninstalled built-in is not brought back over the holder", func(t *testing.T) {
 		// given: the built-in was removed, then the space's own took the key
 		f := newInstallGuardFixture(t)
@@ -293,11 +341,14 @@ func TestInstallBundledObjects_AllowedInstalls(t *testing.T) {
 	})
 
 	t.Run("import and restore bring an archived built-in back under its own id over a holder", func(t *testing.T) {
-		// given: the built-in Author was archived, then the space's own took the key
+		// given: the built-in Author was renamed and archived, then the
+		// space's own took the key
 		f := newInstallGuardFixture(t)
 		key := bundle.RelationKeyAuthor
 		archived := liveBundledProperty(key)
 		archived[bundle.RelationKeyIsArchived] = domain.Bool(true)
+		archived[bundle.RelationKeyIsUninstalled] = domain.Bool(true)
+		archived[bundle.RelationKeyName] = domain.String("Renamed before the bin")
 		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{
 			archived,
 			ownProperty("own", "68b1c0aa4e1f0d0011223344", "author", "Author"),
@@ -309,29 +360,34 @@ func TestInstallBundledObjects_AllowedInstalls(t *testing.T) {
 		f.spc.EXPECT().Do(key.URL(), mock.Anything).RunAndReturn(func(_ string, apply func(smartblock.SmartBlock) error) error {
 			return apply(existing)
 		}).Once()
-		var unarchived []string
+		// the index of this fixture does not follow the object, so the install
+		// loop still sees no live row and tries to create the tree that exists
+		f.spc.EXPECT().DeriveTreeObject(mock.Anything, mock.Anything).Return(nil, treestorage.ErrTreeExists).Once()
+		type unarchive struct {
+			id         string
+			isArchived bool
+		}
+		var unarchived []unarchive
 		f.creator.archiver = archiverStub(func(_ session.Context, _ context.Context, id string, isArchived bool, _ bool) error {
-			assert.False(t, isArchived)
-			unarchived = append(unarchived, id)
-			// the archive service updates the index, as it does in the app
-			f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{liveBundledProperty(key)})
+			unarchived = append(unarchived, unarchive{id: id, isArchived: isArchived})
 			return nil
 		})
 		ctx := domain.WithBundledInstallPolicy(context.Background(), domain.KeepBundledIdentity)
-		want := []string{key.URL()}
+		wantIds := []string{key.URL()}
+		wantUnarchived := []unarchive{{id: key.URL(), isArchived: false}}
 
 		// when
-		ids, objects, err := f.creator.InstallBundledObjects(ctx, f.spc, []string{key.BundledURL()})
+		ids, _, err := f.creator.InstallBundledObjects(ctx, f.spc, []string{key.BundledURL()})
 
-		// then: the original derived object is reinstalled, nothing new is created
+		// then: the original derived object carries the built-in definition again
 		require.NoError(t, err)
-		assert.Equal(t, want, ids)
-		assert.Equal(t, want, unarchived)
-		require.Len(t, objects, 1)
-		assert.Equal(t, key.String(), objects[0].GetString(bundle.RelationKeyRelationKey))
-		assert.Equal(t, key.BundledURL(), objects[0].GetString(bundle.RelationKeySourceObject))
-		assert.False(t, objects[0].GetBool(bundle.RelationKeyIsUninstalled))
-		f.spc.AssertNotCalled(t, "DeriveTreeObject", mock.Anything, mock.Anything)
+		assert.Equal(t, wantIds, ids)
+		assert.Equal(t, wantUnarchived, unarchived)
+		got := existing.CombinedDetails()
+		assert.Equal(t, bundle.MustGetRelation(key).Name, got.GetString(bundle.RelationKeyName))
+		assert.Equal(t, key.String(), got.GetString(bundle.RelationKeyRelationKey))
+		assert.Equal(t, key.BundledURL(), got.GetString(bundle.RelationKeySourceObject))
+		assert.False(t, got.GetBool(bundle.RelationKeyIsUninstalled))
 	})
 
 	t.Run("a built-in that keeps its key everywhere is guarded like any other", func(t *testing.T) {
@@ -416,6 +472,47 @@ func TestCreateRelation_BundledKey(t *testing.T) {
 		var got *domain.BundledPropertyKeyHeldError
 		require.ErrorAs(t, err, &got)
 		assert.Equal(t, want, got)
+		f.assertNothingWritten(t)
+	})
+
+	t.Run("creating under a built-in key whose api key a live built-in was created with is refused", func(t *testing.T) {
+		// given: Genre was created with the api key author
+		f := newInstallGuardFixture(t)
+		genre := liveBundledProperty(bundle.RelationKeyGenre)
+		genre[bundle.RelationKeyApiObjectKey] = domain.String("author")
+		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{genre})
+
+		// when
+		_, _, err := f.service.CreateObject(context.Background(), apiKeySpaceId, CreateObjectRequest{
+			ObjectTypeKey: bundle.TypeKeyRelation,
+			Details:       bundledDetails(bundle.RelationKeyAuthor),
+		})
+
+		// then
+		var got *domain.BundledPropertyKeyHeldError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, bundle.RelationKeyAuthor, got.Key)
+		assert.Equal(t, bundle.RelationKeyGenre.String(), got.HolderKey)
+		f.assertNothingWritten(t)
+	})
+
+	t.Run("creating under a built-in key with the derived api key of a live built-in is refused", func(t *testing.T) {
+		// given: the live Due date stores no api key and answers to due_date
+		f := newInstallGuardFixture(t)
+		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{liveBundledProperty(bundle.RelationKeyDueDate)})
+		details := bundledDetails(bundle.RelationKeyGenre)
+		details.SetString(bundle.RelationKeyApiObjectKey, "due_date")
+
+		// when
+		_, _, err := f.service.CreateObject(context.Background(), apiKeySpaceId, CreateObjectRequest{
+			ObjectTypeKey: bundle.TypeKeyRelation,
+			Details:       details,
+		})
+
+		// then
+		var got *domain.BundledPropertyKeyHeldError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, bundle.RelationKeyDueDate.String(), got.HolderKey)
 		f.assertNothingWritten(t)
 	})
 
@@ -584,30 +681,52 @@ func TestCreateObjectType_HeldBuiltInProperties(t *testing.T) {
 		assert.Equal(t, wantFeatured, types[0].Details().GetStringList(bundle.RelationKeyRecommendedFeaturedRelations))
 	})
 
-	t.Run("a held built-in the caller named is refused and no type is created", func(t *testing.T) {
-		// given
-		f := newInstallGuardFixture(t)
-		f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{
-			ownProperty("ownAuthor", "68b1c0aa4e1f0d0011223355", "author", "Author"),
+	for _, list := range recommendedRelationLists {
+		t.Run("a held built-in the caller named in "+list.String()+" is refused and no type is created", func(t *testing.T) {
+			// given
+			f := newInstallGuardFixture(t)
+			f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{
+				ownProperty("ownAuthor", "68b1c0aa4e1f0d0011223355", "author", "Author"),
+			})
+			details := newTypeDetails()
+			details.SetStringList(list, []string{bundle.RelationKeyAuthor.BundledURL()})
+			want := &domain.BundledPropertyKeyHeldError{
+				Key:        bundle.RelationKeyAuthor,
+				HolderId:   "ownAuthor",
+				HolderKey:  "68b1c0aa4e1f0d0011223355",
+				HolderName: "Author",
+			}
+
+			// when
+			err := createType(context.Background(), f, details)
+
+			// then
+			var got *domain.BundledPropertyKeyHeldError
+			require.ErrorAs(t, err, &got)
+			assert.Equal(t, want, got)
+			f.assertNothingWritten(t)
 		})
-		details := newTypeDetails()
-		details.SetStringList(bundle.RelationKeyRecommendedRelations, []string{bundle.RelationKeyAuthor.BundledURL()})
-		want := &domain.BundledPropertyKeyHeldError{
-			Key:        bundle.RelationKeyAuthor,
-			HolderId:   "ownAuthor",
-			HolderKey:  "68b1c0aa4e1f0d0011223355",
-			HolderName: "Author",
-		}
 
-		// when
-		err := createType(context.Background(), f, details)
+		t.Run("a held built-in named in "+list.String()+" is refused when the regular list starts with an id of the space", func(t *testing.T) {
+			// given: lists the fill would take as already filled
+			f := newInstallGuardFixture(t)
+			f.objectStore.AddObjects(t, apiKeySpaceId, []objectstore.TestObject{
+				ownProperty("ownAuthor", "68b1c0aa4e1f0d0011223355", "author", "Author"),
+			})
+			details := newTypeDetails()
+			details.SetStringList(bundle.RelationKeyRecommendedRelations, []string{"bafyOwnPropertyObjectId"})
+			details.SetStringList(list, append(details.GetStringList(list), bundle.RelationKeyAuthor.BundledURL()))
 
-		// then
-		var got *domain.BundledPropertyKeyHeldError
-		require.ErrorAs(t, err, &got)
-		assert.Equal(t, want, got)
-		f.assertNothingWritten(t)
-	})
+			// when
+			err := createType(context.Background(), f, details)
+
+			// then
+			var got *domain.BundledPropertyKeyHeldError
+			require.ErrorAs(t, err, &got)
+			assert.Equal(t, bundle.RelationKeyAuthor, got.Key)
+			f.assertNothingWritten(t)
+		})
+	}
 
 	t.Run("a held built-in the caller named is refused even when it is also a default", func(t *testing.T) {
 		// given
@@ -625,6 +744,21 @@ func TestCreateObjectType_HeldBuiltInProperties(t *testing.T) {
 		assert.Equal(t, bundle.RelationKeyTag, got.Key)
 		assert.Equal(t, "ownTag", got.HolderId)
 		f.assertNothingWritten(t)
+	})
+
+	t.Run("a free built-in the caller named is installed", func(t *testing.T) {
+		// given
+		f := newInstallGuardFixture(t)
+		f.expectWrites()
+		details := newTypeDetails()
+		details.SetStringList(bundle.RelationKeyRecommendedRelations, []string{bundle.RelationKeyAuthor.BundledURL()})
+
+		// when
+		err := createType(context.Background(), f, details)
+
+		// then
+		require.NoError(t, err)
+		assert.Contains(t, f.createdRelationKeys(), bundle.RelationKeyAuthor.String())
 	})
 
 	t.Run("import and restore keep a held default and install it", func(t *testing.T) {
@@ -664,4 +798,19 @@ func TestCreateObjectType_HeldBuiltInProperties(t *testing.T) {
 		assert.Empty(t, f.createdRelationKeys())
 		assert.Equal(t, wantRecommended, f.created[0].Details().GetStringList(bundle.RelationKeyRecommendedRelations))
 	})
+}
+
+// The guard takes any other live row answering to one of a built-in's
+// spellings as a holder, a built-in's row included. That is only right while
+// no two built-ins share a spelling.
+func TestBundledPropertySpellingsAreDistinct(t *testing.T) {
+	owner := map[string]domain.RelationKey{}
+	for _, key := range bundle.ListRelationsKeys() {
+		for _, spelling := range bundledPropertySpellings(key) {
+			if other, ok := owner[spelling]; ok && other != key {
+				t.Errorf("built-in properties %q and %q both answer to %q", other, key, spelling)
+			}
+			owner[spelling] = key
+		}
+	}
 }

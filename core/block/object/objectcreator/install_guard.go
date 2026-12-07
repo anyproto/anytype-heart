@@ -122,11 +122,66 @@ func (s *service) checkBundledPropertyKeysFree(spaceId string, keys []domain.Rel
 	return nil
 }
 
+// propertyHolders is the space's live properties by every key they answer
+// to: the stored key and the stored api key of each row, a built-in's
+// included, since a built-in can be created under an api key of the
+// caller's.
+type propertyHolders struct {
+	live    map[string]struct{}          // stored keys of the live rows
+	answers map[string][]*domain.Details // key or api key -> rows answering to it
+}
+
+func (s *service) loadPropertyHolders(spaceId string) (*propertyHolders, error) {
+	records, err := s.liveApiKeyRecords(spaceId, apiKeyKindRelation)
+	if err != nil {
+		return nil, fmt.Errorf("read property keys: %w", err)
+	}
+	h := &propertyHolders{
+		live:    make(map[string]struct{}, len(records)),
+		answers: make(map[string][]*domain.Details, len(records)),
+	}
+	for _, record := range records {
+		stored := record.Details.GetString(bundle.RelationKeyRelationKey)
+		if stored == "" {
+			continue
+		}
+		h.live[stored] = struct{}{}
+		h.answers[stored] = append(h.answers[stored], record.Details)
+		if apiKey := record.Details.GetString(bundle.RelationKeyApiObjectKey); apiKey != "" && apiKey != stored {
+			h.answers[apiKey] = append(h.answers[apiKey], record.Details)
+		}
+	}
+	return h, nil
+}
+
+// holderOf returns a live property other than key's own row that answers to
+// one of names.
+func (h *propertyHolders) holderOf(key domain.RelationKey, names ...string) *domain.Details {
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		for _, row := range h.answers[name] {
+			if row.GetString(bundle.RelationKeyRelationKey) != key.String() {
+				return row
+			}
+		}
+	}
+	return nil
+}
+
+// bundledPropertySpellings are the keys a built-in property answers to once
+// installed: its key, its derived api key, and the api key the mint stores
+// with it (they differ for a key the api grammar does not admit as it is).
+func bundledPropertySpellings(key domain.RelationKey) []string {
+	return []string{key.String(), bundle.ApiSlug(key.String()), bundle.MintApiSlug(key.String())}
+}
+
 // heldBundledProperties returns a refusal for each of keys that is a built-in
-// property not live in the space while a live property of the space's own
-// holds its key or api key. Every built-in is checked: a system or hidden one
-// never gives its key up at mint time, but a row written before that check,
-// or by a raw details write, can still answer to it.
+// property not live in the space while another live property answers to one
+// of its spellings. Every built-in is checked: a system or hidden one never
+// gives its key up at mint time, but a row written before that check, or by a
+// raw details write, can still answer to it.
 func (s *service) heldBundledProperties(spaceId string, keys []domain.RelationKey) ([]*domain.BundledPropertyKeyHeldError, error) {
 	var candidates []domain.RelationKey
 	for _, key := range keys {
@@ -137,38 +192,17 @@ func (s *service) heldBundledProperties(spaceId string, keys []domain.RelationKe
 	if len(candidates) == 0 {
 		return nil, nil
 	}
-	records, err := s.liveApiKeyRecords(spaceId, apiKeyKindRelation)
+	holders, err := s.loadPropertyHolders(spaceId)
 	if err != nil {
-		return nil, fmt.Errorf("read property keys: %w", err)
-	}
-	live := make(map[string]struct{}, len(records))
-	holders := make(map[string]*domain.Details)
-	for _, record := range records {
-		stored := record.Details.GetString(bundle.RelationKeyRelationKey)
-		if stored == "" {
-			continue
-		}
-		live[stored] = struct{}{}
-		if bundle.HasRelation(domain.RelationKey(stored)) {
-			// a built-in holds only its own key
-			continue
-		}
-		for _, name := range []string{stored, record.Details.GetString(bundle.RelationKeyApiObjectKey)} {
-			if _, ok := holders[name]; name != "" && !ok {
-				holders[name] = record.Details
-			}
-		}
+		return nil, fmt.Errorf("load property holders: %w", err)
 	}
 	var held []*domain.BundledPropertyKeyHeldError
 	for _, key := range candidates {
-		if _, ok := live[key.String()]; ok {
+		if _, ok := holders.live[key.String()]; ok {
 			continue
 		}
-		for _, name := range []string{key.String(), bundle.ApiSlug(key.String())} {
-			if holder, ok := holders[name]; ok {
-				held = append(held, heldBy(key, holder))
-				break
-			}
+		if holder := holders.holderOf(key, bundledPropertySpellings(key)...); holder != nil {
+			held = append(held, heldBy(key, holder))
 		}
 	}
 	return held, nil
@@ -188,37 +222,47 @@ func heldBy(key domain.RelationKey, holder *domain.Details) *domain.BundledPrope
 // built-in's api key is derived and skips the mint's uniqueness check
 // (apikey.go), so a caller-supplied one would otherwise be written as it is.
 func (s *service) checkBundledPropertyApiKeyFree(spaceId string, key domain.RelationKey, apiKey string) error {
-	if apiKey == "" || apiKey == key.String() || apiKey == bundle.ApiSlug(key.String()) {
+	if apiKey == "" || slices.Contains(bundledPropertySpellings(key), apiKey) {
 		return nil
 	}
-	records, err := s.liveApiKeyRecords(spaceId, apiKeyKindRelation)
+	holders, err := s.loadPropertyHolders(spaceId)
 	if err != nil {
-		return fmt.Errorf("read property keys: %w", err)
+		return fmt.Errorf("load property holders: %w", err)
 	}
-	for _, record := range records {
-		stored := record.Details.GetString(bundle.RelationKeyRelationKey)
-		if stored == "" || stored == key.String() {
-			continue
-		}
-		answers := stored == apiKey || record.Details.GetString(bundle.RelationKeyApiObjectKey) == apiKey ||
-			(bundle.HasRelation(domain.RelationKey(stored)) && bundle.ApiSlug(stored) == apiKey)
-		if answers {
-			return heldBy(key, record.Details)
+	if holder := holders.holderOf(key, apiKey); holder != nil {
+		return heldBy(key, holder)
+	}
+	// a live built-in answers to its derived api key whether or not its row
+	// stores one
+	if other, ok := bundle.RelationKeyByApiSlug(apiKey); ok && other != key {
+		if rows := holders.answers[other.String()]; len(rows) > 0 {
+			return heldBy(key, rows[0])
 		}
 	}
 	return nil
 }
 
-// explicitRecommendedRelations is the set of built-in properties the caller of
-// a type creation named itself, read off the four lists as they were sent:
-// after relationutils.FillRecommendedRelations an explicit entry and a
-// default one look the same.
-func explicitRecommendedRelations(details *domain.Details) map[domain.RelationKey]struct{} {
+// explicitRecommendedRelations are the built-in properties the caller of a
+// type creation named itself by their built-in ids, read off the four lists
+// as they were sent: relationutils.FillRecommendedRelations reads only the
+// regular list, overwrites the others, and skips a list that starts with an
+// id of the space, so afterwards an explicit entry is either gone or looks
+// like a default.
+func explicitRecommendedRelations(details *domain.Details) []domain.RelationKey {
+	var keys []domain.RelationKey
+	for key := range explicitRecommendedRelationSet(details) {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func explicitRecommendedRelationSet(details *domain.Details) map[domain.RelationKey]struct{} {
 	explicit := map[domain.RelationKey]struct{}{}
 	for _, list := range recommendedRelationLists {
 		for _, id := range details.GetStringList(list) {
-			if key, err := bundle.RelationKeyFromID(id); err == nil {
-				explicit[key] = struct{}{}
+			if strings.HasPrefix(id, addr.BundledRelationURLPrefix) {
+				explicit[domain.RelationKey(strings.TrimPrefix(id, addr.BundledRelationURLPrefix))] = struct{}{}
 			}
 		}
 	}
@@ -233,14 +277,13 @@ var recommendedRelationLists = []domain.RelationKey{
 }
 
 // dropHeldRecommendedRelations removes from a new type's property lists the
-// built-in properties the guard would refuse to install, when they are there
-// only as defaults: a default nobody asked for neither fails the type's
-// creation nor installs a built-in over the space's own property. A held
-// built-in the caller named (explicit) stays, and the install that follows
-// refuses it. It returns the keys left to install.
+// built-in properties the guard would refuse to install. By the time it runs
+// the ones the caller named have been checked (createObjectType), so what is
+// held here is a default: a default nobody asked for neither fails the
+// type's creation nor installs a built-in over another property. It returns
+// the keys left to install.
 func (s *service) dropHeldRecommendedRelations(
-	ctx context.Context, space clientspace.Space, object *domain.Details,
-	keys []domain.RelationKey, explicit map[domain.RelationKey]struct{},
+	ctx context.Context, space clientspace.Space, object *domain.Details, keys []domain.RelationKey,
 ) ([]domain.RelationKey, error) {
 	if skipBundledInstallGuard(ctx) {
 		return keys, nil
@@ -252,9 +295,6 @@ func (s *service) dropHeldRecommendedRelations(
 	heldKeys := make(map[domain.RelationKey]struct{}, len(held))
 	heldIds := make(map[string]struct{}, len(held))
 	for _, h := range held {
-		if _, ok := explicit[h.Key]; ok {
-			continue
-		}
 		id, err := space.GetRelationIdByKey(ctx, h.Key)
 		if err != nil {
 			return nil, fmt.Errorf("get relation id by key %s: %w", h.Key, err)
