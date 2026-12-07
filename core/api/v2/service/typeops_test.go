@@ -1376,27 +1376,53 @@ func TestV2TypeOpsCompose(t *testing.T) {
 // with the wrong format — resolvable on every device and undoable by no v2
 // call. The whole-type body refuses the same request.
 func TestV2TypeOpsBundledFormatConflict(t *testing.T) {
-	// given: audioAlbum is bundled (text) and not installed in this space
-	fx := newTypeOpsFixture(t)
-	minted := 0
-	fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
-		RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
-			minted++
-			return &pb.RpcObjectCreateRelationResponse{
-				Error:    &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
-				ObjectId: "rel-bad",
-			}
-		}).Maybe()
+	t.Run("a format that contradicts a live built-in is refused", func(t *testing.T) {
+		// given: the space has the built-in audioAlbum (text). No relation
+		// create is expected: a call fails the test.
+		fx := newTypeOpsFixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("drv-rel-audioAlbum"),
+			bundle.RelationKeyRelationKey:    domain.String("audioAlbum"),
+			bundle.RelationKeyName:           domain.String("Album"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(bundle.MustGetRelation(bundle.RelationKeyAudioAlbum).Format)),
+		})
 
-	// when: a format that contradicts the bundled one
-	_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
-		"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), true, false)
+		// when
+		_, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), true, false)
 
-	// then
-	require.Error(t, err, "a format that disagrees with the bundled one must be refused")
-	apiErr := v2Err(t, err)
-	assert.Contains(t, apiErr.Message, "format conflict")
-	assert.Zero(t, minted, "and nothing may be created on the bundled key")
+		// then
+		require.Error(t, err, "a format that disagrees with the built-in's must be refused")
+		assert.Contains(t, v2Err(t, err).Message, "format conflict")
+	})
+
+	t.Run("a built-in the space does not have is never created on the built-in key", func(t *testing.T) {
+		// given: audioAlbum is not in this space. The op declares a property
+		// of the space's own with the format it states; whatever it creates
+		// must not carry the built-in's stored key, which would install it.
+		fx := newTypeOpsFixture(t)
+		require.True(t, absentBuiltInProperty(nil, "audioAlbum"))
+		var minted []*pb.RpcObjectCreateRelationRequest
+		fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
+				minted = append(minted, req)
+				return &pb.RpcObjectCreateRelationResponse{
+					Error:    &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
+					ObjectId: "rel-own-album",
+				}
+			}).Maybe()
+
+		// when: a dry run
+		result, err := fx.UpdateType(context.Background(), testSpaceId, "plant",
+			"", opsBody(`{"op":"add_property","property":"audioAlbum","format":"number"}`), true, false)
+
+		// then
+		require.NoError(t, err)
+		assert.True(t, result.DryRun)
+		for _, req := range minted {
+			assert.Empty(t, pbtypes.GetString(req.Details, bundle.RelationKeyRelationKey.String()))
+		}
+	})
 }
 
 // TestV2TypeOpsRefusalsAreDistinguishable covers two mistakes that must not

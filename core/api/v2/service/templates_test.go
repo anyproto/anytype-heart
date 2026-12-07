@@ -609,11 +609,11 @@ func TestCreateObjectTemplateHardening(t *testing.T) {
 		assert.Equal(t, "/template", apiErr.Issues[0].Path)
 	})
 
-	t.Run("a template of another type is refused for a type this space has not installed", func(t *testing.T) {
-		// given — `task` is bundled, so it resolves as a type key while
-		// holding no store row; its id is still derivable, and it is what any
-		// template of that type carries as its target
+	t.Run("a template of another type is refused for a built-in type", func(t *testing.T) {
+		// given — the space has the built-in task, at the id any template
+		// of that type carries as its target
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addTemplateType(t)
 		fx.addMemoType(t)
 		fx.addTemplate(t, "tpl-memo", "Weekly memo", testMemoTypeId)
@@ -629,9 +629,28 @@ func TestCreateObjectTemplateHardening(t *testing.T) {
 		assert.Contains(t, apiErr.Issues[0].Message, "memo")
 	})
 
-	t.Run("a template of the derived type applies for a type this space has not installed", func(t *testing.T) {
+	t.Run("a create with a built-in type the space does not have is refused before its template is looked at", func(t *testing.T) {
+		// given — no row for task; the template exists at the derived id.
+		// No creator expectation: a create fails the test.
+		fx := newV2Fixture(t)
+		fx.addTemplateType(t)
+		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
+
+		// when
+		_, err := fx.CreateObject(context.Background(), testSpaceId,
+			[]byte(`{"type":"task","name":"Monday","template":"tpl-task"}`), false, false)
+
+		// then
+		apiErr := v2Err(t, err)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "/type", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `"task" is the built-in type "Task", which this space does not have`)
+	})
+
+	t.Run("a template of a built-in type the space has applies", func(t *testing.T) {
 		// given — the fixture derives type ids as drv-ot-<key>
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addTemplateType(t)
 		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
 		applied := fx.expectCreateWithTemplate("newObj")
@@ -1668,10 +1687,16 @@ func TestCreateObjectMarkdownTitleRoundFour(t *testing.T) {
 		assert.Empty(t, result.Warnings)
 	})
 
-	t.Run("a bundled note this space has not installed is exempt too", func(t *testing.T) {
-		// given — no store row for `note`, so the layout comes from the
-		// bundle the create is about to install
+	t.Run("the built-in note is exempt too", func(t *testing.T) {
+		// given — the space has the built-in note, whose layout has no title
 		fx := newV2Fixture(t)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                domain.String("drv-ot-note"),
+			bundle.RelationKeyUniqueKey:         domain.String("ot-note"),
+			bundle.RelationKeyApiObjectKey:      domain.String("note"),
+			bundle.RelationKeyName:              domain.String("Note"),
+			bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_note)),
+		})
 		captured := fx.expectCreate("newObj")
 		fx.expectEtagRead("newObj")
 
@@ -1806,10 +1831,10 @@ func TestCreateObjectMarkdownTitleRoundFive(t *testing.T) {
 }
 
 func TestListTemplatesAcceptsTheTypesCreateAccepts(t *testing.T) {
-	t.Run("a bundled type this space has not installed lists its templates", func(t *testing.T) {
-		// given — the create path derives the id; a listing that refused
-		// would hide templates a create would then accept
+	t.Run("a built-in type the space has lists its templates", func(t *testing.T) {
+		// given
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addTemplateType(t)
 		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
 
@@ -1821,5 +1846,38 @@ func TestListTemplatesAcceptsTheTypesCreateAccepts(t *testing.T) {
 		require.Len(t, rows, 1)
 		assert.Equal(t, "tpl-task", rows[0].Id)
 		assert.Equal(t, 1, total)
+	})
+
+	t.Run("a built-in type the space does not have is refused, as create refuses it", func(t *testing.T) {
+		// given — a template row exists at the id task would derive; the
+		// space has no task, and create with it is refused
+		fx := newV2Fixture(t)
+		fx.addTemplateType(t)
+		fx.addTemplate(t, "tpl-task", "Weekly task", "drv-ot-task")
+
+		// when
+		_, _, _, err := fx.ListTemplates(context.Background(), testSpaceId, "task", 0, 25)
+
+		// then
+		apiErr := v2Err(t, err)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+		require.Len(t, apiErr.Issues, 1)
+		assert.Equal(t, "type", apiErr.Issues[0].Path)
+		assert.Contains(t, apiErr.Issues[0].Message, `"task" is the built-in type "Task", which this space does not have`)
+	})
+
+	t.Run("a system type without a row still lists its templates", func(t *testing.T) {
+		// given — page is the system's own: every space has it, indexed or not
+		fx := newV2Fixture(t)
+		fx.addTemplateType(t)
+		fx.addTemplate(t, "tpl-page", "Weekly page", "drv-ot-page")
+
+		// when
+		rows, _, _, err := fx.ListTemplates(context.Background(), testSpaceId, "page", 0, 25)
+
+		// then
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, "tpl-page", rows[0].Id)
 	})
 }

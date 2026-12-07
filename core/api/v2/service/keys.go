@@ -562,6 +562,46 @@ func yieldedBundledProperty(key string, keyTaken map[string]bool, slugHolders ma
 	return len(slugHolders[key]) > 0 || len(slugHolders[bundle.ApiSlug(key)]) > 0
 }
 
+// dormantBundledType reports whether a built-in type is absent from this
+// space: no live row holds its key, and it is not one of the system's own
+// types (bundle.SystemTypes: the internal ones, and page, collection, set,
+// bookmark and the chat types), which every space is provisioned with and
+// cannot remove, whether or not their rows are visible or indexed yet.
+//
+// The chain below still SPELLS a dormant type (and resolvePropertyChain a
+// dormant property): a term has to reach its stored key for a removed
+// built-in to be told from an unknown one, and for a value or a column a
+// document already carries under that key to stay addressable. What a
+// dormant built-in is not is usable: every channel that would create,
+// retype, declare or list by one refuses it (refuseAbsentBuiltInType,
+// absentBuiltInProperty), and nothing installs it.
+func dormantBundledType(key string, entries []typeEntry) bool {
+	typeKey := domain.TypeKey(key)
+	if !bundle.HasObjectTypeByKey(typeKey) || bundle.IsSystemType(typeKey) {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Key == key {
+			return false
+		}
+	}
+	return true
+}
+
+// absentBuiltInProperty reports whether key is a built-in property this
+// space does not have and the API will not add: not live here, not the
+// system's own machinery, which answers in every space
+// (dormantBundledProperty), and not a spelling a property of the space's own
+// is served under.
+func absentBuiltInProperty(entries []propertyEntry, key string) bool {
+	if propertyKeyInstalledIn(entries, key) || !dormantBundledProperty(key, nil) {
+		return false
+	}
+	// a property of the space's own that took the spelling answers to it
+	_, served := servedPropertyEntry(entries, key)
+	return !served
+}
+
 // resolveTypeInput is resolvePropertyInput for the type namespace.
 func (s *Service) resolveTypeInput(spaceId, input string, entries []typeEntry) (typeEntry, bool, []string, error) {
 	for _, entry := range entries {

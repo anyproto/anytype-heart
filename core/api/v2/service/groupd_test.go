@@ -483,10 +483,35 @@ func TestV2TemplatePropertiesJudgedAgainstTarget(t *testing.T) {
 		assert.Less(t, strings.Index(issue.Message, "key aaa"), strings.Index(issue.Message, "key zzz"))
 	})
 
-	t.Run("a built-in the target lists by its derived id is on the target before its row syncs", func(t *testing.T) {
+	t.Run("a built-in the target lists by its derived id is refused until the space has its row", func(t *testing.T) {
 		// given: chore lists dueDate by the id derived from its key; this
-		// space holds no row for dueDate yet
+		// space holds no row for dueDate yet, and nothing installs one
 		fx := setup(t)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                   domain.String("type-chore"),
+			bundle.RelationKeyName:                 domain.String("Chore"),
+			bundle.RelationKeyUniqueKey:            domain.String("ot-chore"),
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-severity", "drv-rel-dueDate"}),
+		})
+
+		// when
+		_, err := fx.CreateTemplate(ctx, testSpaceId,
+			[]byte(`{"formatVersion":"2.0","template_for":"chore","properties":{"name":"Weekly","due_date":"2026-01-01"}}`), true, true)
+
+		// then
+		issue := issueAt(t, err, "/properties/due_date")
+		assert.Contains(t, issue.Message, `"due_date" is the built-in property "Due date", which this space does not have`)
+	})
+
+	t.Run("a built-in the target lists and the space has is on the target", func(t *testing.T) {
+		// given
+		fx := setup(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("drv-rel-dueDate"),
+			bundle.RelationKeyRelationKey:    domain.String("dueDate"),
+			bundle.RelationKeyName:           domain.String("Due date"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_date)),
+		})
 		fx.addType(t, testSpaceId, objectstore.TestObject{
 			bundle.RelationKeyId:                   domain.String("type-chore"),
 			bundle.RelationKeyName:                 domain.String("Chore"),
@@ -566,20 +591,18 @@ func TestV2TemplatePropertiesJudgedAgainstTarget(t *testing.T) {
 		assert.Contains(t, result.Warnings[0].Message, `is not on type "chore" — the value would be stored and served on the object`)
 	})
 
-	t.Run("a template for a type this space cannot resolve warns nothing", func(t *testing.T) {
-		// given: task is bundled, so it passes the type gate, but this space
-		// holds no row for it and so no list to judge against
+	t.Run("a template for a built-in type this space does not have is refused", func(t *testing.T) {
+		// given: task is a built-in this space has no row for, and nothing
+		// installs it. No creator expectation: a create fails the test.
 		fx := setup(t)
-		fx.expectCreate("tpl1")
-		fx.expectEtagRead("tpl1")
 
 		// when
-		result, err := fx.CreateTemplate(ctx, testSpaceId,
+		_, err := fx.CreateTemplate(ctx, testSpaceId,
 			[]byte(`{"formatVersion":"2.0","template_for":"task","properties":{"name":"Weekly","spiciness":"mild"}}`), false, true)
 
 		// then
-		require.NoError(t, err)
-		assert.Empty(t, result.Warnings)
+		issue := issueAt(t, err, "/template_for")
+		assert.Contains(t, issue.Message, `"task" is the built-in type "Task", which this space does not have`)
 	})
 
 	t.Run("a template's own system property warns nothing", func(t *testing.T) {
@@ -1235,11 +1258,19 @@ func TestV2PatchScopesFollowTheirSource(t *testing.T) {
 		})
 	}
 
-	t.Run("an option after set_type to a type the batch installs resolves on its property, creating nothing", func(t *testing.T) {
-		// given: backlog lists the space's own status, the never-installed
-		// task lists the built-in one, and only the built-in holds Ready
+	t.Run("an option after set_type resolves on the new type's property, creating nothing", func(t *testing.T) {
+		// given: backlog lists the space's own status, task lists the
+		// built-in one, and only the built-in holds Ready
 		fx := setup(t, "status")
 		statusPair(t, fx)
+		fx.addType(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:                   domain.String("drv-ot-task"),
+			bundle.RelationKeyUniqueKey:            domain.String("ot-task"),
+			bundle.RelationKeyApiObjectKey:         domain.String("task"),
+			bundle.RelationKeyName:                 domain.String("Task"),
+			bundle.RelationKeyRecommendedLayout:    domain.Int64(int64(model.ObjectType_todo)),
+			bundle.RelationKeyRecommendedRelations: domain.StringList([]string{"rel-status"}),
+		})
 		fx.addType(t, testSpaceId, objectstore.TestObject{
 			bundle.RelationKeyId:                   domain.String("type-backlog"),
 			bundle.RelationKeyUniqueKey:            domain.String("ot-backlog"),
@@ -1248,7 +1279,7 @@ func TestV2PatchScopesFollowTheirSource(t *testing.T) {
 		})
 		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(backlogRead(t), nil).Maybe()
 
-		// when: a dry run, so nothing installs task
+		// when
 		result, err := fx.PatchObject(ctx, testSpaceId, "obj1",
 			patchBody(`{"op":"set_type","type":"task"}`, `{"op":"set_properties","set":{"status":"Ready"}}`), "", true, false)
 
@@ -1378,9 +1409,10 @@ func TestV2PatchScopesFollowTheirSource(t *testing.T) {
 		assert.Equal(t, v2model.CodeEtagMismatch, v2Err(t, err).Code)
 	})
 
-	t.Run("a dry run's set_type to a built-in it does not install still judges the next property", func(t *testing.T) {
-		// given: the hours Effort is on backlog, not on the never-installed task
+	t.Run("a dry run's set_type still judges the next property against the new type", func(t *testing.T) {
+		// given: the hours Effort is on backlog, not on task
 		fx := setup(t, stageSprintKey)
+		fx.addBuiltInTask(t)
 		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(backlogRead(t), nil).Maybe()
 
 		// when
@@ -1909,10 +1941,10 @@ func TestV2TemplateKindDecides(t *testing.T) {
 		assert.Contains(t, issueAt(t, err, "/template").Message, "is not a template")
 	})
 
-	t.Run("a template for a built-in this space has not installed is listed and applies", func(t *testing.T) {
-		// given: the target rides only in the second type key, and task has
-		// no row; its id is derivable
+	t.Run("a template for a built-in type the space has is listed and applies", func(t *testing.T) {
+		// given: the target rides only in the second type key
 		fx := setup(t, shape{id: "tpl-task", sbType: model.SmartBlockType_Template, keys: []string{"ot-template", "ot-task"}, rowType: testTemplateTypeId})
+		fx.addBuiltInTask(t)
 		applied := fx.expectCreateWithTemplate("newObj")
 		fx.expectEtagRead("newObj")
 

@@ -749,9 +749,10 @@ func prefixToolError(err error, format string, a ...any) error {
 //
 // The bundled case is the one worth spelling out, and it is not rare: a
 // dozen everyday type names (Recipe, Book, Movie, Project, Contact…) are
-// reserved by the bundle and absent from every listing until something uses
-// them. The repair is the discovery: `create` with that type name installs
-// the built-in type on first use, which is what the caller wanted anyway.
+// reserved by the bundle whether or not the space has the type, and nothing
+// adds a built-in type to a space. What is reserved is the KEY; this tool
+// derives the key from the name, so here the repair is the listing of what
+// the space has and a different name for a type of the caller's own.
 func createTypeNameRepair(name string, err error) error {
 	var te *ToolError
 	if !errors.As(err, &te) || te.Status != http.StatusBadRequest {
@@ -776,8 +777,8 @@ func createTypeNameRepair(name string, err error) error {
 
 	// the bundled wording is the server's; the fallback below is correct for
 	// either case, so a reworded server message degrades rather than breaks
-	if strings.Contains(te.Text, "bundled type") {
-		te.Text += fmt.Sprintf(" — the built-in type %q already exists: use it as it is (create with type %q installs it on first use, and describe then lists its properties). Pick a different name if you need a type of your own.", name, name)
+	if strings.Contains(te.Text, "built-in type") || strings.Contains(te.Text, "bundled type") {
+		te.Text += fmt.Sprintf(" — the name %q gives the key of a built-in type, which stays reserved whether or not this space has that type: run list_types to see the types the space has, and pick a different name for a type of your own (this tool derives the key from the name).", name)
 		return te
 	}
 	te.Text += fmt.Sprintf(" — a type named %q is already in this space: run describe on it to see its properties, or pick a different name. This surface cannot rename or delete a type.", name)

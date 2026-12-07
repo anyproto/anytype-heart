@@ -536,6 +536,11 @@ func (s *Service) planAddProperty(plan *typeOpsPlan, raw json.RawMessage, opPath
 	// on the bundled key with the wrong format — derived from that key, so
 	// every device resolves it and no v2 call undoes it. The whole-type body
 	// refuses the same request one door over (validateTypePropertyFormats).
+	// A built-in the space does not have is no existing property: the op
+	// declares one of the space's own, with the format it states.
+	if resolved && absentBuiltInProperty(entries, entry.Key) {
+		resolved = false
+	}
 	if resolved && op.Format != "" && entry.Format != declared {
 		return v2model.ValidationFailed("property format conflict",
 			v2model.Issue{Path: opPath + "/format",

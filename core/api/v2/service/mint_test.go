@@ -326,36 +326,51 @@ func TestV2PropertyIdResolutionChain(t *testing.T) {
 			pbtypes.GetStringList(captured.Details, bundle.RelationKeyRecommendedFeaturedRelations.String()))
 	})
 
-	t.Run("a bundled slug installs the bundled relation, never a twin", func(t *testing.T) {
-		// chain step 3: due_date names bundled dueDate. The create RPC must
-		// carry relationKey dueDate (the derived install path — convergence
-		// is the install mechanism, §2.4-1), NOT pin due_date as a new key.
+	t.Run("a built-in the space does not have is never installed: the definition declares a property of the space's own", func(t *testing.T) {
+		// due_date names bundled dueDate, which this space does not have.
+		// The create RPC must NOT carry relationKey dueDate (that is the
+		// built-in's install): it declares a property of the space's own
+		// under the spelling, as creating one with that name does in the app.
 		fx := newV2Fixture(t)
 		var captured *pb.RpcObjectCreateRelationRequest
 		fx.mwMock.EXPECT().ObjectCreateRelation(mock.Anything, mock.Anything).
 			RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateRelationRequest) *pb.RpcObjectCreateRelationResponse {
 				captured = req
 				return &pb.RpcObjectCreateRelationResponse{
-					ObjectId: "rel-duedate", Key: "dueDate",
+					ObjectId: "rel-own-due", Key: "6a8f2c1d9e4b7a3f5c2d8e77",
+					Details: &types.Struct{Fields: map[string]*types.Value{
+						bundle.RelationKeyApiObjectKey.String(): pbtypes.String("due_date"),
+					}},
 					Error: &pb.RpcObjectCreateRelationResponseError{Code: pb.RpcObjectCreateRelationResponseError_NULL},
 				}
-			})
+			}).Once()
+		var typeReq *pb.RpcObjectCreateObjectTypeRequest
 		fx.mwMock.EXPECT().ObjectCreateObjectType(mock.Anything, mock.Anything).
-			Return(&pb.RpcObjectCreateObjectTypeResponse{
-				ObjectId: "type-y",
-				Error:    &pb.RpcObjectCreateObjectTypeResponseError{Code: pb.RpcObjectCreateObjectTypeResponseError_NULL},
+			RunAndReturn(func(ctx context.Context, req *pb.RpcObjectCreateObjectTypeRequest) *pb.RpcObjectCreateObjectTypeResponse {
+				typeReq = req
+				return &pb.RpcObjectCreateObjectTypeResponse{
+					ObjectId: "type-y",
+					Error:    &pb.RpcObjectCreateObjectTypeResponseError{Code: pb.RpcObjectCreateObjectTypeResponseError_NULL},
+				}
 			})
 		fx.expectEtagRead("type-y")
 
 		// when
-		_, err := fx.CreateType(context.Background(), testSpaceId,
-			[]byte(`{"kind":"object_type","properties":{"name":"Errand"},"type_settings":{"api_key":"errand","property_definitions":[{"property":"due_date","section":"featured"}]}}`), false, true)
+		result, err := fx.CreateType(context.Background(), testSpaceId,
+			[]byte(`{"kind":"object_type","properties":{"name":"Errand"},"type_settings":{"api_key":"errand","property_definitions":[{"property":"due_date","format":"date","section":"featured"}]}}`), false, true)
 
 		// then
 		require.NoError(t, err)
 		require.NotNil(t, captured)
-		assert.Equal(t, "dueDate", pbtypes.GetString(captured.Details, bundle.RelationKeyRelationKey.String()),
-			"the bundled derived table rewrites the slug to the bundled key so install convergence serves it")
+		assert.Empty(t, pbtypes.GetString(captured.Details, bundle.RelationKeyRelationKey.String()),
+			"no stored key is sent: a built-in key here would install the built-in")
+		assert.Equal(t, "due_date", pbtypes.GetString(captured.Details, bundle.RelationKeyApiObjectKey.String()))
+		assert.Equal(t, int64(model.RelationFormat_date), pbtypes.GetInt64(captured.Details, bundle.RelationKeyRelationFormat.String()))
+		require.NotNil(t, typeReq)
+		assert.Equal(t, []string{"rel-own-due"},
+			pbtypes.GetStringList(typeReq.Details, bundle.RelationKeyRecommendedFeaturedRelations.String()))
+		require.NotNil(t, result.Created)
+		assert.Equal(t, []v2model.PropertyRow{{Key: "due_date", Name: "Due date", Format: "date"}}, result.Created.Properties)
 	})
 
 	t.Run("an ambiguous slug fails loud, never by store order", func(t *testing.T) {
@@ -403,8 +418,14 @@ func TestV2PropertyIdResolutionChain(t *testing.T) {
 		assert.Contains(t, apiErr.Issues[0].Message, `"select"`)
 	})
 
-	t.Run("a declared format conflicting with a bundled property is a loud 400", func(t *testing.T) {
+	t.Run("a declared format conflicting with a live built-in property is a loud 400", func(t *testing.T) {
 		fx := newV2Fixture(t)
+		fx.addRelation(t, testSpaceId, objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String("drv-rel-dueDate"),
+			bundle.RelationKeyRelationKey:    domain.String("dueDate"),
+			bundle.RelationKeyName:           domain.String("Due date"),
+			bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_date)),
+		})
 
 		_, err := fx.CreateType(context.Background(), testSpaceId,
 			[]byte(`{"kind":"object_type","properties":{"name":"Errand 2"},"type_settings":{"api_key":"errand2","property_definitions":[{"property":"due_date","format":"text"}]}}`), false, true)
@@ -413,6 +434,19 @@ func TestV2PropertyIdResolutionChain(t *testing.T) {
 		require.NotEmpty(t, apiErr.Issues)
 		assert.Equal(t, "/type_settings/property_definitions/0/format", apiErr.Issues[0].Path)
 		assert.Contains(t, apiErr.Issues[0].Message, `"date"`)
+	})
+
+	t.Run("a built-in the space does not have does not bind the declared format", func(t *testing.T) {
+		// the definition declares a property of the space's own, so its
+		// format is the caller's to state; a dry run records it, creating nothing
+		fx := newV2Fixture(t)
+
+		result, err := fx.CreateType(context.Background(), testSpaceId,
+			[]byte(`{"kind":"object_type","properties":{"name":"Errand 2"},"type_settings":{"api_key":"errand2","property_definitions":[{"property":"due_date","format":"text"}]}}`), true, true)
+
+		require.NoError(t, err)
+		require.NotNil(t, result.Created)
+		assert.Equal(t, []v2model.PropertyRow{{Key: "due_date", Name: "Due date", Format: "text"}}, result.Created.Properties)
 	})
 
 	t.Run("a matching declared format passes the check", func(t *testing.T) {

@@ -994,8 +994,10 @@ func (r *creatingResolvers) PropertyById(id string) (anyblockjson.PropertyDefini
 // every other channel walks (exact stored key, live slug, bundled, fold),
 // corpse-aware and ambiguity-loud — so this path can never diverge from
 // the route/op channels again (the review's unification demand). Only a
-// full chain miss creates. A BUNDLED key keeps the derived install path
-// (convergence is the install mechanism, §2.4-1); a custom key mints a
+// full chain miss creates. A built-in key the space does not have is such a
+// miss too, unless it is the system's own (absentBuiltInProperty): only
+// those keep the derived install path (convergence is the install
+// mechanism, §2.4-1); a custom key mints a
 // BSON internal key and the document's key becomes the apiObjectKey slug —
 // never the stored relation key, whose derivation is what made concurrent
 // same-key creates merge silently and delete-then-recreate a dead end.
@@ -1061,6 +1063,15 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 				removedPropertyIssue(r.spaceId, entry.Key, bundle.ApiSlug(entry.Key), "/type_settings/property_definitions", r.v)))
 			return "", false
 		}
+		// A built-in the space never had is not installed for a reference:
+		// the definition is treated like any other term nothing answers to,
+		// and declares a property of the space's own under that spelling —
+		// what creating a property with that name does in the app.
+		if absentBuiltInProperty(entries, entry.Key) {
+			isBundled = false
+		}
+	}
+	if isBundled {
 		// storeresolver still resolves system relations by their bundled
 		// definition (synthetic listing entries) and legacy index gaps by
 		// point lookup (anomaly #9) — prefer that to firing an install RPC
@@ -1108,6 +1119,12 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 		if format == 0 {
 			format = entry.Format
 		}
+	} else if ok && entry.Id == "" && name == "" {
+		// a built-in the space does not have: the property of the space's
+		// own takes its display name ("Due date", not the stored key), and
+		// the format the definition states — text when it states none, as
+		// for any other new property
+		name = entry.Name
 	}
 	if name == "" {
 		name = docKey
@@ -1137,7 +1154,9 @@ func (r *creatingResolvers) PropertyId(def anyblockjson.PropertyDefinition) (str
 			if _, taken, amb := r.svc.resolvePropertyInput(slug, entries); len(amb) > 0 {
 				r.errs = append(r.errs, fmt.Errorf("create property %q: its key %q is ambiguous — held by %s", docKey, slug, strings.Join(amb, " and ")))
 				return "", false
-			} else if taken {
+			} else if _, held := r.svc.propertySlugConflict(slug, entries); taken && held {
+				// (a built-in the space does not have holds nothing:
+				// propertySlugConflict)
 				r.errs = append(r.errs, fmt.Errorf("create property %q: its key %q is already taken — reference the existing property by that key, or use a different key", docKey, slug))
 				return "", false
 			}

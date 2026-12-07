@@ -336,22 +336,23 @@ func TestCreateType(t *testing.T) {
 		assert.Len(t, fx.sent("POST /v2/spaces/space1/types"), 1, "only the dry run was sent")
 	})
 
-	t.Run("a name a bundled type reserves steers to using that type", func(t *testing.T) {
+	t.Run("a name a bundled type reserves steers to the space's types and a different name", func(t *testing.T) {
 		// given — a dozen everyday names (Recipe, Book, Movie, Project…) are
-		// reserved by bundled types and appear in NO listing until something
-		// uses them, so the refusal is the only place the caller can learn the
-		// type exists at all
+		// reserved by bundled types whether or not the space has the type,
+		// and nothing adds a built-in type to a space
 		fx := newFixture(t)
 		fx.stub("POST /v2/spaces/space1/types", 400,
-			`{"status":400,"code":"validation_failed","message":"type key is reserved","issues":[{"path":"/properties/name","message":"key \"recipe\" is taken by bundled type \"Recipe\" — it already exists"}]}`)
+			`{"status":400,"code":"validation_failed","message":"type key belongs to a built-in type","issues":[{"path":"/properties/name","message":"\"recipe\" is the key of the built-in type \"Recipe\", which this space does not have and the API does not add","hint":"choose another key and a name of its own"}]}`)
 
 		// when
 		_, err := fx.Run(ctx, "create_type", map[string]any{"space": "space1", "name": "Recipe"})
 
 		// then
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), `the built-in type "Recipe" already exists`)
-		assert.Contains(t, err.Error(), `create with type "Recipe" installs it on first use`)
+		assert.Contains(t, err.Error(), `the name "Recipe" gives the key of a built-in type, which stays reserved whether or not this space has that type`)
+		assert.Contains(t, err.Error(), "run list_types to see the types the space has")
+		assert.Contains(t, err.Error(), "pick a different name for a type of your own")
+		assert.NotContains(t, err.Error(), "install")
 	})
 
 	t.Run("an existing property with a different format is refused", func(t *testing.T) {

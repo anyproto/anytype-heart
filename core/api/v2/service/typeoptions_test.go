@@ -284,6 +284,7 @@ func TestV2CreateObjectConsentReachesBothBodyShapes(t *testing.T) {
 		t.Run(shape+" honours consent", func(t *testing.T) {
 			// given
 			fx := newV2Fixture(t)
+			fx.addBuiltInTask(t)
 			fx.addSelectProperty(t)
 
 			// when: consent granted, dry run

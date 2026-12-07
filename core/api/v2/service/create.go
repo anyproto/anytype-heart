@@ -825,8 +825,8 @@ func (s *Service) typeShowsNameAsTitle(spaceId, typeTerm string) bool {
 		return true
 	}
 	if entry.Id == "" {
-		// a bundled type this space has not installed yet: the create
-		// installs it, so the layout that will apply is the bundle's
+		// a system type without a live row (dormantBundledType): its layout
+		// is the bundle's
 		bundled, bundleErr := bundle.GetType(domain.TypeKey(entry.Key))
 		if bundleErr != nil {
 			return true
@@ -1305,6 +1305,9 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		created, err = s.creator.CreateObjectFromSnapshot(ctx, spaceId, snapshot, "")
 	}
 	if err != nil {
+		if refusal := s.builtInCreateRefusal(spaceId, err, errKeysFor(ctx)); refusal != nil {
+			return nil, refusal
+		}
 		return nil, fmt.Errorf("create object in space %s: %w", spaceId, err)
 	}
 	result.Id = created.Id
@@ -1647,9 +1650,18 @@ func (s *Service) refuseRemovedType(ctx context.Context, spaceId, typeKey, spell
 	if err != nil {
 		return unverifiableTypeError(spelledAs, spaceId, err)
 	}
+	v := errKeysFor(ctx)
 	if isRemoved {
-		v := errKeysFor(ctx)
 		return v2model.ValidationFailed(fmt.Sprintf("removed %s", v.typeWord()), removedTypeIssueAs(spaceId, spelledAs, path))
+	}
+	// a built-in type the space never had: nothing installs it
+	// (dormantBundledType), so nothing is created in it, retyped to it or
+	// queried by it
+	if dormantBundledType(typeKey, entries) {
+		builtIn := builtInType{Key: typeKey, Slug: bundle.TypeApiSlug(typeKey), Name: bundle.MustGetType(domain.TypeKey(typeKey)).Name}
+		return v2model.ValidationFailed(
+			fmt.Sprintf("type %q not found in space %q", spelledAs, spaceId),
+			absentBuiltInTypeIssue(spaceId, spelledAs, builtIn, path, s.knownTypeKeys(spaceId, v), v))
 	}
 	return nil
 }
@@ -1725,6 +1737,15 @@ func (s *Service) validatePropertyKeys(ctx context.Context, spaceId string, prop
 				if isRemoved {
 					issues = append(issues, removedPropertyIssue(spaceId, key, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 					removedCount++
+					continue
+				}
+				// a built-in the space never had: the API does not add it,
+				// and a value must not land on a key no property holds
+				if absentBuiltInProperty(entries, key) {
+					if known == nil {
+						known = knownPropertyKeysIn(entries, v)
+					}
+					issues = append(issues, unknownPropertyIssue(spelledAs(key), propertiesPointer(spelledAs(key)), known, propertyListHint(spaceId), v))
 				}
 			}
 			continue

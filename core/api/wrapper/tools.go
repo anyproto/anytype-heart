@@ -95,6 +95,65 @@ func (r *Runner) runSpaces(ctx context.Context, session *Session, args map[strin
 	}, nil
 }
 
+// listTypesResult is list_types' machine shape.
+type listTypesResult struct {
+	Types   []v2model.TypeRow `json:"types"`
+	Total   int               `json:"total"`
+	Offset  int               `json:"offset"`
+	HasMore bool              `json:"has_more"`
+}
+
+// runListTypes lists the types the space has: the only types create, find
+// and set_properties accept, since nothing adds a built-in type to a space
+// on first use.
+func (r *Runner) runListTypes(ctx context.Context, _ *Session, args map[string]any) (*Result, error) {
+	offset, limit := 0, 50
+	if v, ok := args["offset"]; ok {
+		n, err := intArg(v)
+		if err != nil {
+			return nil, fmt.Errorf("list_types: offset: %w", err)
+		}
+		offset = n
+	}
+	if v, ok := args["limit"]; ok {
+		n, err := intArg(v)
+		if err != nil {
+			return nil, fmt.Errorf("list_types: limit: %w", err)
+		}
+		limit = n
+	}
+	var resp v2model.ListResponse[v2model.TypeRow]
+	err := r.client.decode(ctx, apiRequest{
+		method: "GET",
+		path:   "/v2/spaces/" + seg(spaceArg(args)) + "/types",
+		query:  url.Values{"limit": []string{strconv.Itoa(limit)}, "offset": []string{strconv.Itoa(offset)}},
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	for _, row := range resp.Data {
+		name := row.Name
+		if name == "" {
+			name = "(unnamed)"
+		}
+		fmt.Fprintf(&b, "%s%s%s\n", name, spaceRowSeparator, row.Key)
+	}
+	switch {
+	case resp.Total == 0:
+		b.WriteString("no types")
+	case resp.HasMore:
+		fmt.Fprintf(&b, "%d types — showing %d; continue with offset %d", resp.Total, len(resp.Data), offset+len(resp.Data))
+	default:
+		fmt.Fprintf(&b, "%d types", resp.Total)
+	}
+	b.WriteString("\nthese are the types this space has: pass a name as type to create, find, describe and set_properties")
+	return &Result{
+		Text: b.String(),
+		JSON: listTypesResult{Types: resp.Data, Total: resp.Total, Offset: offset, HasMore: resp.HasMore},
+	}, nil
+}
+
 // findResult is find's machine shape. Listing marks the no-criteria call
 // (§8.33): its Rows carry no handle numbers, because nothing was matched.
 type findResult struct {

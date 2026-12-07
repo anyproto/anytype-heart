@@ -45,7 +45,7 @@ func TestSnapshotRootId(t *testing.T) {
 	})
 }
 
-func TestBundledIdsToInstall(t *testing.T) {
+func TestBundledSourceIds(t *testing.T) {
 	t.Run("bundled keys map to their source ids, custom keys are skipped", func(t *testing.T) {
 		// given
 		relationKeys := []domain.RelationKey{bundle.RelationKeyDueDate, "customKey"}
@@ -56,14 +56,145 @@ func TestBundledIdsToInstall(t *testing.T) {
 		}
 
 		// when
-		got := bundledIdsToInstall(relationKeys, typeKeys)
+		got := bundledSourceIds(relationKeys, typeKeys)
 
 		// then
 		assert.Equal(t, want, got)
 	})
 
 	t.Run("nothing bundled yields an empty list", func(t *testing.T) {
-		assert.Empty(t, bundledIdsToInstall([]domain.RelationKey{"x"}, []domain.TypeKey{"y"}))
+		assert.Empty(t, bundledSourceIds([]domain.RelationKey{"x"}, []domain.TypeKey{"y"}))
+	})
+}
+
+// The create path never adds a built-in type or property to a space: one the
+// space does not have is refused before anything is written, and only the
+// system's own built-ins are still installed.
+func TestCreateObjectFromSnapshotBuiltIns(t *testing.T) {
+	// strictFixture is the adapter over mocks with NO installer expectation:
+	// an install call the test did not ask for fails it
+	strictFixture := func(t *testing.T) *createAdapterFixture {
+		creator := mock_objectcreator.NewMockService(t)
+		spaces := mock_space.NewMockService(t)
+		spc := mock_clientspace.NewMockSpace(t)
+		store := objectstore.NewStoreFixture(t)
+		require.NoError(t, store.WaitStoresLoaded(context.Background()))
+		spc.EXPECT().Id().Return("space1").Maybe()
+		spaces.EXPECT().Get(mock.Anything, "space1").Return(spc, nil).Maybe()
+		return &createAdapterFixture{
+			ObjectCreator: newObjectCreateAdapter(creator, spaces, mock_template.NewMockService(t), store),
+			creator:       creator,
+			space:         spc,
+			store:         store,
+		}
+	}
+	liveBuiltIn := func(id, sourceId string, layout model.ObjectTypeLayout) objectstore.TestObject {
+		return objectstore.TestObject{
+			bundle.RelationKeyId:             domain.String(id),
+			bundle.RelationKeySourceObject:   domain.String(sourceId),
+			bundle.RelationKeyResolvedLayout: domain.Int64(int64(layout)),
+		}
+	}
+	snapshotOf := func(typeKey string, details map[string]*types.Value) *model.SmartBlockSnapshotBase {
+		return &model.SmartBlockSnapshotBase{
+			Details:     &types.Struct{Fields: details},
+			ObjectTypes: []string{typeKey},
+			Blocks: []*model.Block{
+				{Id: "docRoot", Content: &model.BlockContentOfSmartblock{Smartblock: &model.BlockContentSmartblock{}}},
+			},
+		}
+	}
+
+	t.Run("a built-in type the space does not have is refused and nothing is written", func(t *testing.T) {
+		// given
+		fx := strictFixture(t)
+		want := &apicore.BuiltInAbsentError{TypeKey: bundle.TypeKeyBook}
+
+		// when
+		_, err := fx.CreateObjectFromSnapshot(context.Background(), "space1", snapshotOf("book", map[string]*types.Value{}), "")
+
+		// then
+		var got *apicore.BuiltInAbsentError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, want, got)
+		fx.creator.AssertNotCalled(t, "InstallBundledObjects", mock.Anything, mock.Anything, mock.Anything)
+		fx.creator.AssertNotCalled(t, "CreateSmartBlockFromStateInSpace", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("a built-in property the space does not have is refused and nothing is written", func(t *testing.T) {
+		// given: the type is live, the property the document carries is not
+		fx := strictFixture(t)
+		require.False(t, bundle.RelationKeepsApiSlug(bundle.RelationKeyAuthor))
+		fx.store.AddObjects(t, "space1", []objectstore.TestObject{
+			liveBuiltIn("type-book", bundle.TypeKeyBook.BundledURL(), model.ObjectType_objectType),
+		})
+		want := &apicore.BuiltInAbsentError{PropertyKey: bundle.RelationKeyAuthor}
+
+		// when
+		_, err := fx.CreateObjectFromSnapshot(context.Background(), "space1", snapshotOf("book", map[string]*types.Value{
+			bundle.RelationKeyAuthor.String(): pbtypes.String("Someone"),
+		}), "")
+
+		// then
+		var got *apicore.BuiltInAbsentError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, want, got)
+		fx.creator.AssertNotCalled(t, "InstallBundledObjects", mock.Anything, mock.Anything, mock.Anything)
+		fx.creator.AssertNotCalled(t, "CreateSmartBlockFromStateInSpace", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("live built-ins are used as they are, with no install", func(t *testing.T) {
+		// given
+		fx := strictFixture(t)
+		fx.store.AddObjects(t, "space1", []objectstore.TestObject{
+			liveBuiltIn("type-book", bundle.TypeKeyBook.BundledURL(), model.ObjectType_objectType),
+			liveBuiltIn("rel-author", bundle.RelationKeyAuthor.BundledURL(), model.ObjectType_relation),
+			liveBuiltIn("rel-origin", bundle.RelationKeyOrigin.BundledURL(), model.ObjectType_relation),
+		})
+		fx.creator.EXPECT().CreateSmartBlockFromStateInSpace(mock.Anything, mock.Anything, []domain.TypeKey{bundle.TypeKeyBook}, mock.Anything).
+			Return("obj1", nil, nil).Once()
+
+		// when
+		outcome, err := fx.CreateObjectFromSnapshot(context.Background(), "space1", snapshotOf("book", map[string]*types.Value{
+			bundle.RelationKeyAuthor.String(): pbtypes.String("Someone"),
+		}), "")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, "obj1", outcome.Id)
+		fx.creator.AssertNotCalled(t, "InstallBundledObjects", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("a system type and a property that keeps its key are still provided", func(t *testing.T) {
+		// given: an option object, whose type and relation_key the space
+		// holds as system machinery, here without index rows
+		fx := strictFixture(t)
+		require.True(t, bundle.IsSystemType(bundle.TypeKeyRelationOption))
+		require.True(t, bundle.RelationKeepsApiSlug(bundle.RelationKeyRelationKey))
+		var installed []string
+		fx.creator.EXPECT().InstallBundledObjects(mock.Anything, mock.Anything, mock.Anything).
+			RunAndReturn(func(_ context.Context, _ clientspace.Space, ids []string) ([]string, []*domain.Details, error) {
+				installed = append(installed, ids...)
+				return nil, nil, nil
+			}).Once()
+		fx.creator.EXPECT().CreateSmartBlockFromStateInSpace(mock.Anything, mock.Anything, []domain.TypeKey{bundle.TypeKeyRelationOption}, mock.Anything).
+			Return("opt1", nil, nil).Once()
+
+		// when
+		outcome, err := fx.CreateObjectFromSnapshot(context.Background(), "space1", snapshotOf(bundle.TypeKeyRelationOption.String(), map[string]*types.Value{
+			bundle.RelationKeyRelationKey.String(): pbtypes.String("someProperty"),
+		}), "")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, "opt1", outcome.Id)
+		assert.Contains(t, installed, bundle.TypeKeyRelationOption.BundledURL())
+		assert.Contains(t, installed, bundle.RelationKeyRelationKey.BundledURL())
+		for _, id := range installed {
+			if key, err := bundle.RelationKeyFromID(id); err == nil && bundle.HasRelation(key) {
+				assert.True(t, bundle.RelationKeepsApiSlug(key), "only system properties are installed, got %s", id)
+			}
+		}
 	})
 }
 
@@ -208,8 +339,8 @@ func newCreateAdapterFixture(t *testing.T) *createAdapterFixture {
 	}})
 	spc.EXPECT().Id().Return("space1").Maybe()
 	spaces.EXPECT().Get(mock.Anything, "space1").Return(spc, nil).Maybe()
-	// the document names bundled relations (name), which the create path
-	// installs before anything else
+	// the document names system relations (name) the fixture's store has no
+	// rows for, which the create path still provides
 	creator.EXPECT().InstallBundledObjects(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 	return &createAdapterFixture{
 		ObjectCreator: newObjectCreateAdapter(creator, spaces, templates, store),

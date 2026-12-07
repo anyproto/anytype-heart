@@ -218,19 +218,13 @@ func (s *Service) PatchObject(ctx context.Context, spaceId, objectId string, bod
 	// conversion) come BEFORE the option guard and prewarm: the create-
 	// missing probe cannot see them, and an option created for a batch that
 	// is then refused is permanent (settype.go checkSetTypeTargets)
-	toInstall, err := s.checkSetTypeTargets(ctx, spaceId, ops, cur)
-	if err != nil {
+	if err := s.checkSetTypeTargets(ctx, spaceId, ops, cur); err != nil {
 		return nil, err
 	}
 	if err := s.guardCreateMissing(ctx, spaceId, objectId, ops, ifMatch, cur, pc, dryRun, createMissingOptions); err != nil {
 		return nil, err
 	}
 	s.prewarmCreateMissing(ops, resolvers)
-	if !dryRun {
-		if err := s.installSetTypeTargets(ctx, spaceId, toInstall); err != nil {
-			return nil, err
-		}
-	}
 
 	var result *v2model.EditResult
 	var favorite *bool

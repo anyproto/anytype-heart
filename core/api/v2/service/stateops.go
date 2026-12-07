@@ -1221,6 +1221,16 @@ func (a *v2StateApplier) applySetProperties(op opSetProperties, opPath string) e
 					issues = append(issues, removedPropertyIssue(a.spaceId, key, spelling, path, a.v))
 					return false
 				}
+				// a built-in the space never had: the API does not add it,
+				// and a value must not land on a key no property holds. A
+				// value the document already carries stays editable (inDoc).
+				if absentBuiltInProperty(entries, key) {
+					if known == nil {
+						known = knownPropertyKeysIn(entries, a.v)
+					}
+					issues = append(issues, unknownPropertyIssue(spelling, path, known, propertyListHint(a.spaceId), a.v))
+					return false
+				}
 			}
 		}
 		return true

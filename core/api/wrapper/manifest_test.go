@@ -11,10 +11,10 @@ import (
 
 // TestToolCount pins the design constraint: the tool set stays under the
 // >15-tool small-model cliff (§7 — the count is part of the contract).
-// 14 = the original 11 + spaces (the bootstrap tool: nothing else could
+// 15 = the original 11 + spaces (the bootstrap tool: nothing else could
 // produce a space id) + update_view (the one dataview tool — one tool for
 // filter/sort/columns, not three, to spend the remaining headroom slowly)
-// + create_type.
+// + create_type + list_types.
 //
 // create_type is the FIRST deliberate spend of that headroom (13 → 14), and
 // this line is the record of what it bought: the wrapper could USE types —
@@ -25,14 +25,20 @@ import (
 // folding schema authoring into `create` would have made the tool a model
 // most often reaches for ambiguous.
 //
+// list_types is the second spend (14 → 15), and what it bought is the same
+// kind of thing: nothing adds a built-in type to a space on first use, so a
+// caller has to be able to see which types a space HAS — including the ones
+// with no objects yet, which find cannot show. Without the listing a refused
+// type had no repair on this surface.
+//
 // Headroom left: measurements put 15-16 as comfortable and 20+ as risky, so
-// there is room for about one more tool. The next candidate has to clear the
-// same bar — a whole capability the set cannot reach at all, not a
+// the set is now at the edge. The next candidate has to replace a tool, or
+// clear the same bar — a whole capability the set cannot reach at all, not a
 // convenience over one it can.
 func TestToolCount(t *testing.T) {
 	tools := Tools()
-	assert.Len(t, tools, 14)
-	assert.Less(t, len(tools), 15, "the tool count is a design constraint — small models degrade past ~15 tools")
+	assert.Len(t, tools, 15)
+	assert.Less(t, len(tools), 16, "the tool count is a design constraint — small models degrade past ~15 tools")
 }
 
 // TestVerbSet pins the CLI-visible verb set as a golden list — the verb
@@ -44,7 +50,7 @@ func TestVerbSet(t *testing.T) {
 		got = append(got, tool.Verb())
 	}
 	assert.Equal(t, []string{
-		"spaces", "find", "read", "describe", "create", "set-properties",
+		"spaces", "list-types", "find", "read", "describe", "create", "set-properties",
 		"check-item", "add-blocks", "edit-text", "set-cell", "move-block",
 		"delete-block", "update-view", "create-type",
 	}, got)

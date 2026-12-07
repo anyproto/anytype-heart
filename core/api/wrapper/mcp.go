@@ -220,7 +220,7 @@ func (e *tierExecutor) Tools() []ToolListing {
 func (e *tierExecutor) Instructions() string { return mcpInstructions(e.tier) }
 
 func (e *tierExecutor) Run(ctx context.Context, name string, args map[string]any) (*Result, error) {
-	return e.runner.Run(ctx, name, args)
+	return e.runner.run(ctx, name, args, e.tier)
 }
 
 // Serve reads newline-delimited JSON-RPC messages from in and writes

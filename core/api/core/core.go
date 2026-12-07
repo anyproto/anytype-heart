@@ -3,6 +3,7 @@ package apicore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anyproto/anytype-heart/core/block/editor/state"
@@ -120,11 +121,21 @@ type ObjectReader interface {
 // adapter reports the fact and the API layer decides.
 var ErrTemplateUnavailable = errors.New("template unavailable")
 
-// ErrSpaceReadOnly is InstallBundledType's answer for a space this account
-// can only read: the installer itself returns success without installing
-// there, which would otherwise look like an install that never became
-// readable.
-var ErrSpaceReadOnly = errors.New("space is read-only for this account")
+// BuiltInAbsentError is CreateObjectFromSnapshot's refusal of a document that
+// references a built-in type or property the space does not have: the API
+// never adds one to a space. Exactly one of the keys is set. Nothing was
+// written.
+type BuiltInAbsentError struct {
+	TypeKey     domain.TypeKey
+	PropertyKey domain.RelationKey
+}
+
+func (e *BuiltInAbsentError) Error() string {
+	if e.TypeKey != "" {
+		return fmt.Sprintf("built-in type %q is not in the space", e.TypeKey)
+	}
+	return fmt.Sprintf("built-in property %q is not in the space", e.PropertyKey)
+}
 
 // ObjectCreator creates objects from AnyBlock snapshots — the API v2 create
 // path (APIV2.md §2 Phase 2). CreateObjectFromSnapshot builds the object's
@@ -148,13 +159,6 @@ type ObjectCreator interface {
 	CreateObjectFromSnapshot(ctx context.Context, spaceId string, snapshot *model.SmartBlockSnapshotBase, templateId string) (CreateOutcome, error)
 	TypeIdByKey(ctx context.Context, spaceId string, key domain.TypeKey) (string, error)
 	RelationIdByKey(ctx context.Context, spaceId string, key domain.RelationKey) (string, error)
-	// InstallBundledType installs a bundled type into the space, the way a
-	// create of an object of that type does — a no-op when it is already
-	// installed. The editor's type change reads the target type from the
-	// space's store, so an uninstalled bundled target has to be installed
-	// first, and outside the object lock, since an install is its own
-	// object create.
-	InstallBundledType(ctx context.Context, spaceId string, key domain.TypeKey) error
 }
 
 // CreateOutcome is what a snapshot create produced. It is a struct rather

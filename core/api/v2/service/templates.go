@@ -547,6 +547,12 @@ func (s *Service) ListTemplates(ctx context.Context, spaceId, typeTerm string, o
 			return nil, 0, false, s.unknownTypeKeyError(spaceId, typeTerm, "type", errKeysFor(ctx))
 		}
 		targetId := entry.Id
+		if targetId == "" && dormantBundledType(entry.Key, entries) {
+			// a built-in type the space does not have: create refuses it,
+			// and a listing that answered would show templates no create
+			// accepts
+			return nil, 0, false, s.unknownTypeKeyError(spaceId, typeTerm, "type", errKeysFor(ctx))
+		}
 		if targetId == "" {
 			// a bundled type this space has not installed yet: its id is
 			// derivable and is what a template of it carries as its target,

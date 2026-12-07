@@ -21,6 +21,7 @@ import (
 	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/relationutils"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/storeresolver"
@@ -367,6 +368,8 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 		if err := resolvers.err(); err != nil {
 			return nil, fmt.Errorf("resolve default recommended properties: %w", err)
 		}
+	} else if err := s.fillDefaultRecommendedLists(spaceId, details); err != nil {
+		return nil, err
 	}
 	resp := s.mw.ObjectCreateObjectType(ctx, &pb.RpcObjectCreateObjectTypeRequest{
 		SpaceId: spaceId,
@@ -426,6 +429,68 @@ func ensureRegularRecommendedList(details *types.Struct, resolvers *creatingReso
 	if len(ids) > 0 {
 		details.Fields[key] = pbtypes.StringList(ids)
 	}
+}
+
+// fillDefaultRecommendedLists gives a type created without property
+// definitions the default lists a type gets in the app — the layout's
+// required properties and the bookkeeping ones, the default featured and
+// hidden sets (relationutils.FillRecommendedRelations) — from the
+// properties the space has LIVE. ObjectCreateObjectType fills the same
+// defaults itself when the lists arrive empty, and installs every built-in
+// among them the space lacks; the API never adds a built-in to a space, so
+// it sends the lists filled and a default the space does not have is left
+// out.
+func (s *Service) fillDefaultRecommendedLists(spaceId string, details *types.Struct) error {
+	if v, ok := details.Fields[bundle.RelationKeyRecommendedRelations.String()]; ok && len(v.GetListValue().GetValues()) > 0 {
+		return nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return fmt.Errorf("load properties of space %s: %w", spaceId, err)
+	}
+	liveIds := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if entry.Id != "" {
+			liveIds[entry.Key] = entry.Id
+		}
+	}
+	idsOf := func(keys []domain.RelationKey, except ...[]domain.RelationKey) []string {
+		var ids []string
+		for _, key := range keys {
+			skip := false
+			for _, list := range except {
+				skip = skip || slices.Contains(list, key)
+			}
+			if id, ok := liveIds[key.String()]; ok && !skip && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	featured := relationutils.DefaultFeaturedRelationKeys("")
+	hidden := []domain.RelationKey{
+		bundle.RelationKeyLastModifiedDate,
+		bundle.RelationKeyLastModifiedBy,
+		bundle.RelationKeyLastOpenedDate,
+	}
+	var regular []domain.RelationKey
+	layout := model.ObjectTypeLayout(pbtypes.GetInt64(details, bundle.RelationKeyRecommendedLayout.String())) //nolint:gosec
+	if recommended, err := bundle.GetLayout(layout); err == nil {
+		for _, rel := range recommended.RequiredRelations {
+			regular = append(regular, domain.RelationKey(rel.Key))
+		}
+	}
+	regular = append(regular, bundle.RelationKeyCreatedDate, bundle.RelationKeyCreator, bundle.RelationKeyLinks)
+	for listKey, ids := range map[domain.RelationKey][]string{
+		bundle.RelationKeyRecommendedRelations:         idsOf(regular, featured, hidden),
+		bundle.RelationKeyRecommendedFeaturedRelations: idsOf(featured),
+		bundle.RelationKeyRecommendedHiddenRelations:   idsOf(hidden),
+	} {
+		if len(ids) > 0 {
+			details.Fields[listKey.String()] = pbtypes.StringList(ids)
+		}
+	}
+	return nil
 }
 
 // storedApiKeyOf reads the apiObjectKey the MINT actually stored out of a
@@ -564,6 +629,12 @@ func (s *Service) validateTypePropertyFormats(spaceId string, props []anyblockjs
 		}
 		entry, ok, ambiguous := s.resolvePropertyInput(term, entries)
 		if len(ambiguous) > 0 || !ok {
+			continue
+		}
+		// a built-in the space does not have is no existing property: the
+		// definition declares one of the space's own, with the format it
+		// states (creatingResolvers.PropertyId)
+		if absentBuiltInProperty(entries, entry.Key) {
 			continue
 		}
 		// compared through the SERVED vocabulary, not the raw enum. FormatName

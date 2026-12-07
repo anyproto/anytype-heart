@@ -1103,6 +1103,16 @@ func (a *v2StateApplier) validateViewKeys(edited map[string]any, preKnown map[st
 					*issues = append(*issues, removedPropertyIssue(a.spaceId, use.key, use.key, use.path, a.v))
 					continue
 				}
+				// a built-in the space never had: a view does not take a
+				// column, filter or sort on a property that is not here. One
+				// the dataview already carries stays (preKnown).
+				if absentBuiltInProperty(entries, use.key) {
+					if known == nil {
+						known = knownPropertyKeysIn(entries, a.v)
+					}
+					*issues = append(*issues, unknownPropertyIssue(use.key, use.path, known, propertyListHint(a.spaceId), a.v))
+					continue
+				}
 			}
 			props = append(props, map[string]any{
 				"property": use.key,

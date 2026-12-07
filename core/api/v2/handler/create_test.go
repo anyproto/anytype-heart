@@ -20,6 +20,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 )
@@ -33,10 +34,25 @@ func withDryRunFlag() gin.HandlerFunc {
 	}
 }
 
+// addLiveTaskType gives the fixture's space the Task type: a built-in type is
+// usable only where the space has it, and nothing installs one on first use.
+func addLiveTaskType(t *testing.T, fx *v2HandlerFixture) {
+	t.Helper()
+	fx.store.AddObjects(t, "space1", []objectstore.TestObject{{
+		bundle.RelationKeyId:                domain.String("type-task"),
+		bundle.RelationKeyUniqueKey:         domain.String("ot-task"),
+		bundle.RelationKeyApiObjectKey:      domain.String("task"),
+		bundle.RelationKeyName:              domain.String("Task"),
+		bundle.RelationKeyResolvedLayout:    domain.Int64(int64(model.ObjectType_objectType)),
+		bundle.RelationKeyRecommendedLayout: domain.Int64(int64(model.ObjectType_todo)),
+	}})
+}
+
 func TestCreateObjectHandler(t *testing.T) {
 	t.Run("a created object responds 201 with id and etag", func(t *testing.T) {
 		// given
 		fx := newV2HandlerFixture(t)
+		addLiveTaskType(t, fx)
 		fx.router.POST("/v2/spaces/:space_id/objects", withDryRunFlag(), CreateObjectHandler(fx.svc))
 		fx.creatorMock.EXPECT().CreateObjectFromSnapshot(mock.Anything, "space1", mock.Anything, mock.Anything).
 			Return(apicore.CreateOutcome{Id: "newObj"}, nil)
@@ -61,6 +77,7 @@ func TestCreateObjectHandler(t *testing.T) {
 	t.Run("the receipt carries the link, in the REST encoding every receipt has", func(t *testing.T) {
 		// given
 		fx := newV2HandlerFixture(t)
+		addLiveTaskType(t, fx)
 		fx.router.POST("/v2/spaces/:space_id/objects", withDryRunFlag(), CreateObjectHandler(fx.svc))
 		fx.creatorMock.EXPECT().CreateObjectFromSnapshot(mock.Anything, "space1", mock.Anything, mock.Anything).
 			Return(apicore.CreateOutcome{Id: "newObj"}, nil)
@@ -85,6 +102,7 @@ func TestCreateObjectHandler(t *testing.T) {
 	t.Run("dry_run responds 200 and commits nothing", func(t *testing.T) {
 		// given: no creator expectations — a create call would fail the test
 		fx := newV2HandlerFixture(t)
+		addLiveTaskType(t, fx)
 		fx.router.POST("/v2/spaces/:space_id/objects", withDryRunFlag(), CreateObjectHandler(fx.svc))
 
 		// when
@@ -104,6 +122,7 @@ func TestCreateObjectHandler(t *testing.T) {
 	t.Run("validation failures respond with the C6 envelope", func(t *testing.T) {
 		// given
 		fx := newV2HandlerFixture(t)
+		addLiveTaskType(t, fx)
 		fx.router.POST("/v2/spaces/:space_id/objects", withDryRunFlag(), CreateObjectHandler(fx.svc))
 
 		// when
