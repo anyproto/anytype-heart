@@ -1343,9 +1343,10 @@ func (s *Service) propertyKeyHeldByAnyRelation(ctx context.Context, spaceId, key
 // suppressed so every full-detail corpse shape is seen.
 //
 // The set is deliberately narrow. A bundled relation that was NEVER
-// installed has no object at all and is absent here — install-on-write stays
-// correct, and is the common case in a fresh space. Only removals land in
-// this set, which is the whole distinction the refusal rests on: "not
+// installed has no object at all and is absent here — it is refused as a
+// built-in the space does not have (absentBuiltInProperty), not as removed.
+// Only removals land in
+// this set, which is the whole distinction the two refusals rest on: "not
 // installed yet" and "you deleted it" look identical through
 // bundle.HasRelation and could not be told apart without this probe. The
 // TOMBSTONE shape an older build left is invisible to this query too (no
@@ -1387,7 +1388,7 @@ func (s *Service) bundledRemovalSet(spaceId string) (map[string]bool, error) {
 // relation object is a tombstone an OLDER build left — a row at the derived
 // id carrying isDeleted and no relationKey, which no query-built set can
 // contain, until the next load rebuilds it. A live installed entry always outvotes; a missing row means
-// never-installed and keeps install-on-write working.
+// never-installed, which is not this refusal's to give (absentBuiltInProperty).
 func (s *Service) bundledPropertyRemoved(ctx context.Context, spaceId string, entries []propertyEntry, removed map[string]bool, key string) (bool, error) {
 	if propertyKeyRemovedIn(entries, removed, key) {
 		return true, nil

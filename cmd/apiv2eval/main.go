@@ -226,6 +226,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	for _, t := range selected {
+		if t.Prepare == nil {
+			continue
+		}
+		if err := t.Prepare(ctx, api, spaceId); err != nil {
+			return fmt.Errorf("prepare the space for %s: %w", t.Id, err)
+		}
+	}
 	rec.take() // preflight exchanges belong to no attempt
 
 	if err := os.MkdirAll(opt.outDir, 0o755); err != nil {

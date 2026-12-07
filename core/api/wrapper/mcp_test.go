@@ -110,6 +110,8 @@ func TestMCPInitialize(t *testing.T) {
 			instructions := result["instructions"].(string)
 			assert.Contains(t, instructions, "find")
 			assert.Contains(t, instructions, "describe a type BEFORE create")
+			assert.Contains(t, instructions, "list_types lists the types a space has",
+				"no built-in type is added on first use, so the listing is where a model learns what it can create")
 			assert.Contains(t, instructions, "pass type to set_properties",
 				"a small model only learns the type change from the instructions")
 			assert.Contains(t, instructions, "retry once")

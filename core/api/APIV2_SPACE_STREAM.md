@@ -332,8 +332,10 @@ Mitigation, needed for that reason, and the smallest that bounds every path:
     reaches), `ensureChat`, `readListTarget`, `ListWidgets`, and the
     deletion-mark branch of `GetFileContent`;
   - `ListTemplates`, a store read, on the one branch that is not: `?type=`
-    naming a built-in type with no row in the space derives the type's id
-    through `creator.TypeIdByKey`, which reaches `space.Service.Get`.
+    naming a system type with no indexed row in the space derives the
+    type's id through `creator.TypeIdByKey`, which reaches
+    `space.Service.Get`. Any other built-in type the space does not have is
+    refused before that, as on create, since nothing installs it.
 
   Always after the grant, verb and existence checks, so a 403 or a 404 never
   waits, and before any RPC, which is what bounds the paths that drop the
@@ -803,8 +805,8 @@ flap, and the hold with it. Corrections:
    type-document reads as the only live reads. The chat reads, the query and
    collection reads, the widget list and the file download reach
    `spaceService.Get` too; all are gated. So is the template list when its
-   type filter names a built-in type the space has not installed (review
-   round 1). Pure request validation never waits; a real write waits before
+   type filter names a system type with no indexed row yet (review
+   round 1; a built-in type the space does not have is refused instead). Pure request validation never waits; a real write waits before
    its first read of space state, the index included; a dry run of a write
    that validates against the index does not wait (review rounds 1 and 2).
 8. (Implementation.) GET-one and `ensureSpace` judged a space by the store's
