@@ -50,6 +50,37 @@ func TestGetFileVariantBySourceChecksum(t *testing.T) {
 		assert.Equal(t, domain.FileId("existingFileId"), got.fileId)
 	})
 
+	t.Run("existing file object in another space is reused", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.objectStore.(*objectstore.StoreFixture).AddObjects(t, "otherSpace", []spaceindex.TestObject{
+			givenFileVariantRecord(false),
+		})
+
+		// when
+		got, err := fx.Service.(*service).getFileVariantBySourceChecksum(ctx, "/blob", "sourceChecksum1", "options1")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, domain.FileId("existingFileId"), got.fileId)
+	})
+
+	t.Run("existing file object is reused by variant checksum", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.objectStore.(*objectstore.StoreFixture).AddObjects(t, "otherSpace", []spaceindex.TestObject{
+			givenFileVariantRecord(false),
+		})
+
+		// when
+		got, variant, err := fx.Service.(*service).getFileVariantByChecksum(ctx, "/blob", "variantChecksum1")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, domain.FileId("existingFileId"), got.fileId)
+		assert.Equal(t, "variantChecksum1", variant.Checksum)
+	})
+
 	t.Run("deleted file object is not reused: its blocks may be gone from the node", func(t *testing.T) {
 		// given
 		fx := newFixture(t)

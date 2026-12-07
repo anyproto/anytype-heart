@@ -77,6 +77,17 @@ var ErrSpaceDeleted = errors.New("space index is deleted")
 
 type CrossSpace interface {
 	QueryCrossSpace(ctx context.Context, q database.Query) (records []database.Record, err error)
+	// QueryCrossSpaceFirst returns one record matching q from any space whose
+	// object store is already open, or nil when none matches. It is for
+	// existence lookups where a miss only costs redundant work, such as file
+	// deduplication. It does not wait for the background warm-up and skips
+	// stores that are still opening (a first open can migrate the database).
+	// The open stores are queried concurrently with a small cap, and the
+	// remaining ones are dropped once a match is found. Every open space is
+	// searched, the tech space included. q.Offset is set to 0 and q.Limit to 1;
+	// no sort is added. When several spaces match, which record is returned is
+	// not defined. A space whose query fails is logged and skipped.
+	QueryCrossSpaceFirst(ctx context.Context, q database.Query) (*database.Record, error)
 	// QueryCrossSpaceNoWait queries only the spaces whose object stores are
 	// open right now, without waiting for the background warm-up (stores load
 	// sequentially on app start). Per-space queries run concurrently with a
@@ -1203,6 +1214,70 @@ func (s *dsObjectStore) QueryCrossSpace(ctx context.Context, q database.Query) (
 	return collectCrossSpace(ctx, s, func(store spaceindex.Store) ([]database.Record, error) {
 		return store.Query(q)
 	})
+}
+
+func (s *dsObjectStore) QueryCrossSpaceFirst(ctx context.Context, q database.Query) (*database.Record, error) {
+	q.Offset = 0
+	q.Limit = 1
+
+	stores := s.beginCrossSpaceIteration()
+	defer s.endCrossSpaceIteration()
+
+	// Only stores that finished opening: a store that is still opening holds
+	// its init lock for the whole first open, which can include a migration
+	// of its database.
+	s.spaceOpenedLock.Lock()
+	opened := stores[:0]
+	for _, store := range stores {
+		if _, ok := s.openedSpaceIds[store.SpaceId()]; ok {
+			opened = append(opened, store)
+		}
+	}
+	s.spaceOpenedLock.Unlock()
+
+	var (
+		found     *database.Record
+		foundLock sync.Mutex
+	)
+	queryCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	g, gctx := errgroup.WithContext(queryCtx)
+	g.SetLimit(crossSpaceQueryConcurrency)
+	for _, store := range opened {
+		g.Go(func() error {
+			if gctx.Err() != nil {
+				return nil
+			}
+			perSpaceQuery := q
+			// the per-space filter compilation mutates nested filters in
+			// place: give every space its own copy
+			perSpaceQuery.Filters = slices.Clone(q.Filters)
+			records, err := store.Query(perSpaceQuery)
+			if err != nil {
+				log.Warn("cross-space first: query store", zap.String("spaceId", store.SpaceId()), zap.Error(err))
+				return nil
+			}
+			if len(records) == 0 {
+				return nil
+			}
+			foundLock.Lock()
+			if found == nil {
+				found = &records[0]
+				stop()
+			}
+			foundLock.Unlock()
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, fmt.Errorf("cross-space first: %w", err)
+	}
+	if found == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("cross-space first: %w", err)
+		}
+	}
+	return found, nil
 }
 
 func (s *dsObjectStore) QueryCrossSpaceNoWait(ctx context.Context, q database.Query) ([]database.Record, bool, error) {
