@@ -42,11 +42,22 @@ func (s *service) createObjectType(ctx context.Context, space clientspace.Space,
 		object.SetInt64(bundle.RelationKeyRecommendedLayout, int64(model.ObjectType_basic))
 	}
 
+	// a built-in property the caller named is checked before the fill, which
+	// would drop it or take the lists as already filled (install_guard.go)
+	if !skipBundledInstallGuard(ctx) {
+		if err := s.checkBundledPropertyKeysFree(space.Id(), explicitRecommendedRelations(object)); err != nil {
+			return "", nil, fmt.Errorf("check recommended relations: %w", err)
+		}
+	}
 	keys, isAlreadyFilled, err := relationutils.FillRecommendedRelations(ctx, space, object, domain.TypeKey(uniqueKey.InternalKey()))
 	if err != nil {
 		return "", nil, fmt.Errorf("fill recommended relations: %w", err)
 	}
 	if !isAlreadyFilled {
+		keys, err = s.dropHeldRecommendedRelations(ctx, space, object, keys)
+		if err != nil {
+			return "", nil, fmt.Errorf("check recommended relations: %w", err)
+		}
 		err = s.installRecommendedRelations(ctx, space, keys)
 		if err != nil {
 			return "", nil, fmt.Errorf("install recommended relations: %w", err)

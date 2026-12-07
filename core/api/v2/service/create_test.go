@@ -131,6 +131,7 @@ func TestV2CreateObjectShortcut(t *testing.T) {
 	t.Run("shortcut creates a typed object with name", func(t *testing.T) {
 		// given
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		captured := fx.expectCreate("newObj")
 		fx.expectEtagRead("newObj")
 
@@ -1285,6 +1286,7 @@ func TestV2CreateObjectDocument(t *testing.T) {
 	t.Run("unknown select option names are created (SPEC §3)", func(t *testing.T) {
 		// given
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addSelectProperty(t)
 		captured := fx.expectCreate("newObj")
 		fx.expectEtagRead("newObj")
@@ -1312,6 +1314,7 @@ func TestV2CreateObjectDocument(t *testing.T) {
 	t.Run("dry run creates nothing and reports would-be side effects", func(t *testing.T) {
 		// given: no creator or RPC expectations — any call would fail the test
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		fx.addSelectProperty(t)
 
 		// when
@@ -1331,10 +1334,9 @@ func TestV2CreateTemplate(t *testing.T) {
 	t.Run("endpoint defaults template type before validating templateFor", func(t *testing.T) {
 		// given
 		fx := newV2Fixture(t)
+		fx.addBuiltInTask(t)
 		captured := fx.expectCreate("newTemplate")
 		fx.expectEtagRead("newTemplate")
-		// the fixture's derived-id stub answers TypeIdByKey ("drv-ot-task") —
-		// a per-test override cannot shadow it (see newV2FixtureBare)
 
 		// when
 		result, err := fx.CreateTemplate(context.Background(), testSpaceId,

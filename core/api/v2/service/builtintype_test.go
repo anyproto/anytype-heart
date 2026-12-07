@@ -17,11 +17,10 @@ import (
 
 // TestBuiltInTypeKeyRefusals: create_type with a built-in type's key said
 // the key "is taken by bundled type 'Recipe' — it already exists", while the
-// space had not installed Recipe: list_types did not show it and get_type
-// answered not found. The caller then minted kitchen_recipe (and, for
-// contact, a second type named "Contact"). The refusals now say the space
-// does not have the built-in yet and how to use it: a create_object with
-// its type installs it.
+// space did not have Recipe: list_types did not show it and get_type
+// answered not found. The refusals say the space does not have the built-in,
+// that nothing adds it, and what the caller can do instead — never that a
+// create installs it.
 func TestBuiltInTypeKeyRefusals(t *testing.T) {
 	ctx := context.Background()
 
@@ -29,7 +28,7 @@ func TestBuiltInTypeKeyRefusals(t *testing.T) {
 		`{"name":"Recipe","api_key":"recipe"}`,
 		`{"name":"Recipe"}`,
 	} {
-		t.Run("create_type names the uninstalled built-in and the create that installs it: "+body, func(t *testing.T) {
+		t.Run("create_type on the key of a built-in the space does not have says the key is reserved: "+body, func(t *testing.T) {
 			fx := newV2Fixture(t)
 
 			_, err := fx.CreateType(ctx, testSpaceId, []byte(body), false, true)
@@ -38,15 +37,24 @@ func TestBuiltInTypeKeyRefusals(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, apiErr.Status)
 			require.Len(t, apiErr.Issues, 1)
 			issue := apiErr.Issues[0]
-			assert.Contains(t, issue.Message, `is the key of the built-in type "Recipe", which this space has not installed yet`)
+			assert.Contains(t, issue.Message, `is the key of the built-in type "Recipe", which this space does not have and the API does not add`)
 			assert.NotContains(t, issue.Message, "already exists")
-			assert.Contains(t, issue.Hint, `create an object with type "recipe"`)
-			assert.Contains(t, issue.Hint, "which installs it")
-			assert.Contains(t, issue.Hint, "or choose another key and a name of its own")
-			assert.Contains(t, issue.SeeAlso, v2model.NewRef(v2model.OpCreateObject, "space_id", testSpaceId))
-			assert.Contains(t, issue.SeeAlso, v2model.RefUpdateType(testSpaceId, "recipe"))
+			assert.Equal(t, "give the type a key of its own (type_settings.api_key), or a name that derives a different key", issue.Hint)
+			assert.NotContains(t, issue.Message+issue.Hint, "install")
+			assert.Empty(t, issue.SeeAlso, "no operation installs the built-in, so none is offered")
 		})
 	}
+
+	t.Run("a type may carry a built-in's name under a key of its own", func(t *testing.T) {
+		// the KEY is what is reserved, which is what the refusal above says
+		fx := newV2Fixture(t)
+
+		result, err := fx.CreateType(ctx, testSpaceId, []byte(`{"name":"Recipe","api_key":"kitchen_recipe"}`), true, true)
+
+		require.NoError(t, err)
+		assert.Equal(t, "kitchen_recipe", result.Key)
+		assert.True(t, result.DryRun)
+	})
 
 	t.Run("create_type on a removed built-in says it was removed, not how to install it", func(t *testing.T) {
 		fx := newV2Fixture(t)
@@ -65,15 +73,20 @@ func TestBuiltInTypeKeyRefusals(t *testing.T) {
 		assert.NotContains(t, apiErr.Issues[0].Hint, "installs")
 	})
 
-	t.Run("get_type of an uninstalled built-in says how to install it", func(t *testing.T) {
+	t.Run("get_type of a built-in the space does not have says so, and what to use instead", func(t *testing.T) {
 		fx := newV2Fixture(t)
 
 		_, _, err := fx.GetType(ctx, testSpaceId, "recipe", ObjectQuery{})
 
 		apiErr := v2Err(t, err)
 		assert.Equal(t, http.StatusNotFound, apiErr.Status)
-		assert.Contains(t, apiErr.Message, `"recipe" is the built-in type "Recipe", not installed in space`)
-		assert.Contains(t, apiErr.Message, `creating an object with type "recipe" installs it`)
+		assert.Equal(t, `type "recipe" is the built-in type "Recipe", which space "space1" does not have`, apiErr.Message)
+		require.Len(t, apiErr.Issues, 1)
+		issue := apiErr.Issues[0]
+		assert.Contains(t, issue.Message, "the API does not add built-in types to a space")
+		assert.Contains(t, issue.SeeAlso, v2model.RefListTypes(testSpaceId))
+		assert.Contains(t, issue.SeeAlso, v2model.RefCreateType(testSpaceId))
+		assert.NotContains(t, apiErr.Message+issue.Message+issue.Hint, "install")
 	})
 
 	t.Run("an installed built-in is an ordinary taken key", func(t *testing.T) {
@@ -94,29 +107,36 @@ func TestBuiltInTypeKeyRefusals(t *testing.T) {
 }
 
 // TestBuiltInTypeHintsOfferOnlyRepairsThatWork: a built-in type hint is
-// followed literally, so it offers a repair only when create_object accepts
-// it. recipe and contact install through a create; image is a built-in too,
-// but create_object refuses it (its objects come from uploads), so its hint
-// names the upload instead.
+// followed literally, so it offers only what the API does. recipe and
+// contact are built-ins the space does not have: nothing installs them, and
+// a create with one is refused with the same repair the lookup names. image
+// is a system type whose objects come from uploads, so its hint names the
+// upload instead.
 func TestBuiltInTypeHintsOfferOnlyRepairsThatWork(t *testing.T) {
 	ctx := context.Background()
 
 	for _, key := range []string{"recipe", "contact"} {
-		t.Run(key+": the hint's create is accepted", func(t *testing.T) {
+		t.Run(key+": a create with the built-in is refused with the lookup's own repair", func(t *testing.T) {
+			// no creator expectation: reaching the creator fails the test
 			fx := newV2Fixture(t)
 
 			_, _, err := fx.GetType(ctx, testSpaceId, key, ObjectQuery{})
-			apiErr := v2Err(t, err)
-			assert.Contains(t, apiErr.Message, fmt.Sprintf("creating an object with type %q installs it", key))
+			lookup := v2Err(t, err)
+			require.Len(t, lookup.Issues, 1)
 
-			// follow it: the create reaches the creator, which installs a
-			// bundled type it is handed
-			captured := fx.expectCreate("obj-" + key)
-			fx.expectEtagRead("obj-" + key)
-			res, err := fx.CreateObject(ctx, testSpaceId, []byte(fmt.Sprintf(`{"type":%q,"name":"First"}`, key)), false, true)
-			require.NoError(t, err)
-			assert.Equal(t, "obj-"+key, res.Id)
-			require.NotNil(t, *captured)
+			for _, dryRun := range []bool{false, true} {
+				_, err = fx.CreateObject(ctx, testSpaceId, []byte(fmt.Sprintf(`{"type":%q,"name":"First"}`, key)), dryRun, true)
+
+				apiErr := v2Err(t, err)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Status)
+				assert.Equal(t, v2model.CodeValidationFailed, apiErr.Code)
+				require.Len(t, apiErr.Issues, 1)
+				issue := apiErr.Issues[0]
+				assert.Equal(t, "/type", issue.Path)
+				assert.Contains(t, issue.Message, "which this space does not have")
+				assert.Equal(t, lookup.Issues[0].Hint, issue.Hint, "one repair, whichever route refused")
+				assert.NotContains(t, issue.Message+issue.Hint, "install")
+			}
 		})
 	}
 

@@ -21,11 +21,13 @@ import (
 	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/relationutils"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/storeresolver"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 
@@ -283,6 +285,15 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 		}
 	}
 
+	// the type's own value map, before anything is minted: it holds values,
+	// not declarations, so it names only what the space has
+	if err := s.guardTypeValueKeys(spaceId, envelope.Properties, errKeysFor(ctx)); err != nil {
+		return nil, err
+	}
+	if body, err = s.bindCoverSentinelValueKey(spaceId, body, &envelope, errKeysFor(ctx)); err != nil {
+		return nil, err
+	}
+
 	// consent is decided BEFORE Unmarshal mints a single property: the gate
 	// used to fire after, so a refused request still left the properties it
 	// had created behind (the M5 rule this function's own comment states).
@@ -362,11 +373,35 @@ func (s *Service) CreateType(ctx context.Context, spaceId string, body []byte, d
 	if err != nil {
 		return nil, err
 	}
-	if len(envelope.propertyDefinitions()) > 0 {
-		ensureRegularRecommendedList(details, resolvers)
-		if err := resolvers.err(); err != nil {
-			return nil, fmt.Errorf("resolve default recommended properties: %w", err)
+	if len(envelope.propertyDefinitions()) == 0 {
+		if err := s.fillDefaultRecommendedLists(spaceId, details); err != nil {
+			return nil, err
 		}
+	}
+	ensureRegularRecommendedList(details, resolvers)
+	if err := resolvers.err(); err != nil {
+		return nil, fmt.Errorf("resolve default recommended properties: %w", err)
+	}
+	// ObjectCreateObjectType fills the default lists itself — installing every
+	// built-in among them the space lacks — unless the regular list starts
+	// with an id of the space. The API never installs, so a type is not
+	// created until that holds: in a space whose system properties are not
+	// indexed yet the request is refused, to be retried.
+	liveEntries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("load properties of space %s: %w", spaceId, err)
+	}
+	if !regularListStartsLocal(details, liveEntries) {
+		// the system's own bookkeeping properties are not indexed here yet.
+		// Their ids are a pure function of the space and the key, so the
+		// list can name them all the same: nothing is installed, and the
+		// rows fill in when they arrive.
+		s.seedRegularListWithDerivedIds(ctx, spaceId, details)
+	}
+	if !regularListStartsLocal(details, liveEntries) {
+		return nil, v2model.NewError(http.StatusServiceUnavailable, v2model.CodeSpaceLoading,
+			fmt.Sprintf("space %q is not ready for a new type yet — retry", spaceId),
+			v2model.Issue{Message: "the space's own properties (created date, creator, links) are not indexed yet, and a type's default lists are built from them"})
 	}
 	resp := s.mw.ObjectCreateObjectType(ctx, &pb.RpcObjectCreateObjectTypeRequest{
 		SpaceId: spaceId,
@@ -426,6 +461,236 @@ func ensureRegularRecommendedList(details *types.Struct, resolvers *creatingReso
 	if len(ids) > 0 {
 		details.Fields[key] = pbtypes.StringList(ids)
 	}
+}
+
+// seedRegularListWithDerivedIds puts the derived ids of the system's default
+// sidebar properties at the head of the regular recommended list.
+func (s *Service) seedRegularListWithDerivedIds(ctx context.Context, spaceId string, details *types.Struct) {
+	if s.creator == nil {
+		return
+	}
+	var ids []string
+	for _, key := range []domain.RelationKey{bundle.RelationKeyCreatedDate, bundle.RelationKeyCreator, bundle.RelationKeyLinks} {
+		id, err := s.creator.RelationIdByKey(ctx, spaceId, key)
+		if err != nil || id == "" || strings.HasPrefix(id, addr.BundledRelationURLPrefix) {
+			return
+		}
+		ids = append(ids, id)
+	}
+	for _, id := range pbtypes.GetStringList(details, bundle.RelationKeyRecommendedRelations.String()) {
+		if !slices.Contains(ids, id) && !strings.HasPrefix(id, addr.BundledRelationURLPrefix) {
+			ids = append(ids, id)
+		}
+	}
+	details.Fields[bundle.RelationKeyRecommendedRelations.String()] = pbtypes.StringList(ids)
+}
+
+func firstRecommendedId(details *types.Struct) string {
+	ids := pbtypes.GetStringList(details, bundle.RelationKeyRecommendedRelations.String())
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[0]
+}
+
+// guardTypeValueKeys refuses, before a type create mints anything, what a
+// type document's own `properties` map must not carry:
+//
+//   - a value under a built-in property the space does not have
+//     (absentBuiltInProperty) — the same gate object create runs; a type's
+//     properties are DECLARED in type_settings.property_definitions, which
+//     is the channel that creates;
+//   - a raw recommended list that is not made of this space's live property
+//     ids. The middleware installs a built-in id it finds there, and the
+//     lists are what property_definitions builds.
+func (s *Service) guardTypeValueKeys(spaceId string, props map[string]json.RawMessage, v errKeys) error {
+	if len(props) == 0 {
+		return nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return err
+	}
+	listKeys := map[string]bool{}
+	for _, key := range typeRecommendedListKeys {
+		listKeys[key.String()] = true
+	}
+	var issues []v2model.Issue
+	var known []string
+	for _, key := range sortedKeys(props) {
+		entry, ok, ambiguous := s.resolvePropertyInput(key, entries)
+		if len(ambiguous) > 0 || !ok {
+			continue // the import's own refusals
+		}
+		if listKeys[entry.Key] {
+			ids, ok := stringListValue(props[key])
+			if !ok {
+				// anything else reaches the middleware as no list at all,
+				// which fills the defaults and installs them
+				issues = append(issues, v2model.Issue{
+					Path:    propertiesPointer(key),
+					Message: "this list is a property id, or an array of property ids, as strings",
+					Hint:    "declare the type's properties in type_settings.property_definitions instead, which resolves and creates them",
+				})
+				continue
+			}
+			for _, id := range ids {
+				if !slices.ContainsFunc(entries, func(e propertyEntry) bool { return e.Id != "" && e.Id == id }) {
+					issues = append(issues, v2model.Issue{
+						Path:    propertiesPointer(key),
+						Message: fmt.Sprintf("%q is not the id of a %s this space has — this list takes ids of the space's own live properties only", id, v.propertyWord()),
+						Hint:    "declare the type's properties in type_settings.property_definitions instead, which resolves and creates them",
+					})
+					break
+				}
+			}
+			continue
+		}
+		if absentBuiltInProperty(entries, entry.Key) {
+			if known == nil {
+				known = knownPropertyKeysIn(entries, v)
+			}
+			issues = append(issues, propertyRefusalIssue(entries, spaceId, key, propertiesPointer(key), v))
+		}
+	}
+	if len(issues) > 0 {
+		return v2model.ValidationFailed("the type's properties name what this space does not have", issues...)
+	}
+	return nil
+}
+
+// bindCoverSentinelValueKey spells a `pageCover` member of a type's value
+// map as the stored key of the property it names. `pageCover` is a word of
+// a view's cover slot only, where the import keeps it verbatim
+// (apiKeyVocab.PropertyTermFacts); as a KEY of the value map it is an
+// ordinary spelling, and the import, asking the same vocabulary, would
+// store the value under the literal instead of the space's property served
+// as `page_cover`.
+func (s *Service) bindCoverSentinelValueKey(spaceId string, body []byte, envelope *docEnvelope, v errKeys) ([]byte, error) {
+	raw, ok := envelope.Properties[viewCoverFromObject]
+	if !ok {
+		return body, nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil, err
+	}
+	entry, resolved, ambiguous := s.resolvePropertyInput(viewCoverFromObject, entries)
+	if len(ambiguous) > 0 {
+		// the import would keep the word verbatim and store the value under
+		// a key no property owns
+		return nil, ambiguousKeyError(v.propertyWord(), viewCoverFromObject, propertiesPointer(viewCoverFromObject), ambiguous)
+	}
+	if !resolved || entry.Id == "" || entry.Key == viewCoverFromObject {
+		return body, nil // the import's own verdict
+	}
+	if _, taken := envelope.Properties[entry.Key]; taken {
+		return body, nil // two spellings of one property: refused below
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	delete(envelope.Properties, viewCoverFromObject)
+	envelope.Properties[entry.Key] = raw
+	if fields["properties"], err = rawJSON(envelope.Properties); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
+}
+
+// stringListValue reads a list-valued property as the import does: an array
+// of strings, or one string standing for a one-item list.
+func stringListValue(raw json.RawMessage) ([]string, bool) {
+	var ids []string
+	if err := json.Unmarshal(raw, &ids); err == nil {
+		return ids, true
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil {
+		return []string{one}, true
+	}
+	return nil, false
+}
+
+// regularListStartsLocal reports whether ObjectCreateObjectType will take the
+// recommended lists as already filled: it does unless the regular list is
+// empty or its first id parses as a built-in's (`_br<key>`, or `rel-<key>` —
+// bundle.RelationKeyFromID), in which case it fills the defaults and installs
+// them. A `rel-<key>` id the space has live is its own (a derived id of that
+// shape is not what the middleware derives, but a store may hold one).
+func regularListStartsLocal(details *types.Struct, entries []propertyEntry) bool {
+	first := firstRecommendedId(details)
+	if first == "" || strings.HasPrefix(first, addr.BundledRelationURLPrefix) {
+		return false
+	}
+	key, err := bundle.RelationKeyFromID(first)
+	if err != nil || !bundle.HasRelation(key) {
+		return true
+	}
+	return slices.ContainsFunc(entries, func(e propertyEntry) bool { return e.Id == first })
+}
+
+// fillDefaultRecommendedLists gives a type created without property
+// definitions the default lists a type gets in the app — the layout's
+// required properties and the bookkeeping ones, the default featured and
+// hidden sets (relationutils.FillRecommendedRelations) — from the
+// properties the space has LIVE. ObjectCreateObjectType fills the same
+// defaults itself when the lists arrive empty, and installs every built-in
+// among them the space lacks; the API never adds a built-in to a space, so
+// it sends the lists filled and a default the space does not have is left
+// out.
+func (s *Service) fillDefaultRecommendedLists(spaceId string, details *types.Struct) error {
+	if v, ok := details.Fields[bundle.RelationKeyRecommendedRelations.String()]; ok && len(v.GetListValue().GetValues()) > 0 {
+		return nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return fmt.Errorf("load properties of space %s: %w", spaceId, err)
+	}
+	liveIds := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if entry.Id != "" {
+			liveIds[entry.Key] = entry.Id
+		}
+	}
+	idsOf := func(keys []domain.RelationKey, except ...[]domain.RelationKey) []string {
+		var ids []string
+		for _, key := range keys {
+			skip := false
+			for _, list := range except {
+				skip = skip || slices.Contains(list, key)
+			}
+			if id, ok := liveIds[key.String()]; ok && !skip && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	featured := relationutils.DefaultFeaturedRelationKeys("")
+	hidden := []domain.RelationKey{
+		bundle.RelationKeyLastModifiedDate,
+		bundle.RelationKeyLastModifiedBy,
+		bundle.RelationKeyLastOpenedDate,
+	}
+	var regular []domain.RelationKey
+	layout := model.ObjectTypeLayout(pbtypes.GetInt64(details, bundle.RelationKeyRecommendedLayout.String())) //nolint:gosec
+	if recommended, err := bundle.GetLayout(layout); err == nil {
+		for _, rel := range recommended.RequiredRelations {
+			regular = append(regular, domain.RelationKey(rel.Key))
+		}
+	}
+	regular = append(regular, bundle.RelationKeyCreatedDate, bundle.RelationKeyCreator, bundle.RelationKeyLinks)
+	for listKey, ids := range map[domain.RelationKey][]string{
+		bundle.RelationKeyRecommendedRelations:         idsOf(regular, featured, hidden),
+		bundle.RelationKeyRecommendedFeaturedRelations: idsOf(featured),
+		bundle.RelationKeyRecommendedHiddenRelations:   idsOf(hidden),
+	} {
+		if len(ids) > 0 {
+			details.Fields[listKey.String()] = pbtypes.StringList(ids)
+		}
+	}
+	return nil
 }
 
 // storedApiKeyOf reads the apiObjectKey the MINT actually stored out of a
@@ -548,7 +813,32 @@ func (s *Service) validateTypePropertyFormats(spaceId string, props []anyblockjs
 			// property and kept it text, silently. Same identity, same guard.
 			term = norm.NFC.String(tp.Name)
 		}
-		if term == "" || tp.Format == "" {
+		if term == "" {
+			continue
+		}
+		if tp.Format == "" {
+			// a definition that states no format takes the property as it
+			// is. A built-in the space does not have is not there to take,
+			// and guessing a format for a property of the space's own —
+			// the built-in's, or text — would decide for the caller
+			if entries == nil {
+				var err error
+				if entries, err = s.liveProperties(spaceId); err != nil {
+					return err
+				}
+			}
+			if entry, ok, ambiguous := s.resolvePropertyInput(term, entries); ok && len(ambiguous) == 0 && absentBuiltInProperty(entries, entry.Key) {
+				// one this space REMOVED is the resolver's to refuse, as removed
+				removedSet, err := s.bundledRemovalSet(spaceId)
+				if err != nil {
+					return err
+				}
+				if isRemoved, err := s.bundledPropertyRemoved(context.Background(), spaceId, entries, removedSet, entry.Key); err != nil {
+					return err
+				} else if !isRemoved {
+					return formatlessAbsentBuiltInError(term, fmt.Sprintf("/type_settings/property_definitions/%d", i))
+				}
+			}
 			continue
 		}
 		// the value is unused — the comparison below is on format NAMES — but
@@ -564,6 +854,12 @@ func (s *Service) validateTypePropertyFormats(spaceId string, props []anyblockjs
 		}
 		entry, ok, ambiguous := s.resolvePropertyInput(term, entries)
 		if len(ambiguous) > 0 || !ok {
+			continue
+		}
+		// a built-in the space does not have is no existing property: the
+		// definition declares one of the space's own, with the format it
+		// states (creatingResolvers.PropertyId)
+		if absentBuiltInProperty(entries, entry.Key) {
 			continue
 		}
 		// compared through the SERVED vocabulary, not the raw enum. FormatName
@@ -585,6 +881,16 @@ func (s *Service) validateTypePropertyFormats(spaceId string, props []anyblockjs
 		}
 	}
 	return nil
+}
+
+// formatlessAbsentBuiltInError refuses a declaration that names a built-in
+// property the space does not have without stating a format.
+func formatlessAbsentBuiltInError(term, path string) error {
+	return v2model.ValidationFailed("the property needs a format",
+		v2model.Issue{
+			Path:    path,
+			Message: fmt.Sprintf("%q is a built-in property this space does not have; to declare your own, state its format", term),
+		}.Hintf("formats are listed on %s", v2model.RefGetSchema("property")))
 }
 
 // internalPropertyKeys is the format's internal set: export strips these

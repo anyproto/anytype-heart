@@ -85,8 +85,74 @@ example, `due_date`, `dueDate`, `due-date`, and `Due date` can address the same
 property. An ambiguous spelling returns `400` with the candidates. An
 unknown spelling never creates a property implicitly.
 
+Anytype ships built-in types and properties, such as `task` or `due_date`,
+and a space has only some of them. The API never adds a built-in type or
+property to a space. A write that needs an existing type or property and
+names a built-in the space does not have returns `400` with code
+`validation_failed`, and nothing is created or changed. This covers an
+object's type and property values, a `set_type` target, a template's target,
+a query source, and view columns, filters, and sorts. List the space's types
+or properties and use one of those, or create your own and use the key the
+create returns.
+
+A type's property definitions are declarations, not references. A
+definition that names a built-in property the space never had, with a
+`format`, creates a property of the space's own under that key. Without a
+`format` it is refused with `400`, because nothing says what to create.
+
+A built-in property the space had and then removed is different. It is
+refused with `400` on every write that would give it new data, a type's
+property definition included, and the refusal says it was removed. Values
+that objects already hold under it stay readable and can be edited or unset
+in place. Restore the property in the Anytype app to use it again.
+
+Creating a type reserves only a built-in type's key, not its name: a type of
+your own can be named `Task` under another key. The types and properties
+every space has, such as `page` or `name`, always keep their keys.
+
 Select options are addressed by their names. Object references remain full
 object ids and are included inline.
+
+### A key shared with a built-in property
+
+A property of the space's own can hold the key of a built-in property the
+space does not have, for example its own `due_date`. An object can still
+hold a value under the built-in property, written before the space's
+property existed or synced from another device. When the object's type lists
+the space's property, object reads and edits treat the key as that property:
+
+| The object holds | A read shows | An edit |
+| --- | --- | --- |
+| Only the space's property | That value | Updates it |
+| Only the built-in value, in the same format | The built-in value, as the space's property. Nothing is rewritten | The first edit that changes the value moves it to the space's property |
+| Both values | The space's property, with a warning | Updates the space's property, with a warning. The built-in value stays as stored |
+| A built-in value in another format, or with select options | The space's property, with a warning | Updates the space's property, with a warning. The built-in value stays as stored |
+
+A value that stays as stored is preserved: the API does not show it and does
+not edit it. Select and multi-select values never move, because options
+belong to one property. While a value is preserved, clearing the space's
+property is refused with `400`. Set it to another value instead. While the
+type lists the space's property, the built-in property's own stored key is
+refused in an edit of that object.
+
+When the object's type lists neither property and the object holds the
+built-in value, a spelling that names both returns `400` with code
+`ambiguous_input` and an address for each.
+
+Some built-in properties are stored under the same key they are served
+under, for example `genre`. The space's own `genre` then shares both
+spellings with the built-in, and the two cases above read as follows:
+
+- On a type that lists the space's `genre`, an edit under `genre` writes the
+  space's property. A built-in value on the object stays as stored.
+- On a type that lists neither, while the object holds the built-in value,
+  `genre` is refused as ambiguous. The space's property is addressed by its
+  stored key, which the refusal names. The built-in value has no address of
+  its own on that object.
+
+Only object reads and edits apply this rule. List rows, search results,
+streams, and saved queries read the stored values, so they can still show the
+built-in value where the object read shows the space's property.
 
 ### Block and view ids
 
@@ -96,7 +162,10 @@ operations that address a block or view accept a full id or a unique suffix;
 an ambiguous suffix is refused with a list of candidates.
 
 Use `?ids=full` for the export shape, with full ids throughout. This is the
-shape to store for a backup or use when cloning a document.
+shape to store for a backup or use when cloning a document. It leaves out a
+preserved built-in value, described above, and the read says so in a
+warning. For a complete copy of such an object, export it from the Anytype
+app.
 
 PATCH receipts follow the same choice: `created_blocks` and `created_views`
 use the labels from the resulting document by default, and full ids with
@@ -225,7 +294,11 @@ Discover the accepted fields for each operation at
 
 An object's type is part of the document envelope, not a property: change
 it with the `set_type` operation. Only layouts of one family convert, and
-a refused change names the types the object can take instead.
+a refused change names the types the object can take instead. Operations
+after a `set_type` in the same batch resolve property keys and select
+options against the new type, in property and block operations. A dry run
+resolves them the same way. View operations do not follow the object's
+type: a view with a query source resolves keys against that source.
 
 ### Concurrency, retries, and dry runs
 
@@ -285,7 +358,8 @@ sign-in. A write into it, or a read of one object, chat, query, collection,
 widget list, or file, waits up to ten seconds for the load and then returns
 `503` with code `space_loading` and a `Retry-After` header. Nothing was read
 or written. Send the same request again after that delay. A template list
-narrowed to a built-in type the space has not used yet can wait the same way.
+narrowed to a type every space has, such as `page`, can wait the same way
+while that type is still loading.
 
 A request refused for its own content, such as a missing field, is refused at
 once and never waits. A dry run of a type delete or of a property create,

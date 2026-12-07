@@ -1,13 +1,21 @@
 package adapter
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	importv2 "github.com/anyproto/anytype-heart/core/block/importv2"
+	"github.com/anyproto/anytype-heart/core/block/object/objectcreator/mock_objectcreator"
 	"github.com/anyproto/anytype-heart/core/block/process"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
+	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/space/clientspace"
+	"github.com/anyproto/anytype-heart/space/clientspace/mock_clientspace"
 )
 
 // The legacy process scalar is the compatibility path the redesign promised to
@@ -190,3 +198,28 @@ func (panickingReporter) Completed(importv2.Kind, int64)  { panic("completed") }
 func (panickingReporter) Bytes(int64)                     { panic("bytes") }
 func (panickingReporter) Created(int64)                   { panic("created") }
 func (panickingReporter) Item(importv2.DisplayText)       { panic("item") }
+
+// An import reproduces the identities of its source: its installs carry the
+// explicit keep-identity policy instead of the default guard.
+func TestInstallerAdapter_InstallBundledObjects(t *testing.T) {
+	t.Run("installs with the keep-identity policy", func(t *testing.T) {
+		// given
+		installer := mock_objectcreator.NewMockService(t)
+		spc := mock_clientspace.NewMockSpace(t)
+		want := []string{bundle.TypeKeyBook.BundledURL()}
+		var gotPolicies []domain.BundledInstallPolicy
+		installer.EXPECT().InstallBundledObjects(mock.Anything, spc, want).RunAndReturn(
+			func(ctx context.Context, _ clientspace.Space, _ []string) ([]string, []*domain.Details, error) {
+				gotPolicies = append(gotPolicies, domain.BundledInstallPolicyFromContext(ctx))
+				return nil, nil, nil
+			}).Once()
+		adapter := installerAdapter{installer: installer, space: spc}
+
+		// when
+		err := adapter.InstallBundledObjects(context.Background(), want)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, []domain.BundledInstallPolicy{domain.KeepBundledIdentity}, gotPolicies)
+	})
+}

@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -201,6 +204,95 @@ func TestTaskChecks(t *testing.T) {
 	}
 }
 
+func TestEnsureDueDateProperty(t *testing.T) {
+	type call struct {
+		Method string
+		Path   string
+		Body   string
+	}
+	// serve answers the property listing with pages, in order, and a create
+	// with created.
+	serve := func(t *testing.T, pages []string, created string) (*apiClient, *[]call) {
+		t.Helper()
+		calls := &[]call{}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := r.URL.Path
+			if r.URL.RawQuery != "" {
+				path += "?" + r.URL.RawQuery
+			}
+			*calls = append(*calls, call{Method: r.Method, Path: path, Body: readAll(t, r)})
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				fmt.Fprint(w, pages[0])
+				pages = pages[1:]
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, created)
+		}))
+		t.Cleanup(server.Close)
+		return newAPIClient(server.URL, "key", nil), calls
+	}
+	const firstPage = "/v2/spaces/space1/properties?limit=200&offset=0"
+	create := call{Method: http.MethodPost, Path: "/v2/spaces/space1/properties", Body: `{"format":"date","key":"due_date","name":"Due date"}`}
+
+	t.Run("a space that serves due_date is left alone", func(t *testing.T) {
+		// given
+		client, calls := serve(t, []string{`{"data":[{"key":"done"},{"key":"due_date"}],"has_more":true}`}, "")
+		want := []call{{Method: http.MethodGet, Path: firstPage}}
+
+		// when
+		err := ensureDueDateProperty(t.Context(), client, "space1")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, *calls)
+	})
+
+	t.Run("due_date on a later page is found", func(t *testing.T) {
+		// given
+		client, calls := serve(t, []string{
+			`{"data":[{"key":"done"}],"has_more":true}`,
+			`{"data":[{"key":"due_date"}],"has_more":false}`,
+		}, "")
+		want := []call{
+			{Method: http.MethodGet, Path: firstPage},
+			{Method: http.MethodGet, Path: "/v2/spaces/space1/properties?limit=200&offset=200"},
+		}
+
+		// when
+		err := ensureDueDateProperty(t.Context(), client, "space1")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, *calls)
+	})
+
+	t.Run("a space without it gets a date property of its own under that key", func(t *testing.T) {
+		// given
+		client, calls := serve(t, []string{`{"data":[{"key":"done"}],"has_more":false}`}, `{"id":"prop1","key":"due_date"}`)
+		want := []call{{Method: http.MethodGet, Path: firstPage}, create}
+
+		// when
+		err := ensureDueDateProperty(t.Context(), client, "space1")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, *calls)
+	})
+
+	t.Run("a property served under another key fails the preparation", func(t *testing.T) {
+		// given
+		client, _ := serve(t, []string{`{"data":[],"has_more":false}`}, `{"id":"prop1","key":"due_date_2"}`)
+
+		// when
+		err := ensureDueDateProperty(t.Context(), client, "space1")
+
+		// then
+		require.ErrorContains(t, err, `the space served it as "due_date_2"`)
+	})
+}
+
 func TestTaskTableIsWellFormed(t *testing.T) {
 	seen := map[string]bool{}
 	for _, task := range tasks() {
@@ -394,4 +486,11 @@ func TestEveryTaskHasExactlyOneCheck(t *testing.T) {
 			"task %s must set exactly one of Check / CheckAPI (Check=%v CheckAPI=%v)",
 			task.Id, hasDoc, hasAPI)
 	}
+}
+
+func readAll(t *testing.T, r *http.Request) string {
+	t.Helper()
+	raw, err := io.ReadAll(r.Body)
+	assert.NoError(t, err) // called from the server's goroutine: no FailNow
+	return strings.TrimSpace(string(raw))
 }

@@ -298,7 +298,20 @@ func (s *Service) GetObject(ctx context.Context, spaceId, objectId string, q Obj
 		warnings = append(warnings, readWarningIssue(iss))
 	}
 
-	doc, err := anyblockjson.Marshal(read.SbType, read.Snapshot, opts)
+	// the type decides between two properties under one spelling: a value
+	// the object holds under a built-in the space does not have is shown as
+	// the type's own property, or kept apart and said (property_binding.go).
+	// The snapshot marshaled is a copy; nothing is written.
+	rendered := read.Snapshot
+	if pc, pcErr := s.newPatchContext(spaceId, read); pcErr == nil {
+		var preserved []propertyBinding
+		rendered, preserved = projectBoundProperties(read.Snapshot, s.objectBindings(spaceId, pc))
+		propertyKeys = sortedKeys(rendered.GetDetails().GetFields())
+		for _, b := range preserved {
+			warnings = append(warnings, preservedValueWarning(b, propertiesPointer(spell(b.Key)), spell(b.Key)))
+		}
+	}
+	doc, err := anyblockjson.Marshal(read.SbType, rendered, opts)
 	if err != nil {
 		return nil, "", fmt.Errorf("marshal object %s: %w", objectId, err)
 	}

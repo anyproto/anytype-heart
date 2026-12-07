@@ -11,12 +11,9 @@ package v2service
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http"
 	"sort"
 	"strings"
-	"time"
 
 	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
@@ -24,7 +21,6 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/relationutils"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
-	coresb "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 )
@@ -121,8 +117,8 @@ func (a *v2StateApplier) applySetType(op opSetType, opPath string) error {
 }
 
 // typeScope is the property scope of the type key names: its live row's
-// list, or, before the install a dry run or the create-missing probe never
-// performs, the list the install will write (pendingTypeScope).
+// list, or, for a system type whose row is not live here, the list its
+// provisioning writes (pendingTypeScope).
 func (a *v2StateApplier) typeScope(key domain.TypeKey) (map[string]bool, error) {
 	live, found, err := a.s.liveTypeByKey(a.spaceId, string(key))
 	if err != nil {
@@ -138,8 +134,8 @@ func (a *v2StateApplier) typeScope(key domain.TypeKey) (map[string]bool, error) 
 	return pendingTypeScope(string(key), entries), nil
 }
 
-// pendingTypeScope is the scope a built-in type will have once installed,
-// for one this space has not installed yet: the live ids of the properties
+// pendingTypeScope is the scope of a system type whose row is not live here
+// (any other built-in the space lacks is refused): the live ids of the properties
 // its bundled definition recommends, the default featured ones included, as
 // the install lists them (relationutils.FillRecommendedRelations). The
 // prewarm, the probe and a dry run then read the property the commit will.
@@ -178,29 +174,34 @@ func pendingTypeKeys(typeKey string) map[string]bool {
 
 // setTypeScope is the property scope an object takes on with a set_type to
 // term: the list of the live type the term resolves to, by the op's own
-// resolution, or for a built-in the batch installs the list its install
-// will write (pendingTypeScope). ok=false leaves the scope as it was: a term
+// resolution, or for a system type without a live row the list its
+// provisioning writes (pendingTypeScope). ok=false leaves the scope as it was: a term
 // that resolves to nothing is the apply's to refuse.
-func (s *Service) setTypeScope(spaceId, term string, entries []typeEntry, props []propertyEntry) (map[string]bool, bool) {
+func (s *Service) setTypeScope(spaceId, term string, entries []typeEntry, props []propertyEntry) (map[string]bool, bool, error) {
 	if term == "" || entries == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	entry, ok, ambiguous, err := s.resolveTypeInput(spaceId, term, entries)
-	if err != nil || !ok || len(ambiguous) > 0 {
-		return nil, false
+	if err != nil {
+		return nil, false, fmt.Errorf("resolve type %q: %w", term, err)
+	}
+	if !ok || len(ambiguous) > 0 {
+		return nil, false, nil
 	}
 	if entry.Id == "" {
 		// a built-in the batch installs: the list its install will write
 		if !bundle.HasObjectTypeByKey(domain.TypeKey(entry.Key)) || props == nil {
-			return nil, false
+			return nil, false, nil
 		}
-		return pendingTypeScope(entry.Key, props), true
+		return pendingTypeScope(entry.Key, props), true, nil
 	}
 	scope, err := s.typePropertyScopeOf(spaceId, entry.Id)
 	if err != nil {
-		return nil, false
+		// a type the batch moves the object to, whose list cannot be read:
+		// the scope of every later op is unknown
+		return nil, false, fmt.Errorf("read the properties of type %s: %w", entry.Id, err)
 	}
-	return scope, true
+	return scope, true, nil
 }
 
 // spellType is the receipt's spelling of a type: exactly what the caller's
@@ -255,10 +256,10 @@ func (a *v2StateApplier) currentLayout(current []domain.TypeKey, entries []typeE
 	return 0, fmt.Errorf("type %s of object %s has no known layout", current[0], a.objectId)
 }
 
-// typeLayout is the layout a type's objects get: the installed type's
-// recommended layout, or the bundle's for a bundled type the space has not
-// installed yet (installSetTypeTargets installs it before the lock, so the
-// bundle's layout is what will apply).
+// typeLayout is the layout a type's objects get: the live type's
+// recommended layout, or the bundle's for a system type without a live row
+// (dormantBundledType; any other built-in the space lacks is refused before
+// this is asked).
 func typeLayout(entry typeEntry) model.ObjectTypeLayout {
 	if entry.Id != "" {
 		return entry.Layout
@@ -326,23 +327,18 @@ func layoutName(layout model.ObjectTypeLayout) string {
 // checkSetTypeTargets is the pre-lock validation of every set_type op in
 // the batch, run BEFORE the create-missing guard and prewarm so that a batch
 // refused here creates no permanent option: a malformed op (strict decode),
-// a bundled type the space REMOVED (refuseRemovedType — the same rule create
-// applies; the install would otherwise resurrect it), and, for a bundled
-// target not yet installed, a conversion the layout table forbids (so an
-// impossible request installs nothing). It returns the uninstalled bundled
-// targets a committing run then installs (installSetTypeTargets).
+// a type the space does not have — a built-in included, which nothing
+// installs (dormantBundledType) — an ambiguous one, and a conversion to a
+// system type without a live row that the layout table forbids. The
+// refusals are the applier's own, at the applier's paths.
 //
-// A resolution that is not clean (unknown, ambiguous) is left for the
-// applier to report with its own path-addressed error. The batch is NOT
-// probed as a whole here: a probe cannot run the conversion, so it refused
-// batches whose later ops depend on the converted document (a locator that
-// becomes unique once the first block turned into the name) — a false
-// refusal the caller cannot repair. The residual is documented in the op's
-// description: a later op that fails leaves the type installed.
-func (s *Service) checkSetTypeTargets(ctx context.Context, spaceId string, ops []json.RawMessage, cur apicore.ObjectRead) ([]domain.TypeKey, error) {
+// The batch is NOT probed as a whole here: a probe cannot run the
+// conversion, so it refused batches whose later ops depend on the converted
+// document (a locator that becomes unique once the first block turned into
+// the name) — a false refusal the caller cannot repair.
+func (s *Service) checkSetTypeTargets(ctx context.Context, spaceId string, ops []json.RawMessage, cur apicore.ObjectRead) error {
 	v := errKeysFor(ctx)
 	var entries []typeEntry
-	var toInstall []domain.TypeKey
 	// the type and layout as they stand BEFORE each set_type op: a second
 	// set_type in the batch starts from what the first one made, exactly as
 	// the applier will see it under the lock — read from the original
@@ -360,7 +356,7 @@ func (s *Service) checkSetTypeTargets(ctx context.Context, spaceId string, ops [
 		opPath := fmt.Sprintf("ops[%d]", i)
 		var op opSetType
 		if err := decodeStrictOp(raw, probe.Op, opPath, &op); err != nil {
-			return nil, err
+			return err
 		}
 		if op.Type == "" {
 			continue // the applier's own refusal
@@ -368,15 +364,21 @@ func (s *Service) checkSetTypeTargets(ctx context.Context, spaceId string, ops [
 		if entries == nil {
 			var err error
 			if entries, err = s.liveTypes(spaceId); err != nil {
-				return nil, fmt.Errorf("load types of space %s: %w", spaceId, err)
+				return fmt.Errorf("load types of space %s: %w", spaceId, err)
 			}
 			if !haveFrom {
 				from, haveFrom = readLayout(cur, current, entries)
 			}
 		}
 		entry, ok, ambiguous, err := s.resolveTypeInput(spaceId, op.Type, entries)
-		if err != nil || !ok || len(ambiguous) > 0 {
-			continue
+		if err != nil {
+			return err
+		}
+		if len(ambiguous) > 0 {
+			return ambiguousKeyError(v.typeWord(), op.Type, opPath+".type", ambiguous)
+		}
+		if !ok {
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, op.Type, opPath+".type", v)
 		}
 		key := domain.TypeKey(entry.Key)
 		if len(current) > 0 && current[0] == key {
@@ -384,16 +386,15 @@ func (s *Service) checkSetTypeTargets(ctx context.Context, spaceId string, ops [
 		}
 		if entry.Id == "" && bundle.HasObjectTypeByKey(key) && key != bundle.TypeKeyTemplate {
 			if err := s.refuseRemovedType(ctx, spaceId, entry.Key, op.Type, opPath+".type"); err != nil {
-				return nil, err
+				return err
 			}
 			if haveFrom && !converter.IsConversionAllowed(from, typeLayout(entry)) {
-				return nil, layoutConversionRefusal(spaceId, op.Type, current, from, typeLayout(entry), entries, opPath+".type", v)
+				return layoutConversionRefusal(spaceId, op.Type, current, from, typeLayout(entry), entries, opPath+".type", v)
 			}
-			toInstall = append(toInstall, key)
 		}
 		current, from, haveFrom = []domain.TypeKey{key}, typeLayout(entry), true
 	}
-	return toInstall, nil
+	return nil
 }
 
 // readTypeKeys parses a snapshot's object types (raw unique keys such as
@@ -431,50 +432,4 @@ func readLayout(cur apicore.ObjectRead, current []domain.TypeKey, entries []type
 		return t.Layout, true
 	}
 	return 0, false
-}
-
-// v2InstalledTypeVisibleTimeout bounds how long a committing run waits for a
-// type it just installed to become readable in the space's store: the
-// editor's type change reads the target by unique key there, and an install
-// that raced another one (or whose indexing lags) is otherwise a 500.
-var v2InstalledTypeVisibleTimeout = 3 * time.Second
-
-// installSetTypeTargets installs, BEFORE the object lock, the uninstalled
-// bundled targets checkSetTypeTargets returned (an install is its own object
-// create, which must not run under the lock), then waits until each is
-// readable by unique key so the editor's own lookup under the lock cannot
-// miss it.
-func (s *Service) installSetTypeTargets(ctx context.Context, spaceId string, keys []domain.TypeKey) error {
-	if len(keys) == 0 || s.creator == nil {
-		return nil
-	}
-	for _, key := range keys {
-		if err := s.creator.InstallBundledType(ctx, spaceId, key); err != nil {
-			if errors.Is(err, apicore.ErrSpaceReadOnly) {
-				return v2model.NewError(http.StatusForbidden, v2model.CodeForbidden,
-					fmt.Sprintf("space %q is read-only for this account", spaceId),
-					v2model.Issue{Path: "/ops", Message: "the account can read this space but not write it, so nothing in it can be changed or installed"})
-			}
-			return fmt.Errorf("install type %s for set_type: %w", key, err)
-		}
-		uk, err := domain.NewUniqueKey(coresb.SmartBlockTypeObjectType, key.String())
-		if err != nil {
-			return fmt.Errorf("unique key of type %s: %w", key, err)
-		}
-		deadline := time.Now().Add(v2InstalledTypeVisibleTimeout)
-		for {
-			if _, err := s.store.SpaceIndex(spaceId).GetObjectByUniqueKey(uk); err == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("type %s was installed for set_type but is not readable yet — retry the request", key)
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(25 * time.Millisecond):
-			}
-		}
-	}
-	return nil
 }

@@ -110,6 +110,8 @@ func TestMCPInitialize(t *testing.T) {
 			instructions := result["instructions"].(string)
 			assert.Contains(t, instructions, "find")
 			assert.Contains(t, instructions, "describe a type BEFORE create")
+			assert.Contains(t, instructions, "list_types lists the types a space has",
+				"no built-in type is added on first use, so the listing is where a model learns what it can create")
 			assert.Contains(t, instructions, "pass type to set_properties",
 				"a small model only learns the type change from the instructions")
 			assert.Contains(t, instructions, "retry once")
@@ -148,7 +150,7 @@ func TestMCPToolsList(t *testing.T) {
 		for _, raw := range result["tools"].([]any) {
 			entry := raw.(map[string]any)
 			name := entry["name"].(string)
-			readOnly := map[string]bool{"spaces": true, "find": true, "read": true, "describe": true}[name]
+			readOnly := map[string]bool{"spaces": true, "list_types": true, "find": true, "read": true, "describe": true}[name]
 			if readOnly {
 				ann, ok := entry["annotations"].(map[string]any)
 				require.True(t, ok, "%s must carry annotations", name)
@@ -177,7 +179,7 @@ func TestMCPToolsCall(t *testing.T) {
 		assert.Equal(t, float64(mcpInvalidParams), rpcErr["code"])
 		msg := rpcErr["message"].(string)
 		assert.Contains(t, msg, `unknown tool "delete_block"`)
-		assert.Contains(t, msg, "spaces, find, read, describe, create, set_properties, add_blocks, edit_text")
+		assert.Contains(t, msg, "spaces, list_types, find, read, describe, create, set_properties, add_blocks, edit_text")
 		assert.NotContains(t, msg, "delete_block,", "the small tier never advertises large-tier tools")
 	})
 

@@ -64,7 +64,7 @@ var argSteers = []argSteer{
 // server has refused, so nothing has to be proven impossible up front — the
 // 404 has already established the value is not a valid one, and the cost is
 // one HTTP round trip on a mistake.
-func (r *Runner) steerError(ctx context.Context, def Tool, session *Session, args map[string]any, err error) error {
+func (r *Runner) steerError(ctx context.Context, def Tool, session *Session, args map[string]any, err error, tier Tier) error {
 	if err == nil {
 		return nil
 	}
@@ -95,7 +95,7 @@ func (r *Runner) steerError(ctx context.Context, def Tool, session *Session, arg
 	}
 	// the vocabulary pass runs after the steers have dropped what they
 	// supersede, and the repairs are appended to the re-spelled text
-	deRest(te)
+	deRest(te, tier)
 	for _, repair := range repairs {
 		te.Text += " — " + repair
 	}
@@ -264,13 +264,10 @@ const spacesToolSpelling = "the `spaces` tool"
 // Every row is a NOUN PHRASE: the server's sentences supply the verb ("list
 // keys with %s", "%s lists them", "use %s"), so a row that carries its own
 // predicate collides with theirs. A row must also promise only what the tool
-// does: there is no type listing here, so the type-list row says where types
-// are visible rather than pretending `find` lists them.
+// does.
 var toolVocab = map[string]func(ref v2model.Ref) string{
 	v2model.OpListSpaces: func(v2model.Ref) string { return spacesToolSpelling },
-	v2model.OpListTypes: func(v2model.Ref) string {
-		return "a type listing (not in this tool set; `find` results show each object's type)"
-	},
+	v2model.OpListTypes:  func(v2model.Ref) string { return "`list_types`" },
 	v2model.OpGetType:    func(v2model.Ref) string { return "`describe`" },
 	v2model.OpCreateType: func(v2model.Ref) string { return "`create_type`" },
 	// describe lists the type's own properties in full and caps the space's
@@ -417,9 +414,15 @@ func deRestText(s string, refs []v2model.Ref) string {
 // no operation (the references are the hint's, by contract), so it only
 // gets the catch-all — a quoted value in it that happens to look like a
 // route rendering must not be rewritten into a tool name.
-func deRestIssue(issue v2model.Issue) v2model.Issue {
+func deRestIssue(issue v2model.Issue, tier Tier) v2model.Issue {
 	issue.Message = deRestText(issue.Message, nil)
-	issue.Hint = deRestText(issue.Hint, issue.SeeAlso)
+	issue.Hint = RespellRefs(issue.Hint, issue.SeeAlso, func(ref v2model.Ref) string {
+		// a repair names only what the caller's tier serves
+		if tier == TierSmall && ref.Op == v2model.OpCreateType {
+			return "type creation (not in this tool set)"
+		}
+		return toolSpelling(ref)
+	})
 	issue.SeeAlso = nil
 	return issue
 }
@@ -436,11 +439,11 @@ func deRestIssue(issue v2model.Issue) v2model.Issue {
 // that is itself "x (<the whole hint>)"; closing it needs the executors to
 // edit issues rather than the text, so the text can be re-rendered, and is
 // accepted (APIV2_TYPED_HINTS.md, review findings).
-func deRest(te *ToolError) {
+func deRest(te *ToolError, tier Tier) {
 	spans := map[string]string{}
 	for i := range te.Issues {
 		before := te.Issues[i].Hint
-		te.Issues[i] = deRestIssue(te.Issues[i])
+		te.Issues[i] = deRestIssue(te.Issues[i], tier)
 		if before != "" {
 			spans[" ("+before+")"] = " (" + te.Issues[i].Hint + ")"
 		}
@@ -456,7 +459,7 @@ func deRest(te *ToolError) {
 func warningsText(warnings []v2model.Issue) string {
 	var b strings.Builder
 	for _, w := range warnings {
-		w = deRestIssue(w)
+		w = deRestIssue(w, TierLarge)
 		b.WriteString("\nwarning: ")
 		b.WriteString(w.Message)
 		if w.Hint != "" {

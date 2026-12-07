@@ -9,12 +9,17 @@ package v2service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
+	"golang.org/x/text/unicode/norm"
+
+	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
@@ -101,9 +106,10 @@ func (s *Service) typeIdInSpace(spaceId, typeKey string) (string, bool) {
 	return id, id != ""
 }
 
-// typeKeyExists reports whether a type key resolves LIVE in the space or in
-// the bundle (bundled types install on first use — the create adapter does
-// it). Corpse-aware and chain-aware: a UI-deleted type must not gate object
+// typeKeyExists reports whether a type key resolves in the space: a live
+// type, or one of the system's own types (resolveTypeInput). A built-in type
+// the space does not have does not exist here, and nothing installs it.
+// Corpse-aware and chain-aware: a UI-deleted type must not gate object
 // or template creates through (review cause 2), and the served slug must
 // resolve here like everywhere else. Fail closed on a load error.
 func (s *Service) typeKeyExists(spaceId, typeKey string) bool {
@@ -135,6 +141,16 @@ func (s *Service) knownTypeKeys(spaceId string, v errKeys) []string {
 
 // unknownTypeKeyError is the R9 did-you-mean 400 for a type reference.
 func (s *Service) unknownTypeKeyError(spaceId, typeKey, path string, v errKeys) error {
+	// a caller without a request context: the probes below are bounded
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.unknownTypeKeyErrorCtx(ctx, spaceId, typeKey, path, v)
+}
+
+// unknownTypeKeyErrorCtx is unknownTypeKeyError under the request's context:
+// telling a removed built-in from one the space never had reads the space,
+// which may still be loading.
+func (s *Service) unknownTypeKeyErrorCtx(ctx context.Context, spaceId, typeKey, path string, v errKeys) error {
 	// the spelling a read served for a REMOVED space-minted type (its
 	// objects keep it — R4-1): say removed, not unknown with a guess; and a
 	// lookup that failed is neither — an infrastructure error, not a bad
@@ -147,6 +163,20 @@ func (s *Service) unknownTypeKeyError(spaceId, typeKey, path string, v errKeys) 
 		return v2model.ValidationFailed(fmt.Sprintf("removed %s", v.typeWord()), issue)
 	}
 	known := s.knownTypeKeys(spaceId, v)
+	builtIn, found, builtInRemoved, err := s.builtInTypeState(ctx, spaceId, typeKey)
+	if err != nil {
+		return unverifiableTypeError(typeKey, spaceId, err)
+	}
+	if found && builtInRemoved {
+		// a built-in type this space removed: the same refusal every write
+		// channel gives, rather than "does not have"
+		return v2model.ValidationFailed(fmt.Sprintf("removed %s", v.typeWord()), removedTypeIssueAs(spaceId, typeKey, path))
+	}
+	if found {
+		return v2model.ValidationFailed(
+			fmt.Sprintf("type %q not found in space %q", typeKey, spaceId),
+			absentBuiltInTypeIssue(spaceId, typeKey, builtIn, path, known, v))
+	}
 	return v2model.ValidationFailed(
 		fmt.Sprintf("type %q not found in space %q", typeKey, spaceId),
 		v2model.Issue{
@@ -184,7 +214,10 @@ func (s *Service) typeNotFoundError(spaceId, typeKey string, v errKeys) error {
 		message := fmt.Sprintf("type %q is the built-in type %q, not installed in space %q", typeKey, builtIn.Name, spaceId)
 		switch builtInTypeUseOf(builtIn) {
 		case builtInUseCreate:
-			return v2model.NotFound(fmt.Sprintf("%s: creating an object with type %q installs it", message, builtIn.Slug))
+			return v2model.NewError(http.StatusNotFound, v2model.CodeNotFound,
+				fmt.Sprintf("type %q is the built-in type %q, which space %q does not have", typeKey, builtIn.Name, spaceId),
+				v2model.Issue{Path: "type", Message: absentBuiltInTypeMessage(v, s.knownTypeKeys(spaceId, v))}.
+					WithHint(absentBuiltInTypeHint(spaceId, builtIn.Slug)))
 		case builtInUseUpload:
 			return v2model.NewError(http.StatusNotFound, v2model.CodeNotFound, message,
 				v2model.Issue{Message: fmt.Sprintf("%q objects come from file uploads", builtIn.Slug)}.
@@ -204,11 +237,121 @@ type builtInType struct {
 	Key, Slug, Name string
 }
 
-// builtInUse is how an uninstalled built-in type comes into use.
+// absentBuiltInTypeIssue is the refusal for a reference to a built-in type
+// the space does not have. The API never adds a built-in type to a space, so
+// the repair is local: one of the space's own types, or a new type of the
+// caller's.
+func absentBuiltInTypeIssue(spaceId, typeKey string, builtIn builtInType, path string, known []string, v errKeys) v2model.Issue {
+	return v2model.Issue{
+		Path: path,
+		Message: fmt.Sprintf("%q is the built-in type %q, which this space does not have — %s",
+			typeKey, builtIn.Name, absentBuiltInTypeMessage(v, known)),
+	}.WithHint(absentBuiltInTypeHint(spaceId, builtIn.Slug))
+}
+
+func absentBuiltInTypeMessage(v errKeys, known []string) string {
+	return "the API does not add built-in types to a space; " + listKnown(v.typesWord(), known)
+}
+
+// absentBuiltInTypeHint names the two repairs. What stays reserved is the
+// built-in's KEY, not its name: a type of the caller's own may carry the
+// same name under another key, and a different name derives one.
+func absentBuiltInTypeHint(spaceId, builtInSlug string) v2model.Hint {
+	return v2model.Hintf("use one of this space's types (%s), or create a type of your own with %s under a key other than %q, which stays the built-in's (a different name gives a different key)",
+		v2model.RefListTypes(spaceId), v2model.RefCreateType(spaceId), builtInSlug)
+}
+
+// builtInCreateRefusal turns the create adapter's typed refusals into the
+// 400 the resolvers give for the same cause, or nil for any other error. The
+// resolvers refuse a built-in the space does not have before a document
+// reaches the adapter; the adapter checks once more
+// (apicore.BuiltInAbsentError), and the installer refuses a built-in whose
+// key another property of the space answers to
+// (domain.BundledPropertyKeyHeldError). Neither wrote anything, and neither
+// is a server fault.
+func (s *Service) builtInCreateRefusal(spaceId string, err error, v errKeys) error {
+	var absent *apicore.BuiltInAbsentError
+	if errors.As(err, &absent) {
+		if absent.TypeKey != "" {
+			key := string(absent.TypeKey)
+			spelled := bundle.TypeApiSlug(key)
+			builtIn := builtInType{Key: key, Slug: spelled, Name: bundle.MustGetType(absent.TypeKey).Name}
+			return v2model.ValidationFailed(
+				fmt.Sprintf("type %q not found in space %q", spelled, spaceId),
+				absentBuiltInTypeIssue(spaceId, spelled, builtIn, "/type", s.knownTypeKeys(spaceId, v), v))
+		}
+		spelled := bundle.ApiSlug(absent.PropertyKey.String())
+		return v2model.ValidationFailed(
+			fmt.Sprintf("%s %q not found in space %q", v.propertyWord(), spelled, spaceId),
+			s.propertyRefusalIssueOf(spaceId, spelled, "/properties", v))
+	}
+	var held *domain.BundledPropertyKeyHeldError
+	if errors.As(err, &held) {
+		spelled := bundle.ApiSlug(held.Key.String())
+		return v2model.ValidationFailed(
+			fmt.Sprintf("%s %q not found in space %q", v.propertyWord(), spelled, spaceId),
+			v2model.Issue{
+				Path: "/properties",
+				Message: fmt.Sprintf("%q is a built-in %s this space does not have, and the API does not add it: %s %q of this space already answers to that key",
+					spelled, v.propertyWord(), v.propertyWord(), held.HolderName),
+			}.Hintf("use this space's own; list them with %s", v2model.RefListProperties(spaceId)))
+	}
+	return nil
+}
+
+// propertyRefusalIssueOf is propertyRefusalIssue with the live entries loaded.
+func (s *Service) propertyRefusalIssueOf(spaceId, term, path string, v errKeys) v2model.Issue {
+	entries, _ := s.liveProperties(spaceId) // hint-grade: no entries means no known list
+	return propertyRefusalIssue(entries, spaceId, term, path, v)
+}
+
+// bundledTypeNamed finds the built-in type a term names, by key, api key or
+// display name — the bundled vocabulary on its own, whatever the space has.
+func bundledTypeNamed(term string) (string, bool) {
+	if bundle.HasObjectTypeByKey(domain.TypeKey(term)) {
+		return term, true
+	}
+	if key, ok := bundle.TypeKeyByApiSlug(term); ok {
+		return string(key), true
+	}
+	if key, ok := anyblockjson.BundledTypeKeyByName(norm.NFC.String(term)); ok {
+		return key, true
+	}
+	if keys := bundle.TypeKeysByApiFold(term); len(keys) == 1 {
+		return string(keys[0]), true
+	}
+	if keys := anyblockjson.BundledTypeKeysByFold(term); len(keys) == 1 {
+		return keys[0], true
+	}
+	return "", false
+}
+
+// bundledPropertyNamed is bundledTypeNamed for properties.
+func bundledPropertyNamed(term string) (string, bool) {
+	if bundle.HasRelation(domain.RelationKey(term)) {
+		return term, true
+	}
+	if key, ok := bundle.RelationKeyByApiSlug(term); ok {
+		return string(key), true
+	}
+	if key, ok := anyblockjson.BundledPropertyKeyByName(norm.NFC.String(term)); ok {
+		return key, true
+	}
+	if keys := bundle.RelationKeysByApiFold(term); len(keys) == 1 {
+		return string(keys[0]), true
+	}
+	if keys := anyblockjson.BundledPropertyKeysByFold(term); len(keys) == 1 {
+		return keys[0], true
+	}
+	return "", false
+}
+
+// builtInUse is how a built-in type the space does not have comes into use.
 type builtInUse int
 
 const (
-	// builtInUseCreate: create_object with the type installs it
+	// builtInUseCreate: its objects are created like any other type's, once
+	// the space has the type — which the API does not add
 	builtInUseCreate builtInUse = iota
 	// builtInUseUpload: its objects come from file uploads
 	builtInUseUpload
@@ -232,28 +375,29 @@ func builtInTypeUseOf(builtIn builtInType) builtInUse {
 }
 
 // builtInTypeState is what this space has of the built-in type a term names:
-// found says the term names a built-in the space has NOT installed live, and
-// removed that the space removed it. A create_object naming an uninstalled
-// built-in installs it (the create adapter's bundled install); a removed one
-// it refuses.
+// found says the term names a built-in the space does NOT have live, and
+// removed that the space removed it. Nothing adds such a type to the space
+// (dormantBundledType).
 func (s *Service) builtInTypeState(ctx context.Context, spaceId, term string) (builtIn builtInType, found, removed bool, err error) {
 	entries, err := s.liveTypes(spaceId)
 	if err != nil {
 		return builtInType{}, false, false, err
 	}
-	entry, ok, ambiguous, err := s.resolveTypeInput(spaceId, term, entries)
-	if err != nil {
-		return builtInType{}, false, false, err
-	}
-	if !ok || len(ambiguous) > 0 || entry.Id != "" || !bundle.HasObjectTypeByKey(domain.TypeKey(entry.Key)) {
+	key, ok := bundledTypeNamed(term)
+	if !ok {
 		return builtInType{}, false, false, nil
 	}
-	builtIn = builtInType{Key: entry.Key, Slug: bundle.TypeApiSlug(entry.Key), Name: entry.Name}
+	for _, entry := range entries {
+		if entry.Key == key {
+			return builtInType{}, false, false, nil
+		}
+	}
+	builtIn = builtInType{Key: key, Slug: bundle.TypeApiSlug(key), Name: bundle.MustGetType(domain.TypeKey(key)).Name}
 	removedSet, err := s.bundledTypeRemovalSet(spaceId)
 	if err != nil {
 		return builtIn, true, false, err
 	}
-	removed, err = s.bundledTypeRemoved(ctx, spaceId, entries, removedSet, entry.Key)
+	removed, err = s.bundledTypeRemoved(ctx, spaceId, entries, removedSet, key)
 	return builtIn, true, removed, err
 }
 
@@ -272,8 +416,10 @@ func (s *Service) builtInTypeKeyError(ctx context.Context, spaceId, submitted st
 		}
 		switch builtInTypeUseOf(builtIn) {
 		case builtInUseCreate:
-			issue = issue.Hintf("to use it, create an object with type %q (%s), which installs it, then add fields with %s; or choose another key and a name of its own",
-				builtIn.Slug, v2model.NewRef(v2model.OpCreateObject, "space_id", spaceId), v2model.RefUpdateType(spaceId, builtIn.Slug))
+			issue.Message = fmt.Sprintf("%q is the key of the built-in type %q, which this space does not have and the API does not add", submitted, builtIn.Name)
+			// the KEY is what is reserved: the name may stay under a key of
+			// the caller's own
+			issue = issue.WithHint(v2model.Plain("give the type a key of its own (type_settings.api_key), or a name that derives a different key"))
 		case builtInUseUpload:
 			issue = issue.Hintf("its objects come from file uploads (%s); or choose another key and a name of its own", v2model.RefUploadFile(spaceId))
 		default:
@@ -295,12 +441,17 @@ func (s *Service) builtInTypeKeyError(ctx context.Context, spaceId, submitted st
 // propertyNotFoundError is typeNotFoundError's sibling for property-KEY
 // routes (options listing, PATCH/DELETE properties/{key}).
 func (s *Service) propertyNotFoundError(spaceId, propertyKey string, v errKeys) error {
-	// a built-in property the space has not installed: the key is right,
-	// the property is just not here yet
+	// a built-in property the space does not have: nothing adds it, and its
+	// key is free for a property of the caller's own
 	if entries, err := s.liveProperties(spaceId); err == nil {
-		if entry, ok, _ := s.resolvePropertyInput(propertyKey, entries); ok && entry.Id == "" {
-			return v2model.NotFound(fmt.Sprintf("property %q is the built-in property %q (format %s), not installed in space %q: a type's property_definitions naming it installs it",
-				propertyKey, entry.Name, anyblockjson.FormatName(entry.Format), spaceId))
+		if key, ok := bundledPropertyNamed(propertyKey); ok && !propertyKeyInstalledIn(entries, key) {
+			rel := bundle.MustGetRelation(domain.RelationKey(key))
+			return v2model.NewError(http.StatusNotFound, v2model.CodeNotFound,
+				fmt.Sprintf("property %q is the built-in property %q (format %s), which space %q does not have",
+					propertyKey, rel.Name, anyblockjson.FormatName(rel.Format), spaceId),
+				v2model.Issue{Path: "key", Message: "the API does not add built-in properties to a space"}.
+					Hintf("create a property of your own with %s and use the key it returns, or list this space's with %s",
+						v2model.RefCreateProperty(spaceId), v2model.RefListProperties(spaceId)))
 		}
 	}
 	return notFoundWithKeys(
@@ -522,6 +673,24 @@ func unknownPropertyIssue(key, path string, known []string, list v2model.Hint, v
 		Path:    path,
 		Message: fmt.Sprintf("unknown %s %q — %s", v.propertyWord(), key, listKnown(v.propertiesWord(), known)),
 	}.WithHint(didYouMean(key, known, list))
+}
+
+// propertyRefusalIssue is the refusal of a property term a write cannot
+// use: when the term names a built-in property this space really does not
+// have (absentBuiltInProperty over the space's live entries), it says so —
+// nothing adds it, and the repair is a property of the caller's own;
+// anything else is the unknown-key did-you-mean.
+func propertyRefusalIssue(entries []propertyEntry, spaceId, term, path string, v errKeys) v2model.Issue {
+	known := knownPropertyKeysIn(entries, v)
+	list := propertyListHint(spaceId)
+	if builtIn, ok := bundledPropertyNamed(term); ok && absentBuiltInProperty(entries, builtIn) {
+		return v2model.Issue{
+			Path: path,
+			Message: fmt.Sprintf("%q is the built-in property %q, which this space does not have — the API does not add built-in properties to a space; create one of your own and use the key it returns, or use one of this space's: %s",
+				term, bundle.MustGetRelation(domain.RelationKey(builtIn)).Name, listKnown(v.propertiesWord(), known)),
+		}.WithHint(didYouMean(term, known, list))
+	}
+	return unknownPropertyIssue(term, path, known, list, v)
 }
 
 // propertyListHint is the repair every unknown-property refusal ends on:

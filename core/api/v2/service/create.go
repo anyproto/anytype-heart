@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
 
@@ -46,6 +48,18 @@ type docEnvelope struct {
 	// anyblockjson.Unmarshal and the snapshot, never through this struct.
 	TypeSettings *typeSettingsEnvelope `json:"type_settings"`
 	Items        []string              `json:"collection_items"`
+	// QuerySource is a query document's source: the types it queries, or the
+	// properties whose holders it lists. Both are references to what the
+	// space has (validateQuerySource).
+	QuerySource *querySourceEnvelope `json:"query_source"`
+}
+
+type querySourceEnvelope struct {
+	Types      []string `json:"types"`
+	Properties []string `json:"properties"`
+	// rewritten is set when validateQuerySource replaced an entry with the
+	// spelling the import resolves, and the body has to carry it too
+	rewritten bool
 }
 
 // typeSettingsEnvelope is the slice of §2a's type_settings the API's own
@@ -825,8 +839,8 @@ func (s *Service) typeShowsNameAsTitle(spaceId, typeTerm string) bool {
 		return true
 	}
 	if entry.Id == "" {
-		// a bundled type this space has not installed yet: the create
-		// installs it, so the layout that will apply is the bundle's
+		// a system type without a live row (dormantBundledType): its layout
+		// is the bundle's
 		bundled, bundleErr := bundle.GetType(domain.TypeKey(entry.Key))
 		if bundleErr != nil {
 			return true
@@ -1129,8 +1143,26 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		}
 	}
 
+	// 1b. an option object names the property it belongs to by value
+	if body, err = s.canonicalizeOptionOwner(ctx, spaceId, body, &envelope); err != nil {
+		return nil, err
+	}
+
+	// 1c. a type or property object does not choose the stored identity it
+	// is created under, and a property object does not take a built-in
+	// property's stored key
+	if err := rejectDefinitionInternalKey(spaceId, body, &envelope); err != nil {
+		return nil, err
+	}
+	if err := rejectBuiltInRelationKey(spaceId, &envelope); err != nil {
+		return nil, err
+	}
+
 	// 2. referential validation (R9) — reject before anything is created
 	if err := s.validateDocumentRefs(ctx, spaceId, &envelope, opts, spellings, sent); err != nil {
+		return nil, err
+	}
+	if body, err = withQuerySource(body, envelope.QuerySource); err != nil {
 		return nil, err
 	}
 
@@ -1305,6 +1337,9 @@ func (s *Service) createFromDocument(ctx context.Context, spaceId string, body [
 		created, err = s.creator.CreateObjectFromSnapshot(ctx, spaceId, snapshot, "")
 	}
 	if err != nil {
+		if refusal := s.builtInCreateRefusal(spaceId, err, errKeysFor(ctx)); refusal != nil {
+			return nil, refusal
+		}
 		return nil, fmt.Errorf("create object in space %s: %w", spaceId, err)
 	}
 	result.Id = created.Id
@@ -1456,6 +1491,57 @@ func rejectTypeInternalKey(body []byte) error {
 		})
 }
 
+// rejectDefinitionInternalKey refuses the root `internal_key` on an object
+// created under the system types `object_type` and `relation`.
+//
+// The member is the stored key the new object's identity is derived from. On
+// a type or property object it would let a caller create under a built-in's
+// reserved key — `book`, `author` — which the type gate cannot see, since the
+// document's type is the system's own. The definition endpoints mint keys.
+// Any other object keeps the member as an export wrote it, so a read body
+// still creates a copy.
+func rejectDefinitionInternalKey(spaceId string, body []byte, envelope *docEnvelope) error {
+	if envelope.Type != bundle.TypeKeyObjectType.String() && envelope.Type != bundle.TypeKeyRelation.String() {
+		return nil
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil // malformed JSON is the format validation's verdict to give
+	}
+	if _, present := root["internal_key"]; !present {
+		return nil
+	}
+	return v2model.ValidationFailed("the document carries a stored key",
+		v2model.Issue{
+			Path:    "/internal_key",
+			Message: "internal_key is the stored key of a type or property definition, and an object create does not choose one",
+		}.Hintf("drop it; define a type with %s or a property with %s, which return the key to use",
+			v2model.RefCreateType(spaceId), v2model.RefCreateProperty(spaceId)))
+}
+
+// rejectBuiltInRelationKey refuses a property object created through the
+// generic route under a built-in property's stored key: the object would
+// answer to that key as if the space had the built-in, and nothing here
+// installs one. POST /properties creates a property and returns its key.
+func rejectBuiltInRelationKey(spaceId string, envelope *docEnvelope) error {
+	if envelope.Type != bundle.TypeKeyRelation.String() {
+		return nil
+	}
+	ownerKey := bundle.RelationKeyRelationKey.String()
+	var term string
+	if err := json.Unmarshal(envelope.Properties[ownerKey], &term); err != nil || term == "" {
+		return nil // absent, or the document validator's to refuse
+	}
+	if !bundle.HasRelation(domain.RelationKey(term)) {
+		return nil
+	}
+	return v2model.ValidationFailed("a property object cannot take a built-in property's key",
+		v2model.Issue{
+			Path:    propertiesPointer(bundle.ApiSlug(ownerKey)),
+			Message: fmt.Sprintf("%q is the stored key of a built-in property, and the API does not add built-in properties to a space", term),
+		}.Hintf("create a property of your own with %s and use the key it returns", v2model.RefCreateProperty(spaceId)))
+}
+
 // mapUnmarshalError converts anyblockjson validation errors into C6 errors.
 // mapUnmarshalError is the C6 shape of a format error. kind names the
 // schema that documents the whole document ("object", "type"), or is empty
@@ -1546,7 +1632,7 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 
 	if envelope.Type != "" && envelope.Type != string(bundle.TypeKeyTemplate) {
 		if !s.typeKeyExists(spaceId, envelope.Type) {
-			return s.unknownTypeKeyError(spaceId, envelope.Type, "/type", v)
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, envelope.Type, "/type", v)
 		}
 		if err := rejectRestrictedType(envelope.Type, sentType); err != nil {
 			return err
@@ -1562,7 +1648,7 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 	}
 	if envelope.TemplateFor != "" {
 		if !s.typeKeyExists(spaceId, envelope.TemplateFor) {
-			return s.unknownTypeKeyError(spaceId, envelope.TemplateFor, "/template_for", v)
+			return s.unknownTypeKeyErrorCtx(ctx, spaceId, envelope.TemplateFor, "/template_for", v)
 		}
 		if err := s.refuseRemovedType(ctx, spaceId, envelope.TemplateFor, orDefault(sent.TemplateFor, envelope.TemplateFor), "/template_for"); err != nil {
 			return err
@@ -1575,8 +1661,258 @@ func (s *Service) validateDocumentRefs(ctx context.Context, spaceId string, enve
 			v2model.Issue{Path: "/collection_items", Message: fmt.Sprintf("collection_items requires type \"collection\", got %q", sentType)}.Hintf("create a collection with %s", v2model.RefCreateCollection(spaceId)))
 	}
 
+	docScope := func() (map[string]bool, error) {
+		return s.createPropertyScope(spaceId, envelope.Kind, envelope.Type, envelope.TemplateFor)
+	}
+	if err := s.validateQuerySource(ctx, spaceId, envelope.QuerySource, docScope, v); err != nil {
+		return err
+	}
+
 	// property keys must exist — did-you-mean, never silent create (R9)
 	return s.validatePropertyKeys(ctx, spaceId, envelope.Properties, spellings)
+}
+
+// canonicalizeOptionOwner resolves the property an option document belongs
+// to. `relation_key` is a property reference carried as a VALUE, so the key
+// passes never see it: it is resolved here to a property the space has live
+// and rewritten to that property's stored key, the only spelling the option
+// is found under. A property the space does not have — a built-in included,
+// which nothing installs — is refused: the option would belong to nothing.
+func (s *Service) canonicalizeOptionOwner(ctx context.Context, spaceId string, body []byte, envelope *docEnvelope) ([]byte, error) {
+	ownerKey := bundle.RelationKeyRelationKey.String()
+	raw, ok := envelope.Properties[ownerKey]
+	if envelope.Type != bundle.TypeKeyRelationOption.String() || !ok {
+		return body, nil
+	}
+	var term string
+	if err := json.Unmarshal(raw, &term); err != nil || term == "" {
+		return body, nil // the document validator owns a malformed value
+	}
+	v := errKeysFor(ctx)
+	path := propertiesPointer(bundle.ApiSlug(ownerKey))
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil, err
+	}
+	stored := term
+	if !propertyKeyInstalledIn(entries, term) {
+		entry, resolved, ambiguous := s.resolvePropertyInput(term, entries)
+		if len(ambiguous) > 0 {
+			return nil, ambiguousKeyError(v.propertyWord(), term, path, ambiguous)
+		}
+		if !resolved || entry.Id == "" {
+			return nil, v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertyWord()),
+				propertyRefusalIssue(entries, spaceId, term, path, v))
+		}
+		stored = entry.Key
+	}
+	if stored == term {
+		return body, nil
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	rewritten, err := rawJSON(stored)
+	if err != nil {
+		return nil, err
+	}
+	envelope.Properties[ownerKey] = rewritten
+	if fields["properties"], err = rawJSON(envelope.Properties); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
+}
+
+// validateQuerySource checks a full query document's source before the
+// import: the same gates POST /queries applies. A source type that is a
+// built-in the space does not have (or removed) is refused, and a source
+// property is a lookup — it names a property the space has and never creates
+// one. Both lists leave here as the import will store them: a type or a
+// property the space has, matched by a spelling other than its stored key,
+// is written as that key, so the import cannot read the spelling as
+// something else (a type named "book" as the built-in key `book`). A
+// property spelling several properties answer to is settled by the
+// document's own type scope, docScope, or refused here, before the import
+// writes anything.
+func (s *Service) validateQuerySource(ctx context.Context, spaceId string, source *querySourceEnvelope, docScope func() (map[string]bool, error), v errKeys) error {
+	if source == nil {
+		return nil
+	}
+	if len(source.Types) > 0 {
+		typeEntries, err := s.liveTypes(spaceId)
+		if err != nil {
+			return err
+		}
+		propertyEntries, err := s.liveProperties(spaceId)
+		if err != nil {
+			return err
+		}
+		for i, term := range source.Types {
+			path := fmt.Sprintf("/query_source/types/%d", i)
+			// 1. an exact address: a live type's id or stored key as it is,
+			// its served key as the stored key it stands for, and the key of
+			// a built-in the space has (a system type may have no row)
+			if slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == term || e.Key == term) }) {
+				continue
+			}
+			if keys := liveTypeKeysBy(typeEntries, func(e typeEntry) bool { return e.Slug == term }); len(keys) > 0 {
+				if len(keys) > 1 {
+					return ambiguousKeyError(v.typeWord(), term, path, keys)
+				}
+				source.Types[i] = keys[0]
+				source.rewritten = true
+				continue
+			}
+			hasBuiltIn := func(key string) bool {
+				return bundle.HasObjectTypeByKey(domain.TypeKey(key)) && !dormantBundledType(key, typeEntries)
+			}
+			if hasBuiltIn(term) {
+				continue
+			}
+			if key, ok := bundle.TypeKeyByApiSlug(term); ok && hasBuiltIn(string(key)) {
+				continue
+			}
+			// 2. an id form that decodes to a type the space has: the
+			// reference the import stores
+			ref := term
+			for _, prefix := range []string{derivedTypeIdPrefix, addr.ObjectTypeKeyToIdPrefix, addr.BundledObjectTypeURLPrefix} {
+				if bare, ok := strings.CutPrefix(term, prefix); ok && bare != "" {
+					ref = bare
+					break
+				}
+			}
+			if ref != term && (hasBuiltIn(ref) ||
+				slices.ContainsFunc(typeEntries, func(e typeEntry) bool { return e.Id != "" && (e.Id == ref || e.Key == ref) })) {
+				continue
+			}
+			// 3. a display name, as the stored key of the one type it names:
+			// left as a name, the import would read it as a built-in's key
+			if keys := liveTypeKeysBy(typeEntries, func(e typeEntry) bool { return e.Name == term }); len(keys) > 0 {
+				if len(keys) > 1 {
+					return ambiguousKeyError(v.typeWord(), term, path, keys)
+				}
+				source.Types[i] = keys[0]
+				source.rewritten = true
+				continue
+			}
+			// 4. what the space does not have
+			// a property in the type list would be stored as the source
+			// verbatim: a query by a property this slot never resolved
+			isProperty := func(id string) bool {
+				return strings.HasPrefix(id, addr.RelationKeyToIdPrefix) || strings.HasPrefix(id, addr.BundledRelationURLPrefix) ||
+					slices.ContainsFunc(propertyEntries, func(e propertyEntry) bool { return e.Id != "" && e.Id == id })
+			}
+			if isProperty(term) || isProperty(ref) {
+				return queryTypeSlotHoldsProperty(term, path)
+			}
+			key, named := bundledTypeNamed(ref)
+			if !named || !dormantBundledType(key, typeEntries) {
+				continue
+			}
+			if err := s.refuseRemovedType(ctx, spaceId, key, term, path); err != nil {
+				return err
+			}
+		}
+	}
+	if len(source.Properties) > 0 {
+		entries, err := s.liveProperties(spaceId)
+		if err != nil {
+			return err
+		}
+		var issues []v2model.Issue
+		for i, term := range source.Properties {
+			// a property's object id: the import reads this slot as a KEY and
+			// would create a property named after an id it does not know, so
+			// the entry becomes the stored key of the property it names
+			if at := slices.IndexFunc(entries, func(e propertyEntry) bool { return e.Id != "" && e.Id == term }); at >= 0 {
+				source.Properties[i] = entries[at].Key
+				source.rewritten = true
+				continue
+			}
+			entry, ok, ambiguous := s.resolvePropertyInput(term, entries)
+			path := fmt.Sprintf("/query_source/properties/%d", i)
+			if len(ambiguous) > 0 {
+				// the document's type decides, here: left to the import, the
+				// refusal would come after it had written for other members
+				scope, err := docScope()
+				if err != nil {
+					return err
+				}
+				scoped, settled, still := s.resolvePropertyInputIn(term, entries, scope)
+				if len(still) > 0 || !settled || scoped.Id == "" {
+					return ambiguousKeyError(v.propertyWord(), term, path, ambiguous)
+				}
+				source.Properties[i] = scoped.Key
+				source.rewritten = true
+				continue
+			}
+			if ok && !absentBuiltInProperty(entries, entry.Key) {
+				if entry.Id != "" && entry.Key != term {
+					// the import reads the stored key as it is, and cannot
+					// find the spelling ambiguous where this chain did not
+					source.Properties[i] = entry.Key
+					source.rewritten = true
+				}
+				continue
+			}
+			issues = append(issues, propertyRefusalIssue(entries, spaceId, term, path, v))
+		}
+		if len(issues) > 0 {
+			return v2model.ValidationFailed(fmt.Sprintf("unknown %s", v.propertiesWord()), issues...)
+		}
+	}
+	return nil
+}
+
+// liveTypeKeysBy lists the stored keys of the live types that match, in
+// entry order.
+func liveTypeKeysBy(entries []typeEntry, match func(typeEntry) bool) []string {
+	var keys []string
+	for _, e := range entries {
+		if e.Id != "" && match(e) {
+			keys = append(keys, e.Key)
+		}
+	}
+	return keys
+}
+
+// derivedTypeIdPrefix is the format's derived type id, `type-<key>`: one of
+// the spellings a type-key slot is read in, beside the platform's `ot-<key>`.
+const derivedTypeIdPrefix = "type-"
+
+// queryTypeSlotHoldsProperty refuses a property identifier in a query
+// source's type list.
+func queryTypeSlotHoldsProperty(term, path string) error {
+	return v2model.ValidationFailed("a property in the query source's type list",
+		v2model.Issue{
+			Path:    path,
+			Message: fmt.Sprintf("%q is a property's id, and query_source.types lists types", term),
+			Hint:    "to query by a property, name it by its key in query_source.properties",
+		})
+}
+
+// withQuerySource writes a query source the validation rewrote back into the
+// body the import reads.
+func withQuerySource(body []byte, source *querySourceEnvelope) ([]byte, error) {
+	if source == nil || !source.rewritten {
+		return body, nil
+	}
+	fields, err := parseEnvelope(body)
+	if err != nil {
+		return nil, err
+	}
+	group := map[string][]string{}
+	if len(source.Types) > 0 {
+		group["types"] = source.Types
+	}
+	if len(source.Properties) > 0 {
+		group["properties"] = source.Properties
+	}
+	if fields["query_source"], err = rawJSON(group); err != nil {
+		return nil, err
+	}
+	return encodeEnvelope(fields)
 }
 
 // documentOptionSites addresses an option refusal on a create body at the
@@ -1647,9 +1983,18 @@ func (s *Service) refuseRemovedType(ctx context.Context, spaceId, typeKey, spell
 	if err != nil {
 		return unverifiableTypeError(spelledAs, spaceId, err)
 	}
+	v := errKeysFor(ctx)
 	if isRemoved {
-		v := errKeysFor(ctx)
 		return v2model.ValidationFailed(fmt.Sprintf("removed %s", v.typeWord()), removedTypeIssueAs(spaceId, spelledAs, path))
+	}
+	// a built-in type the space never had: nothing installs it
+	// (dormantBundledType), so nothing is created in it, retyped to it or
+	// queried by it
+	if dormantBundledType(typeKey, entries) {
+		builtIn := builtInType{Key: typeKey, Slug: bundle.TypeApiSlug(typeKey), Name: bundle.MustGetType(domain.TypeKey(typeKey)).Name}
+		return v2model.ValidationFailed(
+			fmt.Sprintf("type %q not found in space %q", spelledAs, spaceId),
+			absentBuiltInTypeIssue(spaceId, spelledAs, builtIn, path, s.knownTypeKeys(spaceId, v), v))
 	}
 	return nil
 }
@@ -1725,6 +2070,15 @@ func (s *Service) validatePropertyKeys(ctx context.Context, spaceId string, prop
 				if isRemoved {
 					issues = append(issues, removedPropertyIssue(spaceId, key, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 					removedCount++
+					continue
+				}
+				// a built-in the space never had: the API does not add it,
+				// and a value must not land on a key no property holds
+				if absentBuiltInProperty(entries, key) {
+					if known == nil {
+						known = knownPropertyKeysIn(entries, v)
+					}
+					issues = append(issues, propertyRefusalIssue(entries, spaceId, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 				}
 			}
 			continue
@@ -1748,7 +2102,7 @@ func (s *Service) validatePropertyKeys(ctx context.Context, spaceId string, prop
 		if known == nil {
 			known = knownPropertyKeysIn(entries, v)
 		}
-		issues = append(issues, unknownPropertyIssue(key, propertiesPointer(spelledAs(key)), known, propertyListHint(spaceId), v))
+		issues = append(issues, propertyRefusalIssue(entries, spaceId, spelledAs(key), propertiesPointer(spelledAs(key)), v))
 	}
 	if len(issues) > 0 {
 		// the envelope names what actually happened: "unknown" on a key the

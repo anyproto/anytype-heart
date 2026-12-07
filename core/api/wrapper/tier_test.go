@@ -13,12 +13,12 @@ import (
 // without a tier decision, must fail here.
 func TestTierSets(t *testing.T) {
 	assert.Equal(t, []string{
-		"spaces", "find", "read", "describe", "create", "set_properties",
+		"spaces", "list_types", "find", "read", "describe", "create", "set_properties",
 		"add_blocks", "edit_text",
 	}, ToolNamesForTier(TierSmall), "the small tier is a recorded curation — changing it is a §8.20 decision")
 
 	assert.Equal(t, []string{
-		"spaces", "find", "read", "describe", "create", "set_properties",
+		"spaces", "list_types", "find", "read", "describe", "create", "set_properties",
 		"check_item", "add_blocks", "edit_text", "set_cell", "move_block",
 		"delete_block", "update_view", "create_type",
 	}, ToolNamesForTier(TierLarge), "the large tier serves the whole table")
@@ -49,7 +49,7 @@ func TestTierSubset(t *testing.T) {
 // TestReadOnlyMarks pins which tools carry the read-only annotation — a
 // write tool wrongly marked read-only would skip host write confirmation.
 func TestReadOnlyMarks(t *testing.T) {
-	want := map[string]bool{"spaces": true, "find": true, "read": true, "describe": true}
+	want := map[string]bool{"spaces": true, "list_types": true, "find": true, "read": true, "describe": true}
 	for _, tool := range Tools() {
 		assert.Equal(t, want[tool.Name], tool.ReadOnly, "tool %s ReadOnly mark", tool.Name)
 	}

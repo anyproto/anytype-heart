@@ -66,6 +66,7 @@ func NewRunner(client *Client, store Store) *Runner {
 // Tools() agree exactly — the one-definition contract.
 var executors = map[string]func(*Runner, context.Context, *Session, map[string]any) (*Result, error){
 	"spaces":         (*Runner).runSpaces,
+	"list_types":     (*Runner).runListTypes,
 	"find":           (*Runner).runFind,
 	"read":           (*Runner).runRead,
 	"describe":       (*Runner).runDescribe,
@@ -85,6 +86,12 @@ var executors = map[string]func(*Runner, context.Context, *Session, map[string]a
 // tool's Arg table (unknown args, missing required args and wrong types are
 // wrapper-side errors with the same steering style the server uses).
 func (r *Runner) Run(ctx context.Context, tool string, args map[string]any) (*Result, error) {
+	return r.run(ctx, tool, args, TierLarge)
+}
+
+// run is Run for a caller served the given tier: a refusal's repair names
+// only the tools that tier has.
+func (r *Runner) run(ctx context.Context, tool string, args map[string]any, tier Tier) (*Result, error) {
 	def, ok := ToolByName(tool)
 	if !ok {
 		return nil, fmt.Errorf("unknown tool %q — tools: %s", tool, strings.Join(ToolNames(), ", "))
@@ -110,7 +117,7 @@ func (r *Runner) Run(ctx context.Context, tool string, args map[string]any) (*Re
 		return nil, fmt.Errorf("load session: %w", err)
 	}
 	result, err := exec(r, ctx, session, args)
-	err = r.steerError(ctx, def, session, args, err)
+	err = r.steerError(ctx, def, session, args, err, tier)
 	if dropped := session.takeDropped(); dropped != "" && err == nil && result != nil {
 		result.Text += "\nnote: " + dropped
 	}
