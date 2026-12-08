@@ -69,11 +69,34 @@ type fakePool struct {
 	mu    sync.Mutex
 	peers map[string]peer.Peer
 	added []string
+	// onPick, when set, runs before every lookup: a test changes what the
+	// pool holds at an exact point of the code under test
+	onPick func(id string)
 }
 
 func newFakePool() *fakePool { return &fakePool{peers: map[string]peer.Peer{}} }
 
+// put places a connection in the pool without closing the one it replaces.
+func (f *fakePool) put(p peer.Peer) {
+	f.mu.Lock()
+	f.peers[p.Id()] = p
+	f.mu.Unlock()
+}
+
+// drop takes a peer's connection out of the pool.
+func (f *fakePool) drop(id string) {
+	f.mu.Lock()
+	delete(f.peers, id)
+	f.mu.Unlock()
+}
+
 func (f *fakePool) Pick(_ context.Context, id string) (peer.Peer, error) {
+	f.mu.Lock()
+	onPick := f.onPick
+	f.mu.Unlock()
+	if onPick != nil {
+		onPick(id)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if p, ok := f.peers[id]; ok && !p.IsClosed() {
@@ -165,8 +188,10 @@ func (f *fakeInner) RelayConnected() bool           { return f.shared.relayUp.Lo
 type fakeConf struct {
 	mu       sync.Mutex
 	optedOut bool
-	cfg      config.GlobalP2P
-	cfgErr   error
+	// published: this device's entry may be in the account record
+	published bool
+	cfg       config.GlobalP2P
+	cfgErr    error
 }
 
 func (c *fakeConf) GlobalP2PConfig() config.GlobalP2P { return c.cfg }
@@ -179,6 +204,17 @@ func (c *fakeConf) SetGlobalP2POptOut(optOut bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.optedOut = optOut
+	return nil
+}
+func (c *fakeConf) GlobalP2PPublished() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.published
+}
+func (c *fakeConf) SetGlobalP2PPublished(published bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.published = published
 	return nil
 }
 func (c *fakeConf) GlobalP2PConfigError() error { return c.cfgErr }
@@ -273,6 +309,7 @@ func newFixture(t *testing.T, self string) *fixture {
 	s.layer, err = newAccountLayer(identity, self, s.cfg, "test", "", tr.ticket, s.onDevices)
 	require.NoError(t, err)
 	s.layer.ready = s.accountReady.Load
+	s.layer.beforeOwnEntry = func() error { return fx.conf.SetGlobalP2PPublished(true) }
 	book.setOnChange(s.peerAddrChanged)
 	s.AddObserver(fx.events)
 	// the account is ready on this device, unless a test says otherwise
@@ -435,7 +472,7 @@ func TestConnectorDial(t *testing.T) {
 		fx.dial(fx.ctx, id, ticket)
 		first := fx.retryOf("z-device")
 		none, _, wait := fx.nextDial(time.Now())
-		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, errors.New("unreachable"))
+		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, time.Now(), errors.New("unreachable"))
 		second := fx.retryOf("z-device")
 
 		// then
@@ -461,7 +498,7 @@ func TestConnectorDial(t *testing.T) {
 				fx.endpoints.relayUp.Store(tc.relayUp)
 
 				// when
-				fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, tc.err)
+				fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, time.Now(), tc.err)
 
 				// then
 				got := fx.retryOf("z-device")
@@ -493,7 +530,7 @@ func TestConnectorDial(t *testing.T) {
 			fx.mu.Lock()
 			generation := fx.generation
 			fx.mu.Unlock()
-			fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", generation, errors.New("unreachable"))
+			fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", generation, time.Now(), errors.New("unreachable"))
 			require.Equal(t, backoffMin, fx.retryOf("z-device").delay)
 		}
 
@@ -521,7 +558,7 @@ func TestConnectorDial(t *testing.T) {
 		fx.connectivityChanged(true)
 
 		// when: the dial started on generation 0
-		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, errors.New("unreachable"))
+		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, time.Now(), errors.New("unreachable"))
 
 		// then
 		assert.Equal(t, retry{}, fx.retryOf("z-device"))
@@ -659,8 +696,10 @@ func TestLifecycle(t *testing.T) {
 		cancel()
 		require.NoError(t, fx.Run(startCtx))
 
-		// then
-		require.Eventually(t, func() bool { return fx.endpoints.open() == 1 }, 5*time.Second, 5*time.Millisecond)
+		// then: a failed bind is counted open for a moment, between the
+		// fake's own bookkeeping and the transport closing it, so the bind
+		// that succeeded is waited for as well
+		require.Eventually(t, func() bool { return fx.endpoints.runs.Load() == 1 && fx.endpoints.open() == 1 }, 5*time.Second, 5*time.Millisecond)
 		assert.EqualValues(t, 1, fx.endpoints.runs.Load())
 	})
 	t.Run("the toggle closes and reopens the endpoint at runtime and is persisted", func(t *testing.T) {

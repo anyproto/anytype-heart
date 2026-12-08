@@ -170,7 +170,9 @@ func TestInboundAndLAN(t *testing.T) {
 
 		// then
 		require.True(t, dialed.IsClosed())
-		assert.Equal(t, retry{}, fx.retryOf("z-device"), "our own pool replacement was counted as the device refusing")
+		got := fx.retryOf("z-device")
+		assert.Zero(t, got.delay, "our own pool replacement was counted as the device refusing")
+		assert.LessOrEqual(t, time.Until(got.next), lanHandoverRetry, "a short wait, no backoff")
 	})
 }
 
@@ -204,7 +206,7 @@ func TestBackoffRules(t *testing.T) {
 		fx.know("z-device")
 		fx.nextDial(time.Now())
 		fx.dialDone("z-device")
-		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, errors.New("unreachable"))
+		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, time.Now(), errors.New("unreachable"))
 		require.Equal(t, backoffMin, fx.retryOf("z-device").delay)
 
 		// when: the same relay drops and reconnects; the ticket is unchanged
@@ -225,7 +227,7 @@ func TestBackoffRules(t *testing.T) {
 		fx.book.setTickets([]deviceTicket{{peerId: "z-device", ticket: "new-ticket"}})
 
 		// when
-		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, errors.New("unreachable"))
+		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, time.Now(), errors.New("unreachable"))
 
 		// then
 		assert.Equal(t, retry{}, fx.retryOf("z-device"))
@@ -258,7 +260,7 @@ func TestBackoffRules(t *testing.T) {
 		fx := newFixture(t, "a-self")
 		fx.markOpen()
 		fx.know("z-device")
-		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, errors.New("unreachable"))
+		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, time.Now(), errors.New("unreachable"))
 		fx.dialer.dial = func(context.Context, string) (peer.Peer, error) { return irohPeer("z-device"), nil }
 
 		// when
@@ -324,7 +326,7 @@ func TestSiblingAdmission(t *testing.T) {
 		fx := newFixture(t, "m-self")
 		fx.markOpen()
 		fx.know("sibling")
-		fx.dialFailed(fx.ctx, "sibling", "ticket-sibling", 0, errors.New("0-RTT rejected"))
+		fx.dialFailed(fx.ctx, "sibling", "ticket-sibling", 0, time.Now(), errors.New("0-RTT rejected"))
 		require.Equal(t, backoffMin, fx.retryOf("sibling").delay)
 
 		// when
@@ -504,17 +506,16 @@ func TestPendingWithdrawalRunsWithoutASession(t *testing.T) {
 	fx.foreground = false
 	fx.backgroundSince = time.Now().Add(-time.Hour)
 	fx.mu.Unlock()
+	// and it published itself while it was in the foreground
+	require.NoError(t, fx.conf.SetGlobalP2PPublished(true))
 	require.NoError(t, fx.Run(context.Background()))
 
 	// when: the user opts out
 	require.NoError(t, fx.SetEnabled(false))
 
 	// then: the entry is withdrawn although no session was open
-	require.Eventually(t, func() bool {
-		fx.mu.Lock()
-		defer fx.mu.Unlock()
-		return !fx.withdrawPending
-	}, 10*time.Second, 10*time.Millisecond, "the withdrawal never ran")
+	require.Eventually(t, func() bool { return !fx.conf.GlobalP2PPublished() },
+		10*time.Second, 10*time.Millisecond, "the withdrawal never ran")
 	assert.Zero(t, fx.endpoints.runs.Load())
 }
 

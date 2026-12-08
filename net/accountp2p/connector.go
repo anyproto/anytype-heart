@@ -47,8 +47,17 @@ const (
 	// same id, and "never dials" must not become "waits for a LAN dial".
 	pickTimeout = 50 * time.Millisecond
 	// adoptTimeout is how long an accepted connection is looked for in the
-	// pool: the Connected event comes before the pool has it.
-	adoptTimeout = 3 * time.Second
+	// pool: the Connected event comes before the pool has it, and the stock
+	// accept path may take ten seconds to add it.
+	adoptTimeout = 12 * time.Second
+	// lanHandoverRetry is the pause before a device is looked at again while
+	// a LAN connection to it is still pooled, or after a dial that gave way
+	// to the LAN. It is not a backoff: the LAN connection is expected to be
+	// replaced or to close shortly, and its close wakes the connector.
+	lanHandoverRetry = 2 * time.Second
+	// relayPoll is how often the home relay's state is sampled, so that a
+	// relay that dropped and came back is seen.
+	relayPoll = time.Second
 	// resolveKickInterval rate-limits the record lookups asked for by a
 	// sibling that connected without being in the record this device holds.
 	resolveKickInterval = 30 * time.Second
@@ -67,6 +76,12 @@ type retry struct {
 	delay time.Duration
 }
 
+// deviceEvent is one notification for the device observers.
+type deviceEvent struct {
+	peer      peer.Peer
+	connected bool
+}
+
 // connectorState is the connector's part of the service, guarded by
 // Service.mu.
 type connectorState struct {
@@ -82,10 +97,22 @@ type connectorState struct {
 	pending map[string]time.Time
 	// dialing is the device being dialed right now; it holds a connection
 	// slot until its connection is in the pool or the dial failed
-	dialing  string
-	retry    map[string]retry
-	attempts []time.Time
-	relayUp  bool
+	dialing string
+	// dialedPeer is the connection of the dial in flight, from the moment
+	// it is handed to the pool. Whoever finds it in the pool first, the
+	// dial itself or a watcher adopting what is pooled, records it as
+	// dialed by this device.
+	dialedPeer peer.Peer
+	retry      map[string]retry
+	attempts   []time.Time
+	relayUp    bool
+	// relayDownAt is when the home relay was last seen disconnected
+	relayDownAt time.Time
+	// deviceEvents holds the connect and disconnect notifications that are
+	// not delivered yet, in the order the live set changed; delivering is
+	// set while a goroutine delivers them (see deliverDeviceEvents)
+	deviceEvents []deviceEvent
+	delivering   bool
 	// siblings holds the devices that proved the account in a handshake,
 	// with the time of the last proof. Such a device is known from then on,
 	// whether or not the record this device holds names it yet.
@@ -124,6 +151,7 @@ func (s *Service) resetConnector() {
 	clear(s.pending)
 	clear(s.retry)
 	s.dialing = ""
+	s.dialedPeer = nil
 	s.relayUp = false
 	s.lastResolveKick = time.Time{}
 }
@@ -145,6 +173,8 @@ func (s *Service) connectivityChanged(online bool) {
 	clear(s.retry)
 	s.mu.Unlock()
 	s.Wake()
+	// a withdrawal that failed while offline is tried again now
+	s.wakeLifecycle()
 }
 
 // peerAddrChanged is the address book's callback: the device moved between
@@ -160,21 +190,51 @@ func (s *Service) peerAddrChanged(peerId string) {
 // ticketChanged follows the own endpoint: when the home relay comes back,
 // the failures collected while it was away were this device's own.
 func (s *Service) ticketChanged() {
-	up := s.transport.relayConnected()
+	s.sampleRelay(time.Now())
+	s.Wake()
+}
+
+// sampleRelay reads the home relay's state. When the relay is back, the
+// failures collected while it was away were this device's own. The ticket
+// does not change when the same relay reconnects, so no ticket update
+// announces that: the state is also sampled every relayPoll and before every
+// dial plan.
+func (s *Service) sampleRelay(now time.Time) (up bool) {
+	up = s.transport.relayConnected()
 	s.mu.Lock()
-	recovered := up && !s.relayUp
+	recovered := s.noteRelayLocked(up, now)
+	s.mu.Unlock()
+	if recovered {
+		signal(s.wake)
+	}
+	return up
+}
+
+// noteRelayLocked records a sample of the home relay's state and reports
+// whether the relay just came back.
+func (s *Service) noteRelayLocked(up bool, now time.Time) (recovered bool) {
+	recovered = up && !s.relayUp
 	s.relayUp = up
+	if !up {
+		s.relayDownAt = now
+	}
 	if recovered {
 		clear(s.retry)
 	}
-	s.mu.Unlock()
-	s.Wake()
+	return recovered
 }
 
 // ObservePeerEvent picks up the connections the stock peer service accepted.
 // It must not touch the pool for the peer named, nor block: the pool lookup
 // runs on its own goroutine.
 func (s *Service) ObservePeerEvent(ev peerobserver.Event) {
+	if ev.Kind == peerobserver.KindClosed {
+		// A connection closed. If it was a device's LAN connection, the
+		// device is dialable over iroh from now on: the plan skipped it
+		// while that connection was pooled.
+		signal(s.wake)
+		return
+	}
 	if ev.Kind != peerobserver.KindConnected || !ev.Inbound || ev.Scheme != transport.Iroh {
 		return
 	}
@@ -308,6 +368,12 @@ func (s *Service) allowIncoming(peerId string) bool {
 	if !s.accountReady.Load() {
 		return false
 	}
+	// A node is no device of the account. A connection accepted under a
+	// node's id would be handed out by the pool to whoever asks for that
+	// node, and what a file node answers is not verified.
+	if s.isNode(peerId) {
+		return false
+	}
 	// one connection per device: while a live LAN connection is pooled, the
 	// device has no business on iroh
 	if s.hasLANConnection(peerId) {
@@ -326,6 +392,9 @@ func (s *Service) allowIncoming(peerId string) bool {
 		return false
 	}
 	if live || s.knownSibling(now, peerId) {
+		// no budget is spent on a known device, but its handshake is
+		// watched: one that never reports a verdict bars the id for a while
+		s.admission.expect(now, peerId)
 		return true
 	}
 	return s.admission.allow(now, peerId)
@@ -337,7 +406,17 @@ func (s *Service) allowIncoming(peerId string) bool {
 func (s *Service) allowHandshake(peerId string, sameAccount bool) bool {
 	now := time.Now()
 	s.admission.settle(now, peerId, sameAccount)
-	if !sameAccount || !s.accountReady.Load() {
+	if !sameAccount || s.isNode(peerId) {
+		return false
+	}
+	// The proof is recorded before anything can refuse the connection: no
+	// room, the tie-break, a LAN connection. The device proved the account
+	// whatever becomes of this connection, and when it comes back a moment
+	// later it is a known sibling, not an unknown id on its second try.
+	s.mu.Lock()
+	s.siblings[peerId] = now
+	s.mu.Unlock()
+	if !s.accountReady.Load() {
 		return false
 	}
 	// a LAN connection may have come up while the handshake ran: adding this
@@ -354,7 +433,6 @@ func (s *Service) allowHandshake(peerId string, sameAccount bool) bool {
 		return false
 	}
 	s.pending[peerId] = now.Add(pendingInbound)
-	s.siblings[peerId] = now
 	// its old failures say nothing any more: it is here
 	delete(s.retry, peerId)
 	s.mu.Unlock()
@@ -377,6 +455,7 @@ func (s *Service) kickResolve(now time.Time) {
 	}
 	s.lastResolveKick = now
 	s.mu.Unlock()
+	log.Debug("account record lookup asked for: a connected sibling is not in the record")
 	signal(s.resolve)
 }
 
@@ -419,6 +498,13 @@ func (s *Service) addLive(p peer.Peer, outbound bool) {
 		s.mu.Unlock()
 		return
 	}
+	if p == s.dialedPeer {
+		// The connection this device is dialing, found in the pool by a
+		// watcher before the dial recorded it. It is an outbound connection
+		// all the same: it counts against the outbound limit, and it clears
+		// no backoff before it outlived refusedWindow.
+		outbound = true
+	}
 	s.live[id] = p
 	if outbound {
 		// its backoff stays until the connection outlives refusedWindow:
@@ -431,14 +517,48 @@ func (s *Service) addLive(p peer.Peer, outbound bool) {
 	}
 	delete(s.pending, id)
 	s.siblings[id] = now
-	observers := slices.Clone(s.observers)
+	// queued under the lock that changed the live set: the observers hear
+	// of the connections of one device in the order they became live
+	s.deviceEvents = append(s.deviceEvents, deviceEvent{peer: p, connected: true})
 	s.wg.Add(1)
 	s.mu.Unlock()
 	log.Info("own device connected", zap.String("peerId", id), zap.Bool("outbound", outbound))
-	for _, o := range observers {
-		o.DeviceConnected(p)
+	if s.beforeDeviceNotify != nil {
+		s.beforeDeviceNotify(p)
 	}
+	s.deliverDeviceEvents()
 	go s.watchLive(p)
+}
+
+// deliverDeviceEvents hands the queued notifications to the observers, in
+// order, with no lock held. One goroutine delivers at a time: a caller that
+// finds another one delivering leaves its events to it. Without the queue a
+// goroutine that was slow between changing the live set and calling the
+// observers could report an old connection after its replacement, and the
+// observers would take the old one for the device's current connection.
+func (s *Service) deliverDeviceEvents() {
+	s.mu.Lock()
+	if s.delivering {
+		s.mu.Unlock()
+		return
+	}
+	s.delivering = true
+	for len(s.deviceEvents) > 0 {
+		ev := s.deviceEvents[0]
+		s.deviceEvents = s.deviceEvents[1:]
+		observers := slices.Clone(s.observers)
+		s.mu.Unlock()
+		for _, o := range observers {
+			if ev.connected {
+				o.DeviceConnected(ev.peer)
+			} else {
+				o.DeviceDisconnected(ev.peer)
+			}
+		}
+		s.mu.Lock()
+	}
+	s.delivering = false
+	s.mu.Unlock()
 }
 
 // watchLive drops a connection from the live set when it closes. The pool
@@ -460,13 +580,11 @@ func (s *Service) watchLive(p peer.Peer) {
 		delete(s.outbound, id)
 	}
 	opened := s.opened
-	observers := slices.Clone(s.observers)
-	s.mu.Unlock()
 	// the observers get the connection, not the id: a later connection to
 	// the same device is none of this callback's business
-	for _, o := range observers {
-		o.DeviceDisconnected(p)
-	}
+	s.deviceEvents = append(s.deviceEvents, deviceEvent{peer: p})
+	s.mu.Unlock()
+	s.deliverDeviceEvents()
 	if gone && opened {
 		if next := s.waitIroh(s.ctx, id, 4*pickTimeout); next != nil && next != p {
 			s.addLive(next, false)
@@ -499,7 +617,21 @@ func (s *Service) connectLoop(ctx context.Context) {
 func (s *Service) sweep() {
 	now := time.Now()
 	dialable := s.book.dialable()
-	for _, id := range dialable {
+	// Besides the devices the record names: the ones the handshake filter
+	// admitted and the ones that proved the account before. A sibling the
+	// record does not name yet, whose connection reached the pool after the
+	// observer stopped looking for it, is found here.
+	candidates := slices.Clone(dialable)
+	s.mu.Lock()
+	for id := range s.pending {
+		candidates = append(candidates, id)
+	}
+	for id := range s.siblings {
+		candidates = append(candidates, id)
+	}
+	s.mu.Unlock()
+	slices.Sort(candidates)
+	for _, id := range slices.Compact(candidates) {
 		s.mu.Lock()
 		p, ok := s.live[id]
 		s.mu.Unlock()
@@ -541,15 +673,20 @@ func (s *Service) sweep() {
 func (s *Service) nextDial(now time.Time) (id, ticket string, delay time.Duration) {
 	candidates := s.book.dialable()
 	relayUp := s.transport.relayConnected()
+	// A device with a live LAN connection in the pool is not dialed: the
+	// dial would be refused there, or given up here, for as long as that
+	// connection lives, and a loop of such dials would use up the budget of
+	// every other device. The address book says "LAN" only once discovery
+	// marked the device; an inbound LAN connection is pooled before that,
+	// and a device that just left the LAN is marked off before its
+	// connection closes.
+	onLAN := make(map[string]bool, len(candidates))
+	for _, id := range candidates {
+		onLAN[id] = s.hasLANConnection(id)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if relayUp && !s.relayUp {
-		// The home relay is back. The ticket does not change when the same
-		// relay reconnects, so no ticket update announces it: the failures
-		// collected while it was away were this device's own.
-		clear(s.retry)
-	}
-	s.relayUp = relayUp
+	s.noteRelayLocked(relayUp, now)
 	delay = idleCheck
 	if !relayUp {
 		// no update announces the relay coming back either: look again soon
@@ -581,6 +718,12 @@ func (s *Service) nextDial(now time.Time) (id, ticket string, delay time.Duratio
 		}
 		if r := s.retry[id]; r.next.After(now) {
 			delay = min(delay, r.next.Sub(now))
+			continue
+		}
+		if onLAN[id] {
+			// its close wakes the loop (ObservePeerEvent); this is the
+			// fallback
+			delay = min(delay, lanHandoverRetry)
 			continue
 		}
 		ticket := s.book.Ticket(id)
@@ -620,22 +763,32 @@ func (s *Service) dial(ctx context.Context, id, ticket string) {
 	cancel()
 	if err != nil {
 		s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindDialFailed, PeerId: id, Err: err, Dur: time.Since(started)})
+	} else {
+		// Reported before the connection can reach the pool, as the stock
+		// accept path does: the pool reports its close, and a close that
+		// came first would leave the peer counted as open for ever. Every
+		// dial that started ends in a failure or in this.
+		protoVersion, _ := peer.CtxProtoVersion(p.Context())
+		s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, ProtoVersion: protoVersion, Dur: time.Since(started)})
 	}
 
 	loser := s.self > id
 	if err == nil {
-		added, addErr := s.handOff(ctx, id, p, loser)
+		outcome, addErr := s.handOff(ctx, id, p, loser)
+		if outcome != handedOff {
+			// the pool never had it, so nothing else reports its close
+			s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: id})
+		}
 		switch {
 		case addErr != nil:
 			err = addErr
-		case !added:
+		case outcome != handedOff:
 			// the other side's connection is the one that stays, or the
-			// device moved to the LAN: not a failure
+			// device moved to the LAN: not a failure, and not an attempt
 			s.dialDone(id)
+			s.dialGaveWay(id, outcome == gaveWayToLAN)
 			return
 		default:
-			protoVersion, _ := peer.CtxProtoVersion(p.Context())
-			s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, ProtoVersion: protoVersion, Dur: time.Since(started)})
 			// before dialing is cleared, so the tie window has no gap
 			s.addLive(p, true)
 			s.dialDone(id)
@@ -654,10 +807,30 @@ func (s *Service) dial(ctx context.Context, id, ticket string) {
 		}
 	}
 	s.dialDone(id)
-	if s.replacedLocally(ctx, id, loser, err) {
+	if replaced, byLAN := s.replacedLocally(ctx, id, loser, err); replaced {
+		s.dialGaveWay(id, byLAN)
 		return
 	}
-	s.dialFailed(ctx, id, ticket, generation, err)
+	s.dialFailed(ctx, id, ticket, generation, started, err)
+}
+
+// dialGaveWay settles a dial that ended without a connection of its own and
+// without a failure of the device: the device is on the LAN, or the other
+// side's connection won the tie-break. Such a dial is not counted against
+// the dial budget: a run of them must never leave the other devices without
+// a dial for a minute. One that gave way to the LAN also waits a moment
+// before the device is planned again.
+func (s *Service) dialGaveWay(id string, toLAN bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := len(s.attempts); n > 0 {
+		s.attempts = s.attempts[:n-1]
+	}
+	if toLAN {
+		r := s.retry[id]
+		r.next = time.Now().Add(lanHandoverRetry)
+		s.retry[id] = r
+	}
 }
 
 // dialDevice dials a ticket through the checked transport and builds the
@@ -683,31 +856,50 @@ func (s *Service) dialDevice(ctx context.Context, id, ticket string) (peer.Peer,
 	return p, nil
 }
 
-// handOff gives a dialed connection to the pool. added is false when it was
-// given up instead, without that being a failure: the device moved to the
-// LAN, or this device lost the tie-break and the winner's connection is
-// here or admitted. The loser holds handoffMu from that check until its
+// handoffOutcome is what became of a dialed connection.
+type handoffOutcome int
+
+const (
+	// handedOff: the connection is in the pool.
+	handedOff handoffOutcome = iota
+	// gaveWayToLAN: the device is on the LAN; the connection was closed.
+	gaveWayToLAN
+	// gaveWayToWinner: this device lost the tie-break and the winner's
+	// connection is here or admitted; the connection was closed.
+	gaveWayToWinner
+	// notHandedOff: the handoff failed.
+	notHandedOff
+)
+
+// handOff gives a dialed connection to the pool, or gives it up without
+// that being a failure: the device moved to the LAN, or this device lost the
+// tie-break and the winner's connection is here or admitted.
+//
+// The loser holds handoffMu from its check for the winner until its own
 // connection is in the pool, and the handshake filter takes the same lock
 // before it admits: the winner's connection is added after the loser's,
-// never before, so it is the one the pool keeps.
-func (s *Service) handOff(ctx context.Context, id string, p peer.Peer, loser bool) (added bool, err error) {
+// never before, so it is the one the pool keeps. The lock covers that check
+// and the add, and nothing else: a connection that is given up is closed,
+// and the winner's is waited for and reported, after it is released, so the
+// handshake of another device never waits behind them.
+func (s *Service) handOff(ctx context.Context, id string, p peer.Peer, loser bool) (handoffOutcome, error) {
 	if !IsIroh(p) {
 		_ = p.Close()
-		return false, errNotIroh
+		return notHandedOff, errNotIroh
 	}
 	if s.book.HasLAN(id) || s.hasLANConnection(id) {
 		_ = p.Close()
-		return false, nil
+		return gaveWayToLAN, nil
 	}
 	if loser {
 		s.handoffMu.Lock()
-		defer s.handoffMu.Unlock()
 		now := time.Now()
 		s.mu.Lock()
 		until, admitted := s.pending[id]
 		winnerComing := admitted && now.Before(until)
 		s.mu.Unlock()
 		if existing := s.pickIroh(id); existing != nil || winnerComing {
+			s.handoffMu.Unlock()
 			_ = p.Close()
 			if existing == nil {
 				existing = s.waitIroh(ctx, id, refusedWindow)
@@ -715,47 +907,77 @@ func (s *Service) handOff(ctx context.Context, id string, p peer.Peer, loser boo
 			if existing != nil {
 				s.addLive(existing, false)
 			}
-			return false, nil
+			return gaveWayToWinner, nil
 		}
 	}
-	if err = s.pool.AddPeer(ctx, p); err != nil {
-		_ = p.Close()
-		return false, fmt.Errorf("pool own device: %w", err)
+	// from here on whoever finds p in the pool knows that this device
+	// dialed it (addLive)
+	s.mu.Lock()
+	s.dialedPeer = p
+	s.mu.Unlock()
+	if s.beforePoolAdd != nil {
+		s.beforePoolAdd(p)
 	}
-	return true, nil
+	err := s.pool.AddPeer(ctx, p)
+	if loser {
+		s.handoffMu.Unlock()
+	}
+	if err != nil {
+		_ = p.Close()
+		return notHandedOff, fmt.Errorf("pool own device: %w", err)
+	}
+	return handedOff, nil
 }
 
 var errNotIroh = errors.New("own device dial returned a connection that is not over iroh")
 
 // replacedLocally reports whether a dial that failed, or whose connection
 // closed right after the handshake, is no failure of the device:
-//   - the connection was replaced in this device's own pool by a LAN
-//     connection (the device showed up on the LAN), or the device is on the
-//     LAN by now;
-//   - this device lost a simultaneous connect and the winner's connection is
-//     here by the end of the window.
-func (s *Service) replacedLocally(ctx context.Context, id string, loser bool, err error) bool {
-	if s.book.HasLAN(id) || s.hasLANConnection(id) {
-		return true
+//   - the device is on the LAN: its LAN entry is active, or a LAN connection
+//     to it is pooled (byLAN);
+//   - another iroh connection to it is pooled: the winner's, after a
+//     simultaneous connect.
+//
+// A connection that was refused, or closed within refusedWindow, gets the
+// rest of that window for its replacement to show up. The device that closed
+// it may have done so because its own LAN connection to this device just
+// replaced it, and that connection reaches this device's pool a moment
+// later. The pool also closes the old connection before it holds the new
+// one, so a single look can fall into the gap between the two.
+func (s *Service) replacedLocally(ctx context.Context, id string, loser bool, err error) (replaced, byLAN bool) {
+	wait := time.Duration(0)
+	timedOut := errors.Is(err, context.DeadlineExceeded)
+	if ctx.Err() == nil && !timedOut && (loser || errors.Is(err, errRefusedAfterHandshake)) {
+		wait = refusedWindow
 	}
-	if loser && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
-		if existing := s.waitIroh(ctx, id, refusedWindow); existing != nil {
-			s.addLive(existing, false)
-			return true
+	deadline := time.Now().Add(wait)
+	for {
+		if s.book.HasLAN(id) {
+			return true, true
 		}
-		return false
+		if p := s.pick(id); p != nil {
+			if !IsIroh(p) {
+				return true, true
+			}
+			s.addLive(p, false)
+			return true, false
+		}
+		if !time.Now().Before(deadline) {
+			return false, false
+		}
+		select {
+		case <-ctx.Done():
+			return false, false
+		case <-time.After(pickTimeout):
+		}
 	}
-	if existing := s.pickIroh(id); existing != nil {
-		s.addLive(existing, false)
-		return true
-	}
-	return false
 }
 
 func (s *Service) dialDone(id string) {
 	s.mu.Lock()
 	if s.dialing == id {
 		s.dialing = ""
+		s.dialedPeer = nil
 	}
 	s.mu.Unlock()
 }
@@ -783,18 +1005,25 @@ func (s *Service) waitIroh(ctx context.Context, id string, wait time.Duration) p
 // this device's own: the endpoint closed or never bound, the home relay is
 // away, the network changed under the dial. And a dial to a ticket the record
 // has replaced meanwhile says nothing about the new one.
-func (s *Service) dialFailed(ctx context.Context, id, ticket string, generation uint64, err error) {
+func (s *Service) dialFailed(ctx context.Context, id, ticket string, generation uint64, started time.Time, err error) {
 	ownSide := ctx.Err() != nil ||
 		errors.Is(err, iroh.ErrNotRunning) ||
 		errors.Is(err, peerservice.ErrAddrsNotFound) ||
 		!s.transport.relayConnected()
-	current := s.book.Ticket(id)
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return
 	}
+	// the home relay was away at some point of the dial, even if it is back
+	if !s.relayDownAt.Before(started) {
+		ownSide = true
+	}
+	// Read under the lock the address book's callback takes: a ticket that
+	// was replaced before this point is seen here, and one replaced after
+	// it clears the backoff set below (peerAddrChanged).
+	current := s.book.Ticket(id)
 	if generation != s.generation {
 		// the backoff was cleared for the new network; leave it clear
 		return

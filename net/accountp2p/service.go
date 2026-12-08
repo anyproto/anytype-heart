@@ -36,6 +36,23 @@ import (
 
 const CName = "net.accountp2p"
 
+// appInBackground is the app state last reported to this process. It
+// outlives the service: an account that is restarted inside the process
+// (a network change, an account switch) gets a new service, which must start
+// from the state the app is in, not from "foreground".
+var appInBackground atomic.Bool
+
+// NoteAppState records the app state reported to the process, also while no
+// account runs.
+func NoteAppState(state int) {
+	switch domain.CompState(state) {
+	case domain.CompStateAppWentBackground:
+		appInBackground.Store(true)
+	case domain.CompStateAppWentForeground:
+		appInBackground.Store(false)
+	}
+}
+
 // Timings of the endpoint lifecycle; variables so tests can shorten them.
 var (
 	// backgroundGrace is how long a mobile app may stay in the background
@@ -45,6 +62,14 @@ var (
 	// bindRetryMin / bindRetryMax bound the backoff of a failed endpoint bind.
 	bindRetryMin = time.Second
 	bindRetryMax = time.Minute
+)
+
+// withdrawRetryMin / withdrawRetryMax bound the pause between attempts to
+// withdraw the own entry while the relays do not take it; variables so tests
+// can shorten them.
+var (
+	withdrawRetryMin = time.Minute
+	withdrawRetryMax = 10 * time.Minute
 )
 
 // withdrawTimeout bounds the publish that takes a device that opted out from
@@ -106,9 +131,14 @@ type Service struct {
 	layer     *accountLayer
 	pool      peerPool
 	// dialer replaces the checked transport in tests; nil otherwise
-	dialer   peerDialer
-	server   peerServer
-	observer peerobserver.Notifier
+	dialer peerDialer
+	// beforeDeviceNotify and beforePoolAdd are seams for tests: they run
+	// after a connection became live and before its observers are called,
+	// and right before a dialed connection is handed to the pool
+	beforeDeviceNotify func(p peer.Peer)
+	beforePoolAdd      func(p peer.Peer)
+	server             peerServer
+	observer           peerobserver.Notifier
 	// nodeIds reports whether a peer id is one of the network's nodes
 	nodeIds func(peerId string) bool
 	stats   debugstat.StatService
@@ -129,9 +159,6 @@ type Service struct {
 	foreground      bool
 	backgroundSince time.Time
 	reopen          bool
-	// withdrawPending: the device opted out and its entry is not taken out
-	// of the record yet
-	withdrawPending bool
 	observers       []DeviceObserver
 	// accountReady: the account is usable on this device (see AccountReady)
 	accountReady atomic.Bool
@@ -151,6 +178,13 @@ func New() (*AddrBook, *Transport, *Service) {
 		foreground:     true,
 		mobile:         runtime.GOOS == "android" || runtime.GOOS == "ios",
 		connectorState: newConnectorState(),
+	}
+	if appInBackground.Load() {
+		// The account is started, or restarted inside the process, while
+		// the app is in the background. The report that said so went to the
+		// service before this one; the grace it started is long over.
+		s.foreground = false
+		s.backgroundSince = time.Now().Add(-backgroundGrace)
 	}
 	tr.allowIncoming = s.allowIncoming
 	tr.allowHandshake = s.allowHandshake
@@ -183,6 +217,10 @@ func (s *Service) Init(a *app.App) error {
 		return fmt.Errorf("init account layer: %w", err)
 	}
 	s.layer.ready = s.accountReady.Load
+	// written before the first publication of this device's entry, removed
+	// after its withdrawal: an opt-out finds out from it whether a
+	// withdrawal is owed, whenever and however the device opted out
+	s.layer.beforeOwnEntry = func() error { return s.conf.SetGlobalP2PPublished(true) }
 	s.book.setOnChange(s.peerAddrChanged)
 	if registry, ok := a.Component(peerobserver.CName).(observerRegistry); ok {
 		registry.Add(s)
@@ -261,11 +299,9 @@ func (s *Service) SetEnabled(enabled bool) error {
 	if err := s.conf.SetGlobalP2POptOut(!enabled); err != nil {
 		return fmt.Errorf("set global p2p preference: %w", err)
 	}
-	s.mu.Lock()
-	// the entry is withdrawn whether or not the endpoint is open right now
-	// (a mobile app in the background has closed it already)
-	s.withdrawPending = !enabled && s.cfg.Enabled
-	s.mu.Unlock()
+	// The lifecycle goroutine withdraws the entry of a device that opted
+	// out, whether or not the endpoint is open right now (a mobile app in
+	// the background has closed it already).
 	s.wakeLifecycle()
 	return nil
 }
@@ -273,6 +309,7 @@ func (s *Service) SetEnabled(enabled bool) error {
 // StateChange follows the app state: on mobile the endpoint and the relay
 // connection exist in the foreground only.
 func (s *Service) StateChange(state int) {
+	NoteAppState(state)
 	if !s.mobile || !s.cfg.Enabled {
 		return
 	}
@@ -345,13 +382,22 @@ func sinceWithSleep(t time.Time) time.Duration {
 func (s *Service) lifecycle() {
 	defer s.wg.Done()
 	bindDelay := bindRetryMin
-	var retry <-chan time.Time
+	withdrawDelay := withdrawRetryMin
+	var retry, withdrawRetry <-chan time.Time
 	for {
 		want, reopen := s.wantOpen(time.Now())
 		if s.session != nil && (!want || reopen) {
 			s.closeSession()
 		}
-		s.withdrawIfPending()
+		withdrawRetry = nil
+		if s.withdrawIfOwed() {
+			withdrawDelay = withdrawRetryMin
+		} else {
+			// the relays did not take it: again later, and at once when the
+			// network is back (connectivityChanged)
+			withdrawRetry = time.After(withdrawDelay)
+			withdrawDelay = min(2*withdrawDelay, withdrawRetryMax)
+		}
 		retry = nil
 		if s.session == nil && want {
 			if err := s.openSession(); err != nil {
@@ -370,6 +416,7 @@ func (s *Service) lifecycle() {
 			return
 		case <-s.kick:
 		case <-retry:
+		case <-withdrawRetry:
 		}
 	}
 }
@@ -392,12 +439,16 @@ func (s *Service) openSession() error {
 	}()
 	go func() {
 		defer ss.wg.Done()
+		relayTicker := time.NewTicker(relayPoll)
+		defer relayTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-updates:
 				s.ticketChanged()
+			case now := <-relayTicker.C:
+				s.sampleRelay(now)
 			}
 		}
 	}()
@@ -408,16 +459,24 @@ func (s *Service) openSession() error {
 	return nil
 }
 
-// withdrawIfPending takes this device's entry out of the account record after
-// an opt-out. It needs no endpoint, only the relays, and runs with no session:
-// the record cycle and this are the layer's only users, one at a time. A
-// withdrawal that fails stays pending and is tried again at the next wake-up.
-func (s *Service) withdrawIfPending() {
+// withdrawIfOwed takes this device's entry out of the account record when
+// the device opted out and may still be in the record. It reports false when
+// a withdrawal is owed and did not go through.
+//
+// What is owed is read from the repository (GlobalP2PPublished), not from a
+// flag of this process: the device may have opted out at runtime, with an
+// AccountSelect that started it opted out, or while it was offline and then
+// restarted. In each case the entry it published earlier would stay dialable
+// for its siblings until it expired.
+//
+// It needs no endpoint, only the relays, and runs with no session: the
+// record cycle and this are the layer's only users, one at a time.
+func (s *Service) withdrawIfOwed() (settled bool) {
 	s.mu.Lock()
-	pending := s.withdrawPending && s.session == nil && !s.closed
+	idle := s.session == nil && !s.closed
 	s.mu.Unlock()
-	if !pending || !s.conf.GlobalP2POptedOut() {
-		return
+	if !idle || s.layer == nil || !s.conf.GlobalP2POptedOut() || !s.conf.GlobalP2PPublished() {
+		return true
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, withdrawTimeout)
 	err := s.layer.withdrawOnce(ctx)
@@ -425,11 +484,13 @@ func (s *Service) withdrawIfPending() {
 	s.layer.client.Close()
 	if err != nil {
 		log.Info("own account record entry not withdrawn", zap.Error(err))
-		return
+		return s.ctx.Err() != nil
 	}
-	s.mu.Lock()
-	s.withdrawPending = false
-	s.mu.Unlock()
+	if err = s.conf.SetGlobalP2PPublished(false); err != nil {
+		// the withdrawal is repeated at the next start: harmless
+		log.Warn("record the withdrawal of the own account record entry", zap.Error(err))
+	}
+	return true
 }
 
 // closeSession stops the record cycle and the connector, then closes the

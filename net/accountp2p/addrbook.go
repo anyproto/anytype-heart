@@ -83,9 +83,34 @@ func (b *AddrBook) setOnChange(fn func(peerId string)) {
 // make the LAN entry active.
 func (b *AddrBook) SetLAN(peerId string, addrs []string) {
 	b.mu.Lock()
+	if _, known := b.lan[peerId]; !known && len(b.lan) >= maxLANLists {
+		b.dropIdleLANLocked()
+	}
 	b.lan[peerId] = slices.Clone(addrs)
 	b.applyLocked(peerId)
 	b.mu.Unlock()
+}
+
+// maxLANLists is how many LAN lists the book keeps before it drops the ones
+// it does not need. Every id LAN discovery ever reported gets a list here,
+// also one whose exchange failed, and a long session on a busy network sees
+// many.
+const maxLANLists = 256
+
+// dropIdleLANLocked forgets the lists of the peers that are neither on the
+// LAN right now nor own devices. The book keeps a list to put it back when
+// a ticket goes away, and such a peer has no ticket. The list it installed
+// in the peer service stays there, as it did before the book existed.
+func (b *AddrBook) dropIdleLANLocked() {
+	for peerId := range b.lan {
+		if _, active := b.active[peerId]; active {
+			continue
+		}
+		if b.tickets[peerId] != "" {
+			continue
+		}
+		delete(b.lan, peerId)
+	}
 }
 
 // SetLANActive marks the peer as present on the LAN, or no longer present.
@@ -102,7 +127,12 @@ func (b *AddrBook) SetLANActive(peerId string, active bool) {
 	} else {
 		delete(b.active, peerId)
 	}
-	b.applyLocked(peerId)
+	// a peer with neither a list nor a ticket has nothing to switch between:
+	// what the peer service holds for it stays (its list may have been
+	// dropped here, see dropIdleLANLocked)
+	if _, hasLAN := b.lan[peerId]; hasLAN || b.tickets[peerId] != "" {
+		b.applyLocked(peerId)
+	}
 	onChange := b.onChange
 	b.mu.Unlock()
 	if onChange != nil {

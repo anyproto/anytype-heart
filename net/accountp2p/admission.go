@@ -22,6 +22,12 @@ const (
 	unknownDenyFor = 10 * time.Minute
 	// unknownTracked bounds the budget's bookkeeping.
 	unknownTracked = 1024
+	// knownNoVerdictDenyFor is how long a known device is refused after a
+	// handshake of its id that never reported a verdict. It is short: the
+	// device proved the account before, and a handshake can also die with
+	// the network. It only stops an id from buying one handshake after
+	// another with credentials the transport turns down.
+	knownNoVerdictDenyFor = time.Minute
 )
 
 // unknownBudget rations the handshakes unknown inbound peers may buy: a
@@ -35,6 +41,9 @@ type unknownBudget struct {
 	inflight map[string]time.Time
 	seen     map[string]time.Time
 	denied   map[string]time.Time
+	// expected holds the handshakes of known devices that have not reported
+	// a verdict yet. They spend nothing of the budget.
+	expected map[string]time.Time
 }
 
 // isDenied reports whether the peer id is barred after a failed identity
@@ -71,12 +80,31 @@ func (b *unknownBudget) allow(now time.Time, peerId string) bool {
 	return true
 }
 
+// expect notes that a known device starts a handshake. The transport turns a
+// handshake with malformed credentials down before the filter that reports
+// the verdict runs, so for a known device, which reserves nothing, a missing
+// verdict is the only trace of it.
+func (b *unknownBudget) expect(now time.Time, peerId string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.expected == nil {
+		b.expected = map[string]time.Time{}
+	}
+	if len(b.expected) >= unknownTracked {
+		return
+	}
+	if _, waiting := b.expected[peerId]; !waiting {
+		b.expected[peerId] = now
+	}
+}
+
 // settle frees the attempt's slot once the handshake reported a
 // verdict; a failed identity check denies the id for a while.
 func (b *unknownBudget) settle(now time.Time, peerId string, ok bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.inflight, peerId)
+	delete(b.expected, peerId)
 	if !ok {
 		if b.denied == nil {
 			b.denied = map[string]time.Time{}
@@ -104,6 +132,17 @@ func (b *unknownBudget) pruneLocked(now time.Time) {
 				b.denied = map[string]time.Time{}
 			}
 			b.denied[id] = at.Add(unknownInflightTTL + unknownDenyFor)
+		}
+	}
+	for id, at := range b.expected {
+		if now.Sub(at) >= unknownInflightTTL {
+			delete(b.expected, id)
+			if b.denied == nil {
+				b.denied = map[string]time.Time{}
+			}
+			if until := at.Add(unknownInflightTTL + knownNoVerdictDenyFor); until.After(b.denied[id]) {
+				b.denied[id] = until
+			}
 		}
 	}
 	for id, until := range b.denied {

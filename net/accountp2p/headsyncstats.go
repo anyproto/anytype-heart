@@ -176,7 +176,9 @@ func (h *HeadSyncStats) evictOldestLocked() {
 // Initiated records one diff round this device ran against a device: rpcs is
 // the number of diff requests, failed how many of them failed, sent and
 // received their payload bytes. A round of a single request that was answered
-// found the space hashes equal; a round with a failed request found nothing.
+// found the space hashes equal; a round with a failed request, or one that
+// was cut short by its deadline (the caller reports it as failed), found
+// nothing.
 func (h *HeadSyncStats) Initiated(spaceId, peerId string, rpcs, failed int, sent, received int64) {
 	if h == nil || rpcs == 0 {
 		return
