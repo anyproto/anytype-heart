@@ -831,10 +831,17 @@ func TestHeadSyncStats(t *testing.T) {
 	stats.Initiated("space", "device", 3, 30, 300)
 	stats.Initiated("space", "device", 0, 0, 0)
 	stats.TreesSynced("space", "device", 3)
+	clock := time.Now()
+	stats.now = func() time.Time { return clock }
+	// a round without a difference: the hash check alone
+	stats.Received("space", "device", true, 10, 100)
+	// a round with one: the hash check, the whole range again, two sub-ranges
+	clock = clock.Add(20 * time.Second)
 	stats.Received("space", "device", true, 10, 100)
 	stats.Received("space", "device", true, 10, 100)
 	stats.Received("space", "device", false, 10, 100)
-	stats.Received("space", "device", false, 10, 100)
+	// the next round starts; it is still open
+	clock = clock.Add(20 * time.Second)
 	stats.Received("space", "device", true, 10, 100)
 	got := stats.snapshot()
 

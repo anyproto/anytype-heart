@@ -35,6 +35,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/core/block/object/treesyncer"
 	"github.com/anyproto/anytype-heart/core/syncstatus/objectsyncstatus"
 	"github.com/anyproto/anytype-heart/core/wallet"
@@ -104,6 +105,14 @@ type service struct {
 	streamPool           streampool.StreamPool
 	peerStore            peerstore.PeerStore
 	peerService          peerservice.PeerService
+	// addrBook installs LAN addresses next to own-device tickets; nil in
+	// tests that do not register it, where the peer service is written
+	// directly, as before the book
+	addrBook *accountp2p.AddrBook
+	// devices is the own-device layer over iroh; nil when not registered
+	devices deviceLayer
+	// headSyncStats counts head sync with own devices over iroh; nil-safe
+	headSyncStats *accountp2p.HeadSyncStats
 	poolManager          PoolManager
 	discoveryKeys        *discoveryKeySource
 	// peerDiscoveryObserver is the recovery status tracker, when registered
@@ -180,10 +189,18 @@ func (s *service) Init(a *app.App) (err error) {
 	s.reexchange = newReexchanger(reexchangeWindow, s.exchangeWithKnownPeers)
 	s.accountPeers = newAccountPeers()
 	s.knownSpaces = lookupKnownSpaces(a)
+	s.addrBook, _ = a.Component(accountp2p.AddrBookCName).(*accountp2p.AddrBook)
+	s.headSyncStats, _ = a.Component(accountp2p.HeadSyncStatsCName).(*accountp2p.HeadSyncStats)
+	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
+		s.devices = devices
+		devices.AddObserver(s)
+	}
 	s.peerStore.AddObserver(func(peerId string, _, _ []string, removed bool) {
 		if removed {
 			s.forgetLocalPeer(peerId)
 			s.forgetPeerIPs(peerId)
+			// the LAN entry is gone: an own device's ticket takes over
+			s.setLANActive(peerId, false)
 		}
 	})
 	s.spaceCache = ocache.New(

@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/clientspaceproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 )
 
 type rpcHandler struct {
@@ -112,6 +116,7 @@ func (s *service) recordLocalPeer(ctx context.Context, peerId string, localServe
 	}
 	installed := s.installLocalAddrs(peerId)
 	s.localAddrsMu.Unlock()
+	s.setLANActive(peerId, true)
 	s.publishLocalPeer(peerId, spaceIds, proof, directionInbound)
 	log.Info("updated local peer", zap.Strings("ips", installed), zap.String("peerId", peerId), zap.Strings("spaceIds", spaceIds))
 }
@@ -207,7 +212,25 @@ func (r *rpcHandler) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncR
 	if err != nil {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
-	return sp.HandleRangeRequest(ctx, req)
+	resp, err := sp.HandleRangeRequest(ctx, req)
+	if err == nil && isIrohCaller(ctx) {
+		if peerId, idErr := peer.CtxPeerId(ctx); idErr == nil {
+			r.s.headSyncStats.Received(req.SpaceId, peerId, isRoundStart(req), int64(req.SizeVT()), int64(resp.SizeVT()))
+		}
+	}
+	return resp, err
+}
+
+// isIrohCaller reports whether the request came over an iroh connection,
+// which only this account's own devices have.
+func isIrohCaller(ctx context.Context) bool {
+	return strings.HasPrefix(peer.CtxPeerAddr(ctx), accountp2p.IrohPrefix)
+}
+
+// isRoundStart recognizes the request every diff round opens with: the hash
+// of the whole key range (headsync's DiffTypeCheck).
+func isRoundStart(req *spacesyncproto.HeadSyncRequest) bool {
+	return len(req.Ranges) == 1 && req.Ranges[0].From == 0 && req.Ranges[0].To == math.MaxUint64 && req.Ranges[0].Limit == 0 && !req.Ranges[0].Elements
 }
 
 func (r *rpcHandler) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream) error {

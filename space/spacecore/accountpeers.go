@@ -56,6 +56,9 @@ type accountPeers struct {
 	proven   map[string]struct{}
 	outbound map[string][]string
 	inbound  map[string][]string
+	// devices holds what each own device connected over iroh confirmed to
+	// hold (see devicepeers.go)
+	devices map[string][]string
 }
 
 func newAccountPeers() *accountPeers {
@@ -63,6 +66,7 @@ func newAccountPeers() *accountPeers {
 		proven:   map[string]struct{}{},
 		outbound: map[string][]string{},
 		inbound:  map[string][]string{},
+		devices:  map[string][]string{},
 	}
 }
 
@@ -131,14 +135,21 @@ func (s *service) refreshProvenPeers(loading ...string) {
 	for peerId := range s.accountPeers.proven {
 		entries = append(entries, entry{peerId, union(s.accountPeers.outbound[peerId], s.accountPeers.inbound[peerId])})
 	}
+	devices := make([]entry, 0, len(s.accountPeers.devices))
+	for peerId, confirmed := range s.accountPeers.devices {
+		devices = append(devices, entry{peerId, confirmed})
+	}
 	s.accountPeers.mu.Unlock()
-	if len(entries) == 0 {
+	if len(entries) == 0 && len(devices) == 0 {
 		return
 	}
 	pending := s.pendingSpaceIds(loading...)
 	for _, e := range entries {
 		// the store notifies only on a real change
 		s.peerStore.UpdateLocalPeer(e.peerId, s.provenListLocked(e.confirmed, tech.id, pending))
+	}
+	for _, e := range devices {
+		s.peerStore.UpdateDevicePeer(e.peerId, union(e.confirmed, pending))
 	}
 }
 

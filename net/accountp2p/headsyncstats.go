@@ -28,9 +28,16 @@ type HeadSyncStats struct {
 	entries map[headSyncKey]*headSyncEntry
 	dirty   bool
 
+	now    func() time.Time
 	cancel context.CancelFunc
 	done   chan struct{}
 }
+
+// sameRoundGap tells the two whole-range requests of one round apart from two
+// rounds: a round that finds a difference asks for the whole range twice in a
+// row (the hash check, then the diff's first step), and two rounds are a
+// head-sync period apart.
+const sameRoundGap = 5 * time.Second
 
 type headSyncKey struct {
 	spaceId string
@@ -55,6 +62,7 @@ type headSyncEntry struct {
 	receivedSent   int64
 	receivedRecv   int64
 	openRoundRPCs  int
+	openRoundStart time.Time
 }
 
 // HeadSyncStat is one row of the debug stat.
@@ -77,7 +85,7 @@ type HeadSyncStat struct {
 }
 
 func NewHeadSyncStats() *HeadSyncStats {
-	return &HeadSyncStats{entries: map[headSyncKey]*headSyncEntry{}}
+	return &HeadSyncStats{entries: map[headSyncKey]*headSyncEntry{}, now: time.Now}
 }
 
 func (h *HeadSyncStats) Name() string { return HeadSyncStatsCName }
@@ -160,16 +168,22 @@ func (h *HeadSyncStats) TreesSynced(spaceId, peerId string, trees int) {
 	h.entryLocked(spaceId, peerId).treesSynced += int64(trees)
 }
 
-// Received records one diff request a device sent us. roundStart marks the
-// request for the whole key range, which opens every round.
-func (h *HeadSyncStats) Received(spaceId, peerId string, roundStart bool, received, sent int64) {
+// Received records one diff request a device sent us. wholeRange marks a
+// request for the whole key range: every round opens with one. The receiving
+// side does not see where a round ends, so a round is counted as "no
+// difference" once the next one starts and it had a single request.
+func (h *HeadSyncStats) Received(spaceId, peerId string, wholeRange bool, received, sent int64) {
 	if h == nil {
 		return
 	}
+	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e := h.entryLocked(spaceId, peerId)
-	if roundStart {
+	// the diff's first step repeats the whole-range request of the hash check
+	sameRound := e.openRoundRPCs == 1 && now.Sub(e.openRoundStart) < sameRoundGap
+	if wholeRange && !sameRound {
+		e.openRoundStart = now
 		if e.openRoundRPCs == 1 {
 			e.receivedNoDiff++
 		}

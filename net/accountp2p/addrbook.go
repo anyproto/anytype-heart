@@ -53,6 +53,15 @@ func NewAddrBook() *AddrBook {
 	}
 }
 
+// NewAddrBookWith returns a book that writes to ps, for use outside an app.
+func NewAddrBookWith(ps interface {
+	SetPeerAddrs(peerId string, addrs []string)
+}) *AddrBook {
+	b := NewAddrBook()
+	b.ps = ps
+	return b
+}
+
 func (b *AddrBook) Init(a *app.App) error {
 	if b.ps == nil {
 		b.ps = a.MustComponent(peerservice.CName).(peerservice.PeerService)
