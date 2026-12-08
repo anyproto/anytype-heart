@@ -238,33 +238,44 @@ func (s *Service) ObservePeerEvent(ev peerobserver.Event) {
 	if ev.Kind != peerobserver.KindConnected || !ev.Inbound || ev.Scheme != transport.Iroh {
 		return
 	}
+	// The worker belongs to the open session: it ends when the endpoint
+	// closes (an opt-out, the app in the background), and never looks into
+	// the pool of the session after it.
 	s.mu.Lock()
-	if s.closed || !s.opened {
+	ss := s.adopting
+	if s.closed || !s.opened || ss == nil {
 		s.mu.Unlock()
 		return
 	}
-	s.wg.Add(1)
+	before := s.live[ev.PeerId]
+	ss.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
-		defer s.wg.Done()
-		s.adoptInbound(ev.PeerId)
+		defer ss.wg.Done()
+		s.adoptInbound(ss.ctx, ev.PeerId, before)
 	}()
 }
 
-func (s *Service) adoptInbound(peerId string) {
-	// The event comes before the pool replaced the device's old connection,
-	// if it had one: the connection to adopt is the one that is not live yet.
+// adoptInbound looks for the accepted connection in the pool. The event
+// comes before the pool replaced the device's old connection, if it had one:
+// the connection to adopt is one that was not live when the event came. It
+// stops as soon as such a connection is live, whoever adopted it.
+func (s *Service) adoptInbound(ctx context.Context, peerId string, before peer.Peer) {
 	deadline := time.Now().Add(adoptTimeout)
-	for time.Now().Before(deadline) && s.ctx.Err() == nil {
+	for time.Now().Before(deadline) && ctx.Err() == nil {
 		s.mu.Lock()
 		current := s.live[peerId]
 		s.mu.Unlock()
+		if current != nil && current != before && !current.IsClosed() {
+			// the sweep or a watcher got there first
+			return
+		}
 		if p := s.pickIroh(peerId); p != nil && p != current {
 			s.addLive(p, false)
 			return
 		}
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-time.After(pickTimeout):
 		}
@@ -807,7 +818,7 @@ func (s *Service) dial(ctx context.Context, id, ticket string) {
 		}
 	}
 	s.dialDone(id)
-	if replaced, byLAN := s.replacedLocally(ctx, id, loser, err); replaced {
+	if replaced, byLAN := s.replacedLocally(ctx, id, err); replaced {
 		s.dialGaveWay(id, byLAN)
 		return
 	}
@@ -887,28 +898,40 @@ func (s *Service) handOff(ctx context.Context, id string, p peer.Peer, loser boo
 		_ = p.Close()
 		return notHandedOff, errNotIroh
 	}
-	if s.book.HasLAN(id) || s.hasLANConnection(id) {
-		_ = p.Close()
-		return gaveWayToLAN, nil
-	}
+	// The connection gives way to the LAN only once a LAN connection is in
+	// the pool. That discovery marked the device says nothing yet: on a
+	// network that lets devices see but not reach each other, this
+	// connection is the only path, and the LAN exchange replaces it itself
+	// when it succeeds.
+	winnerComing := false
 	if loser {
 		s.handoffMu.Lock()
 		now := time.Now()
 		s.mu.Lock()
 		until, admitted := s.pending[id]
-		winnerComing := admitted && now.Before(until)
+		winnerComing = admitted && now.Before(until)
 		s.mu.Unlock()
-		if existing := s.pickIroh(id); existing != nil || winnerComing {
+	}
+	// one look at the pool decides, right before the add: adding over a LAN
+	// connection would close it
+	existing := s.pick(id)
+	if existing != nil && !IsIroh(existing) {
+		if loser {
 			s.handoffMu.Unlock()
-			_ = p.Close()
-			if existing == nil {
-				existing = s.waitIroh(ctx, id, refusedWindow)
-			}
-			if existing != nil {
-				s.addLive(existing, false)
-			}
-			return gaveWayToWinner, nil
 		}
+		_ = p.Close()
+		return gaveWayToLAN, nil
+	}
+	if loser && (existing != nil || winnerComing) {
+		s.handoffMu.Unlock()
+		_ = p.Close()
+		if existing == nil {
+			existing = s.waitIroh(ctx, id, refusedWindow)
+		}
+		if existing != nil {
+			s.addLive(existing, false)
+		}
+		return gaveWayToWinner, nil
 	}
 	// from here on whoever finds p in the pool knows that this device
 	// dialed it (addLive)
@@ -944,10 +967,15 @@ var errNotIroh = errors.New("own device dial returned a connection that is not o
 // replaced it, and that connection reaches this device's pool a moment
 // later. The pool also closes the old connection before it holds the new
 // one, so a single look can fall into the gap between the two.
-func (s *Service) replacedLocally(ctx context.Context, id string, loser bool, err error) (replaced, byLAN bool) {
+func (s *Service) replacedLocally(ctx context.Context, id string, err error) (replaced, byLAN bool) {
+	// Every answer of the device gets the window: a close after the
+	// handshake, and a refusal before it, which is what a device answers
+	// that already holds a LAN connection to this one. A dial that timed out
+	// or never left this device got no answer.
 	wait := time.Duration(0)
 	timedOut := errors.Is(err, context.DeadlineExceeded)
-	if ctx.Err() == nil && !timedOut && (loser || errors.Is(err, errRefusedAfterHandshake)) {
+	notDialed := errors.Is(err, iroh.ErrNotRunning) || errors.Is(err, peerservice.ErrAddrsNotFound) || errors.Is(err, errUnconfiguredRelay)
+	if ctx.Err() == nil && !timedOut && !notDialed {
 		wait = refusedWindow
 	}
 	deadline := time.Now().Add(wait)

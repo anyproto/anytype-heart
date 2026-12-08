@@ -329,9 +329,23 @@ func (fx *fixture) markOpen() {
 	if err := fx.transport.open(fx.ctx); err != nil {
 		panic(err)
 	}
+	ctx, cancel := context.WithCancel(fx.ctx)
 	fx.mu.Lock()
 	fx.opened = true
+	// the session the adoption workers belong to
+	fx.adopting = &session{ctx: ctx, cancel: cancel}
 	fx.mu.Unlock()
+}
+
+// endSession closes the session of markOpen, as closing the endpoint does,
+// and waits for its workers.
+func (fx *fixture) endSession() {
+	fx.mu.Lock()
+	ss := fx.adopting
+	fx.adopting = nil
+	fx.mu.Unlock()
+	ss.cancel()
+	ss.wg.Wait()
 }
 
 func (fx *fixture) know(ids ...string) {

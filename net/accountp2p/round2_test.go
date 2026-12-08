@@ -739,3 +739,149 @@ func TestAddrBookForgetsListsItDoesNotNeed(t *testing.T) {
 	assert.True(t, own)
 	assert.Equal(t, []string{"yamux://192.168.1.2:4000"}, addrs.get("present"), "what is installed stays")
 }
+
+func TestNodeWithoutAddressesIsANode(t *testing.T) {
+	// the predicate is built in Init from the node configuration; here: an
+	// id the configuration lists is refused whether or not it has addresses
+	fx := newFixture(t, "m-self")
+	fx.markOpen()
+	listed := map[string]bool{"file-node-without-addresses": true}
+	fx.nodeIds = func(peerId string) bool { return listed[peerId] }
+
+	assert.False(t, fx.allowIncoming("file-node-without-addresses"))
+	assert.False(t, fx.allowHandshake("file-node-without-addresses", true))
+}
+
+func TestAdoptionWorkersEndWithTheSession(t *testing.T) {
+	t.Run("a worker stops when the endpoint closes", func(t *testing.T) {
+		// given: an accepted connection that never reaches the pool
+		fx := newFixture(t, "m-self")
+		fx.markOpen()
+		fx.ObservePeerEvent(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: "sibling", Scheme: "iroh", Inbound: true})
+		done := make(chan struct{})
+
+		// when: the endpoint closes; its workers are joined
+		go func() {
+			defer close(done)
+			fx.endSession()
+		}()
+
+		// then: long before the worker's own twelve seconds are over
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the adoption worker outlived its session")
+		}
+	})
+	t.Run("no worker starts without an open session", func(t *testing.T) {
+		// given
+		fx := newFixture(t, "m-self")
+		fx.markOpen()
+		fx.endSession()
+		picks := 0
+		fx.pool.onPick = func(string) { picks++ }
+
+		// when
+		fx.ObservePeerEvent(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: "sibling", Scheme: "iroh", Inbound: true})
+
+		// then: nothing was started that could look into the pool
+		assert.Zero(t, picks)
+	})
+	t.Run("a worker stops once the connection is live, whoever adopted it", func(t *testing.T) {
+		// given: the sweep adopted the accepted connection first
+		fx := newFixture(t, "m-self")
+		fx.markOpen()
+		accepted := irohPeer("sibling")
+		fx.pool.put(accepted)
+		fx.addLive(accepted, false)
+		done := make(chan struct{})
+
+		// when: the worker of the event runs, knowing no connection was live
+		// when the event came
+		go func() {
+			defer close(done)
+			fx.adoptInbound(fx.ctx, "sibling", nil)
+		}()
+
+		// then
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the worker keeps polling for a connection that is live")
+		}
+	})
+}
+
+func TestHandoffNeverDiscardsAWorkingConnection(t *testing.T) {
+	t.Run("a dialed connection is kept while the LAN is only announced", func(t *testing.T) {
+		// given: discovery marked the device, and no LAN connection exists
+		// (a network on which devices see each other and cannot connect)
+		fx := newFixture(t, "a-self")
+		fx.markOpen()
+		fx.book.SetLAN("z-device", []string{"yamux://192.168.1.2:4000"})
+		fx.book.SetLANActive("z-device", true)
+		dialed := irohPeer("z-device")
+
+		// when
+		outcome, err := fx.handOff(fx.ctx, "z-device", dialed, false)
+
+		// then: it is the only path, and it stays
+		require.NoError(t, err)
+		assert.Equal(t, handedOff, outcome)
+		assert.False(t, dialed.IsClosed())
+	})
+	t.Run("the tie-break loser does not add its connection over a LAN connection", func(t *testing.T) {
+		// given: a LAN connection reached the pool before the loser's look
+		fx := newFixture(t, "z-self")
+		fx.markOpen()
+		lan := lanPeer("a-device")
+		fx.pool.put(lan)
+		dialed := irohPeer("a-device")
+
+		// when
+		outcome, err := fx.handOff(fx.ctx, "a-device", dialed, true)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, gaveWayToLAN, outcome)
+		assert.True(t, dialed.IsClosed())
+		assert.False(t, lan.IsClosed())
+		assert.Zero(t, fx.pool.addedCount())
+		assert.True(t, fx.handoffMu.TryLock(), "the handoff lock was left held")
+	})
+}
+
+func TestEarlyRefusalWaitsForTheLAN(t *testing.T) {
+	// given: the device refuses the dial before the handshake, because it
+	// already holds a LAN connection to this device. That connection
+	// reaches this device's pool a moment later.
+	window := refusedWindow
+	refusedWindow = 10 * pickTimeout
+	t.Cleanup(func() { refusedWindow = window })
+	fx := newFixture(t, "a-self")
+	fx.markOpen()
+	fx.know("z-device")
+	fx.dialer.dial = func(context.Context, string) (peer.Peer, error) {
+		return nil, errors.New("iroh dial: refused")
+	}
+	looks := 0
+	fx.pool.onPick = func(id string) {
+		if id != "z-device" {
+			return
+		}
+		// the plan looks once; the second look after the refusal finds it
+		if looks++; looks == 3 {
+			fx.pool.put(lanPeer("z-device"))
+		}
+	}
+	id, ticket, _ := fx.nextDial(time.Now())
+	require.Equal(t, "z-device", id)
+
+	// when
+	fx.dial(fx.ctx, id, ticket)
+
+	// then: no backoff and no attempt
+	assert.GreaterOrEqual(t, looks, 3)
+	assert.Zero(t, fx.retryOf("z-device").delay, "an early refusal was charged although the device came up on the LAN")
+	assert.Zero(t, fx.attemptCount())
+}

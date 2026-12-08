@@ -152,6 +152,10 @@ type Service struct {
 	kick chan struct{}
 	// session is owned by the lifecycle goroutine
 	session *session
+	// adopting is the open session as the peer observer sees it (under mu):
+	// the workers that adopt accepted connections belong to it, and end
+	// with it
+	adopting *session
 
 	mu              sync.Mutex
 	closed          bool
@@ -205,9 +209,14 @@ func (s *Service) Init(a *app.App) error {
 	s.server = a.MustComponent(server.CName).(server.DRPCServer)
 	s.observer = peerobserver.FromApp(a)
 	nodes := a.MustComponent(nodeconf.CName).(nodeconf.NodeConf)
+	// by id, not by address: a node the configuration lists without an
+	// address is a node all the same
 	s.nodeIds = func(peerId string) bool {
-		_, isNode := nodes.PeerAddresses(peerId)
-		return isNode
+		if len(nodes.NodeTypes(peerId)) > 0 {
+			return true
+		}
+		_, hasAddrs := nodes.PeerAddresses(peerId)
+		return hasAddrs
 	}
 	keys := app.MustComponent[accountservice.Service](a).Account()
 	s.self = keys.PeerId
@@ -430,6 +439,7 @@ func (s *Service) openSession() error {
 	s.session = ss
 	s.mu.Lock()
 	s.opened = true
+	s.adopting = ss
 	s.mu.Unlock()
 	updates := s.transport.ticketUpdates()
 	ss.wg.Add(3)
@@ -499,6 +509,10 @@ func (s *Service) withdrawIfOwed() (settled bool) {
 func (s *Service) closeSession() {
 	ss := s.session
 	s.session = nil
+	// no adoption worker joins the session from here on
+	s.mu.Lock()
+	s.adopting = nil
+	s.mu.Unlock()
 	ss.cancel()
 	ss.wg.Wait()
 	s.mu.Lock()
