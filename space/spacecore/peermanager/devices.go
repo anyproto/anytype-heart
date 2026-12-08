@@ -208,20 +208,22 @@ type countedPeer struct {
 // (deviceRoundOf).
 const deviceCallTimeoutDefault = 30 * time.Second
 
-// DoDrpc runs the call under a deadline of its own. The deadline is part of
-// the call: it bounds the sub-connection being acquired, and it is put on
-// the context of every request made on that sub-connection, whatever
-// context the caller's function passes. So the call itself returns at the
-// deadline, and DoDrpc returns after it: nothing of the attempt is left
-// running when the caller moves on.
+// DoDrpc runs the call under a deadline of its own, or the caller's when that
+// comes first. The deadline is part of the call: it bounds the
+// sub-connection being acquired, and it is put on the context of every
+// request made on that sub-connection, whatever context the caller's
+// function passes. So the call itself returns at the deadline, and DoDrpc
+// returns after it: nothing of the attempt is left running when the caller
+// moves on.
 func (c *countedPeer) DoDrpc(ctx context.Context, do func(conn drpc.Conn) error) error {
 	timeout := c.callTimeout
 	if timeout <= 0 {
 		timeout = deviceCallTimeoutDefault
 	}
-	deadline := time.Now().Add(timeout)
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// the earlier of the caller's deadline and the call's own
+	deadline, _ := ctx.Deadline()
 	err := c.Peer.DoDrpc(ctx, func(conn drpc.Conn) error {
 		return do(&deadlineConn{Conn: conn, deadline: deadline})
 	})

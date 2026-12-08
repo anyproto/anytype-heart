@@ -664,3 +664,29 @@ func TestPullFromAStalledDeviceMovesOn(t *testing.T) {
 	// and the next attempt asks the other device
 	assert.Equal(t, "b-healthy", second)
 }
+
+// A callback may make its request with a context of its own. The request
+// must still end at the caller's deadline when that comes before the call's
+// own bound.
+func TestDeviceCallEndsAtTheEarlierDeadline(t *testing.T) {
+	// given: a device that never answers, a bound of ten seconds per call,
+	// and a caller whose deadline is much nearer
+	stalled := &stalledPeer{testPeer: newTestPeer("a-stalled"), conn: &stalledConn{invoked: make(chan struct{}, 1)}}
+	device := &countedPeer{Peer: stalled, spaceId: deviceSpace, callTimeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	// when
+	start := time.Now()
+	err := device.DoDrpc(ctx, func(conn drpc.Conn) error {
+		return conn.Invoke(context.Background(), "/spacesync.SpaceSync/SpacePull", nil, nil, nil)
+	})
+	took := time.Since(start)
+
+	// then: the request ended at the caller's deadline, and was over when
+	// the call returned
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, took, 5*time.Second, "the request outlived the caller's deadline")
+	assert.Len(t, stalled.conn.invoked, 1)
+	assert.Zero(t, stalled.running.Load())
+}
