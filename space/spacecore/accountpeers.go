@@ -166,15 +166,6 @@ func (s *service) refreshProvenPeers(loading ...string) {
 	}
 }
 
-// IsProvenAccountPeer reports whether the LAN peer proved this account in the
-// token exchange: it is one of the account's own devices.
-func (s *service) IsProvenAccountPeer(peerId string) bool {
-	s.accountPeers.mu.Lock()
-	defer s.accountPeers.mu.Unlock()
-	_, proven := s.accountPeers.proven[peerId]
-	return proven
-}
-
 // forgetLocalPeer drops a peer the peer manager removed (its dial failed), so
 // a later refresh cannot resurrect it: removal is authoritative over both
 // directions and the proof. Re-discovery goes through publishLocalPeer again.

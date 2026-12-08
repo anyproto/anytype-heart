@@ -249,7 +249,7 @@ func TestAccountObjectOnRun(t *testing.T) {
 }
 
 func TestAccountObjectIsAskedFromEveryPeer(t *testing.T) {
-	peers := func() ([]string, []string) { return []string{"lan", "device", "node"}, []string{"node"} }
+	peers := func() []string { return []string{"lan", "device", "node"} }
 
 	t.Run("a sibling that holds the Object is asked by name when the first peer lacks it", func(t *testing.T) {
 		// given: asking "the responsible peers" reaches a node without the
@@ -270,7 +270,7 @@ func TestAccountObjectIsAskedFromEveryPeer(t *testing.T) {
 		// given: nobody has it in the first pass, the device in the second
 		fx := newAccountObjectFixture(t, treechangeproto.ErrGetTree)
 		passes := 0
-		start := AccountObjectStart{Peers: func() ([]string, []string) {
+		start := AccountObjectStart{Peers: func() []string {
 			passes++
 			if passes == 2 {
 				fx.mu.Lock()
@@ -294,11 +294,7 @@ func TestEmptyAccountRootIsNotTheAccountObject(t *testing.T) {
 	// given: a derived root an earlier start left on this device opens
 	// locally; its changes arrive with head sync later
 	fx := newAccountObjectFixture(t, errEmptyRoot, errEmptyRoot, nil)
-	mayCreate := false
-	start := AccountObjectStart{
-		Peers:            func() ([]string, []string) { return []string{"node"}, []string{"node"} },
-		MayCreateMissing: func(context.Context) bool { mayCreate = true; return true },
-	}
+	start := AccountObjectStart{Peers: func() []string { return []string{"node"} }}
 	want := []string{peer.CtxResponsiblePeers, peer.CtxResponsiblePeers, peer.CtxResponsiblePeers}
 
 	// when
@@ -308,25 +304,19 @@ func TestEmptyAccountRootIsNotTheAccountObject(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, want, fx.asked(), "a root that is here is not asked for again by name")
 	assert.Zero(t, fx.created.Load())
-	assert.False(t, mayCreate, "an empty local root is no node's answer")
 	assert.EqualValues(t, 1, fx.treeSyncer.started.Load(), "head sync has to bring its changes")
 }
 
-func TestAccountObjectCreatedOnlyOnANodesAnswer(t *testing.T) {
+func TestAccountObjectIsNeverCreatedOnAPeersAnswer(t *testing.T) {
 	stalled := errors.New("stream closed")
 	for _, tc := range []struct {
-		name        string
-		byPeer      map[string]error
-		allowed     bool
-		wantCreated int32
+		name   string
+		byPeer map[string]error
 	}{
-		{"a node that holds the tech space says the tree does not exist", map[string]error{"node": treechangeproto.ErrGetTree}, true, 1},
-		{"a node says so and the connected device says so too", map[string]error{"node": treechangeproto.ErrGetTree, "device": treechangeproto.ErrGetTree}, true, 1},
-		{"a node says so but a device did not answer", map[string]error{"node": treechangeproto.ErrGetTree, "device": stalled}, true, 0},
-		{"only a device says the tree does not exist", map[string]error{"node": stalled, "device": treechangeproto.ErrGetTree}, true, 0},
-		{"the node could not be reached", map[string]error{"node": context.DeadlineExceeded, "device": treechangeproto.ErrGetTree}, true, 0},
-		{"the node does not hold the tech space", map[string]error{"node": spacesyncproto.ErrSpaceMissing}, true, 0},
-		{"the decision says no", map[string]error{"node": treechangeproto.ErrGetTree}, false, 0},
+		{"a node that holds the tech space says the tree does not exist", map[string]error{"node": treechangeproto.ErrGetTree}},
+		{"a node and the connected device both say so", map[string]error{"node": treechangeproto.ErrGetTree, "device": treechangeproto.ErrGetTree}},
+		{"a node says so but a device did not answer", map[string]error{"node": treechangeproto.ErrGetTree, "device": stalled}},
+		{"the node does not hold the tech space", map[string]error{"node": spacesyncproto.ErrSpaceMissing}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
@@ -338,10 +328,7 @@ func TestAccountObjectCreatedOnlyOnANodesAnswer(t *testing.T) {
 					peerList = append(peerList, id)
 				}
 			}
-			start := AccountObjectStart{
-				Peers:            func() ([]string, []string) { return peerList, []string{"node"} },
-				MayCreateMissing: func(context.Context) bool { return tc.allowed },
-			}
+			start := AccountObjectStart{Peers: func() []string { return peerList }}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
@@ -349,13 +336,7 @@ func TestAccountObjectCreatedOnlyOnANodesAnswer(t *testing.T) {
 			// when
 			go func() { done <- fx.Run(ctx, fx.techCore, fx.objectCache, start) }()
 
-			// then
-			if tc.wantCreated == 1 {
-				require.NoError(t, <-done)
-				assert.EqualValues(t, 1, fx.created.Load())
-				return
-			}
-			// several passes over the peers, and still no creation
+			// then: several passes over the peers, and still no creation
 			require.Eventually(t, func() bool { return fx.attemptCount() >= 3*(1+len(peerList)) }, 5*time.Second, time.Millisecond)
 			cancel()
 			require.Error(t, <-done)

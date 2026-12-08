@@ -25,9 +25,6 @@ type downloadTask struct {
 	objectId string
 	spaceId  string
 	fileId   domain.FileId
-	// notBackedUp marks a file the file node does not hold: it comes from
-	// the parked set, after a connected own device reported it (unbacked.go)
-	notBackedUp bool
 }
 
 type downloader struct {
@@ -51,26 +48,17 @@ type downloader struct {
 
 	lock  sync.Mutex
 	tasks map[string]downloadTask
-	// inFlight holds the files a worker is downloading right now: a file
-	// whose backup status changes while it is downloaded shows up in the
-	// other subscription under the same id, and must not get a second worker
-	inFlight map[string]struct{}
-
-	unbacked *unbackedLane
 }
 
 func (s *service) newDownloader(sizeLimitBytes int64) *downloader {
 	ctx, ctxCancel := context.WithCancel(s.ctx)
-	d := &downloader{
+	return &downloader{
 		ctx:                  ctx,
 		ctxCancel:            ctxCancel,
 		crossSpaceSubService: s.crossSpaceSubService,
 		objectGetter:         s.objectGetter,
 		sizeLimitBytes:       sizeLimitBytes,
 		handleTask: func(ctx context.Context, t downloadTask) error {
-			if t.notBackedUp {
-				return s.downloadNotBackedUp(ctx, t.spaceId, t.fileId)
-			}
 			return s.DownloadToLocalStore(ctx, t.spaceId, t.fileId, 0)
 		},
 		requestTaskCh: make(chan chan downloadTask),
@@ -78,12 +66,7 @@ func (s *service) newDownloader(sizeLimitBytes int64) *downloader {
 		removeTaskCh:  make(chan string),
 		lock:          sync.Mutex{},
 		tasks:         map[string]downloadTask{},
-		inFlight:      map[string]struct{}{},
 	}
-	if s.deviceBlocks != nil {
-		d.unbacked = newUnbackedLane(d, s.deviceBlocks, sizeLimitBytes)
-	}
-	return d
 }
 
 func (s *downloader) close() {
@@ -98,9 +81,6 @@ func (s *downloader) close() {
 	}
 	if s.filesSubscription != nil {
 		s.filesSubscription.Close()
-	}
-	if s.unbacked != nil {
-		s.unbacked.close()
 	}
 }
 
@@ -121,15 +101,6 @@ func (s *downloader) start() {
 	}()
 
 	go s.runManager()
-
-	if s.unbacked != nil {
-		go func() {
-			if err := s.unbacked.runSubscription(); err != nil {
-				log.Error("run subscription of files that are not backed up", zap.Error(err))
-			}
-		}()
-		go s.unbacked.runProber()
-	}
 }
 
 func (s *downloader) runSubscription() error {
@@ -262,17 +233,9 @@ func (s *downloader) runDownloadWorker() {
 		if !ok {
 			return
 		}
-		if !s.begin(task.objectId) {
-			// another worker has this file
-			continue
-		}
 		err := s.handleTask(s.ctx, task)
-		s.end(task.objectId)
 		if err != nil {
 			log.Error("auto download file", zap.String("objectId", task.objectId), zap.Error(err))
-			if task.notBackedUp && s.unbacked != nil {
-				s.unbacked.failed(task)
-			}
 			continue
 		}
 		err = cache.Do(s.objectGetter, task.objectId, func(sb smartblock.SmartBlock) error {
@@ -282,29 +245,8 @@ func (s *downloader) runDownloadWorker() {
 		})
 		if err != nil {
 			log.Error("mark file as available offline", zap.String("objectId", task.objectId), zap.Error(err))
-			if task.notBackedUp && s.unbacked != nil {
-				// still parked: let it be probed again
-				s.unbacked.failed(task)
-			}
 		}
 	}
-}
-
-// begin claims a file for a worker; false when another worker has it.
-func (s *downloader) begin(objectId string) bool {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	if _, busy := s.inFlight[objectId]; busy {
-		return false
-	}
-	s.inFlight[objectId] = struct{}{}
-	return true
-}
-
-func (s *downloader) end(objectId string) {
-	s.lock.Lock()
-	delete(s.inFlight, objectId)
-	s.lock.Unlock()
 }
 
 func (s *downloader) getNextTask() (downloadTask, bool) {

@@ -1049,16 +1049,6 @@ func TestAccountObjectIsNeverCreatedForAnExistingAccount(t *testing.T) {
 			fx.techSpace.EXPECT().StartSync()
 		})
 	})
-	t.Run("a node holding the tech space without the account Object allows its creation", func(t *testing.T) {
-		// given
-		fx := newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
-			fx.techSpace.EXPECT().StartSync()
-		})
-
-		// when / then: the wait asks only after a node's answer
-		assert.True(t, fx.MayCreateMissingAccountObject(ctx))
-	})
 	t.Run("the device whose AccountCreate was interrupted finishes the creation", func(t *testing.T) {
 		// given: the marker of the interrupted AccountCreate is in this
 		// device's repository

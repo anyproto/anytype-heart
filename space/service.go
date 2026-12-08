@@ -335,9 +335,6 @@ const (
 	// legacyTechSpaceCreation: an account from before the Tech Space, whose
 	// Tech Space this start is about to create.
 	legacyTechSpaceCreation
-	// nodeSaysObjectMissing: a node that holds the Tech Space answered that
-	// the account Object's tree does not exist.
-	nodeSaysObjectMissing
 )
 
 // mayCreateAccountObject is the one place that decides whether a start may
@@ -359,12 +356,13 @@ const (
 //     node responsible for the Tech Space answered that it does not exist,
 //     the personal space is on this device already, and this device has no
 //     Tech Space. Such an account cannot start offline or while its nodes
-//     are slow; that is the price of never guessing;
-//   - for an account that has a Tech Space and no account Object anywhere
-//     (last opened before the account Object existed, September 2024), when
-//     a node that holds the Tech Space answered that the Object's tree does
-//     not exist. The wait for the Object asks every peer by name, so the
-//     answer is known to be a node's.
+//     are slow; that is the price of never guessing.
+//
+// An account that has a Tech Space and no account Object anywhere (last
+// opened before the account Object existed, September 2024) is not created
+// one: a node answers "the tree is missing" for a failed read of its storage
+// too, so no answer says that the Object exists nowhere. Its start waits
+// until it is cancelled.
 func (s *service) mayCreateAccountObject(ctx context.Context, reason accountCreationReason) (bool, error) {
 	if s.newAccount || s.config.AccountCreationInProgress(s.accountId()) {
 		return true, nil
@@ -387,22 +385,8 @@ func (s *service) mayCreateAccountObject(ctx context.Context, reason accountCrea
 			return false, fmt.Errorf("check personal space: %w", err)
 		}
 		return personalExists, nil
-	case nodeSaysObjectMissing:
-		return true, nil
 	}
 	return false, nil
-}
-
-// MayCreateMissingAccountObject is asked by the wait for the account Object
-// when a node that holds the Tech Space answered that the Object's tree does
-// not exist (spacefactory.accountObjectDecider).
-func (s *service) MayCreateMissingAccountObject(ctx context.Context) bool {
-	create, err := s.mayCreateAccountObject(ctx, nodeSaysObjectMissing)
-	if err != nil {
-		log.Error("decide on creating the account object", zap.Error(err))
-		return false
-	}
-	return create
 }
 
 func (s *service) accountId() string {

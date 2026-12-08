@@ -202,30 +202,15 @@ func (s *spaceFactory) dropTechSpace(ts techspace.TechSpace, cache objectcache.C
 // accountObjectPeerSource is the part of the space core that lists the peers
 // to ask for the account Object.
 type accountObjectPeerSource interface {
-	AccountObjectPeers(spaceId string) (peers, nodes []string)
+	AccountObjectPeers(spaceId string) []string
 }
-
-// accountObjectDecider is the part of the space service that decides whether
-// the account Object may be created (space.service.mayCreateAccountObject).
-type accountObjectDecider interface {
-	MayCreateMissingAccountObject(ctx context.Context) bool
-}
-
-// spaceServiceCName mirrors space.CName: the space service imports this
-// package.
-const spaceServiceCName = "client.space"
 
 // waitForAccountObject is how the start of an existing account treats the
-// account Object: it waits, asks every peer, and leaves the one decision to
-// create it to the space service.
+// account Object: it waits and asks every peer, and never creates it.
 func (s *spaceFactory) waitForAccountObject(spaceId string) techspace.AccountObjectStart {
 	start := techspace.AccountObjectStart{}
 	if source, ok := s.spaceCore.(accountObjectPeerSource); ok {
-		start.Peers = func() (peers, nodes []string) { return source.AccountObjectPeers(spaceId) }
-	}
-	start.MayCreateMissing = func(ctx context.Context) bool {
-		decider, ok := s.app.Component(spaceServiceCName).(accountObjectDecider)
-		return ok && decider.MayCreateMissingAccountObject(ctx)
+		start.Peers = func() []string { return source.AccountObjectPeers(spaceId) }
 	}
 	return start
 }

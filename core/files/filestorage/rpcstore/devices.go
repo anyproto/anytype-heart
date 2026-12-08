@@ -10,12 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
-	"storj.io/drpc"
 )
 
 // deviceSource is the part of the own-device layer the store needs: the live
@@ -28,13 +26,9 @@ type deviceSource interface {
 // name and by the interface above.
 const deviceLayerCName = "net.accountp2p"
 
-var (
-	// deviceConnectTimeout bounds opening a sub-connection on a device's
-	// live connection.
-	deviceConnectTimeout = 5 * time.Second
-	// devicesCheckTimeout bounds one availability request to one device.
-	devicesCheckTimeout = 10 * time.Second
-)
+// deviceConnectTimeout bounds opening a sub-connection on a device's live
+// connection.
+var deviceConnectTimeout = 5 * time.Second
 
 var (
 	errNoDevices         = errors.New("no own devices connected")
@@ -54,15 +48,6 @@ func isOverIroh(p peer.Peer) bool {
 	ctx := p.Context()
 	return ctx != nil && strings.HasPrefix(peer.CtxPeerAddr(ctx), irohPrefix)
 }
-
-// provenPeers is the part of the space core that knows which LAN peers
-// proved this account in the token exchange.
-type provenPeers interface {
-	IsProvenAccountPeer(peerId string) bool
-}
-
-// spaceCoreCName mirrors spacecore.CName.
-const spaceCoreCName = "client.space.spacecore"
 
 // nodeUnreachableError marks a read that failed because no file node could be
 // connected, as opposed to a node that answered. The text of the error is the
@@ -185,101 +170,4 @@ func verifyBlock(k cid.Cid, data []byte) error {
 		return fmt.Errorf("verify block %s: %w", k.String(), errBlockMismatch)
 	}
 	return nil
-}
-
-// DevicesHaveBlocks asks the connected own devices which of the blocks they
-// hold: devices over iroh, which proved the account in the handshake, and
-// connected LAN peers that proved it in the token exchange. No other LAN
-// peer is asked: the request names the file roots of the space, and a
-// positive answer makes a file eligible for download, and both are for own
-// devices only. It never dials. asked is the number of devices that answered.
-func (s *service) DevicesHaveBlocks(ctx context.Context, spaceId string, cids []cid.Cid) (have []cid.Cid, asked int, err error) {
-	if len(cids) == 0 {
-		return nil, 0, nil
-	}
-	var sources []peer.Peer
-	seen := map[string]struct{}{}
-	add := func(p peer.Peer) {
-		if p == nil || p.IsClosed() {
-			return
-		}
-		if _, dup := seen[p.Id()]; dup {
-			return
-		}
-		seen[p.Id()] = struct{}{}
-		sources = append(sources, p)
-	}
-	if s.devices != nil {
-		for _, p := range s.devices.ConnectedDevices() {
-			add(p)
-		}
-	}
-	// connected LAN peers only: Pick under a done ctx never waits for a dial
-	probeCtx, cancelProbe := context.WithCancel(ctx)
-	cancelProbe()
-	for _, id := range s.peerStore.LocalPeerIds(spaceId) {
-		if s.proven == nil || !s.proven.IsProvenAccountPeer(id) {
-			continue
-		}
-		if p, pickErr := s.pool.Pick(probeCtx, id); pickErr == nil {
-			add(p)
-		}
-	}
-	if len(sources) == 0 {
-		return nil, 0, nil
-	}
-	req := &fileproto.BlocksCheckRequest{SpaceId: spaceId, Cids: make([][]byte, 0, len(cids))}
-	for _, c := range cids {
-		req.Cids = append(req.Cids, c.Bytes())
-	}
-	requested := make(map[cid.Cid]struct{}, len(cids))
-	for _, c := range cids {
-		requested[c] = struct{}{}
-	}
-	found := map[cid.Cid]struct{}{}
-	var lastErr error
-	for _, p := range sources {
-		if err = ctx.Err(); err != nil {
-			return nil, asked, fmt.Errorf("check devices: %w", err)
-		}
-		callCtx, cancel := context.WithTimeout(ctx, devicesCheckTimeout)
-		var resp *fileproto.BlocksCheckResponse
-		callErr := p.DoDrpc(callCtx, func(conn drpc.Conn) error {
-			var rpcErr error
-			resp, rpcErr = fileproto.NewDRPCFileClient(conn).BlocksCheck(callCtx, req)
-			return rpcErr
-		})
-		cancel()
-		if callErr != nil {
-			lastErr = callErr
-			continue
-		}
-		// an answer names the blocks that were asked about, no more
-		if len(resp.BlocksAvailability) > len(cids) {
-			lastErr = fmt.Errorf("blocks check answered %d blocks for %d asked", len(resp.BlocksAvailability), len(cids))
-			continue
-		}
-		asked++
-		for _, availability := range resp.BlocksAvailability {
-			if availability.Status != fileproto.AvailabilityStatus_Exists && availability.Status != fileproto.AvailabilityStatus_ExistsInSpace {
-				continue
-			}
-			c, castErr := cid.Cast(availability.Cid)
-			if castErr != nil {
-				continue
-			}
-			if _, ok := requested[c]; ok {
-				found[c] = struct{}{}
-			}
-		}
-	}
-	if asked == 0 && lastErr != nil {
-		return nil, 0, fmt.Errorf("check devices: %w", lastErr)
-	}
-	for _, c := range cids {
-		if _, ok := found[c]; ok {
-			have = append(have, c)
-		}
-	}
-	return have, asked, nil
 }

@@ -33,7 +33,6 @@ import (
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileservice"
-	"github.com/anyproto/any-sync/net/peer"
 	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
 	"go.uber.org/zap"
@@ -45,10 +44,8 @@ import (
 	"github.com/anyproto/anytype-heart/core/files/filehelper"
 	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub"
-	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
-	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
 const CName = "core.files.filedownloader"
@@ -82,10 +79,6 @@ type service struct {
 	// cacheWarmer, where those transitions happen.
 	skippedFiles atomic.Int64
 
-	// deviceBlocks asks the connected own devices which blocks they hold;
-	// nil when the app has no own-device layer
-	deviceBlocks deviceBlocks
-
 	lock        sync.Mutex
 	isEnabled   bool
 	wifiOnly    bool
@@ -114,18 +107,6 @@ func (s *service) Init(a *app.App) error {
 	s.config = app.MustComponent[*config.Config](a)
 	s.networkState = app.MustComponent[device.NetworkState](a)
 	s.networkState.RegisterHook(s.networkStateChanged)
-	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
-		s.deviceBlocks, _ = a.Component(rpcstore.CName).(deviceBlocks)
-		devices.AddObserver(s)
-		// an own device can also show up on the LAN, with global P2P off too
-		if lanPeers, ok := a.Component(peerstore.CName).(peerstore.PeerStore); ok {
-			lanPeers.AddObserver(func(_ string, _, _ []string, removed bool) {
-				if !removed {
-					s.wakeUnbacked()
-				}
-			})
-		}
-	}
 
 	s.cacheWarmer = newCacheWarmer(s.ctx, 10, 20, 2*time.Minute, s.DownloadToLocalStore)
 
@@ -291,50 +272,8 @@ func (s *service) networkStateChanged(networkState model.DeviceNetworkType) {
 	s.applyDownloadStateLocked(s.allowedOnLocked(networkState), false)
 }
 
-// DeviceConnected implements accountp2p.DeviceObserver: a device that just
-// connected may hold files that are not backed up.
-func (s *service) DeviceConnected(peer.Peer) {
-	s.wakeUnbacked()
-}
-
-// wakeUnbacked asks the prober of the files that are not backed up to ask the
-// connected devices now.
-func (s *service) wakeUnbacked() {
-	s.lock.Lock()
-	d := s.downloader
-	s.lock.Unlock()
-	if d != nil && d.unbacked != nil {
-		d.unbacked.wake()
-	}
-}
-
-// DeviceDisconnected implements accountp2p.DeviceObserver.
-func (s *service) DeviceDisconnected(peer.Peer) {}
-
 func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int) error {
-	return s.downloadToLocalStore(ctx, spaceId, fileCid, blocksLimit, false)
-}
-
-// downloadNotBackedUp downloads a file the file node does not hold. Its
-// blocks are read from own devices before the node. It differs from the
-// download of a backed-up file in three ways, all so that such a file can
-// neither hold a worker nor be reported as downloaded when it is not:
-//   - the node is not asked to wait for the block: a file that is not backed
-//     up may never be uploaded, and the wait has no end;
-//   - a block that cannot be read fails the download;
-//   - every block must be in the local store afterwards: a write to the
-//     local store that failed is only logged on the read path.
-func (s *service) downloadNotBackedUp(ctx context.Context, spaceId string, fileCid domain.FileId) error {
-	ctx = rpcstore.ContextWithBackupState(ctx, rpcstore.NotBackedUp)
-	return s.downloadToLocalStore(ctx, spaceId, fileCid, 0, true)
-}
-
-// downloadToLocalStore walks the file's DAG, which pulls every block into the
-// local store. strict is the download of a file that is not backed up (see
-// downloadNotBackedUp); without it the node may wait for a block and the
-// walk's error is dropped, as it always was for files the node holds.
-func (s *service) downloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int, strict bool) error {
-	ctx = downloadContext(ctx, strict)
+	ctx = rpcstore.ContextWithWaitAvailable(ctx)
 
 	dagService := s.dagServiceForSpace(spaceId)
 
@@ -364,37 +303,6 @@ func (s *service) downloadToLocalStore(ctx context.Context, spaceId string, file
 	})
 	if errors.Is(err, ipld.EndOfDag) {
 		return nil
-	}
-	if strict {
-		if err != nil {
-			return fmt.Errorf("walk file dag: %w", err)
-		}
-		return s.requireStoredLocally(spaceId, visited)
-	}
-	return nil
-}
-
-// downloadContext is the read context of a download. Only the download of a
-// backed-up file lets the node wait for a block.
-func downloadContext(ctx context.Context, strict bool) context.Context {
-	if strict {
-		return ctx
-	}
-	return rpcstore.ContextWithWaitAvailable(ctx)
-}
-
-// requireStoredLocally checks that every block of a walked file is in the
-// local store.
-func (s *service) requireStoredLocally(spaceId string, visited map[cid.Cid]struct{}) error {
-	ctx := fileblockstore.CtxWithSpaceId(s.ctx, spaceId)
-	for c := range visited {
-		exists, err := s.commonFile.HasCid(ctx, c)
-		if err != nil {
-			return fmt.Errorf("check block %s in the local store: %w", c.String(), err)
-		}
-		if !exists {
-			return fmt.Errorf("block %s was read but is not in the local store", c.String())
-		}
 	}
 	return nil
 }

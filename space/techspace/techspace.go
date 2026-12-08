@@ -17,7 +17,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -25,7 +24,6 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
-	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -246,13 +244,8 @@ type AccountObjectStart struct {
 	// waits for the Object that exists.
 	Create bool
 	// Peers lists the peers that may hold the account Object, to be asked
-	// one by one, and which of them are nodes. Optional.
-	Peers func() (peers, nodes []string)
-	// MayCreateMissing is asked when a node that holds the Tech Space
-	// answered that the account Object's tree does not exist, and no other
-	// peer left the question open. It returns whether the Object may be
-	// created then. Optional; without it the wait goes on.
-	MayCreateMissing func(ctx context.Context) bool
+	// one by one. Optional.
+	Peers func() []string
 }
 
 // Timings of the wait for the account Object; variables so tests can shorten
@@ -291,7 +284,11 @@ var errEmptyAccountObject = errors.New("account object is an empty root")
 //   - after the first pass tree sync is started, so head sync can bring the
 //     Object, or the changes of a root that is here already, from any peer.
 //
-// The one way out of the wait other than the Object is MayCreateMissing.
+// Nothing a peer answers leads to a creation. "The tree is missing" is what
+// a node also answers when it failed to read its storage, so no answer is
+// authoritative. An account that has a Tech Space and no account Object
+// anywhere (last opened before September 2024) waits here until the start
+// is cancelled.
 func (s *techSpace) waitAccountObject(ctx context.Context, start AccountObjectStart) error {
 	objId, err := s.AccountObjectId()
 	if err != nil {
@@ -299,19 +296,12 @@ func (s *techSpace) waitAccountObject(ctx context.Context, start AccountObjectSt
 	}
 	delay := accountObjectRetryMin
 	for {
-		nodeSaysMissing, err := s.accountObjectPass(ctx, objId, start)
+		err := s.accountObjectPass(ctx, objId, start)
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return fmt.Errorf("wait for account object: %w", context.Cause(ctx))
-		}
-		if nodeSaysMissing && start.MayCreateMissing != nil && start.MayCreateMissing(ctx) {
-			log.Warn("a node holding the tech space has no account object: creating it")
-			if err = s.accountObjectCreate(ctx); err != nil {
-				return fmt.Errorf("create account object: %w", err)
-			}
-			return nil
 		}
 		log.Info("account object not available yet, retrying", zap.Duration("in", delay), zap.Error(err))
 		// from here on head sync may fetch it from whoever has it
@@ -329,41 +319,28 @@ func (s *techSpace) waitAccountObject(ctx context.Context, start AccountObjectSt
 
 // accountObjectPass asks for the account Object once: first the way an open
 // always did (locally, then the first responsible peer), then every peer by
-// name. nodeSaysMissing is true when a node answered that the tree does not
-// exist and no LAN peer or device left the question open: one that failed
-// for another reason may still hold the Object.
-func (s *techSpace) accountObjectPass(ctx context.Context, objId string, start AccountObjectStart) (nodeSaysMissing bool, err error) {
+// name.
+func (s *techSpace) accountObjectPass(ctx context.Context, objId string, start AccountObjectStart) (err error) {
 	err = s.openAccountObject(peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers), objId)
 	if err == nil {
-		return false, nil
+		return nil
 	}
 	if errors.Is(err, errEmptyAccountObject) || ctx.Err() != nil || start.Peers == nil {
 		// a root that is here already is not fetched by asking for the tree
 		// again: its changes come with head sync
-		return false, err
+		return err
 	}
-	peers, nodes := start.Peers()
-	open := false
-	for _, peerId := range peers {
+	for _, peerId := range start.Peers() {
 		peerErr := s.openAccountObject(peer.CtxWithPeerId(ctx, peerId), objId)
 		if peerErr == nil {
-			return false, nil
+			return nil
 		}
 		if ctx.Err() != nil {
-			return false, peerErr
-		}
-		missing := errors.Is(peerErr, treechangeproto.ErrGetTree)
-		switch {
-		case slices.Contains(nodes, peerId):
-			if missing {
-				nodeSaysMissing = true
-			}
-		case !missing:
-			open = true
+			return peerErr
 		}
 		err = peerErr
 	}
-	return nodeSaysMissing && !open, err
+	return err
 }
 
 // openAccountObject is one bounded attempt to open the real account Object.

@@ -66,19 +66,18 @@ func (s *service) NodeAnsweredSpaceMissing(spaceId string) bool {
 
 // AccountObjectPeers lists the peers that may hold an object of the space,
 // to be asked one by one: LAN peers, connected own devices, then the nodes
-// responsible for the space. nodes names the ones among them that are nodes.
-func (s *service) AccountObjectPeers(spaceId string) (peers, nodes []string) {
-	peers = append(peers, s.peerStore.LocalPeerIds(spaceId)...)
+// responsible for the space.
+func (s *service) AccountObjectPeers(spaceId string) []string {
+	peers := slices.Clone(s.peerStore.LocalPeerIds(spaceId))
 	for _, id := range s.peerStore.DevicePeerIds(spaceId) {
 		if !slices.Contains(peers, id) {
 			peers = append(peers, id)
 		}
 	}
-	nodes = s.nodeConf.NodeIds(spaceId)
-	for _, id := range nodes {
+	for _, id := range s.nodeConf.NodeIds(spaceId) {
 		if !slices.Contains(peers, id) {
 			peers = append(peers, id)
 		}
 	}
-	return peers, nodes
+	return peers
 }
