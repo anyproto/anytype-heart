@@ -32,8 +32,6 @@ import (
 	"fmt"
 	"io"
 	gonet "net"
-	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +49,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/quic-go/quic-go"
 	"github.com/samber/lo"
+	goiroh "github.com/tmc/go-iroh/iroh"
 	"go.uber.org/zap"
 	"storj.io/drpc"
 
@@ -486,41 +485,16 @@ func isTransientPullError(err error) bool {
 		return true
 	}
 	// a QUIC stream reset while the stream was set up, connection alive:
-	// quic-go's on a node or LAN connection, go-iroh's on a device's
+	// quic-go's on a node or LAN connection, go-iroh's own on a device's
 	var quicReset *quic.StreamError
-	if errors.As(err, &quicReset) || isIrohStreamReset(err) {
+	if errors.As(err, &quicReset) {
+		return true
+	}
+	if _, ok := goiroh.AsStreamError(err); ok {
 		return true
 	}
 	var netErr gonet.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
-// irohQUICPackage is where go-iroh keeps its QUIC implementation.
-const irohQUICPackage = "github.com/tmc/go-iroh/internal/qng"
-
-// isIrohStreamReset says whether err holds the reset of a go-iroh stream.
-// go-iroh v0.5.1 returns its own *StreamError from an internal package and
-// exports no sentinel, interface or helper for it: iroh.AsApplicationError
-// covers a closed connection only, which unwraps to net.ErrClosed and is
-// transient already. So the reset is told by the package and the name of its
-// type, through reflection; the error's text is never read.
-//
-// TODO: go-iroh v0.6.1 adds iroh.AsStreamError. Use it on the next bump and
-// drop the reflection.
-func isIrohStreamReset(err error) bool {
-	if err == nil {
-		return false
-	}
-	if t := reflect.TypeOf(err); t.Kind() == reflect.Pointer && t.Elem().Name() == "StreamError" && t.Elem().PkgPath() == irohQUICPackage {
-		return true
-	}
-	switch wrapped := err.(type) {
-	case interface{ Unwrap() error }:
-		return isIrohStreamReset(wrapped.Unwrap())
-	case interface{ Unwrap() []error }:
-		return slices.ContainsFunc(wrapped.Unwrap(), isIrohStreamReset)
-	}
-	return false
 }
 
 // createTechSpaceForOldAccounts creates the Tech Space of an account from
