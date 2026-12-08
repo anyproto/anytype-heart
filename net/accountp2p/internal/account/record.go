@@ -201,9 +201,19 @@ func resignAt(k *Keys, p *pkarr.SignedPacket, ts pkarr.Timestamp) (*pkarr.Signed
 	return pkarr.FromBytes(out)
 }
 
+// WithdrawnRelay marks the entry of a device that took itself out of the
+// record (it opted out). The entry stays, as a tombstone: a sibling merges
+// the relays' records with the one it cached, and an entry that is merely
+// absent would come back from that cache. It is a well-formed relay URL that
+// no network lists, so no device, of this or an earlier version, builds a
+// ticket from it.
+const WithdrawnRelay = "https://withdrawn.invalid"
+
 // trimRelays keeps the devices on the MaxRelays most used relays (ties
 // to the relay with the newest device), so Encode's relay table always
-// fits. devices is sorted newest first.
+// fits. devices is sorted newest first. The tombstones' relay is always
+// kept: dropping it would drop the withdrawals, and the entries they
+// replaced would come back from a sibling's cache.
 func trimRelays(devices []Device) []Device {
 	count := map[string]int{}
 	first := map[string]int{}
@@ -227,7 +237,13 @@ func trimRelays(devices []Device) []Device {
 		return first[a] - first[b]
 	})
 	keep := map[string]bool{}
-	for _, r := range relays[:MaxRelays] {
+	if _, withdrawn := count[WithdrawnRelay]; withdrawn {
+		keep[WithdrawnRelay] = true
+	}
+	for _, r := range relays {
+		if len(keep) >= MaxRelays {
+			break
+		}
 		keep[r] = true
 	}
 	return slices.DeleteFunc(devices, func(d Device) bool { return !keep[d.Relay] })

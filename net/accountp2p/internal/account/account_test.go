@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -373,4 +374,28 @@ func publish(c *Client, ctx context.Context, p *SignedPacket) error {
 		}
 	}
 	return errors.Join(es...)
+}
+
+func TestTombstonesSurviveRelayTrimming(t *testing.T) {
+	// given: more relays than the table holds, and the withdrawal is the
+	// oldest entry on the least used one
+	k := newKeys(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	withdrawn := newPeerId(t)
+	devices := []Device{{PeerId: withdrawn, Relay: WithdrawnRelay, LastSeen: now.Add(-time.Hour)}}
+	for i := 0; i < MaxRelays; i++ {
+		devices = append(devices, Device{PeerId: newPeerId(t), Relay: fmt.Sprintf("https://relay%d.example", i), LastSeen: now.Add(-time.Duration(i) * time.Minute)})
+	}
+
+	// when
+	packet, err := SealAt(k, Record{Devices: devices}, 0)
+	require.NoError(t, err)
+	got, err := Open(k, packet)
+	require.NoError(t, err)
+
+	// then: a relay gives way, the withdrawal does not
+	assert.Len(t, got.Devices, MaxRelays)
+	assert.True(t, slices.ContainsFunc(got.Devices, func(d Device) bool {
+		return d.PeerId == withdrawn && d.Relay == WithdrawnRelay
+	}), "the withdrawal was trimmed away")
 }

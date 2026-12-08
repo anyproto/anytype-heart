@@ -33,13 +33,9 @@ const (
 )
 
 // withdrawnRelay marks the entry of a device that took itself out of the
-// record (it opted out). The entry stays, as a tombstone: a sibling merges
-// the relays' records with the one it cached, and an entry that is merely
-// absent would come back from that cache. The tombstone is the device's
-// newest entry, so it wins every merge until it expires like any other entry.
-// It is a well-formed relay URL that no network lists, so no device, of this
-// or an earlier version, builds a ticket from it.
-const withdrawnRelay = "https://withdrawn.invalid"
+// record (account.WithdrawnRelay). The tombstone is the device's newest
+// entry, so it wins every merge until it expires like any other entry.
+const withdrawnRelay = account.WithdrawnRelay
 
 // errSequenceExhausted: a relay holds a packet with the largest timestamp
 // there is, so no newer one can be published.
@@ -75,6 +71,9 @@ type accountLayer struct {
 	// record and dials out; a restore that never finishes leaves no entry
 	// for its siblings to dial.
 	ready func() bool
+	// beforeOwnEntry runs before this device's entry is published: the
+	// service records that the device may be in the record from now on
+	beforeOwnEntry func() error
 
 	// cycle and cache are owned by the account worker.
 	last                *account.SignedPacket
@@ -185,6 +184,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		// exposeMu applies the snapshots in the order they were merged: two
 		// relays answering together must not leave the smaller one installed
 		exposeMu sync.Mutex
+		// earlyFuture is the newest packet of a later record version a relay
+		// answered with
+		earlyFuture *account.SignedPacket
 	)
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
@@ -200,11 +202,27 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		defer exposeMu.Unlock()
 		earlyMu.Lock()
 		earlyDevices = append(earlyDevices, rec.Devices...)
+		if rec.Version > account.RecordVersion && (earlyFuture == nil || packet.MoreRecentThan(earlyFuture)) {
+			earlyFuture = packet
+		}
 		merged := a.merge(earlyDevices, now)
 		earlyMu.Unlock()
 		a.expose(merged, now)
 	})
 	if err := ctx.Err(); err != nil {
+		// The lookup was cut short (the app went to the background, the
+		// endpoint closed). What it learned about a later record version is
+		// kept all the same: without it the next cycle could publish this
+		// version to a relay that answers with nothing, over a record this
+		// device has already read.
+		earlyMu.Lock()
+		future := earlyFuture
+		earlyMu.Unlock()
+		if future != nil && (a.last == nil || future.MoreRecentThan(a.last)) {
+			if rememberErr := a.remember(future, now); rememberErr != nil {
+				log.Debug("remember a newer account record version: " + rememberErr.Error())
+			}
+		}
 		return fmt.Errorf("resolve account record: %w", err)
 	}
 	records := make([]account.Record, len(results))
@@ -250,12 +268,32 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		a.resolved = now
 	}
 	a.mu.Unlock()
+	var tombstoneAt time.Time
 	if a.withdraw {
-		// the tombstone replaces every entry of this device
+		// The tombstone replaces every entry of this device, and it must not
+		// be older than any of them: a sibling that cached an entry this
+		// device stamped with a clock that ran ahead would otherwise merge
+		// that entry over the tombstone and publish it again. So it carries
+		// the greatest stamp seen for this device, or now.
+		tombstoneAt = now
+		for _, d := range devices {
+			if d.PeerId == a.self && d.LastSeen.After(tombstoneAt) {
+				tombstoneAt = d.LastSeen
+			}
+		}
 		devices = slices.DeleteFunc(devices, func(d account.Device) bool { return d.PeerId == a.self })
 		devices = append(devices, account.Device{PeerId: a.self, Relay: withdrawnRelay, LastSeen: now})
 	}
 	merged := a.merge(devices, now)
+	if a.withdraw {
+		// merge clamps a stamp ahead of now, as every reader does; what is
+		// published keeps it
+		for i := range merged.Devices {
+			if merged.Devices[i].PeerId == a.self {
+				merged.Devices[i].LastSeen = tombstoneAt
+			}
+		}
+	}
 	a.expose(merged, now)
 	if reachable == 0 {
 		return errors.Join(failures...)
@@ -283,6 +321,15 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		refresh := ownIndex < 0 || merged.Devices[ownIndex].Relay != relay || now.Sub(merged.Devices[ownIndex].LastSeen) >= accountRefreshAfter
 		if refresh {
 			merged = account.Merge(merged, account.Device{PeerId: a.self, Relay: relay, LastSeen: now}, now, account.MaxAge)
+		}
+		if a.beforeOwnEntry != nil {
+			// also when the relays hold the entry already: an earlier run of
+			// this device put it there
+			if err := a.beforeOwnEntry(); err != nil {
+				// an entry that could not be withdrawn after an opt-out is
+				// worse than one that is published a cycle later
+				return fmt.Errorf("record own entry before publishing: %w", err)
+			}
 		}
 	}
 	// The codec may further trim to the packet-size limit. Compare each
@@ -403,6 +450,10 @@ func (a *accountLayer) expose(rec account.Record, now time.Time) {
 // withdrawOnce publishes the record once without this device's entry, so the
 // siblings stop dialing a device that opted out. Best effort.
 func (a *accountLayer) withdrawOnce(ctx context.Context) error {
+	if a.last == nil {
+		// what this device cached may hold its newest entry
+		a.loadCache()
+	}
 	a.withdraw = true
 	defer func() { a.withdraw = false }()
 	if err := a.cycle(ctx); err != nil {

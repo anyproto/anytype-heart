@@ -161,6 +161,45 @@ func validateGlobalP2PPreference(p pb.RpcAccountGlobalP2PPreference) error {
 // corrupted, which would silently clear a flag kept there.
 const globalP2POptOutFile = "globalp2p.off"
 
+// globalP2PPublishedFile marks a device whose entry may be in the account
+// record: it is written before the device first publishes itself and removed
+// once the entry was withdrawn. A device that opted out and still has the
+// file owes the record a withdrawal, whenever it opted out: at runtime, with
+// an AccountSelect that starts it opted out, or while it was offline. It is a
+// file so that the debt survives a restart.
+const globalP2PPublishedFile = "globalp2p.published"
+
+// GlobalP2PPublished reports whether this device's entry may be in the
+// account record.
+func (c *Config) GlobalP2PPublished() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.globalP2PPublished
+}
+
+// SetGlobalP2PPublished persists whether this device's entry may be in the
+// account record, then makes it current.
+func (c *Config) SetGlobalP2PPublished(published bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.globalP2PPublished == published {
+		return nil
+	}
+	if c.globalP2PPublishedPath != "" {
+		var err error
+		if published {
+			err = writeMarkerFile(c.globalP2PPublishedPath, []byte("this device is in the account record\n"))
+		} else {
+			err = removeMarkerFile(c.globalP2PPublishedPath)
+		}
+		if err != nil {
+			return fmt.Errorf("persist global p2p publication: %w", err)
+		}
+	}
+	c.globalP2PPublished = published
+	return nil
+}
+
 // GlobalP2PConfigError is why the network's p2p.global block was rejected,
 // nil when it is usable or absent. A device that opted out starts with a
 // rejected block; it cannot opt back in while the block stays rejected.
@@ -228,6 +267,14 @@ func (c *Config) initGlobalP2P(repoPath string, network networkConfig) error {
 	optOut, err := readGlobalP2POptOut(c.globalP2POptOutPath)
 	if err != nil {
 		log.Errorf("global p2p stays off: %v", err)
+	}
+	if !c.DisableFileConfig {
+		c.globalP2PPublishedPath = filepath.Join(repoPath, globalP2PPublishedFile)
+		// anything at the path counts, also what cannot be read: an entry
+		// withdrawn once too often costs one publication, one that is never
+		// withdrawn is dialed by the siblings for weeks
+		published, statErr := markerEntryExists(c.globalP2PPublishedPath)
+		c.globalP2PPublished = published || statErr != nil
 	}
 	requested := c.RequestedGlobalP2P != pb.RpcAccount_GlobalP2PUseSaved
 	if requested {

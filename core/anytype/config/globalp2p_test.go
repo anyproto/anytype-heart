@@ -242,3 +242,30 @@ func TestGlobalP2PTestRelay(t *testing.T) {
 		require.False(t, g.AllowsRelay(raw))
 	}
 }
+
+func TestGlobalP2PPublishedSurvivesARestart(t *testing.T) {
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	repo := t.TempDir()
+	start := func(t *testing.T) *Config {
+		c := New()
+		require.NoError(t, c.initFromFileAndEnv(repo))
+		return c
+	}
+
+	// given: a device that never published owes nothing
+	c := start(t)
+	require.False(t, c.GlobalP2PPublished())
+
+	// when: it publishes itself, opts out and restarts before the withdrawal
+	require.NoError(t, c.SetGlobalP2PPublished(true))
+	require.NoError(t, c.SetGlobalP2POptOut(true))
+	restarted := start(t)
+
+	// then: the restarted device still knows that its entry is out there
+	assert.True(t, restarted.GlobalP2POptedOut())
+	assert.True(t, restarted.GlobalP2PPublished())
+
+	// and once the entry was withdrawn, it stays withdrawn
+	require.NoError(t, restarted.SetGlobalP2PPublished(false))
+	assert.False(t, start(t).GlobalP2PPublished())
+}

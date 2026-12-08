@@ -13,6 +13,7 @@ import (
 
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/dnsserver"
 
@@ -397,4 +398,98 @@ func TestOwnEntryIsPublishedOnlyOnceTheAccountIsReady(t *testing.T) {
 	reader = testLayer(t, identity, "", store.URL)
 	require.NoError(t, reader.cycle(t.Context()))
 	require.True(t, reader.knows(restoring.id))
+}
+
+// A device whose clock ran ahead when it published, and was corrected before
+// it opted out, stamps its withdrawal earlier than its entry. A sibling that
+// cached the entry must not bring it back.
+func TestWithdrawalBeatsAnEntryStampedByAClockThatRanAhead(t *testing.T) {
+	// given: a publishes five minutes ahead of the real time
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	store := httptest.NewServer(dnsserver.New())
+	defer store.Close()
+	real := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	at := func(d time.Duration) func() time.Time { return func() time.Time { return real.Add(d) } }
+	a := testLayer(t, identity, "", store.URL)
+	a.online(t)
+	a.now = at(5 * time.Minute)
+	require.NoError(t, a.cycle(t.Context()))
+	// its sibling, whose clock is right, reads and caches that entry
+	b := testLayer(t, identity, t.TempDir(), store.URL)
+	b.online(t)
+	b.now = at(time.Minute)
+	require.NoError(t, b.cycle(t.Context()))
+	require.True(t, b.knows(a.id))
+
+	// when: a's clock is corrected and it opts out
+	a.now = at(2 * time.Minute)
+	require.NoError(t, a.withdrawOnce(t.Context()))
+
+	// then: the sibling, which still holds the entry stamped later than the
+	// withdrawal was made, takes the withdrawal
+	for _, later := range []time.Duration{3 * time.Minute, 6 * time.Minute} {
+		b.now = at(later)
+		require.NoError(t, b.cycle(t.Context()))
+		require.False(t, b.knows(a.id), "the cached entry came back %s in", later)
+	}
+	// and so does a device that reads the record after the sibling wrote it
+	reader := testLayer(t, identity, "", store.URL)
+	reader.now = at(7 * time.Minute)
+	require.NoError(t, reader.cycle(t.Context()))
+	require.False(t, reader.knows(a.id))
+	require.True(t, reader.knows(b.id))
+}
+
+// cutShortRelay answers a lookup with one packet and then the lookup is cut
+// short, as when the app goes to the background while another relay has not
+// answered yet.
+type cutShortRelay struct {
+	packet *account.SignedPacket
+	cancel context.CancelFunc
+	puts   int
+}
+
+func (c *cutShortRelay) Close() {}
+
+func (c *cutShortRelay) ResolveAll(_ context.Context, _ account.PublicKey, early func(*account.SignedPacket)) []account.RelayResult {
+	early(c.packet)
+	c.cancel()
+	return []account.RelayResult{{Err: context.Canceled}, {Err: context.Canceled}}
+}
+
+func (c *cutShortRelay) PublishAll(_ context.Context, _ *account.SignedPacket, writable []bool) []error {
+	c.puts++
+	return make([]error, len(writable))
+}
+
+func TestANewerRecordVersionIsRememberedWhenTheLookupIsCutShort(t *testing.T) {
+	// given: one relay answers with a record of a later version, and the
+	// lookup ends before the other relay answered
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	a := testLayer(t, identity, t.TempDir(), "https://pkarr.example")
+	a.online(t)
+	plain, err := account.Encode(account.Record{Devices: []account.Device{{PeerId: deviceID(t), Relay: testRelay, LastSeen: time.Now()}}})
+	require.NoError(t, err)
+	plain[0]++
+	newer, err := account.SealRaw(a.keys, plain, 0)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	relay := &cutShortRelay{packet: newer, cancel: cancel}
+	a.client = relay
+
+	// when
+	require.Error(t, a.cycle(ctx))
+
+	// then: the device knows of the later version, also after a restart, so
+	// its next cycle does not publish this version over it
+	require.NotNil(t, a.last)
+	a.last = nil
+	a.loadCache()
+	require.NotNil(t, a.last)
+	rec, err := account.Open(a.keys, a.last)
+	require.NoError(t, err)
+	assert.Equal(t, uint8(account.RecordVersion+1), rec.Version)
+	assert.Zero(t, relay.puts)
 }
