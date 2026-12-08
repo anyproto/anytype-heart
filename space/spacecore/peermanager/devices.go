@@ -2,6 +2,7 @@ package peermanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -209,12 +210,13 @@ type countedPeer struct {
 const deviceCallTimeoutDefault = 30 * time.Second
 
 // DoDrpc runs the call under a deadline of its own, or the caller's when that
-// comes first. The deadline is part of the call: it bounds the
-// sub-connection being acquired, and it is put on the context of every
-// request made on that sub-connection, whatever context the caller's
-// function passes. So the call itself returns at the deadline, and DoDrpc
-// returns after it: nothing of the attempt is left running when the caller
-// moves on.
+// comes first. The call is bound to the caller: it bounds the sub-connection
+// being acquired, and every request and stream made on that sub-connection
+// ends at the deadline, as soon as the caller is cancelled (a start that
+// AccountStop cancelled), and at the latest when DoDrpc returns, whatever
+// context the caller's function passes. So the call itself returns at once,
+// and DoDrpc returns after it: nothing of the attempt is left running when
+// the caller moves on.
 func (c *countedPeer) DoDrpc(ctx context.Context, do func(conn drpc.Conn) error) error {
 	timeout := c.callTimeout
 	if timeout <= 0 {
@@ -222,10 +224,8 @@ func (c *countedPeer) DoDrpc(ctx context.Context, do func(conn drpc.Conn) error)
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// the earlier of the caller's deadline and the call's own
-	deadline, _ := ctx.Deadline()
 	err := c.Peer.DoDrpc(ctx, func(conn drpc.Conn) error {
-		return do(&deadlineConn{Conn: conn, deadline: deadline})
+		return do(&callConn{Conn: conn, call: ctx})
 	})
 	if err != nil {
 		return fmt.Errorf("call device: %w", err)
@@ -233,16 +233,51 @@ func (c *countedPeer) DoDrpc(ctx context.Context, do func(conn drpc.Conn) error)
 	return nil
 }
 
-// deadlineConn puts a deadline on every request made on a sub-connection.
-type deadlineConn struct {
+// callConn binds every request and stream made on a sub-connection to the
+// call it was handed to.
+type callConn struct {
 	drpc.Conn
-	deadline time.Time
+	// call ends at the earlier of the caller's deadline and the call's own,
+	// when the caller is cancelled, and when DoDrpc returns
+	call context.Context
 }
 
-func (c *deadlineConn) Invoke(ctx context.Context, rpc string, enc drpc.Encoding, in, out drpc.Message) error {
-	ctx, cancel := context.WithDeadline(ctx, c.deadline)
-	defer cancel()
+// bind derives the context of one request or stream: it keeps what the
+// request names, takes the call's deadline, and is cancelled with the call.
+// release frees it.
+func (c *callConn) bind(ctx context.Context) (bound context.Context, release func()) {
+	// the earlier of the caller's deadline and the call's own
+	deadline, _ := c.call.Deadline()
+	bound, cancel := context.WithDeadline(ctx, deadline)
+	stop := context.AfterFunc(c.call, func() {
+		// at the deadline the request's own timer ends it, with the
+		// deadline's error; otherwise the call was cancelled
+		if !errors.Is(c.call.Err(), context.DeadlineExceeded) {
+			cancel()
+		}
+	})
+	return bound, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (c *callConn) Invoke(ctx context.Context, rpc string, enc drpc.Encoding, in, out drpc.Message) error {
+	ctx, release := c.bind(ctx)
+	defer release()
 	return c.Conn.Invoke(ctx, rpc, enc, in, out)
+}
+
+// NewStream binds the stream to the call: it ends with the call, at the
+// latest when DoDrpc returns, which also frees its context.
+func (c *callConn) NewStream(ctx context.Context, rpc string, enc drpc.Encoding) (drpc.Stream, error) {
+	ctx, release := c.bind(ctx)
+	stream, err := c.Conn.NewStream(ctx, rpc, enc)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return stream, nil
 }
 
 func (c *countedPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {

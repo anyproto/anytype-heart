@@ -690,3 +690,70 @@ func TestDeviceCallEndsAtTheEarlierDeadline(t *testing.T) {
 	assert.Len(t, stalled.conn.invoked, 1)
 	assert.Zero(t, stalled.running.Load())
 }
+
+// stalledStream is a stream on which nothing ever arrives: a receive returns
+// when the stream's context ends.
+type stalledStream struct {
+	drpc.Stream
+	ctx context.Context
+}
+
+func (s *stalledStream) Context() context.Context { return s.ctx }
+
+func (s *stalledStream) MsgRecv(drpc.Message, drpc.Encoding) error {
+	<-s.ctx.Done()
+	return s.ctx.Err()
+}
+
+func (c *stalledConn) NewStream(ctx context.Context, _ string, _ drpc.Encoding) (drpc.Stream, error) {
+	c.invoked <- struct{}{}
+	return &stalledStream{ctx: ctx}, nil
+}
+
+// A caller that is cancelled, as a start is by AccountStop, ends the call at
+// once, also when the callback makes its request with a context of its own.
+func TestDeviceCallEndsWhenTheCallerIsCancelled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(conn drpc.Conn) error
+	}{
+		{name: "a request", call: func(conn drpc.Conn) error {
+			return conn.Invoke(context.Background(), "/spacesync.SpaceSync/SpacePull", nil, nil, nil)
+		}},
+		{name: "a stream", call: func(conn drpc.Conn) error {
+			stream, err := conn.NewStream(context.Background(), "/spacesync.SpaceSync/ObjectSyncStream", nil)
+			if err != nil {
+				return err
+			}
+			return stream.MsgRecv(nil, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given: a device that never answers, a bound of ten seconds per
+			// call, and a caller with no deadline
+			stalled := &stalledPeer{testPeer: newTestPeer("a-stalled"), conn: &stalledConn{invoked: make(chan struct{}, 1)}}
+			device := &countedPeer{Peer: stalled, spaceId: deviceSpace, callTimeout: 10 * time.Second}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- device.DoDrpc(ctx, tc.call) }()
+			select {
+			case <-stalled.conn.invoked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request was not made")
+			}
+
+			// when
+			cancel()
+
+			// then: the call ends at once, and nothing of it is left running
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the call outlived its cancelled caller")
+			}
+			assert.Zero(t, stalled.running.Load())
+		})
+	}
+}
