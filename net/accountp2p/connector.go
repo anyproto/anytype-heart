@@ -545,6 +545,15 @@ func (s *Service) dialFailed(ctx context.Context, id string, generation uint64, 
 		// the backoff was cleared for the new network; leave it clear
 		return
 	}
+	// One failure that is counted here although the device is fine: after a
+	// sibling reopened its endpoint (the toggle, a mobile app back in the
+	// foreground, a restart), a dial from this device, which holds a session
+	// of the old endpoint, is refused with "0-RTT rejected", every time, until
+	// this endpoint is reopened too. The stock iroh transport gives the
+	// connection up instead of continuing without early data. The sibling
+	// has an empty session cache and dials us fine, and its inbound connection
+	// clears this backoff (addLive), so the pair connects from its side. The
+	// fix belongs in any-sync's iroh transport.
 	r := s.retry[id]
 	if ownSide {
 		r.next = now.Add(ownSideRetry)
