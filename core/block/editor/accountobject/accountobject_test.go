@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/globalsign/mgo/bson"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -36,9 +37,17 @@ type fixture struct {
 	source  *mock_source.MockStore
 	storeFx *objectstore.StoreFixture
 	db      anystore.DB
+	// pushed counts the changes the account Object pushed
+	pushed int
 }
 
 func newFixture(t *testing.T, isNewAccount bool, prepareDb func(db anystore.DB)) *fixture {
+	return newFixtureWithConfig(t, isNewAccount, prepareDb, nil)
+}
+
+// newFixtureWithConfig lets a test prepare the config for the account the
+// fixture makes, before the account Object is initialized.
+func newFixtureWithConfig(t *testing.T, isNewAccount bool, prepareDb func(db anystore.DB), prepareConfig func(cfg *config.Config, accountId string)) *fixture {
 	ctx := context.Background()
 	cfg := config.New(config.WithNewAccount(isNewAccount))
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "crdt.db"), nil)
@@ -54,6 +63,9 @@ func newFixture(t *testing.T, isNewAccount bool, prepareDb func(db anystore.DB))
 	indexStore := objectstore.NewStoreFixture(t).SpaceIndex("spaceId")
 	keys, err := accountdata.NewRandom()
 	require.NoError(t, err)
+	if prepareConfig != nil {
+		prepareConfig(cfg, keys.SignKey.GetPublic().Account())
+	}
 	object := New(sb, keys, indexStore, nil, nil, db, cfg)
 	fx := &fixture{
 		storeFx:       objectstore.NewStoreFixture(t),
@@ -97,6 +109,7 @@ func (fx *fixture) applyToStore(ctx context.Context, params source.PushStoreChan
 	if err != nil {
 		return "", err
 	}
+	fx.pushed++
 	fx.onUpdate()
 	return changeId, nil
 }
@@ -147,6 +160,58 @@ func TestAccountNew(t *testing.T) {
 	require.NoError(t, err)
 	fmt.Println(id)
 	require.Equal(t, expectedId, id)
+}
+
+// A start that finishes an interrupted AccountCreate is not a new account
+// for the config, and it is the one that has to write the first change: the
+// creation marker is cleared right after it.
+func TestResumedAccountCreatePushesTheInitialChange(t *testing.T) {
+	markCreating := func(cfg *config.Config, accountId string) {
+		require.NoError(t, cfg.SetAccountCreationInProgress(accountId, true))
+	}
+	type want struct {
+		pushed      int
+		analyticsId bool
+	}
+	for _, tc := range []struct {
+		name          string
+		prepareConfig func(cfg *config.Config, accountId string)
+		prepareDb     func(db anystore.DB)
+		want          want
+	}{
+		{
+			name:          "the creation was interrupted before the Object was initialized",
+			prepareConfig: markCreating,
+			want:          want{pushed: 1, analyticsId: true},
+		},
+		{
+			name:          "an earlier resume left a document with its id only",
+			prepareConfig: markCreating,
+			prepareDb: func(db anystore.DB) {
+				tx, _ := db.WriteTx(ctx)
+				coll, err := db.CreateCollection(tx.Context(), "accountId1"+collectionName)
+				require.NoError(t, err)
+				require.NoError(t, coll.Insert(tx.Context(), anyenc.MustParseJson(fmt.Sprintf(`{"id":"%s"}`, accountDocumentId))))
+				require.NoError(t, tx.Commit())
+			},
+			want: want{pushed: 1, analyticsId: true},
+		},
+		{
+			name: "an existing account without the marker pushes nothing",
+			want: want{pushed: 0, analyticsId: false},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given / when
+			fx := newFixtureWithConfig(t, false, tc.prepareDb, tc.prepareConfig)
+
+			// then
+			analyticsId, err := fx.GetAnalyticsId()
+			require.NoError(t, err)
+			got := want{pushed: fx.pushed, analyticsId: analyticsId != ""}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestAccountOldInitWithData(t *testing.T) {
