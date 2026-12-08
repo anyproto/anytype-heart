@@ -128,7 +128,7 @@ func (g *GlobalP2P) validate() error {
 		return errors.New("p2p.global.enabled requires relayUrls and pkarrRelayUrls")
 	}
 	for i, raw := range g.RelayURLs {
-		// go-iroh (v0.5.1 on) joins its relay path onto the path of the URL,
+		// go-iroh (since v0.5.1) joins its relay path onto the path of the URL,
 		// as the Rust client does: https://host/relay is dialed at
 		// /relay/relay, where v0.3.0 dialed /relay. A relay is
 		// therefore named by its origin only, and a URL with a path is
