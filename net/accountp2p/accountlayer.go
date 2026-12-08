@@ -56,6 +56,11 @@ type accountLayer struct {
 	now      func() time.Time
 	// withdraw makes the cycle publish the record without this device's entry
 	withdraw bool
+	// ready says whether this device may publish its own entry: only once
+	// its account is ready. A device still restoring the account reads the
+	// record and dials out; a restore that never finishes leaves no entry
+	// for its siblings to dial.
+	ready func() bool
 
 	// cycle and cache are owned by the account worker.
 	last                *account.SignedPacket
@@ -78,7 +83,7 @@ func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, 
 	if err != nil {
 		return nil, fmt.Errorf("account record client: %w", err)
 	}
-	a := &accountLayer{keys: keys, client: client, cfg: cfg, self: self, ticket: ticket, onChange: onChange, now: time.Now}
+	a := &accountLayer{keys: keys, client: client, cfg: cfg, self: self, ticket: ticket, onChange: onChange, now: time.Now, ready: func() bool { return true }}
 	if repo != "" {
 		lists := [][]string{slices.Clone(cfg.RelayURLs), slices.Clone(cfg.PkarrRelayURLs)}
 		for _, l := range lists {
@@ -244,7 +249,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	}
 	relay := homeRelay(a.ticket())
 	if !a.withdraw {
-		if !a.cfg.AllowsRelay(relay) {
+		if !a.cfg.AllowsRelay(relay) || !a.ready() {
 			// no usable own entry yet: read only
 			if withRecords > 0 {
 				if err := a.rememberMerged(merged, latest, now); err != nil {

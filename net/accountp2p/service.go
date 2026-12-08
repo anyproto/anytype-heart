@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/accountservice"
@@ -110,6 +111,8 @@ type Service struct {
 	backgroundSince time.Time
 	reopen          bool
 	observers       []DeviceObserver
+	// accountReady: the account is usable on this device (see AccountReady)
+	accountReady atomic.Bool
 
 	connectorState
 }
@@ -151,6 +154,7 @@ func (s *Service) Init(a *app.App) error {
 	if err != nil {
 		return fmt.Errorf("init account layer: %w", err)
 	}
+	s.layer.ready = s.accountReady.Load
 	s.book.setOnChange(s.peerAddrChanged)
 	if registry, ok := a.Component(peerobserver.CName).(observerRegistry); ok {
 		registry.Add(s)
@@ -189,6 +193,18 @@ func (s *Service) Close(context.Context) error {
 		s.layer.client.Close()
 	}
 	return nil
+}
+
+// AccountReady tells the layer that the account is ready on this device: its
+// Tech Space and account Object are there. From then on the device publishes
+// itself in the account record. Before that it only reads the record and
+// dials out, so a device that is still restoring the account, or gave up,
+// is not an entry its siblings would dial.
+func (s *Service) AccountReady() {
+	if s.accountReady.Swap(true) {
+		return
+	}
+	signal(s.resolve)
 }
 
 // AddObserver registers an observer. Call it at Init.

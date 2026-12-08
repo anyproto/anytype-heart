@@ -51,4 +51,8 @@ func (s *service) notifyAccountReady() {
 	if s.recovery != nil {
 		s.recovery.OnAccountReady()
 	}
+	if s.devices != nil {
+		// from here on this device may publish itself to its siblings
+		s.devices.AccountReady()
+	}
 }

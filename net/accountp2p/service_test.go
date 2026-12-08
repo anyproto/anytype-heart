@@ -269,6 +269,7 @@ func newFixture(t *testing.T, self string) *fixture {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.layer, err = newAccountLayer(identity, self, s.cfg, "test", "", tr.ticket, s.onDevices)
 	require.NoError(t, err)
+	s.layer.ready = s.accountReady.Load
 	book.setOnChange(s.peerAddrChanged)
 	s.AddObserver(fx.events)
 	fx.dialer.dial = func(context.Context, string) (peer.Peer, error) { return nil, errors.New("unreachable") }
@@ -769,6 +770,17 @@ func TestLifecycle(t *testing.T) {
 		require.Eventually(t, func() bool { return fx.endpoints.open() == 0 }, 5*time.Second, 5*time.Millisecond)
 		require.Eventually(t, func() bool { return len(fx.addrs.get("sibling")) == 0 }, 5*time.Second, 5*time.Millisecond)
 	})
+}
+
+func TestAccountReady(t *testing.T) {
+	// given
+	fx := newFixture(t, "m-self")
+
+	// when / then
+	assert.False(t, fx.layer.ready(), "a device publishes nothing before its account is ready")
+	fx.AccountReady()
+	fx.AccountReady()
+	assert.True(t, fx.layer.ready())
 }
 
 func TestTransportDialValidation(t *testing.T) {

@@ -363,3 +363,38 @@ func TestWithdrawRemovesOwnEntry(t *testing.T) {
 	require.True(t, reader.knows(b.id), "the withdrawal keeps the other devices")
 	require.False(t, a.withdraw)
 }
+
+func TestOwnEntryIsPublishedOnlyOnceTheAccountIsReady(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	store := httptest.NewServer(dnsserver.New())
+	defer store.Close()
+	sibling := testLayer(t, identity, "", store.URL)
+	sibling.online(t)
+	require.NoError(t, sibling.cycle(t.Context()))
+
+	// given: a device that is still restoring the account
+	var ready atomic.Bool
+	restoring := testLayer(t, identity, "", store.URL)
+	restoring.online(t)
+	restoring.ready = ready.Load
+
+	// when
+	require.NoError(t, restoring.cycle(t.Context()))
+
+	// then: it reads the record and can dial out, and is no entry itself
+	require.True(t, restoring.knows(sibling.id))
+	reader := testLayer(t, identity, "", store.URL)
+	require.NoError(t, reader.cycle(t.Context()))
+	require.False(t, reader.knows(restoring.id), "a device that is not ready published itself")
+	require.True(t, reader.knows(sibling.id))
+
+	// when: the account is ready
+	ready.Store(true)
+	require.NoError(t, restoring.cycle(t.Context()))
+
+	// then
+	reader = testLayer(t, identity, "", store.URL)
+	require.NoError(t, reader.cycle(t.Context()))
+	require.True(t, reader.knows(restoring.id))
+}
