@@ -91,16 +91,20 @@ func (u *unbackedLane) wake() {
 	}
 }
 
+// close stops the subscription. The lock is not held while it closes: Close
+// waits for the subscription's reader, and the reader's callbacks (park,
+// unpark) take the lock.
 func (u *unbackedLane) close() {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.eventsQueue != nil {
-		if err := u.eventsQueue.Close(); err != nil {
+	queue, sub := u.eventsQueue, u.subscription
+	u.mu.Unlock()
+	if queue != nil {
+		if err := queue.Close(); err != nil {
 			log.Error("close events queue of files that are not backed up", zap.Error(err))
 		}
 	}
-	if u.subscription != nil {
-		u.subscription.Close()
+	if sub != nil {
+		sub.Close()
 	}
 }
 
@@ -318,7 +322,9 @@ func (u *unbackedLane) runSubscription() error {
 			// by now, and removing it here would drop that one.
 			u.unpark(id)
 		},
-	}, nil)
+	}, resp.Records)
+	// the subscription knows the initial files too: a file that leaves it
+	// later (deleted, backed up meanwhile) is reported as removed and unparked
 	u.mu.Unlock()
 
 	if err = u.subscription.Run(); err != nil {

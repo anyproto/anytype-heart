@@ -1877,7 +1877,10 @@ func TestNetworkState_IsOffline(t *testing.T) {
 
 func TestNetworkState_GetNetworkState(t *testing.T) {
 	t.Run("get default network state", func(t *testing.T) {
-		// given
+		// given: a process in which the client reported nothing yet
+		before := lastReportedNetworkType.Load()
+		lastReportedNetworkType.Store(0)
+		t.Cleanup(func() { lastReportedNetworkType.Store(before) })
 		state := New()
 
 		// when

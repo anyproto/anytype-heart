@@ -487,9 +487,23 @@ func (n *networkState) Name() (name string) {
 	return CName
 }
 
+// lastReportedNetworkType is the network type the client last reported in
+// this process, plus one; zero while it never reported. An account restart
+// inside the process (a network configuration change, an account switch)
+// builds a new networkState, and the client does not report again unless the
+// network changes. Until it does, the type it reported before is the best
+// knowledge there is, and far better than the zero value, which reads as
+// Wi-Fi: a Wi-Fi-only download setting would start downloads on cellular.
+var lastReportedNetworkType atomic.Int32
+
 func (n *networkState) GetNetworkState() model.DeviceNetworkType {
 	n.networkMu.Lock()
 	defer n.networkMu.Unlock()
+	if !n.networkStateReported {
+		if carried := lastReportedNetworkType.Load(); carried > 0 {
+			return model.DeviceNetworkType(carried - 1)
+		}
+	}
 	return n.networkState
 }
 
@@ -498,6 +512,7 @@ func (n *networkState) SetNetworkState(networkState model.DeviceNetworkType, net
 	n.networkMu.Lock()
 	first := !n.networkStateReported
 	n.networkStateReported = true
+	lastReportedNetworkType.Store(int32(networkState) + 1)
 	typeChanged := n.networkState != networkState
 	// The identity only counts as changed when known both before and after —
 	// an empty id (older clients, callbacks without one) keeps type-only

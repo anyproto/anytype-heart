@@ -2,6 +2,8 @@ package filestorage
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
@@ -11,6 +13,12 @@ import (
 
 	"github.com/anyproto/anytype-heart/space/spacecore/storage"
 )
+
+var errFileStoreNotReady = errors.New("file store is not ready yet")
+
+// maxBlocksCheckCids bounds the blocks one BlocksCheck asks about: each one
+// costs a lookup in the store.
+const maxBlocksCheckCids = 4096
 
 type rpcHandler struct {
 	store        *flatStore
@@ -69,6 +77,11 @@ func (r *rpcHandler) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 	if err != nil {
 		return nil, err
 	}
+	if r.store == nil {
+		// the handler is registered at Init, the store opens at Run: a peer
+		// that connects in between gets an error, not a nil store
+		return nil, errFileStoreNotReady
+	}
 	if err = beforeBlockRead(ctx); err != nil {
 		return nil, err
 	}
@@ -93,6 +106,12 @@ func (r *rpcHandler) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheck
 		if err == nil {
 			cids = append(cids, c)
 		}
+	}
+	if r.store == nil {
+		return nil, errFileStoreNotReady
+	}
+	if len(cids) > maxBlocksCheckCids {
+		return nil, fmt.Errorf("blocks check asks about %d blocks, at most %d are answered", len(cids), maxBlocksCheckCids)
 	}
 	availability, err := r.store.BlockAvailability(ctx, cids)
 	if err != nil {

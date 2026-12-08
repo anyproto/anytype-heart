@@ -3,6 +3,7 @@ package rpcstore
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
@@ -253,6 +254,8 @@ func TestBackupStateContext(t *testing.T) {
 // checkConn answers BlocksCheck with the cids it holds.
 type checkConn struct {
 	drpc.Conn
+	// extra is answered as held although nobody asked
+	extra  []cid.Cid
 	holds  []cid.Cid
 	fail   error
 	closed chan struct{}
@@ -276,6 +279,9 @@ func (c *checkConn) Invoke(_ context.Context, _ string, _ drpc.Encoding, in, out
 		}
 		resp.BlocksAvailability = append(resp.BlocksAvailability, &fileproto.BlockAvailability{Cid: raw, Status: status})
 	}
+	for _, c := range c.extra {
+		resp.BlocksAvailability = append(resp.BlocksAvailability, &fileproto.BlockAvailability{Cid: c.Bytes(), Status: fileproto.AvailabilityStatus_Exists})
+	}
 	return nil
 }
 
@@ -297,6 +303,7 @@ func TestDevicesHaveBlocks(t *testing.T) {
 			pool:      pool,
 			peerStore: &fakePeerStore{local: []string{"lan", "away"}},
 			devices:   &fakeDevices{live: []peer.Peer{checkPeer("device", &checkConn{holds: []cid.Cid{a}})}},
+			proven:    provenSet{"lan": true, "away": true},
 		}
 		want := []cid.Cid{a, b}
 
@@ -341,5 +348,122 @@ func TestDevicesHaveBlocks(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, got)
 		assert.Equal(t, 1, asked)
+	})
+}
+
+// overIroh is a pooled connection that runs over iroh.
+type overIroh struct{ *fakePeer }
+
+func (p overIroh) Context() context.Context {
+	return peer.CtxWithPeerAddr(context.Background(), irohPrefix+"ticket")
+}
+
+func TestStaleLANEntryOverIrohIsNotReadAsLAN(t *testing.T) {
+	// A device's LAN connection closed and it came back over iroh before the
+	// peer store dropped its LAN entry. The read must not take its bytes
+	// through the LAN step, which comes before the node and checks nothing.
+	wrong := []byte("not the block")
+
+	t.Run("a backed-up file is read from the node", func(t *testing.T) {
+		// given
+		fx := newDeviceFixture(t)
+		fx.peerStore.local = []string{"device"}
+		device := newFakePeer("device", func(context.Context) (drpc.Conn, error) { return newPlainConn(answer(wrong)), nil })
+		fx.pool.gets["device"] = func(context.Context) (peer.Peer, error) { return overIroh{device}, nil }
+		want := fx.nodeData
+
+		// when
+		got, err := fx.read(BackedUp)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+		assert.Zero(t, acquiresOf(device), "the device was read through the LAN step")
+		fx.requireNotStruck(t, "device")
+	})
+	t.Run("bytes that do not match the cid never come back, on Get or GetMany", func(t *testing.T) {
+		// given: no node; the device is connected over iroh and lies
+		fx := newDeviceFixture(t)
+		fx.pool.node = nil
+		fx.peerStore.local = []string{"device"}
+		device := newFakePeer("device", func(context.Context) (drpc.Conn, error) { return newPlainConn(answer(wrong)), nil })
+		fx.pool.gets["device"] = func(context.Context) (peer.Peer, error) { return overIroh{device}, nil }
+		fx.devices.live = []peer.Peer{overIroh{device}}
+
+		// when
+		_, getErr := fx.Get(fx.ctx(), testCid("a"))
+		var many [][]byte
+		for b := range fx.GetMany(fx.ctx(), []cid.Cid{testCid("a")}) {
+			many = append(many, b.RawData())
+		}
+
+		// then
+		require.Error(t, getErr)
+		assert.Empty(t, many)
+	})
+}
+
+func TestNodeUnreachable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"no node could be connected":                            {nodeUnreachableError{errors.New("dial")}, true},
+		"the connection closed during the sub-connection setup": {io.EOF, true},
+		"the node answered not found":                           {format.ErrNotFound{Cid: testCid("a")}, false},
+		"the node answered another error":                       {errors.New("limit exceeded"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isNodeUnreachable(tc.err))
+		})
+	}
+}
+
+// provenSet is the LAN peers that proved the account.
+type provenSet map[string]bool
+
+func (p provenSet) IsProvenAccountPeer(peerId string) bool { return p[peerId] }
+
+func TestBlocksCheckGoesToOwnDevicesOnly(t *testing.T) {
+	a, b := testCid("a"), testCid("b")
+
+	t.Run("a LAN peer that did not prove the account is not asked", func(t *testing.T) {
+		// given: a member of a shared space on the LAN holds the file
+		pool := newFakePool(nil)
+		foreignConn := &checkConn{holds: []cid.Cid{a}}
+		foreign := checkPeer("foreign", foreignConn)
+		pool.picks["foreign"] = func(context.Context) (peer.Peer, error) { return foreign, nil }
+		own := checkPeer("own", &checkConn{holds: []cid.Cid{b}})
+		pool.picks["own"] = func(context.Context) (peer.Peer, error) { return own, nil }
+		s := &service{
+			pool:      pool,
+			peerStore: &fakePeerStore{local: []string{"foreign", "own"}},
+			proven:    provenSet{"own": true},
+		}
+		want := []cid.Cid{b}
+
+		// when
+		got, asked, err := s.DevicesHaveBlocks(context.Background(), testSpaceId, []cid.Cid{a, b})
+
+		// then: its answer makes nothing eligible, and it never saw the roots
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+		assert.Equal(t, 1, asked)
+		assert.Zero(t, acquiresOf(foreign))
+	})
+	t.Run("an answer about blocks that were not asked about is not kept", func(t *testing.T) {
+		// given
+		s := &service{
+			pool:      newFakePool(nil),
+			peerStore: &fakePeerStore{},
+			devices:   &fakeDevices{live: []peer.Peer{checkPeer("device", &checkConn{holds: []cid.Cid{a}, extra: []cid.Cid{b}})}},
+		}
+
+		// when
+		got, _, err := s.DevicesHaveBlocks(context.Background(), testSpaceId, []cid.Cid{a})
+
+		// then
+		require.Error(t, err, "more answers than questions")
+		assert.Empty(t, got)
 	})
 }

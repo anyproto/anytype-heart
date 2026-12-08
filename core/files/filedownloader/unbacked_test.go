@@ -1,18 +1,21 @@
 package filedownloader
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
@@ -294,5 +297,41 @@ func TestWifiOnly(t *testing.T) {
 
 		// then
 		assert.False(t, running(fx))
+	})
+}
+
+func TestDownloadOfAFileThatIsNotBackedUp(t *testing.T) {
+	t.Run("the node is not asked to wait for its blocks", func(t *testing.T) {
+		// a file that is not backed up may never be uploaded: a worker that
+		// waits at the node for it is lost to every other file
+		assert.False(t, rpcstore.IsWaitWhenAvailable(downloadContext(context.Background(), true)))
+		assert.True(t, rpcstore.IsWaitWhenAvailable(downloadContext(context.Background(), false)), "a backed-up file still waits, as before")
+	})
+	t.Run("a block that was read but not stored fails the download", func(t *testing.T) {
+		// given: one block is in the local store, one is not (its write
+		// failed and was only logged)
+		fx := newServiceFixture(t)
+		ctx := fileblockstore.CtxWithSpaceId(context.Background(), "space")
+		stored, err := fx.commonFile.AddFile(ctx, bytes.NewReader([]byte("stored")))
+		require.NoError(t, err)
+		lost := blocks.NewBlock([]byte("lost"))
+
+		// when / then
+		require.NoError(t, fx.requireStoredLocally("space", map[cid.Cid]struct{}{stored.Cid(): {}}))
+		err = fx.requireStoredLocally("space", map[cid.Cid]struct{}{stored.Cid(): {}, lost.Cid(): {}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), lost.Cid().String())
+	})
+	t.Run("a file is downloaded by one worker at a time", func(t *testing.T) {
+		// given
+		d := New().(*service).newDownloader(0)
+		t.Cleanup(d.stop)
+
+		// when / then: the same file from the other subscription is skipped
+		assert.True(t, d.begin("object"))
+		assert.False(t, d.begin("object"))
+		assert.True(t, d.begin("other"))
+		d.end("object")
+		assert.True(t, d.begin("object"))
 	})
 }

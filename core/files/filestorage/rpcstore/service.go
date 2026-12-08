@@ -37,12 +37,15 @@ type service struct {
 	peerStore peerstore.PeerStore
 	// devices is the own-device layer over iroh, when it is part of the app
 	devices deviceSource
+	// proven tells which LAN peers proved this account
+	proven provenPeers
 }
 
 func (s *service) Init(a *app.App) (err error) {
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	s.devices, _ = a.Component(deviceLayerCName).(deviceSource)
+	s.proven, _ = a.Component(spaceCoreCName).(provenPeers)
 	return
 }
 

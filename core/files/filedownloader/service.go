@@ -48,6 +48,7 @@ import (
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
 const CName = "core.files.filedownloader"
@@ -116,6 +117,14 @@ func (s *service) Init(a *app.App) error {
 	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
 		s.deviceBlocks, _ = a.Component(rpcstore.CName).(deviceBlocks)
 		devices.AddObserver(s)
+		// an own device can also show up on the LAN, with global P2P off too
+		if lanPeers, ok := a.Component(peerstore.CName).(peerstore.PeerStore); ok {
+			lanPeers.AddObserver(func(_ string, _, _ []string, removed bool) {
+				if !removed {
+					s.wakeUnbacked()
+				}
+			})
+		}
 	}
 
 	s.cacheWarmer = newCacheWarmer(s.ctx, 10, 20, 2*time.Minute, s.DownloadToLocalStore)
@@ -285,6 +294,12 @@ func (s *service) networkStateChanged(networkState model.DeviceNetworkType) {
 // DeviceConnected implements accountp2p.DeviceObserver: a device that just
 // connected may hold files that are not backed up.
 func (s *service) DeviceConnected(peer.Peer) {
+	s.wakeUnbacked()
+}
+
+// wakeUnbacked asks the prober of the files that are not backed up to ask the
+// connected devices now.
+func (s *service) wakeUnbacked() {
 	s.lock.Lock()
 	d := s.downloader
 	s.lock.Unlock()
@@ -300,20 +315,26 @@ func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, file
 	return s.downloadToLocalStore(ctx, spaceId, fileCid, blocksLimit, false)
 }
 
-// downloadNotBackedUp downloads a file the file node does not hold: its
-// blocks are read from own devices before the node, and a block that cannot
-// be read fails the download, so the file is not marked as available offline
-// with a part of it missing.
+// downloadNotBackedUp downloads a file the file node does not hold. Its
+// blocks are read from own devices before the node. It differs from the
+// download of a backed-up file in three ways, all so that such a file can
+// neither hold a worker nor be reported as downloaded when it is not:
+//   - the node is not asked to wait for the block: a file that is not backed
+//     up may never be uploaded, and the wait has no end;
+//   - a block that cannot be read fails the download;
+//   - every block must be in the local store afterwards: a write to the
+//     local store that failed is only logged on the read path.
 func (s *service) downloadNotBackedUp(ctx context.Context, spaceId string, fileCid domain.FileId) error {
 	ctx = rpcstore.ContextWithBackupState(ctx, rpcstore.NotBackedUp)
 	return s.downloadToLocalStore(ctx, spaceId, fileCid, 0, true)
 }
 
 // downloadToLocalStore walks the file's DAG, which pulls every block into the
-// local store. strict reports a walk that broke off; without it the walk's
-// error is dropped, as it always was for files the node holds.
+// local store. strict is the download of a file that is not backed up (see
+// downloadNotBackedUp); without it the node may wait for a block and the
+// walk's error is dropped, as it always was for files the node holds.
 func (s *service) downloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int, strict bool) error {
-	ctx = rpcstore.ContextWithWaitAvailable(ctx)
+	ctx = downloadContext(ctx, strict)
 
 	dagService := s.dagServiceForSpace(spaceId)
 
@@ -344,8 +365,36 @@ func (s *service) downloadToLocalStore(ctx context.Context, spaceId string, file
 	if errors.Is(err, ipld.EndOfDag) {
 		return nil
 	}
-	if strict && err != nil {
-		return fmt.Errorf("walk file dag: %w", err)
+	if strict {
+		if err != nil {
+			return fmt.Errorf("walk file dag: %w", err)
+		}
+		return s.requireStoredLocally(spaceId, visited)
+	}
+	return nil
+}
+
+// downloadContext is the read context of a download. Only the download of a
+// backed-up file lets the node wait for a block.
+func downloadContext(ctx context.Context, strict bool) context.Context {
+	if strict {
+		return ctx
+	}
+	return rpcstore.ContextWithWaitAvailable(ctx)
+}
+
+// requireStoredLocally checks that every block of a walked file is in the
+// local store.
+func (s *service) requireStoredLocally(spaceId string, visited map[cid.Cid]struct{}) error {
+	ctx := fileblockstore.CtxWithSpaceId(s.ctx, spaceId)
+	for c := range visited {
+		exists, err := s.commonFile.HasCid(ctx, c)
+		if err != nil {
+			return fmt.Errorf("check block %s in the local store: %w", c.String(), err)
+		}
+		if !exists {
+			return fmt.Errorf("block %s was read but is not in the local store", c.String())
+		}
 	}
 	return nil
 }

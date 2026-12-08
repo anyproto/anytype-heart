@@ -467,6 +467,15 @@ func (s *store) connectOneLocalPeer(ctx context.Context, id string) (peer.Peer, 
 		}
 		return nil, nil, fmt.Errorf("dial local peer: %w", err)
 	}
+	if isOverIroh(p) {
+		// The peer store still lists the device as a LAN peer, and the
+		// connection the pool holds for it runs over iroh: its LAN connection
+		// is gone and it came back as an own device. It is no LAN peer for
+		// this read: the LAN step trusts what it gets and comes before the
+		// node, and a device over iroh is asked after the node and has its
+		// blocks checked (getFromDevices). No strike: the device is fine.
+		return nil, nil, fmt.Errorf("dial local peer: %w", errLocalPeerOverIroh)
+	}
 	conn, err := p.AcquireDrpcConn(connectCtx)
 	if err != nil {
 		if s.isLocalPeerConnectFailure(ctx, connectCtx, err, p) {

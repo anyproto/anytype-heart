@@ -41,3 +41,17 @@ func TestBlockGetHandler(t *testing.T) {
 		require.ErrorIs(t, err, fileprotoerr.ErrCIDNotFound)
 	})
 }
+
+func TestFileHandlerBeforeTheStoreIsOpen(t *testing.T) {
+	// given: the handler is registered, the store is not open yet
+	handler := &rpcHandler{}
+	held := generateTestBlocks(1)
+
+	// when
+	_, getErr := handler.BlockGet(context.Background(), &fileproto.BlockGetRequest{SpaceId: "space", Cid: held[0].Cid().Bytes()})
+	_, checkErr := handler.BlocksCheck(context.Background(), &fileproto.BlocksCheckRequest{SpaceId: "space", Cids: [][]byte{held[0].Cid().Bytes()}})
+
+	// then: an error, not a nil store
+	require.ErrorIs(t, getErr, errFileStoreNotReady)
+	require.ErrorIs(t, checkErr, errFileStoreNotReady)
+}

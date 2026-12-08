@@ -51,6 +51,10 @@ type downloader struct {
 
 	lock  sync.Mutex
 	tasks map[string]downloadTask
+	// inFlight holds the files a worker is downloading right now: a file
+	// whose backup status changes while it is downloaded shows up in the
+	// other subscription under the same id, and must not get a second worker
+	inFlight map[string]struct{}
 
 	unbacked *unbackedLane
 }
@@ -74,6 +78,7 @@ func (s *service) newDownloader(sizeLimitBytes int64) *downloader {
 		removeTaskCh:  make(chan string),
 		lock:          sync.Mutex{},
 		tasks:         map[string]downloadTask{},
+		inFlight:      map[string]struct{}{},
 	}
 	if s.deviceBlocks != nil {
 		d.unbacked = newUnbackedLane(d, s.deviceBlocks, sizeLimitBytes)
@@ -257,7 +262,12 @@ func (s *downloader) runDownloadWorker() {
 		if !ok {
 			return
 		}
+		if !s.begin(task.objectId) {
+			// another worker has this file
+			continue
+		}
 		err := s.handleTask(s.ctx, task)
+		s.end(task.objectId)
 		if err != nil {
 			log.Error("auto download file", zap.String("objectId", task.objectId), zap.Error(err))
 			if task.notBackedUp && s.unbacked != nil {
@@ -278,6 +288,23 @@ func (s *downloader) runDownloadWorker() {
 			}
 		}
 	}
+}
+
+// begin claims a file for a worker; false when another worker has it.
+func (s *downloader) begin(objectId string) bool {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if _, busy := s.inFlight[objectId]; busy {
+		return false
+	}
+	s.inFlight[objectId] = struct{}{}
+	return true
+}
+
+func (s *downloader) end(objectId string) {
+	s.lock.Lock()
+	delete(s.inFlight, objectId)
+	s.lock.Unlock()
 }
 
 func (s *downloader) getNextTask() (downloadTask, bool) {
