@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/mill"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
@@ -35,9 +36,10 @@ type image struct {
 	onlyResizeVariants []*storage.FileInfo
 	exifVariant        *storage.FileInfo
 	fileService        Service
+	backupState        rpcstore.BackupState
 }
 
-func NewImage(fileService Service, id domain.FullFileId, variants []*storage.FileInfo) Image {
+func NewImage(fileService Service, id domain.FullFileId, variants []*storage.FileInfo, opts ...Option) Image {
 	var exifVariant *storage.FileInfo
 	for _, variant := range variants {
 		if variant.Mill == mill.ImageExifId {
@@ -50,6 +52,7 @@ func NewImage(fileService Service, id domain.FullFileId, variants []*storage.Fil
 		onlyResizeVariants: selectAndSortResizeVariants(variants),
 		exifVariant:        exifVariant,
 		fileService:        fileService,
+		backupState:        applyOptions(opts).backupState,
 	}
 }
 
@@ -110,6 +113,7 @@ func (i *image) GetFileForWidth(wantWidth int) (File, error) {
 		fileId:      i.fileId,
 		info:        variant,
 		fileService: i.fileService,
+		backupState: i.backupState,
 	}, nil
 }
 
@@ -124,6 +128,7 @@ func (i *image) GetOriginalFile() (File, error) {
 		fileId:      i.fileId,
 		info:        variant,
 		fileService: i.fileService,
+		backupState: i.backupState,
 	}, nil
 }
 

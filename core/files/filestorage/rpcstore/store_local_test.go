@@ -49,6 +49,8 @@ const (
 type fakePeerStore struct {
 	local []string
 	nodes []string
+	// devices is the own devices hinted for the space
+	devices []string
 }
 
 func (f *fakePeerStore) Init(*app.App) error                { return nil }
@@ -60,6 +62,12 @@ func (f *fakePeerStore) AllLocalPeers() []string            { return slices.Clon
 func (f *fakePeerStore) UpdateLocalPeer(string, []string)   {}
 func (f *fakePeerStore) RemoveLocalPeer(string)             {}
 func (f *fakePeerStore) AddObserver(peerstore.Observer)     {}
+func (f *fakePeerStore) DevicePeerIds(string) []string      { return slices.Clone(f.devices) }
+func (f *fakePeerStore) AllDevicePeers() []string           { return slices.Clone(f.devices) }
+func (f *fakePeerStore) UpdateDevicePeer(string, []string)  {}
+func (f *fakePeerStore) RemoveDevicePeer(string)            {}
+func (f *fakePeerStore) AddDeviceObserver(peerstore.Observer) {
+}
 
 type getCall struct {
 	id       string

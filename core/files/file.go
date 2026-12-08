@@ -11,6 +11,7 @@ import (
 	"github.com/dhowden/tag"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/storage"
@@ -37,6 +38,7 @@ type file struct {
 	fileId      domain.FileId
 	info        *storage.FileInfo
 	fileService Service
+	backupState rpcstore.BackupState
 }
 
 type FileMeta struct {
@@ -155,7 +157,31 @@ func (f *file) SpaceId() string {
 }
 
 func (f *file) Reader(ctx context.Context) (io.ReadSeeker, error) {
+	// the block reads below learn from ctx whether the file node has the file
+	ctx = rpcstore.ContextWithBackupState(ctx, f.backupState)
 	return f.fileService.GetContentReader(ctx, f.spaceID, f.info.Hash, f.info.Key)
+}
+
+// Option adjusts a File or an Image built from a file object.
+type Option func(*options)
+
+type options struct {
+	backupState rpcstore.BackupState
+}
+
+// WithBackupState tells the readers of the file whether the file node holds
+// it, as the file object's backup status says. Without it the state is
+// unknown, which reads as backed up.
+func WithBackupState(state rpcstore.BackupState) Option {
+	return func(o *options) { o.backupState = state }
+}
+
+func applyOptions(opts []Option) options {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
 }
 
 func calculateCommonDetails(
@@ -171,7 +197,7 @@ func calculateCommonDetails(
 	return det
 }
 
-func NewFile(fileService Service, id domain.FullFileId, infos []*storage.FileInfo) (File, error) {
+func NewFile(fileService Service, id domain.FullFileId, infos []*storage.FileInfo, opts ...Option) (File, error) {
 	if len(infos) == 0 {
 		return nil, fmt.Errorf("empty variant infos")
 	}
@@ -180,5 +206,6 @@ func NewFile(fileService Service, id domain.FullFileId, infos []*storage.FileInf
 		fileId:      id.FileId,
 		info:        infos[0],
 		fileService: fileService,
+		backupState: applyOptions(opts).backupState,
 	}, nil
 }
