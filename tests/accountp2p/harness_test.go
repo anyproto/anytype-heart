@@ -36,6 +36,7 @@ import (
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	libcore "github.com/anyproto/anytype-heart/pkg/lib/core"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
@@ -147,17 +148,29 @@ func (fx *fixture) start(role string) <-chan error {
 }
 
 // wait waits for the device processes; a device that fails ends the scenario
-// with the stage it was in and the telling lines of its log.
+// with the stage it was in and the telling lines of its log. Whichever device
+// stops first is the one reported: the other one then only waits for it, and
+// would fail much later, under a stage that says nothing.
 func (fx *fixture) wait(devices map[string]<-chan error) {
 	fx.t.Helper()
+	type stopped struct {
+		role string
+		err  error
+	}
+	results := make(chan stopped, len(devices))
 	for role, done := range devices {
-		select {
-		case err := <-done:
-			if err != nil {
-				fx.fail(role, err)
+		go func() {
+			select {
+			case err := <-done:
+				results <- stopped{role, err}
+			case <-fx.ctx.Done():
+				results <- stopped{role, fx.ctx.Err()}
 			}
-		case <-fx.ctx.Done():
-			fx.fail(role, fx.ctx.Err())
+		}()
+	}
+	for range devices {
+		if result := <-results; result.err != nil {
+			fx.fail(result.role, result.err)
 		}
 	}
 }
@@ -493,7 +506,9 @@ func (d *device) uploadFile(spaceId, name string, content []byte) string {
 func (d *device) downloadFile(spaceId, objectId string, want []byte) {
 	d.t.Helper()
 	d.awaitObject(spaceId, objectId)
-	target := filepath.Join(d.dir, d.role+"-downloads")
+	// under the app's temporary directory: a download may be written
+	// nowhere else
+	target := filepath.Join(app.MustComponent[libcore.TempDirProvider](d.app()).TempDir(), "downloads")
 	require.NoError(d.t, os.MkdirAll(target, 0700))
 	file := d.mw.FileDownload(d.ctx, &pb.RpcFileDownloadRequest{ObjectId: objectId, Path: target})
 	require.Equal(d.t, pb.RpcFileDownloadResponseError_NULL, file.GetError().GetCode(), file.GetError().GetDescription())

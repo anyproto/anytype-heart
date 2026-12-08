@@ -5,6 +5,7 @@ package accountp2p_test
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -60,13 +61,19 @@ func TestAccountP2PWarmSync(t *testing.T) {
 	case "second":
 		d.await("account.json", &acc)
 		d.recoverAccount(acc, true)
-		// the account came over the LAN: the first device is a LAN peer here,
-		// and while it is, no iroh connection to it exists
-		require.Contains(t, d.peerStore().AllLocalPeers(), acc.PeerId, "the account was not fetched over the LAN")
+		// The account arrived. Over which transport is not asserted: a
+		// restoring device also dials out over iroh with the ticket from the
+		// account record, and that dial can win against the LAN bridge's
+		// poll. What must hold is where it ends: once the LAN found the
+		// first device, it is a LAN peer here, and no iroh connection to it
+		// exists next to the LAN one.
+		_, overIroh := d.devices().ConnectedDevice(acc.PeerId)
+		t.Logf("the account arrived; first device is a LAN peer: %v, connected over iroh: %v",
+			slices.Contains(d.peerStore().AllLocalPeers(), acc.PeerId), overIroh)
 		require.Eventually(t, func() bool {
 			_, overIroh := d.devices().ConnectedDevice(acc.PeerId)
-			return !overIroh
-		}, 10*time.Second, 50*time.Millisecond, "a LAN peer stays connected over iroh as well")
+			return slices.Contains(d.peerStore().AllLocalPeers(), acc.PeerId) && !overIroh
+		}, stepTimeout, 50*time.Millisecond, "the first device did not end up as a LAN peer without an iroh connection")
 		var beforeLAN sharedObjects
 		d.await("before-lan.json", &beforeLAN)
 		d.awaitObject(acc.Space, beforeLAN.Object)

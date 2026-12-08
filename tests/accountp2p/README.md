@@ -6,7 +6,7 @@ These scenarios cover PR A: transport, discovery, warm sync and file reads over 
 
 | Test | Needs the node fixture | What it checks |
 | --- | --- | --- |
-| `TestAccountP2PWarmSync` | no | No node is reachable at any time. The second device gets the account over the LAN, as on develop. Both then leave the LAN, and the rest goes over iroh: head sync in both directions, the read of a file that is not backed up, the P2P status (`irohPeerIds`), the head-sync counters and the runtime toggle off and on. |
+| `TestAccountP2PWarmSync` | no | No node is reachable at any time. The second device gets the account from the first, and ends up with it as a LAN peer and no iroh connection next to the LAN one (which transport delivered the account is logged, not asserted: the device also dials out over iroh). Both then leave the LAN, and the rest goes over iroh: head sync in both directions, the read of a file that is not backed up, the P2P status (`irohPeerIds`), the head-sync counters and the runtime toggle off and on. |
 | `TestAccountP2PForeignAccount` | no | Two accounts on one network dial each other's ticket. Both dials are refused and no device is recorded. |
 | `TestAccountP2PNodeFirst` | yes | The routing priority through the real routing code. While the node is up, the devices are connected over iroh and take no part: no head-sync round with a device is counted on either side, and a backed-up file is not read from a device. After the node stops, head sync and the read of a file that is not backed up go through the device. |
 
@@ -34,5 +34,6 @@ A failing device reports the stage it was in and the telling lines of its log; t
 - The mobile foreground rule and the endpoint lifecycle: unit tests in `net/accountp2p`.
 - The tie-break, the dial backoff and the admission budget: unit tests in `net/accountp2p`.
 - The LAN and iroh handover in the other direction (a device over iroh that shows up on the LAN): unit tests in `space/spacecore`.
-- Auto-download of files that are not backed up: unit tests in `core/files/filedownloader`.
+- Head updates on leases (the ask, its expiry, the push): unit tests in `space/spacecore/peermanager` and `space/spacecore`.
+- Files that are not backed up are read on demand only; PR A has no background download for them.
 - Forced relay traffic. The devices are on one host, so iroh may find a direct path.
