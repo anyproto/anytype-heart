@@ -326,3 +326,28 @@ func TestSubscriptionReloadOnLimitChange(t *testing.T) {
 		assert.False(t, ok, "expected no SizeInBytes filter after switching to unlimited")
 	})
 }
+
+func TestStaleNetworkReportDoesNotStartWifiOnlyDownloads(t *testing.T) {
+	// given: Wi-Fi-only downloads; the device is on cellular
+	fx := newServiceFixture(t)
+	fx.network.set(model.DeviceNetworkType_CELLULAR)
+	fx.setDownloadState(true, true, 10)
+	running := func() bool {
+		fx.lock.Lock()
+		defer fx.lock.Unlock()
+		return fx.downloader != nil
+	}
+	require.False(t, running())
+
+	// when: the hook of an older Wi-Fi report runs after the cellular one
+	fx.networkStateChanged(model.DeviceNetworkType_WIFI)
+
+	// then: the network the device is on decides
+	assert.False(t, running(), "downloads were started on cellular")
+
+	// and a real change to Wi-Fi starts them
+	fx.network.set(model.DeviceNetworkType_WIFI)
+	fx.networkStateChanged(model.DeviceNetworkType_WIFI)
+	assert.True(t, running())
+	fx.setDownloadState(false, true, 10)
+}

@@ -245,7 +245,9 @@ func (ind *indexer) indexFile(ctx context.Context, id domain.FullID, fileId doma
 		if err != nil {
 			log.With("spaceId", id.SpaceID, "id", id.ObjectID).Errorf("indexFile: get file variants: %v", err)
 		} else {
-			err = ind.injectMetadataToState(ctx, st, infos, fileId, id)
+			// the metadata (audio tags, image EXIF) is read from the file's
+			// blocks too, with the same status
+			err = ind.injectMetadataToState(variantsCtx, st, infos, fileId, id)
 			if err != nil {
 				return fmt.Errorf("inject metadata to state: %w", err)
 			}

@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/hashicorp/yamux"
+	"github.com/quic-go/quic-go"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
 )
@@ -64,6 +65,12 @@ func (e nodeUnreachableError) Unwrap() error { return e.cause }
 // Only then are own devices asked for a file that is backed up.
 func isNodeUnreachable(err error) bool {
 	var unreachable nodeUnreachableError
+	// a QUIC stream reset in the protocol handshake of a new stream, with
+	// the connection alive: as the yamux reset below
+	var quicReset *quic.StreamError
+	if errors.As(err, &quicReset) {
+		return true
+	}
 	// io.EOF: the node's connection closed while the sub-connection was set
 	// up, before the request went out. A yamux reset or a closed stream: the
 	// new stream died in its protocol handshake while the session lived on,

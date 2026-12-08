@@ -269,6 +269,13 @@ func (s *service) CancelFileCaching(fileId domain.FileId) {
 func (s *service) networkStateChanged(networkState model.DeviceNetworkType) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	// The hooks of two reports that overlap can run in either order. What
+	// decides is the network the device is on now, not the one this call
+	// was made for: an older Wi-Fi report must not start the downloads
+	// after a newer one said cellular.
+	if s.networkState != nil {
+		networkState = s.networkState.GetNetworkState()
+	}
 	s.applyDownloadStateLocked(s.allowedOnLocked(networkState), false)
 }
 

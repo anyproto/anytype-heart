@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/yamux"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
+	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"storj.io/drpc"
@@ -312,6 +313,7 @@ func TestNodeUnreachable(t *testing.T) {
 		"no node could be connected":                            {nodeUnreachableError{errors.New("dial")}, true},
 		"the connection closed during the sub-connection setup": {io.EOF, true},
 		"the new stream was reset in its handshake":             {fmt.Errorf("open drpc conn: %w", yamux.ErrConnectionReset), true},
+		"a new QUIC stream was reset in its handshake":          {fmt.Errorf("open drpc conn: %w", &quic.StreamError{StreamID: 4, ErrorCode: 1, Remote: true}), true},
 		"the new stream was closed in its handshake":            {fmt.Errorf("open drpc conn: %w", yamux.ErrStreamClosed), true},
 		"the node answered not found":                           {format.ErrNotFound{Cid: testCid("a")}, false},
 		"the node answered another error":                       {errors.New("limit exceeded"), false},

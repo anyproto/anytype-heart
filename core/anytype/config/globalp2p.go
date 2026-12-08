@@ -101,6 +101,26 @@ func (c *Config) readNetwork() (networkConfig, error) {
 	return n, nil
 }
 
+// ValidateGlobalP2PBlock checks the p2p.global block of a network
+// configuration the way a start with it would, for a device that would use
+// the block. It lets a caller refuse a configuration before it stops a
+// running account for it.
+func (c *Config) ValidateGlobalP2PBlock(networkYAML []byte) error {
+	var block struct {
+		P2P struct {
+			Global GlobalP2P `yaml:"global"`
+		} `yaml:"p2p"`
+	}
+	if err := yaml.Unmarshal(networkYAML, &block); err != nil {
+		return errors.Join(ErrNetworkFileFailedToRead, fmt.Errorf("p2p.global: %w", err))
+	}
+	block.P2P.Global.allowLoopbackHTTP = c.loopbackTestRelays
+	if err := block.P2P.Global.validate(); err != nil {
+		return errors.Join(ErrNetworkFileFailedToRead, fmt.Errorf("p2p.global: %w", err))
+	}
+	return nil
+}
+
 func (g *GlobalP2P) validate() error {
 	if !g.Enabled {
 		return nil

@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/testutil/accounttest"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/ipfs/go-cid"
+	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1213,6 +1214,7 @@ func TestIsTransientPullError(t *testing.T) {
 		want bool
 	}{
 		"a closed stream":          {fmt.Errorf("pull: %w", io.EOF), true},
+		"a reset QUIC stream":      {fmt.Errorf("pull: %w", &quic.StreamError{StreamID: 4, ErrorCode: 1, Remote: true}), true},
 		"a reset connection":       {fmt.Errorf("pull: %w", syscall.ECONNRESET), true},
 		"a timeout":                {fmt.Errorf("pull: %w", context.DeadlineExceeded), true},
 		"no connection":            {fmt.Errorf("pull: %w", anynet.ErrUnableToConnect), true},

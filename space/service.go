@@ -47,6 +47,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/hashicorp/yamux"
 	"github.com/ipfs/go-cid"
+	"github.com/quic-go/quic-go"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
 	"storj.io/drpc"
@@ -480,6 +481,11 @@ func isTransientPullError(err error) bool {
 		}
 	}
 	if drpc.ClosedError.Has(err) {
+		return true
+	}
+	// a QUIC stream reset while the stream was set up, connection alive
+	var quicReset *quic.StreamError
+	if errors.As(err, &quicReset) {
 		return true
 	}
 	var netErr gonet.Error

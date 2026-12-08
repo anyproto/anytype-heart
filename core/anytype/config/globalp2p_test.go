@@ -269,3 +269,28 @@ func TestGlobalP2PPublishedSurvivesARestart(t *testing.T) {
 	require.NoError(t, restarted.SetGlobalP2PPublished(false))
 	assert.False(t, start(t).GlobalP2PPublished())
 }
+
+func TestValidateGlobalP2PBlock(t *testing.T) {
+	c := New()
+	for name, tc := range map[string]struct {
+		yaml    string
+		wantErr bool
+	}{
+		"no block":                    {"networkId: n\n", false},
+		"a block that is off":         {"p2p:\n  global:\n    enabled: false\n", false},
+		"enabled without relay urls":  {"p2p:\n  global:\n    enabled: true\n", true},
+		"a block that does not parse": {"p2p:\n  global: [1, 2\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// when
+			err := c.ValidateGlobalP2PBlock([]byte(tc.yaml))
+
+			// then
+			if tc.wantErr {
+				require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
