@@ -428,3 +428,33 @@ func TestAccountObjectIsNeverCreatedOnAPeersAnswer(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountObjectIdBeforeTheTechSpaceRan(t *testing.T) {
+	t.Run("a tech space that has not run answers with an error, not a crash", func(t *testing.T) {
+		// given: tree sync asks while the start has not reached Run
+		ts := New().(*techSpace)
+
+		// when
+		_, err := ts.AccountObjectId()
+
+		// then
+		require.ErrorIs(t, err, ErrNotStarted)
+	})
+	t.Run("the wait is announced once the tech space can answer", func(t *testing.T) {
+		// given
+		fx := newAccountObjectFixture(t, nil)
+		var idAtAnnouncement string
+		var errAtAnnouncement error
+		start := AccountObjectStart{OnWaiting: func() {
+			idAtAnnouncement, errAtAnnouncement = fx.AccountObjectId()
+		}}
+
+		// when
+		err := fx.Run(context.Background(), fx.techCore, fx.objectCache, start)
+
+		// then
+		require.NoError(t, err)
+		require.NoError(t, errAtAnnouncement)
+		assert.Equal(t, accountObjectId, idAtAnnouncement)
+	})
+}

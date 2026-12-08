@@ -269,10 +269,12 @@ func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.Te
 	}
 	// an existing account: wait for its account Object, never create it.
 	// While it waits, tree sync has to reach this tech space to apply the
-	// Object's changes; the space service drops the announcement when the
-	// account is ready
-	s.announceStarting(ts)
-	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, s.waitForAccountObject(id)); err != nil {
+	// Object's changes. It is announced by the run itself, once it holds
+	// its space and its cache; the space service drops the announcement
+	// when the account is ready
+	start := s.waitForAccountObject(id)
+	start.OnWaiting = func() { s.announceStarting(ts) }
+	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, start); err != nil {
 		s.announceStarting(nil)
 		return nil, err
 	}

@@ -162,8 +162,12 @@ func (s *techSpace) Name() (name string) {
 }
 
 func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, start AccountObjectStart) (err error) {
+	// under the lock AccountObjectId takes: tree sync may ask for the id
+	// while this start waits
+	s.mu.Lock()
 	s.techCore = techCoreSpace
 	s.objectCache = objectCache
+	s.mu.Unlock()
 	// the start's ctx, and the tech space's own: Close ends the wait too
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -173,8 +177,14 @@ func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, ob
 		if err = s.accountObjectCreate(ctx); err != nil {
 			return fmt.Errorf("create account object: %w", err)
 		}
-	} else if err = s.waitAccountObject(ctx, start); err != nil {
-		return err
+	} else {
+		if start.OnWaiting != nil {
+			// only now: the tech space has what a caller from outside needs
+			start.OnWaiting()
+		}
+		if err = s.waitAccountObject(ctx, start); err != nil {
+			return err
+		}
 	}
 
 	go func() {
@@ -246,6 +256,10 @@ type AccountObjectStart struct {
 	// Peers lists the peers that may hold the account Object, to be asked
 	// one by one. Optional.
 	Peers func() []string
+	// OnWaiting is called when the wait for the account Object begins,
+	// after the tech space got its space and its object cache: from then on
+	// it may be handed to tree sync. Optional.
+	OnWaiting func()
 	// Peer returns the connection to one of them. It is used to ask a peer
 	// for the changes of a root that is on this device already. Optional.
 	Peer func(ctx context.Context, peerId string) (peer.Peer, error)
@@ -536,6 +550,9 @@ func (s *techSpace) AccountObjectId() (string, error) {
 	defer s.mu.Unlock()
 	if s.accountObjectId != "" {
 		return s.accountObjectId, nil
+	}
+	if s.techCore == nil || s.objectCache == nil {
+		return "", ErrNotStarted
 	}
 	uniqueKey, err := domain.NewUniqueKey(smartblock.SmartBlockTypeAccountObject, s.techCore.Id())
 	if err != nil {
