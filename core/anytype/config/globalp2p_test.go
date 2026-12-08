@@ -244,6 +244,48 @@ func TestGlobalP2PTestRelay(t *testing.T) {
 	}
 }
 
+// go-iroh joins its relay path onto the path of a relay URL: a relay
+// configured as https://host/relay would be dialed at /relay/relay. Such a
+// URL is refused rather than reinterpreted.
+func TestGlobalP2PRelayURLWithAPathIsRefused(t *testing.T) {
+	for _, tt := range []struct {
+		name, relay, pkarr string
+		wantErr            bool
+	}{
+		{name: "a relay without a path", relay: "https://relay.example", pkarr: "https://pkarr.example"},
+		{name: "a relay with the root path", relay: "https://relay.example/", pkarr: "https://pkarr.example"},
+		{name: "a relay with a path", relay: "https://relay.example/relay", pkarr: "https://pkarr.example", wantErr: true},
+		{name: "a relay with an escaped path", relay: "https://relay.example/%2F", pkarr: "https://pkarr.example", wantErr: true},
+		{name: "a pkarr relay with a path", relay: "https://relay.example", pkarr: "https://pkarr.example/pkarr"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			g := GlobalP2P{Enabled: true, RelayURLs: []string{tt.relay}, PkarrRelayURLs: []string{tt.pkarr}}
+
+			// when
+			err := g.validate()
+
+			// then
+			if tt.wantErr {
+				require.ErrorContains(t, err, "path")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+	t.Run("a network file with such a relay is refused", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", "")
+		network := "networkId: n\np2p: {global: {enabled: true, relayUrls: [https://relay.example/relay], pkarrRelayUrls: [https://pkarr.example]}}\n"
+
+		// when
+		err := New().ValidateNetworkGlobalP2P(pb.RpcAccount_CustomConfig, writeNetwork(t, network))
+
+		// then
+		require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+	})
+}
+
 func TestGlobalP2PPublishedIsKeptPerRelaySet(t *testing.T) {
 	t.Setenv("ANY_SYNC_NETWORK", "")
 	repo := t.TempDir()
