@@ -78,8 +78,10 @@ type accountLayer struct {
 	// scope names the relay set and network this layer reads and writes:
 	// where an entry of this device is published or withdrawn
 	scope string
-	// tombstoned: the withdrawal that is running got its tombstone onto the
-	// relays, or found it there
+	// tombstoned: the last pass of the withdrawal that is running left the
+	// tombstone on every relay of the set, written or found there. It is
+	// decided by each pass anew: a pass that wrote to one relay and was
+	// refused by another says nothing for the pass that follows it.
 	tombstoned bool
 	// beforeOwnEntry runs before this device's entry is published: the
 	// service records that the device may be in the record from now on
@@ -185,6 +187,7 @@ func (a *accountLayer) cycle(ctx context.Context) error {
 }
 
 func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
+	a.tombstoned = false
 	now := a.now().UTC().Truncate(time.Second)
 	// The first valid record any relay returns is used at once: a dead relay
 	// answers only after its timeout, and the siblings must be dialable
@@ -367,9 +370,8 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		}
 	}
 	if !repair {
-		if a.withdraw {
-			a.tombstoned = true
-		}
+		// every relay answered and holds the record with the tombstone
+		a.tombstoned = a.withdraw && len(failures) == 0 && reachable == len(results)
 		// All writable relays already contain the merged record.
 		if err := a.rememberLatest(results, writable, latest, now); err != nil {
 			return fmt.Errorf("remember latest record: %w", err)
@@ -384,10 +386,10 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			success = true
 		}
 	}
+	// per relay: every relay of the set was reachable and took the record,
+	// with none refusing it and none left out
+	a.tombstoned = a.withdraw && success && len(failures) == 0 && reachable == len(results)
 	if success {
-		if a.withdraw {
-			a.tombstoned = true
-		}
 		a.mu.Lock()
 		a.published = now
 		a.mu.Unlock()
@@ -471,7 +473,7 @@ func (a *accountLayer) withdrawOnce(ctx context.Context) error {
 		// what this device cached may hold its newest entry
 		a.loadCache()
 	}
-	a.withdraw, a.tombstoned = true, false
+	a.withdraw = true
 	defer func() { a.withdraw = false }()
 	if err := a.cycle(ctx); err != nil {
 		return fmt.Errorf("withdraw own account record entry: %w", err)

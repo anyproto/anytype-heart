@@ -992,3 +992,53 @@ func TestWithdrawalIsSettledOnlyByATombstoneOnItsRelaySet(t *testing.T) {
 		assert.True(t, fx.conf.GlobalP2PPublishedOn("another-relay-set"))
 	})
 }
+
+// One relay of the set takes the tombstone and the other refuses it. That
+// must not settle the withdrawal on the relay that refused, whatever the
+// retry finds there.
+func TestWithdrawalNeedsTheTombstoneOnEveryRelay(t *testing.T) {
+	newSplit := func(t *testing.T, laterLayoutOnSecond bool) (*testDevice, *conflictRelay) {
+		identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		a := testLayer(t, identity, "", "https://pkarr-a.example", "https://pkarr-b.example")
+		a.online(t)
+		own := account.Record{Devices: []account.Device{{PeerId: a.id, Relay: testRelay, LastSeen: time.Now()}}}
+		relays := new(conflictRelay)
+		relays.first, err = account.Seal(a.keys, own)
+		require.NoError(t, err)
+		plain, err := account.Encode(own)
+		require.NoError(t, err)
+		if laterLayoutOnSecond {
+			plain[0]++
+		}
+		relays.second, err = account.SealRaw(a.keys, plain, 0)
+		require.NoError(t, err)
+		a.client = relays
+		return a, relays
+	}
+
+	t.Run("the first relay took it, the second refused and then shows a later layout", func(t *testing.T) {
+		// given: the retry after the split PUT reads a record of a later
+		// layout from the second relay, which is not overwritten
+		a, relays := newSplit(t, true)
+
+		// when
+		err := a.withdrawOnce(t.Context())
+
+		// then: the second relay still advertises the device
+		require.ErrorIs(t, err, errWithdrawalNotWritten)
+		assert.Equal(t, 1, relays.puts, "only the split PUT was made")
+		assert.Equal(t, 2, relays.reads)
+	})
+	t.Run("the first relay took it, the second took it on the retry", func(t *testing.T) {
+		// given
+		a, relays := newSplit(t, false)
+
+		// when
+		err := a.withdrawOnce(t.Context())
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, 2, relays.puts)
+	})
+}
