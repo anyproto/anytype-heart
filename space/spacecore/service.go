@@ -241,6 +241,9 @@ func (s *service) Name() (name string) {
 }
 
 func (s *service) Run(ctx context.Context) (err error) {
+	if s.devices != nil {
+		s.runDeviceReprobe()
+	}
 	return
 }
 

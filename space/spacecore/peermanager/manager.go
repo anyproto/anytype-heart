@@ -321,7 +321,9 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 	}
 	if device := n.deviceOfRoundLocked(n.now()); device != nil {
 		n.deviceServed = true
-		if counted && n.p != nil && n.p.headSyncStats != nil {
+		if counted && n.p != nil {
+			// behind a wrapper that counts its head-sync requests and bounds
+			// its unary calls (devices.go)
 			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats}
 		}
 		peers = append(peers, device)

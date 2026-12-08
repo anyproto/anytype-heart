@@ -494,3 +494,86 @@ func TestDeviceIsNotHintedForASpacePulledDuringItsProbe(t *testing.T) {
 	assert.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s1"))
 	assert.Empty(t, s.peerStore.DevicePeerIds("s2"), "it never confirmed s2: head sync must not make it pull the space")
 }
+
+// recordingDevices is the device layer with a fixed set of connections.
+type recordingDevices struct{ live []peer.Peer }
+
+func (r recordingDevices) ConnectedDevices() []peer.Peer { return r.live }
+func (r recordingDevices) ConnectedDevice(id string) (peer.Peer, bool) {
+	for _, p := range r.live {
+		if p.Id() == id {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+func TestHintsBelongToTheirConnection(t *testing.T) {
+	// given: the device confirmed s1 over its first connection
+	s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
+	s.devices = noDevices{}
+	s.componentCtx = context.Background()
+	first := connectDevice(s, "dev")
+	s.publishDevicePeer(first, []string{"s1"})
+	require.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s1"))
+	// the probe of the replacement has not answered yet
+	probing := make(chan struct{})
+	release := make(chan struct{})
+	s.probeDeviceExchange = func(context.Context, peer.Peer, []string) ([]string, error) {
+		close(probing)
+		<-release
+		return nil, nil
+	}
+	replacement := newClosablePeer("dev")
+	t.Cleanup(func() { close(release); close(replacement.closed) })
+
+	// when: the replacement is reported before the old connection's close,
+	// as the connector reports them
+	s.DeviceConnected(replacement)
+	<-probing
+
+	// then: the new connection is hinted for nothing it did not confirm
+	assert.Empty(t, s.peerStore.DevicePeerIds("s1"), "the old connection's hints were kept for the new one")
+
+	// and the late close of the old connection changes nothing
+	s.DeviceDisconnected(first)
+	s.accountPeers.devicesMu.Lock()
+	current := s.accountPeers.deviceConn["dev"]
+	s.accountPeers.devicesMu.Unlock()
+	assert.Same(t, peer.Peer(replacement), current)
+}
+
+func TestConnectedDevicesAreProbedAgainPeriodically(t *testing.T) {
+	// given: a connected device whose first probe answered without s1, and
+	// nothing that would ask for another probe: no connection event, no
+	// change of the space list
+	s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s.componentCtx = ctx
+	dev := newClosablePeer("dev")
+	t.Cleanup(func() { close(dev.closed) })
+	s.devices = recordingDevices{live: []peer.Peer{dev}}
+	s.accountPeers.devicesMu.Lock()
+	s.accountPeers.deviceConn["dev"] = dev
+	s.accountPeers.devicesMu.Unlock()
+	probed := make(chan struct{}, 4)
+	s.probeDeviceExchange = func(context.Context, peer.Peer, []string) ([]string, error) {
+		probed <- struct{}{}
+		// the device has restored the Space meanwhile
+		return []string{"s1"}, nil
+	}
+	tick := make(chan time.Time)
+	go s.reprobeDevicesLoop(tick)
+
+	// when: the period is over
+	tick <- time.Now()
+
+	// then
+	select {
+	case <-probed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the device was not probed again")
+	}
+	require.Eventually(t, func() bool { return len(s.peerStore.DevicePeerIds("s1")) == 1 }, 5*time.Second, time.Millisecond)
+}

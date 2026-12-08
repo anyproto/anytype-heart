@@ -2,6 +2,7 @@ package peermanager
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -194,6 +195,28 @@ type countedPeer struct {
 	peer.Peer
 	spaceId string
 	stats   *accountp2p.HeadSyncStats
+}
+
+// deviceCallTimeout bounds one unary call to a device made through DoDrpc:
+// a space pull, above all. The caller's context is the whole start of the
+// account when the Tech Space is pulled, and a device that keeps its
+// connection open and grants no stream would hold the pull until that start
+// is cancelled, with the next device never asked. With the bound the attempt
+// fails, and the next one goes to the next device (deviceRoundOf).
+var deviceCallTimeout = 30 * time.Second
+
+func (c *countedPeer) DoDrpc(ctx context.Context, do func(conn drpc.Conn) error) error {
+	ctx, cancel := context.WithTimeout(ctx, deviceCallTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Peer.DoDrpc(ctx, do) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		// the call may not watch its context while it waits for a stream
+		return fmt.Errorf("call device: %w", ctx.Err())
+	}
 }
 
 func (c *countedPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {

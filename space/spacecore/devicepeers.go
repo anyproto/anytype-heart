@@ -2,6 +2,7 @@ package spacecore
 
 import (
 	"context"
+	"math/rand"
 	"slices"
 	"strings"
 	"sync"
@@ -50,9 +51,67 @@ type deviceProbeState struct {
 // DeviceConnected implements accountp2p.DeviceObserver.
 func (s *service) DeviceConnected(p peer.Peer) {
 	s.accountPeers.devicesMu.Lock()
+	if old, replaced := s.accountPeers.deviceConn[p.Id()]; replaced && old != p {
+		// The hints belong to the connection they came over. What the old
+		// one confirmed says nothing about this one: the device may have
+		// come back from a repository that lacks a Space it held, and a
+		// head sync for that Space would make it pull it. The new
+		// connection is hinted for nothing until its own probe answered.
+		delete(s.accountPeers.deviceAsked, p.Id())
+		s.accountPeers.mu.Lock()
+		delete(s.accountPeers.devices, p.Id())
+		s.accountPeers.mu.Unlock()
+		s.peerStore.RemoveDevicePeer(p.Id())
+	}
 	s.accountPeers.deviceConn[p.Id()] = p
 	s.accountPeers.devicesMu.Unlock()
 	s.requestDeviceProbe(p)
+}
+
+// deviceReprobeInterval is the pace of the periodic probe of the connected
+// devices; each round waits up to a quarter of it more, so that two devices
+// do not probe each other in step.
+const deviceReprobeInterval = 3 * time.Minute
+
+// reprobeDevicesLoop probes the connected devices again from time to time.
+// Every other probe follows an event: a connection, a change of the space
+// list, a changed request of the device. A hint that went stale without one
+// (a device that restored a Space it had asked about before, a key this
+// device could not read when it built its request) would otherwise stay
+// stale for as long as the connection lives.
+func (s *service) reprobeDevicesLoop(tick <-chan time.Time) {
+	for {
+		select {
+		case <-s.componentCtx.Done():
+			return
+		case <-tick:
+			s.probeConnectedDevices()
+		}
+	}
+}
+
+// runDeviceReprobe starts the periodic probe with its own jittered ticks.
+func (s *service) runDeviceReprobe() {
+	tick := make(chan time.Time)
+	go func() {
+		for {
+			// nolint:gosec
+			wait := deviceReprobeInterval + time.Duration(rand.Int63n(int64(deviceReprobeInterval/4)))
+			timer := time.NewTimer(wait)
+			select {
+			case <-s.componentCtx.Done():
+				timer.Stop()
+				return
+			case now := <-timer.C:
+				select {
+				case tick <- now:
+				case <-s.componentCtx.Done():
+					return
+				}
+			}
+		}
+	}()
+	go s.reprobeDevicesLoop(tick)
 }
 
 // DeviceDisconnected implements accountp2p.DeviceObserver. The device's hints

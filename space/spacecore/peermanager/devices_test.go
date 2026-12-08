@@ -581,3 +581,61 @@ func TestSpacePullRotatesOverDevices(t *testing.T) {
 		assert.Zero(t, p.deviceRoundOf("never-pulled"))
 	})
 }
+
+// stalledPeer keeps its connection open and never answers a unary call, not
+// even when the call's context ends.
+type stalledPeer struct {
+	*testPeer
+	release chan struct{}
+}
+
+func (p *stalledPeer) DoDrpc(context.Context, func(conn drpc.Conn) error) error {
+	<-p.release
+	return nil
+}
+
+func TestPullFromAStalledDeviceMovesOn(t *testing.T) {
+	// given: two devices; the first keeps its connection open and grants no
+	// stream. The pull runs under the context of the whole account start.
+	timeout := deviceCallTimeout
+	deviceCallTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { deviceCallTimeout = timeout })
+	f := newDeviceFixture(t)
+	f.peerToPeerStatus.EXPECT().UnregisterSpace(deviceSpace)
+	stalled := &stalledPeer{testPeer: f.connect("a-stalled"), release: make(chan struct{})}
+	t.Cleanup(func() { close(stalled.release) })
+	f.devices.mu.Lock()
+	f.devices.live["a-stalled"] = stalled
+	f.devices.mu.Unlock()
+	f.connect("b-healthy")
+	// attempt is one stock pull: a manager of its own, its responsible
+	// peers read once, one call, closed
+	attempt := func() (string, error) {
+		pm, err := f.cm.p.NewPeerManager(context.Background(), deviceSpace)
+		require.NoError(t, err)
+		cm := pm.(*clientPeerManager)
+		ctx, cancel := context.WithCancel(context.Background())
+		cm.ctx, cm.ctxCancel = ctx, cancel
+		cm.watchingPeers = map[string]struct{}{}
+		cm.peerToPeerStatus = f.peerToPeerStatus
+		cm.timeNow = func() time.Time { return f.clock }
+		cm.fetchDevicePeers()
+		peers, err := cm.GetResponsiblePeers(context.Background())
+		require.NoError(t, err)
+		require.Len(t, peers, 1)
+		// the start's context: no deadline of its own
+		callErr := peers[0].DoDrpc(context.Background(), func(drpc.Conn) error { return nil })
+		require.NoError(t, cm.Close(context.Background()))
+		return peers[0].Id(), callErr
+	}
+
+	// when
+	first, firstErr := attempt()
+	second, _ := attempt()
+
+	// then: the attempt at the stalled device ends on its own, and the next
+	// one asks the other device
+	assert.Equal(t, "a-stalled", first)
+	require.ErrorIs(t, firstErr, context.DeadlineExceeded)
+	assert.Equal(t, "b-healthy", second)
+}
