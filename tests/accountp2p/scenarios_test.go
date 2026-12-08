@@ -60,6 +60,13 @@ func TestAccountP2PWarmSync(t *testing.T) {
 	case "second":
 		d.await("account.json", &acc)
 		d.recoverAccount(acc, true)
+		// the account came over the LAN: the first device is a LAN peer here,
+		// and while it is, no iroh connection to it exists
+		require.Contains(t, d.peerStore().AllLocalPeers(), acc.PeerId, "the account was not fetched over the LAN")
+		require.Eventually(t, func() bool {
+			_, overIroh := d.devices().ConnectedDevice(acc.PeerId)
+			return !overIroh
+		}, 10*time.Second, 50*time.Millisecond, "a LAN peer stays connected over iroh as well")
 		var beforeLAN sharedObjects
 		d.await("before-lan.json", &beforeLAN)
 		d.awaitObject(acc.Space, beforeLAN.Object)
