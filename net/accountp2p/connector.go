@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	gonet "net"
 	"slices"
 	"sync"
 	"time"
@@ -970,12 +971,11 @@ var errNotIroh = errors.New("own device dial returned a connection that is not o
 func (s *Service) replacedLocally(ctx context.Context, id string, err error) (replaced, byLAN bool) {
 	// Every answer of the device gets the window: a close after the
 	// handshake, and a refusal before it, which is what a device answers
-	// that already holds a LAN connection to this one. A dial that timed out
-	// or never left this device got no answer.
+	// that already holds a LAN connection to this one. A dial that got no
+	// answer gets none: the connector dials one device at a time, and the
+	// next one must not wait two seconds behind a sibling that is offline.
 	wait := time.Duration(0)
-	timedOut := errors.Is(err, context.DeadlineExceeded)
-	notDialed := errors.Is(err, iroh.ErrNotRunning) || errors.Is(err, peerservice.ErrAddrsNotFound) || errors.Is(err, errUnconfiguredRelay)
-	if ctx.Err() == nil && !timedOut && !notDialed {
+	if ctx.Err() == nil && dialWasAnswered(err) {
 		wait = refusedWindow
 	}
 	deadline := time.Now().Add(wait)
@@ -999,6 +999,27 @@ func (s *Service) replacedLocally(ctx context.Context, id string, err error) (re
 		case <-time.After(pickTimeout):
 		}
 	}
+}
+
+// dialWasAnswered reports whether a failed dial got an answer of the device:
+// a refusal, or a close after the handshake. A dial that timed out (its own
+// deadline, or the transport's idle timeout, which surfaces as a closed
+// connection) or that never left this device was not answered.
+func dialWasAnswered(err error) bool {
+	if errors.Is(err, errRefusedAfterHandshake) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gonet.ErrClosed) {
+		return false
+	}
+	var netErr gonet.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	if errors.Is(err, iroh.ErrNotRunning) || errors.Is(err, peerservice.ErrAddrsNotFound) || errors.Is(err, errUnconfiguredRelay) {
+		return false
+	}
+	return true
 }
 
 func (s *Service) dialDone(id string) {

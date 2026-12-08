@@ -3,8 +3,11 @@ package accountp2p
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/transport/iroh"
+	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1041,4 +1045,95 @@ func TestWithdrawalNeedsTheTombstoneOnEveryRelay(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, relays.puts)
 	})
+}
+
+func TestOnlyAnAnsweredDialGetsTheRefusalWindow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"a refusal before the handshake":       {errors.New("iroh dial: refused"), true},
+		"a close after the handshake":          {errRefusedAfterHandshake, true},
+		"the dial's own deadline":              {fmt.Errorf("iroh dial: %w", context.DeadlineExceeded), false},
+		"the transport's idle timeout":         {fmt.Errorf("iroh dial: %w", net.ErrClosed), false},
+		"a timeout of the network":             {fmt.Errorf("iroh dial: %w", os.ErrDeadlineExceeded), false},
+		"an endpoint that is not running":      {fmt.Errorf("iroh dial: %w", iroh.ErrNotRunning), false},
+		"a ticket this network does not allow": {errUnconfiguredRelay, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, dialWasAnswered(tc.err))
+		})
+	}
+	t.Run("an offline sibling does not hold the next dial for the window", func(t *testing.T) {
+		// given: a long window, and a sibling whose dial ends in the
+		// transport's idle timeout
+		window := refusedWindow
+		refusedWindow = time.Hour
+		t.Cleanup(func() { refusedWindow = window })
+		fx := newFixture(t, "a-self")
+		fx.markOpen()
+		fx.know("z-offline")
+		fx.dialer.dial = func(context.Context, string) (peer.Peer, error) {
+			return nil, fmt.Errorf("iroh dial: %w", net.ErrClosed)
+		}
+		id, ticket, _ := fx.nextDial(time.Now())
+		done := make(chan struct{})
+
+		// when
+		go func() {
+			defer close(done)
+			fx.dial(fx.ctx, id, ticket)
+		}()
+
+		// then: the dial is settled at once, as a failure of the device
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the connector waits the refusal window for a dial that got no answer")
+		}
+		assert.Equal(t, backoffMin, fx.retryOf("z-offline").delay)
+	})
+}
+
+// listedNodes is a node configuration with a fixed list of nodes.
+type listedNodes struct{ nodes []nodeconf.Node }
+
+func (l listedNodes) Configuration() nodeconf.Configuration {
+	return nodeconf.Configuration{Nodes: l.nodes}
+}
+
+func (l listedNodes) NodeTypes(nodeId string) []nodeconf.NodeType {
+	for _, n := range l.nodes {
+		if n.PeerId == nodeId {
+			return n.Types
+		}
+	}
+	return nil
+}
+
+func (l listedNodes) PeerAddresses(peerId string) ([]string, bool) {
+	for _, n := range l.nodes {
+		if n.PeerId == peerId && len(n.Addresses) > 0 {
+			return n.Addresses, true
+		}
+	}
+	return nil, false
+}
+
+func TestEveryConfiguredNodeIdIsANode(t *testing.T) {
+	nodes := listedNodes{nodes: []nodeconf.Node{
+		{PeerId: "tree-node", Addresses: []string{"1.2.3.4:443"}, Types: []nodeconf.NodeType{nodeconf.NodeTypeTree}},
+		{PeerId: "file-node-without-addresses", Types: []nodeconf.NodeType{nodeconf.NodeTypeFile}},
+		{PeerId: "entry-with-nothing"},
+	}}
+	for id, want := range map[string]bool{
+		"tree-node":                   true,
+		"file-node-without-addresses": true,
+		"entry-with-nothing":          true,
+		"a-device":                    false,
+	} {
+		t.Run(id, func(t *testing.T) {
+			assert.Equal(t, want, isConfiguredNode(nodes, id))
+		})
+	}
 }

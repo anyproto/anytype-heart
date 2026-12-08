@@ -212,11 +212,7 @@ func (s *Service) Init(a *app.App) error {
 	// by id, not by address: a node the configuration lists without an
 	// address is a node all the same
 	s.nodeIds = func(peerId string) bool {
-		if len(nodes.NodeTypes(peerId)) > 0 {
-			return true
-		}
-		_, hasAddrs := nodes.PeerAddresses(peerId)
-		return hasAddrs
+		return isConfiguredNode(nodes, peerId)
 	}
 	keys := app.MustComponent[accountservice.Service](a).Account()
 	s.self = keys.PeerId
@@ -625,6 +621,31 @@ func (s *Service) ProvideStat() any {
 
 func (s *Service) StatId() string   { return CName }
 func (s *Service) StatType() string { return CName }
+
+// nodeLister is the part of the node configuration that names the nodes.
+type nodeLister interface {
+	Configuration() nodeconf.Configuration
+	NodeTypes(nodeId string) []nodeconf.NodeType
+	PeerAddresses(peerId string) ([]string, bool)
+}
+
+// isConfiguredNode reports whether the peer id is one of the network's
+// nodes: any id the configuration lists, also an entry with neither a type
+// nor an address.
+func isConfiguredNode(nodes nodeLister, peerId string) bool {
+	if len(nodes.NodeTypes(peerId)) > 0 {
+		return true
+	}
+	if _, hasAddrs := nodes.PeerAddresses(peerId); hasAddrs {
+		return true
+	}
+	for _, node := range nodes.Configuration().Nodes {
+		if node.PeerId == peerId {
+			return true
+		}
+	}
+	return false
+}
 
 // IsIroh reports whether the connection runs over iroh.
 func IsIroh(p peer.Peer) bool {
