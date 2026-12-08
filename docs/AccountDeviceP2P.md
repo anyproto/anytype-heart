@@ -1,6 +1,6 @@
 # Account-device P2P v2: Phase A design
 
-Own devices find each other through the signed pkarr account record and connect over iroh. Phase A covers transport, discovery, warm sync and file reads. The startup path does not change. Anchors are `file:line` in develop at `82584925f`; "old PR" is `6f2b6defc`; "SDK" is any-sync-sdk v0.8.5; "any-sync" is v0.13.9.
+Own devices find each other through the signed pkarr account record and connect over iroh. Phase A covers transport, discovery, warm sync and file reads. The startup path changes in one place: the account Object is never created for an existing account (2.10). Anchors are `file:line` in develop at `82584925f`; "old PR" is `6f2b6defc`; "SDK" is any-sync-sdk v0.8.5; "any-sync" is v0.13.9.
 
 ## 1. Component map
 
@@ -110,7 +110,21 @@ Registration (`core/anytype/bootstrap.go`): the address book, the wrapper, the s
 - `countOpenConnections` (`core/peerstatus/status.go:280-283`) counts LAN peers of the Space plus `DevicePeerIds(spaceId)` that the connector holds an iroh connection to. One connection per device makes the two sets disjoint; a device named by both is counted as a LAN peer.
 - `P2PStatus.Update` (`events.proto:1453-1458`) keeps `devicesCounter = 3` as the sum and adds `repeated string localDiscoveryPeerIds = 4` and `repeated string irohPeerIds = 5`, as the old PR did. `Connected` is reported when either list is non-empty, also when LAN discovery is `NotPossible` or `Restricted`.
 
-### 2.10 Proto changes in Phase A
+### 2.10 The account Object is never created for an existing account
+
+With devices as sources, a fresh device can pull the Tech Space from a device through develop's startup path. Develop's `techspace.Run` then created the account Object when it could not be opened within 15 seconds (`space/techspace/techspace.go:160-175,233-243` at `82584925f`). That fallback was the migration for accounts from before the account Object. On a device still fetching the account it writes a second Object, a parallel branch that can win over the real one. It is removed.
+
+- **One decision:** `space.service.mayCreateAccountObject` (`space/service.go`). A start may create the account Object:
+  - in `AccountCreate`;
+  - on the device whose `AccountCreate` was interrupted, known by the marker file `<repo>/account.creating` (`core/anytype/config/accountcreation.go`). It is written before the Tech Space is created and removed once the account Object exists. It is in the account's repository, so no other device has it. A start that finds it creates the Tech Space and the account Object instead of loading them;
+  - with the Tech Space of an account from before the Tech Space (`createTechSpaceForOldAccounts`), and only while this device has no Tech Space storage. Once the storage exists, the account Object is waited for.
+- **The wait:** `techSpace.waitAccountObject`. Each attempt opens the Object through the responsible peers (node, LAN peers, the own device of the round) under a 15-second bound. Every failure is retried, with a pause from 1 to 10 seconds. The wait ends when the Object is open, the start's ctx is done or the tech space is closed.
+- **No leak:** the factory registers a tech space only after its `Run` succeeded. A failed or cancelled run closes it (`spacefactory.runTechSpace`).
+- **Publishing:** a device publishes itself in the account record only once its account is ready (`Service.AccountReady`, called where `techSpaceReady` closes, `space/init.go`). Until then it reads the record and dials out. A fetch that never finishes leaves no entry.
+- **Known gap, left open:** an account that has a Tech Space but that no device has opened since the account Object was introduced (September 2024) has no account Object anywhere and now waits forever. Creating it there would need a node that holds the Tech Space to answer that the tree does not exist.
+- The outer 15-second deadline in `initAccount` stays: after it, a device without the personal space loads again without a deadline, as on develop.
+
+### 2.11 Proto changes in Phase A
 
 `Rpc.Account.GlobalP2PSet` with its service method; `GlobalP2PPreference` with `globalP2P = 12` on `AccountCreate` and `AccountSelect`; `P2PStatus.Update` fields 4 and 5. `AccountRecovery.PeerKind.GlobalPeer = 2` waits for Phase B.
 
@@ -121,13 +135,13 @@ Registration (`core/anytype/bootstrap.go`): the address book, the wrapper, the s
 - **Decision 10 anchors.** The read logic at `store.go:204-236` in the brief is now `store.go:308-345`: a 2-second connect budget, a 5-second idle-bytes watchdog and bans growing from 10 s to 5 min. "Keep exactly" is applied to that code.
 - **Decision 1 and LAN arrival.** The SDK lets a LAN entry take over while the pooled connection is still iroh (`p2p/exchange.go:140-147`, `pool.go:332-345`). In Heart that would let a relay connection act as a LAN peer for head sync and file reads. 2.1 adds the make-before-break dial. It uses only stock `peerservice.Dial` and `pool.AddPeer`.
 
-- **Decisions 9 and 13, a reopened endpoint.** Found while implementing, with a probe against two real endpoints and a local relay (eight dials in a row failed the same way; `TestTransportReopens` dials from a third device for this reason). After a device reopens its endpoint, a dial from an endpoint that connected to the old one fails with `0-RTT rejected`, every time, until the dialing endpoint is reopened too. The dialer resumes the session of the old endpoint, and the stock `Dial` (any-sync `net/transport/iroh/iroh.go:446-468`) closes the connection instead of continuing without early data; go-iroh keeps the error and the session cache internal. The device that reopened has an empty cache and dials out fine, so the pair still connects, from that side only. The connector counts the failed direction as an ordinary failure with backoff. An app restart should behave the same way; that was not measured. The clean fix is in any-sync's iroh transport.
+- **Decisions 9 and 13, a reopened endpoint.** Found while implementing, with a probe against two real endpoints and a local relay (eight dials in a row failed the same way; `TestTransportReopens` dials from a third device for this reason). After a device reopens its endpoint, a dial from an endpoint that connected to the old one fails with `0-RTT rejected`, every time, until the dialing endpoint is reopened too. The dialer resumes the session of the old endpoint, and the stock `Dial` (any-sync `net/transport/iroh/iroh.go:446-468`) closes the connection instead of continuing without early data; go-iroh keeps the error and the session cache internal. The device that reopened has an empty cache and dials out fine, so the pair still connects, from that side only. The connector counts the failed direction as an ordinary failure with backoff. An app restart should behave the same way; that was not measured. The clean fix is in any-sync's iroh transport. **Accepted for PR A**; the fix is tracked upstream.
 
 Nothing else needs an any-sync change.
 
 ## 4. Phase B hook
 
-The seed step sits in `space/service.go` `initAccount` (338-376), before `loadTechSpace` (345), and runs when `repoWasMissing` (`core/application/account_select.go:139-188`), when there is no Tech Space storage, or when the `_client` document says `seed: pending`. It replaces the 15-second deadline and `createTechSpaceForOldAccounts` (359-374) for those cases, together with the `techspace.Run` change (`space/techspace/techspace.go:160-175`). It pulls with stock `spacePullWithPeer` from the devices of 2.3. The `AclRecords` change in `SpacePull` (`rpchandler.go:152-186`), publish-after-ready and `PeerKind.GlobalPeer` also belong to Phase B.
+The seed step sits in `space/service.go` `initAccount`, before `loadTechSpace`, and runs when `repoWasMissing` (`core/application/account_select.go:139-188`), when there is no Tech Space storage, or when the `_client` document says `seed: pending`. It replaces the 15-second deadline and `createTechSpaceForOldAccounts` for those cases: creating a Tech Space for an account that may have one elsewhere is still possible in Phase A, for a device that has the personal space and no Tech Space storage. It pulls with stock `spacePullWithPeer` from the devices of 2.3. The `AclRecords` change in `SpacePull` (`rpchandler.go:152-186`), restore progress, the shorter expiry of entries that never served and `PeerKind.GlobalPeer` also belong to Phase B. Never creating the account Object, the creation marker and publish-after-ready moved into Phase A (2.10).
 
 ## 5. Decisions
 
@@ -147,8 +161,13 @@ Settled after the first review of this note.
 
    The counters are a debug-stat provider (`net.accountp2p.headsync`) and a summary log line at most every 10 minutes. No telemetry events.
 
-   How they are taken:
-   - Initiated rounds: head sync gets the device behind a wrapper (`peermanager.countedPeer`) that counts the `HeadSync` requests on the sub-connection of one diff. A round of a single request found the Space hashes equal.
-   - Trees synced: the tree syncer reports them to the same wrapper (`treesyncer.SyncAll`).
-   - Received rounds: counted in the `HeadSync` handler for callers over iroh. The receiving side does not see where a round ends: a round starts with the request for the whole key range, and one that finds a difference sends that request twice in a row, so two of them within 5 seconds are one round. A received round counts as "no difference" once the next one starts and it had one request.
-   - A round that differs only in the ACL or the key-value store syncs no tree and is not counted as "no difference".
+8. **A reopened endpoint cannot be dialed by the siblings that knew the old one** (section 3): accepted for PR A, fixed upstream.
+9. **The account Object is never created for an existing account, in PR A** (2.10), with the creation marker and publish-after-ready.
+10. **The Wi-Fi-only fix stays in PR A.** Develop's dropped walk error on the existing auto-download lane stays as it is and gets its own ticket.
+
+How the counters of decision 7 are taken:
+
+- Initiated rounds: head sync gets the device behind a wrapper (`peermanager.countedPeer`) that counts the `HeadSync` requests on the sub-connection of one diff. A round of a single request found the Space hashes equal.
+- Trees synced: the tree syncer reports them to the same wrapper (`treesyncer.SyncAll`).
+- Received rounds: counted in the `HeadSync` handler for callers over iroh. The receiving side does not see where a round ends: a round starts with the request for the whole key range, and one that finds a difference sends that request twice in a row, so two of them within 5 seconds are one round. A received round counts as "no difference" once the next one starts and it had one request.
+- A round that differs only in the ACL or the key-value store syncs no tree and is not counted as "no difference".
