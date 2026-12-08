@@ -23,7 +23,7 @@ Own devices find each other through the signed pkarr account record and connect 
 
 Not ported: `space/spacecore/{accountbootstrap,accountgrant,accountstreams,globalpeers}.go`, `peerstore/account.go` (`AccountRoutes`), `Demand`/`More`, `GetSpacePullPeers`/`MoreSpacePullPeers`, the per-connection stream pools, `net/rpcwatch` (develop already has the idle-bytes watchdog, `rpcstore/store.go:501-570`; Phase B decides whether to extract it).
 
-Registration (`core/anytype/bootstrap.go:290-292`): the wrapper and the service are registered next to `yamux`/`quic` unless the network is `LocalOnly`. The wrapper is registered even for an opted-out device; it then never binds.
+Registration (`core/anytype/bootstrap.go`): the address book, the wrapper, the service and the head-sync counters are always registered, after `device.New()`. With `LocalOnly`, a network without the block, or an opted-out device the service is inert and the wrapper never binds.
 
 ## 2. Design answers
 
@@ -58,22 +58,24 @@ Registration (`core/anytype/bootstrap.go:290-292`): the wrapper and the service 
 
 ### 2.4 Peer manager: devices only while no node
 
-- Third source next to `nodePeer` and `localPeers` (`peermanager/manager.go:120-125`): `devicePeers`, filled in `fetchResponsiblePeers` (395-398) from `DevicePeerIds(spaceId)` with a bounded `pool.Pick`. It never dials, and it skips a peer whose pooled connection is not iroh.
-- `publishLocked` (586-610) appends **one** device, only when `nodePeer` is nil or closed: `devicePeers[(unixTime/20) % len]`. The slot is the 20-second head-sync period (`config.go:579`), so the diff, its `KeepAlive` and the broadcasts of one round use the same device. A timer republishes at each slot boundary while the device source is in use.
+- Third source next to `nodePeer` and `localPeers` (`peermanager/manager.go:120-125`): `devicePeers`, filled in `fetchResponsiblePeers` (395-398) from `DevicePeerIds(spaceId)` and the connector's live set (`ConnectedDevice`), which holds iroh connections only. It never dials.
+- **One** device is served, only when `nodePeer` is nil or closed: `devicePeers[(unixTime/20) % len]`. The slot is the 20-second head-sync period (`config.go:579`), so the diff, its `KeepAlive` and the broadcasts of one round use the same device. The device is picked when the list is read (`GetResponsiblePeers`), so no timer is needed; `publishLocked` (586-610) gives the candidates their close watchers and wakes the waiters.
+- A LAN peer whose pooled connection runs over iroh (its LAN connection died and the device came back over iroh) is dropped from the LAN list by the manager's local pass. Its address goes to the ticket and it stays connected as a device.
 - The provider signals a fetch to the affected managers when the device list changes, as `onLocalPeerUpdated` does (`provider.go:156-172`). Waiters in `GetResponsiblePeers` (246-276) wake through the existing channel.
 - **Head updates, device without a node:** nothing new. `BroadcastMessage` (225-235) sends to the served list, which now holds the device.
 - **Head updates, device with a node, to a sibling without one:** push to subscribers over the existing wire. A no-node device already sends `SpaceSubscription{Subscribe}` to the device it serves (`streamopener.go:50-65`, `manager.go:659-661`), and the receiver already tags that stream (`streamopener.go:81-82`). In `BroadcastMessage`, after the existing `Send`, take the peer ids of `streamPool.Streams(spaceId)` that are connected iroh devices and not in the served list, and `streamPool.SendById` to them.
-- When a node lookup succeeds after a failure (`manager.go:475-489`), send one `Unsubscribe` for the Space to the connected devices with `SendById`. A lost one only causes duplicate head updates until the stream closes.
+- When a node peer is served again (`setNodePeer`, `manager.go:548-553`), send one `Unsubscribe` for the Space to the connected devices with `SendById`. A lost one only causes duplicate head updates until the stream closes. `KeepAlive` goes to the responsible peers only: pushed to a subscriber it would subscribe this device to it.
 - LAN peers are untouched. No path uses `CtxResponsiblePeers` for an open.
 
 ### 2.5 Backup status on the block read path
 
-- New `rpcstore.ContextWithBackupStatus(ctx, filesyncstatus.Status)` next to `ContextWithWaitAvailable` (`rpcstore/store.go:44-55`).
+- New `rpcstore.ContextWithBackupState(ctx, BackupState)` next to `ContextWithWaitAvailable` (`rpcstore/store.go:44-55`), with `BackupUnknown`, `BackedUp` and `NotBackedUp`. `fileobject.BackupStateOf` maps the status values.
 - One injection point instead of four call sites: `fileObject.GetFile` / `GetImage` (`core/block/editor/fileobject/fileobject.go:41-55`) pass the object's `fileBackupStatus` into `files.NewFile` / `files.NewImage` (`core/files/file.go:174`, `image.go:40`), and their readers (`file.go:157`) wrap the ctx. FileDownload, the gateway, the API and the HTML converter all go through `GetFileData` / `GetImageData`. Raw-id paths and the cache warmer carry no status, which means unknown.
 - Read order in `getLocalThenNode` (`store.go:308-319`). Step 1 is develop's `getFromLocalPeers`, untouched.
   - **Backed up or unknown:** LAN peer → node. Only when the node cannot be reached (`getNodePeer` fails, 221-228) → connected devices. A "not found" from the node is final.
   - **Not backed up:** LAN peer → connected devices → node (see section 3).
-- Device read: connected iroh devices, those hinting the Space first, banned ones skipped (the existing ban map). It reuses `fetchBlockFromLocalPeer` (467-490) for the idle-bytes watchdog, then checks `k.Prefix().Sum(data)` against `k`. A mismatch strikes the device. "Not found" moves to the next device without a strike. `GetMany` (603-646) gets this through `getLocalThenNode`.
+- Device read: connected iroh devices, those hinting the Space first, banned ones skipped (the existing ban map). It reuses `fetchBlockFromLocalPeer` (467-490) for the idle-bytes watchdog, then checks `k.Prefix().Sum(data)` against `k`. A mismatch strikes the device. "Not found" moves to the next device without a strike; for that the device-side `BlockGet` handler now answers a missing block with `ErrCIDNotFound` (`core/files/filestorage/rpchandler.go:63-78`). `GetMany` (603-646) gets this through `getLocalThenNode`.
+- "The node cannot be reached" means no node connection could be made, or it closed under the call. A node that answered, also with an error, is final.
 - The local-cache write in `proxystore.go` is not touched.
 
 ### 2.6 `fileBackupStatus` and auto-download
@@ -83,8 +85,9 @@ Registration (`core/anytype/bootstrap.go:290-292`): the wrapper and the service 
 - **Auto-download:** the existing lane (filter `Synced`, `filedownloader/downloader.go:111-127`) is unchanged. A second subscription holds not-backed-up files in a parked set that workers never see.
   - A prober runs when a device connects and at most every 5 minutes. It batches the parked root CIDs per Space into `BlocksCheck` to the connected devices (LAN peers of the Space and iroh devices).
   - Only a file a device reports becomes a task, with the not-backed-up status in its ctx.
-  - A failed task returns to the parked set with a per-file backoff from 1 minute to 1 hour, and needs a fresh positive `BlocksCheck`. A failure caused by the endpoint closing is not counted.
-- **Wi-Fi only:** `Run` (`filedownloader/service.go:121-131`) applies the same predicate as `networkStateChanged` (252-270) to `GetNetworkState()`, so an in-process restart on cellular does not start the downloader.
+  - A failed task returns to the parked set with a per-file backoff from 1 minute to 1 hour, and needs a fresh positive `BlocksCheck`. A failure is not counted when no device answers afterwards (the endpoint closed).
+  - Downloads of this lane are strict: a DAG walk that breaks off fails the download. The existing lane keeps develop's behaviour, which drops the walk's error (`filedownloader/service.go:301-304`).
+- **Wi-Fi only:** `Run` (`filedownloader/service.go:121-131`) applies the same predicate as `networkStateChanged` (252-270) to `GetNetworkState()`. The predicate no longer overwrites the setting: on develop, leaving Wi-Fi cleared `isEnabled`, so the downloader never came back. A network that was never reported still reads as Wi-Fi, as on develop.
 
 ### 2.7 Runtime toggle
 
@@ -104,7 +107,7 @@ Registration (`core/anytype/bootstrap.go:290-292`): the wrapper and the service 
 
 ### 2.9 P2P status
 
-- `countOpenConnections` (`core/peerstatus/status.go:280-283`) counts LAN peers of the Space plus `DevicePeerIds(spaceId)` whose pooled connection address starts with `iroh://`. One connection per device makes the two sets disjoint.
+- `countOpenConnections` (`core/peerstatus/status.go:280-283`) counts LAN peers of the Space plus `DevicePeerIds(spaceId)` that the connector holds an iroh connection to. One connection per device makes the two sets disjoint; a device named by both is counted as a LAN peer.
 - `P2PStatus.Update` (`events.proto:1453-1458`) keeps `devicesCounter = 3` as the sum and adds `repeated string localDiscoveryPeerIds = 4` and `repeated string irohPeerIds = 5`, as the old PR did. `Connected` is reported when either list is non-empty, also when LAN discovery is `NotPossible` or `Restricted`.
 
 ### 2.10 Proto changes in Phase A
@@ -118,7 +121,9 @@ Registration (`core/anytype/bootstrap.go:290-292`): the wrapper and the service 
 - **Decision 10 anchors.** The read logic at `store.go:204-236` in the brief is now `store.go:308-345`: a 2-second connect budget, a 5-second idle-bytes watchdog and bans growing from 10 s to 5 min. "Keep exactly" is applied to that code.
 - **Decision 1 and LAN arrival.** The SDK lets a LAN entry take over while the pooled connection is still iroh (`p2p/exchange.go:140-147`, `pool.go:332-345`). In Heart that would let a relay connection act as a LAN peer for head sync and file reads. 2.1 adds the make-before-break dial. It uses only stock `peerservice.Dial` and `pool.AddPeer`.
 
-Nothing needs an any-sync change.
+- **Decisions 9 and 13, a reopened endpoint.** Found while implementing (`net/accountp2p/transport_test.go`, `TestTransportReopens`). After a device reopens its endpoint, a dial from an endpoint that connected to the old one fails with `0-RTT rejected`, every time, until the dialing endpoint is reopened too. The dialer resumes the session of the old endpoint, and the stock `Dial` (any-sync `net/transport/iroh/iroh.go:446-468`) closes the connection instead of continuing without early data; go-iroh keeps the error and the session cache internal. The device that reopened has an empty cache and dials out fine, so the pair still connects, from that side only. The connector counts the failed direction as an ordinary failure with backoff. This also holds after a plain app restart. The clean fix is in any-sync's iroh transport.
+
+Nothing else needs an any-sync change.
 
 ## 4. Phase B hook
 
@@ -141,3 +146,9 @@ Settled after the first review of this note.
    - trees synced after the diff.
 
    The counters are a debug-stat provider (`net.accountp2p.headsync`) and a summary log line at most every 10 minutes. No telemetry events.
+
+   How they are taken:
+   - Initiated rounds: head sync gets the device behind a wrapper (`peermanager.countedPeer`) that counts the `HeadSync` requests on the sub-connection of one diff. A round of a single request found the Space hashes equal.
+   - Trees synced: the tree syncer reports them to the same wrapper (`treesyncer.SyncAll`).
+   - Received rounds: counted in the `HeadSync` handler for callers over iroh. The receiving side does not see where a round ends: a round starts with the request for the whole key range, and one that finds a difference sends that request twice in a row, so two of them within 5 seconds are one round. A received round counts as "no difference" once the next one starts and it had one request.
+   - A round that differs only in the ACL or the key-value store syncs no tree and is not counted as "no difference".
