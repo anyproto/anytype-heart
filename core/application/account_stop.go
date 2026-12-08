@@ -108,13 +108,15 @@ func (s *Service) AccountChangeNetworkConfigAndRestart(ctx context.Context, req 
 		if conf.NetworkId() != "" && conf.NetworkId() != cfg.NetworkId {
 			return config.ErrNetworkIdMismatch
 		}
-		// before the running account is stopped: a start with a block this
-		// device would use and that is not valid fails, and would leave the
-		// account stopped. A device that opted out starts with any block.
-		if !conf.GlobalP2POptedOut() {
-			if err = conf.ValidateGlobalP2PBlock(b); err != nil {
-				return err
-			}
+	}
+	// Before the running account is stopped: a start with a p2p.global block
+	// this device would use and that is not valid fails, and would leave the
+	// account stopped. The block is read from where the start will read it,
+	// which is not always the file of the request. A device that opted out
+	// starts with any block.
+	if !conf.GlobalP2POptedOut() {
+		if err := conf.ValidateNetworkGlobalP2P(req.NetworkMode, req.NetworkCustomConfigFilePath); err != nil {
+			return err
 		}
 	}
 

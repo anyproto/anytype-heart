@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -278,39 +279,119 @@ func TestGlobalP2PPublishedIsKeptPerRelaySet(t *testing.T) {
 		require.NoError(t, again.SetGlobalP2PPublishedOn("set-a", false))
 		assert.False(t, start(t).GlobalP2PPublishedOn("set-a"))
 	})
-	t.Run("a file that cannot be read counts as published wherever asked", func(t *testing.T) {
-		// given
-		require.NoError(t, os.WriteFile(filepath.Join(repo, globalP2PPublishedFile), []byte("not the file"), 0600))
-		c := start(t)
-
-		// when / then
-		assert.True(t, c.GlobalP2PPublishedOn("any-set"))
-		require.NoError(t, c.SetGlobalP2PPublishedOn("any-set", false))
-		assert.False(t, start(t).GlobalP2PPublishedOn("any-set"))
-	})
 }
 
-func TestValidateGlobalP2PBlock(t *testing.T) {
-	c := New()
-	for name, tc := range map[string]struct {
-		yaml    string
-		wantErr bool
-	}{
-		"no block":                    {"networkId: n\n", false},
-		"a block that is off":         {"p2p:\n  global:\n    enabled: false\n", false},
-		"enabled without relay urls":  {"p2p:\n  global:\n    enabled: true\n", true},
-		"a block that does not parse": {"p2p:\n  global: [1, 2\n", true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			// when
-			err := c.ValidateGlobalP2PBlock([]byte(tc.yaml))
+func TestGlobalP2PPublishedForgetsNothingItOwes(t *testing.T) {
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	newRepo := func(t *testing.T) (string, func(t *testing.T) *Config) {
+		repo := t.TempDir()
+		return repo, func(t *testing.T) *Config {
+			c := New()
+			require.NoError(t, c.initFromFileAndEnv(repo))
+			return c
+		}
+	}
 
-			// then
-			if tc.wantErr {
-				require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
-				return
-			}
-			require.NoError(t, err)
+	t.Run("no relay set is dropped to make room for another", func(t *testing.T) {
+		// given: the device published on many relay sets over time
+		_, start := newRepo(t)
+		c := start(t)
+		const sets = 40
+		for i := 0; i < sets; i++ {
+			require.NoError(t, c.SetGlobalP2PPublishedOn(fmt.Sprintf("%064d", i), true))
+		}
+
+		// when
+		restarted := start(t)
+
+		// then: the first one is still owed
+		for i := 0; i < sets; i++ {
+			assert.True(t, restarted.GlobalP2PPublishedOn(fmt.Sprintf("%064d", i)), "set %d was forgotten", i)
+		}
+	})
+	for name, content := range map[string]string{
+		"the plain format before this one": "this device is in the account record\n",
+		"a file that is not the file":      "{not json",
+	} {
+		t.Run(name+" is owed everywhere, and publishing elsewhere does not reset it", func(t *testing.T) {
+			// given: the marker of relay set A in a form that names no set
+			repo, start := newRepo(t)
+			require.NoError(t, os.WriteFile(filepath.Join(repo, globalP2PPublishedFile), []byte(content), 0600))
+			c := start(t)
+			require.True(t, c.GlobalP2PPublishedOn("set-a"))
+
+			// when: the device publishes on set B, and restarts
+			require.NoError(t, c.SetGlobalP2PPublishedOn("set-b", true))
+			restarted := start(t)
+
+			// then: set A is still owed its withdrawal
+			assert.True(t, restarted.GlobalP2PPublishedOn("set-a"), "publishing on another set reset the marker")
+			assert.True(t, restarted.GlobalP2PPublishedOn("set-b"))
+
+			// and a withdrawal settles the set it was made on, and no other
+			require.NoError(t, restarted.SetGlobalP2PPublishedOn("set-a", false))
+			again := start(t)
+			assert.False(t, again.GlobalP2PPublishedOn("set-a"))
+			assert.True(t, again.GlobalP2PPublishedOn("set-b"))
+			assert.True(t, again.GlobalP2PPublishedOn("set-c"), "a set that was never asked about is still owed")
 		})
 	}
+}
+
+func TestValidateNetworkGlobalP2P(t *testing.T) {
+	const invalid = "networkId: n\np2p:\n  global:\n    enabled: true\n"
+	const valid = "networkId: n\np2p:\n  global:\n    enabled: false\n"
+	write := func(t *testing.T, content string) string {
+		path := filepath.Join(t.TempDir(), "network.yml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+		return path
+	}
+
+	t.Run("a custom file with a block that is not valid is refused", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", "")
+		c := New()
+
+		// when
+		err := c.ValidateNetworkGlobalP2P(pb.RpcAccount_CustomConfig, write(t, invalid))
+
+		// then
+		require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+	})
+	t.Run("a custom file with a valid block passes", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", "")
+		c := New()
+
+		// when / then
+		require.NoError(t, c.ValidateNetworkGlobalP2P(pb.RpcAccount_CustomConfig, write(t, valid)))
+	})
+	t.Run("the configuration the environment names is the one that is checked", func(t *testing.T) {
+		// given: the start will read the file ANY_SYNC_NETWORK names, not
+		// the bundled configuration
+		t.Setenv("ANY_SYNC_NETWORK", write(t, invalid))
+		c := New()
+
+		// when
+		err := c.ValidateNetworkGlobalP2P(pb.RpcAccount_DefaultConfig, "")
+
+		// then
+		require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+	})
+	t.Run("the bundled configuration passes", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", "")
+		c := New()
+
+		// when / then
+		require.NoError(t, c.ValidateNetworkGlobalP2P(pb.RpcAccount_DefaultConfig, ""))
+	})
+	t.Run("local only reads no configuration", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", write(t, invalid))
+		c := New()
+
+		// when / then
+		require.NoError(t, c.ValidateNetworkGlobalP2P(pb.RpcAccount_LocalOnly, ""))
+	})
 }
