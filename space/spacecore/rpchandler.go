@@ -50,14 +50,17 @@ func (r *rpcHandler) SpaceExchange(ctx context.Context, request *clientspaceprot
 	if err != nil {
 		return
 	}
-	if request.LocalServer != nil {
+	// LAN addresses are taken from a LAN connection only: over iroh they
+	// would make an arbitrary host a dial target and take the device off
+	// its ticket
+	if request.LocalServer != nil && !isIrohCaller(ctx) {
 		peerId, err := peer.CtxPeerId(ctx)
 		if err != nil {
 			return nil, err
 		}
 		r.s.recordLocalPeer(ctx, peerId, request.LocalServer, request.SpaceIds, false)
 	}
-	log.Debug("returning list with ids", zap.Strings("spaceIds", allIds))
+	log.Debug("returning list with ids", zap.Int("spaceIds", len(allIds)))
 	resp = &clientspaceproto.SpaceExchangeResponse{SpaceIds: allIds}
 	return
 }
@@ -118,7 +121,7 @@ func (s *service) recordLocalPeer(ctx context.Context, peerId string, localServe
 	s.localAddrsMu.Unlock()
 	s.setLANActive(peerId, true)
 	s.publishLocalPeer(peerId, spaceIds, proof, directionInbound)
-	log.Info("updated local peer", zap.Strings("ips", installed), zap.String("peerId", peerId), zap.Strings("spaceIds", spaceIds))
+	log.Info("updated local peer", zap.Strings("ips", installed), zap.String("peerId", peerId), zap.Int("spaceIds", len(spaceIds)))
 }
 
 // SpaceExchangeV2 is the inbound side of the token handshake: compute this
@@ -147,8 +150,14 @@ func (r *rpcHandler) SpaceExchangeV2(ctx context.Context, request *clientspacepr
 	shared, respTokens := respondTokens(allIds, keys, request.SpaceTokens, request.Nonce, callerPeerId, selfPeerId)
 	// a request without LocalServer is a plain probe: answer the proofs but
 	// record nothing
-	if request.LocalServer != nil {
+	overIroh := isIrohCaller(ctx)
+	if request.LocalServer != nil && !overIroh {
 		r.s.recordLocalPeer(ctx, callerPeerId, request.LocalServer, shared, true)
+	}
+	if overIroh {
+		// an own device asked: what it asked about may have changed, and
+		// then so did what it holds
+		r.s.deviceAsked(callerPeerId, shared)
 	}
 	log.Debug("space exchange v2 received", zap.String("peerId", callerPeerId), zap.Int("shared", len(shared)))
 	return &clientspaceproto.SpaceExchangeV2Response{SpaceTokens: respTokens}, nil

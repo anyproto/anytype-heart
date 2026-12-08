@@ -2,6 +2,7 @@ package spacecore
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -12,6 +13,8 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/net/context"
 	"storj.io/drpc"
+
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 )
 
 var (
@@ -39,6 +42,13 @@ func (s *streamOpener) Name() (name string) {
 
 func (s *streamOpener) OpenStream(ctx context.Context, p peer.Peer) (stream drpc.Stream, tags []string, queueSize int, err error) {
 	spaceIds := s.spaceCore.getOpenedSpaceIds()
+	if accountp2p.IsIroh(p) {
+		// An own device over iroh serves a space only while that space has
+		// no node. Subscribing the others too would make the device push
+		// updates the node delivers anyway, with nothing to end it: the node
+		// never "comes back" for a space that never lost it.
+		spaceIds = s.spaceCore.spacesWithoutNode(spaceIds)
+	}
 	conn, err := p.AcquireDrpcConn(ctx)
 	if err != nil {
 		return
@@ -66,6 +76,9 @@ func (s *streamOpener) OpenStream(ctx context.Context, p peer.Peer) (stream drpc
 	return objectStream, nil, 300, nil
 }
 
+// maxSubscriptionSpaces bounds the spaces one subscription message names.
+const maxSubscriptionSpaces = 4096
+
 func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg drpc.Message) (err error) {
 	syncMsg, ok := msg.(*objectmessages.HeadUpdate)
 	if !ok {
@@ -77,11 +90,19 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 		if err = msg.UnmarshalVT(syncMsg.Bytes); err != nil {
 			return
 		}
-		log.InfoCtx(peerCtx, "got subscription message", zap.Strings("spaceIds", msg.SpaceIds))
+		if len(msg.SpaceIds) > maxSubscriptionSpaces {
+			return fmt.Errorf("subscription names %d spaces, at most %d are accepted", len(msg.SpaceIds), maxSubscriptionSpaces)
+		}
+		log.InfoCtx(peerCtx, "got subscription message", zap.Int("spaceIds", len(msg.SpaceIds)))
 		if msg.Action == spacesyncproto.SpaceSubscriptionAction_Subscribe {
-			return s.streamPool.AddTagsCtx(peerCtx, msg.SpaceIds...)
+			// Only spaces open here are tagged: a tag is used to push this
+			// device's head updates, so one for a space it does not have open
+			// is never read, and a peer could otherwise grow a stream's tags
+			// without bound. The subscription is renewed after every head
+			// sync round, so a space opened later is picked up then.
+			return s.streamPool.AddTagsCtx(peerCtx, s.spaceCore.openedOf(msg.SpaceIds)...)
 		} else {
-			return s.streamPool.RemoveTagsCtx(peerCtx, msg.SpaceIds...)
+			return s.streamPool.RemoveTagsCtx(peerCtx, s.spaceCore.openedOf(msg.SpaceIds)...)
 		}
 	}
 	sp, err := s.spaceCore.Pick(peerCtx, syncMsg.SpaceId())

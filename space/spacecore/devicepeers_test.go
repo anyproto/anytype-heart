@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/anyproto/any-sync/commonspace/clientspaceproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peer/mock_peer"
 	"github.com/anyproto/any-sync/net/peerservice"
@@ -15,15 +16,41 @@ import (
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
+	"github.com/anyproto/anytype-heart/space/spacecore/storage/mock_storage"
 )
+
+// connectedDevice is a device's iroh connection as the device layer reports
+// it: only its id and whether it is closed matter here.
+type connectedDevice struct {
+	peer.Peer
+	id     string
+	closed bool
+}
+
+func (c *connectedDevice) Id() string     { return c.id }
+func (c *connectedDevice) IsClosed() bool { return c.closed }
+func (c *connectedDevice) Context() context.Context {
+	return peer.CtxWithPeerAddr(context.Background(), accountp2p.IrohPrefix+"ticket")
+}
+
+// connectDevice registers a device connection as DeviceConnected does,
+// without starting a probe.
+func connectDevice(s *service, id string) *connectedDevice {
+	p := &connectedDevice{id: id}
+	s.accountPeers.devicesMu.Lock()
+	s.accountPeers.deviceConn[id] = p
+	s.accountPeers.devicesMu.Unlock()
+	return p
+}
 
 func TestDevicePeers(t *testing.T) {
 	t.Run("a device is hinted for what it confirmed and for every space we lack", func(t *testing.T) {
 		// given: s1 is on disk, s2 is known from a view only
 		s, _, _ := newAccountPeersService(t, []string{"s1", "s2", "s3"}, []string{"s1", "s3"})
+		dev := connectDevice(s, "dev")
 
 		// when: the device confirmed s1, not s3
-		s.publishDevicePeer("dev", []string{"s1"})
+		s.publishDevicePeer(dev, []string{"s1"})
 
 		// then
 		assert.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s1"))
@@ -34,7 +61,7 @@ func TestDevicePeers(t *testing.T) {
 	t.Run("a space that becomes known is added to every connected device", func(t *testing.T) {
 		// given
 		s, views, _ := newAccountPeersService(t, nil, nil)
-		s.publishDevicePeer("dev", nil)
+		s.publishDevicePeer(connectDevice(s, "dev"), nil)
 		require.Empty(t, s.peerStore.DevicePeerIds("s1"))
 
 		// when
@@ -47,10 +74,11 @@ func TestDevicePeers(t *testing.T) {
 	t.Run("a disconnected device leaves the list and is not refreshed back", func(t *testing.T) {
 		// given
 		s, views, _ := newAccountPeersService(t, []string{"s1"}, nil)
-		s.publishDevicePeer("dev", nil)
+		dev := connectDevice(s, "dev")
+		s.publishDevicePeer(dev, nil)
 
 		// when
-		s.DeviceDisconnected("dev")
+		s.DeviceDisconnected(dev)
 		views.ids = []string{"s1", "s2"}
 		s.refreshProvenPeers()
 
@@ -58,7 +86,104 @@ func TestDevicePeers(t *testing.T) {
 		assert.Empty(t, s.peerStore.AllDevicePeers())
 		assert.Empty(t, s.peerStore.DevicePeerIds("s2"))
 	})
+	t.Run("an old connection's disconnect keeps the hints of its replacement", func(t *testing.T) {
+		// given: the device reconnected, and the replacement was probed
+		// before the old connection's disconnect was delivered
+		s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
+		old := connectDevice(s, "dev")
+		s.publishDevicePeer(old, []string{"s1"})
+		replacement := connectDevice(s, "dev")
+		s.publishDevicePeer(replacement, []string{"s1"})
+
+		// when
+		s.DeviceDisconnected(old)
+
+		// then
+		assert.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s1"))
+
+		// and the replacement's own disconnect does remove them
+		s.DeviceDisconnected(replacement)
+		assert.Empty(t, s.peerStore.DevicePeerIds("s1"))
+	})
+	t.Run("a probe that finishes after the disconnect restores nothing", func(t *testing.T) {
+		// given
+		s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
+		dev := connectDevice(s, "dev")
+		s.DeviceDisconnected(dev)
+
+		// when: the probe of the closed connection publishes late
+		s.publishDevicePeer(dev, []string{"s1"})
+
+		// then
+		assert.Empty(t, s.peerStore.AllDevicePeers())
+	})
+	t.Run("a probe of a replaced connection does not overwrite the replacement", func(t *testing.T) {
+		// given
+		s, _, _ := newAccountPeersService(t, []string{"s1", "s2"}, []string{"s1", "s2"})
+		old := connectDevice(s, "dev")
+		replacement := connectDevice(s, "dev")
+		s.publishDevicePeer(replacement, []string{"s1", "s2"})
+
+		// when
+		s.publishDevicePeer(old, []string{"s1"})
+
+		// then
+		assert.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s2"))
+	})
 }
+
+func TestExchangeOverIroh(t *testing.T) {
+	irohCtx := peer.CtxWithPeerAddr(peer.CtxWithPeerId(context.Background(), "dev"), accountp2p.IrohPrefix+"ticket")
+
+	t.Run("addresses advertised over iroh are not installed", func(t *testing.T) {
+		// given
+		f := newLocalAddrsFixture(t)
+		book := accountp2p.NewAddrBookWith(f.peers)
+		f.addrBook = book
+		store := f.spaceStorageProvider.(*mock_storage.MockClientStorage)
+		store.EXPECT().AllSpaceIds().Return(nil, nil).Maybe()
+		handler := &rpcHandler{f.service}
+
+		// when: a device asks over iroh and names an arbitrary host
+		_, err := handler.SpaceExchange(irohCtx, &clientspaceproto.SpaceExchangeRequest{
+			LocalServer: &clientspaceproto.LocalServer{Ips: []string{"203.0.113.7"}, Port: 4006},
+		})
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, f.installed("dev"))
+		assert.False(t, book.HasLAN("dev"))
+		assert.Empty(t, f.peerStore.AllLocalPeers())
+	})
+	t.Run("a device asking about a changed space list is probed back, an unchanged one is not", func(t *testing.T) {
+		// given
+		s, _, _ := newAccountPeersService(t, nil, nil)
+		s.devices = noDevices{}
+		s.componentCtx = context.Background()
+		// closed, so the probe that is started returns at once
+		connectDevice(s, "dev").closed = true
+		asked := func() []string {
+			s.accountPeers.devicesMu.Lock()
+			defer s.accountPeers.devicesMu.Unlock()
+			return s.accountPeers.deviceAsked["dev"]
+		}
+
+		// when / then
+		s.deviceAsked("dev", []string{"s1"})
+		assert.Equal(t, []string{"s1"}, asked())
+		s.deviceAsked("dev", []string{"s2", "s1"})
+		assert.Equal(t, []string{"s1", "s2"}, asked())
+		s.deviceAsked("stranger", []string{"s1"})
+		s.accountPeers.devicesMu.Lock()
+		_, recorded := s.accountPeers.deviceAsked["stranger"]
+		s.accountPeers.devicesMu.Unlock()
+		assert.False(t, recorded, "nothing is kept for a peer that is not a connected device")
+	})
+}
+
+type noDevices struct{}
+
+func (noDevices) ConnectedDevices() []peer.Peer { return nil }
 
 // dialingPeerService records LAN addresses and serves direct dials.
 type dialingPeerService struct {

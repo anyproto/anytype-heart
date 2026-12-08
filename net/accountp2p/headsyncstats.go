@@ -49,6 +49,8 @@ type headSyncEntry struct {
 	// device; a round of a single request found the space hashes equal.
 	initiated       int64
 	initiatedNoDiff int64
+	initiatedFailed int64
+	updated         time.Time
 	initiatedRPCs   int64
 	initiatedSent   int64
 	initiatedRecv   int64
@@ -70,12 +72,18 @@ type HeadSyncStat struct {
 	SpaceId string `json:"spaceId"`
 	PeerId  string `json:"peerId"`
 
-	InitiatedRounds        int64 `json:"initiatedRounds"`
-	InitiatedNoDifference  int64 `json:"initiatedNoDifference"`
+	InitiatedRounds       int64 `json:"initiatedRounds"`
+	InitiatedNoDifference int64 `json:"initiatedNoDifference"`
+	// InitiatedFailed counts the rounds in which a diff request failed;
+	// they are neither "no difference" nor a completed diff
+	InitiatedFailed        int64 `json:"initiatedFailed"`
 	InitiatedRPCs          int64 `json:"initiatedRpcs"`
 	InitiatedBytesSent     int64 `json:"initiatedBytesSent"`
 	InitiatedBytesReceived int64 `json:"initiatedBytesReceived"`
-	TreesSynced            int64 `json:"treesSynced"`
+	// TreesHandedToSync counts the trees the rounds handed to tree sync. The
+	// sync queue merges a tree that is already waiting, and a request can
+	// still fail, so this is an upper bound of the trees synced.
+	TreesHandedToSync int64 `json:"treesHandedToSync"`
 
 	ReceivedRounds        int64 `json:"receivedRounds"`
 	ReceivedNoDifference  int64 `json:"receivedNoDifference"`
@@ -133,16 +141,43 @@ func (h *HeadSyncStats) entryLocked(spaceId, peerId string) *headSyncEntry {
 	key := headSyncKey{spaceId, peerId}
 	e, ok := h.entries[key]
 	if !ok {
+		if len(h.entries) >= maxHeadSyncEntries {
+			h.evictOldestLocked()
+		}
 		e = &headSyncEntry{}
 		h.entries[key] = e
 	}
+	e.updated = h.now()
 	h.dirty = true
 	return e
 }
 
+// maxHeadSyncEntries bounds the space and device pairs kept: a debug
+// counter must not grow with every device and space a long session sees.
+const maxHeadSyncEntries = 512
+
+// evictOldestLocked drops the pair that was counted longest ago.
+func (h *HeadSyncStats) evictOldestLocked() {
+	var (
+		oldestKey headSyncKey
+		oldest    time.Time
+		found     bool
+	)
+	for key, e := range h.entries {
+		if !found || e.updated.Before(oldest) {
+			oldestKey, oldest, found = key, e.updated, true
+		}
+	}
+	if found {
+		delete(h.entries, oldestKey)
+	}
+}
+
 // Initiated records one diff round this device ran against a device: rpcs is
-// the number of diff requests, sent and received their payload bytes.
-func (h *HeadSyncStats) Initiated(spaceId, peerId string, rpcs int, sent, received int64) {
+// the number of diff requests, failed how many of them failed, sent and
+// received their payload bytes. A round of a single request that was answered
+// found the space hashes equal; a round with a failed request found nothing.
+func (h *HeadSyncStats) Initiated(spaceId, peerId string, rpcs, failed int, sent, received int64) {
 	if h == nil || rpcs == 0 {
 		return
 	}
@@ -150,7 +185,10 @@ func (h *HeadSyncStats) Initiated(spaceId, peerId string, rpcs int, sent, receiv
 	defer h.mu.Unlock()
 	e := h.entryLocked(spaceId, peerId)
 	e.initiated++
-	if rpcs == 1 {
+	switch {
+	case failed > 0:
+		e.initiatedFailed++
+	case rpcs == 1:
 		e.initiatedNoDiff++
 	}
 	e.initiatedRPCs += int64(rpcs)
@@ -158,8 +196,8 @@ func (h *HeadSyncStats) Initiated(spaceId, peerId string, rpcs int, sent, receiv
 	e.initiatedRecv += received
 }
 
-// TreesSynced records the trees an initiated round went on to sync.
-func (h *HeadSyncStats) TreesSynced(spaceId, peerId string, trees int) {
+// TreesHandedToSync records the trees an initiated round handed to tree sync.
+func (h *HeadSyncStats) TreesHandedToSync(spaceId, peerId string, trees int) {
 	if h == nil || trees == 0 {
 		return
 	}
@@ -197,8 +235,9 @@ func (h *HeadSyncStats) Received(spaceId, peerId string, wholeRange bool, receiv
 }
 
 func (h *HeadSyncStats) snapshot() []HeadSyncStat {
+	// copied under the lock, sorted outside it: the lock is on the path of
+	// every head-sync request
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	out := make([]HeadSyncStat, 0, len(h.entries))
 	for key, e := range h.entries {
 		out = append(out, HeadSyncStat{
@@ -206,10 +245,11 @@ func (h *HeadSyncStats) snapshot() []HeadSyncStat {
 			PeerId:                 key.peerId,
 			InitiatedRounds:        e.initiated,
 			InitiatedNoDifference:  e.initiatedNoDiff,
+			InitiatedFailed:        e.initiatedFailed,
 			InitiatedRPCs:          e.initiatedRPCs,
 			InitiatedBytesSent:     e.initiatedSent,
 			InitiatedBytesReceived: e.initiatedRecv,
-			TreesSynced:            e.treesSynced,
+			TreesHandedToSync:      e.treesSynced,
 			ReceivedRounds:         e.received,
 			ReceivedNoDifference:   e.receivedNoDiff,
 			ReceivedRPCs:           e.receivedRPCs,
@@ -217,6 +257,7 @@ func (h *HeadSyncStats) snapshot() []HeadSyncStat {
 			ReceivedBytesReceived:  e.receivedRecv,
 		})
 	}
+	h.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].SpaceId != out[j].SpaceId {
 			return out[i].SpaceId < out[j].SpaceId
@@ -247,7 +288,8 @@ func (h *HeadSyncStats) logSummary() {
 		total.InitiatedNoDifference += r.InitiatedNoDifference
 		total.InitiatedBytesSent += r.InitiatedBytesSent
 		total.InitiatedBytesReceived += r.InitiatedBytesReceived
-		total.TreesSynced += r.TreesSynced
+		total.InitiatedFailed += r.InitiatedFailed
+		total.TreesHandedToSync += r.TreesHandedToSync
 		total.ReceivedRounds += r.ReceivedRounds
 		total.ReceivedNoDifference += r.ReceivedNoDifference
 		total.ReceivedBytesSent += r.ReceivedBytesSent
@@ -259,7 +301,8 @@ func (h *HeadSyncStats) logSummary() {
 		zap.Int64("initiatedNoDifference", total.InitiatedNoDifference),
 		zap.Int64("initiatedBytesSent", total.InitiatedBytesSent),
 		zap.Int64("initiatedBytesReceived", total.InitiatedBytesReceived),
-		zap.Int64("treesSynced", total.TreesSynced),
+		zap.Int64("initiatedFailed", total.InitiatedFailed),
+		zap.Int64("treesHandedToSync", total.TreesHandedToSync),
 		zap.Int64("receivedRounds", total.ReceivedRounds),
 		zap.Int64("receivedNoDifference", total.ReceivedNoDifference),
 		zap.Int64("receivedBytesSent", total.ReceivedBytesSent),

@@ -11,6 +11,7 @@ package accountp2p
 import (
 	"context"
 	"fmt"
+	"net"
 	"runtime"
 	"slices"
 	"sync"
@@ -22,9 +23,11 @@ import (
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerobserver"
-	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
+	"github.com/anyproto/any-sync/net/rpc"
+	"github.com/anyproto/any-sync/net/rpc/server"
 	"github.com/anyproto/any-sync/net/transport"
+	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
@@ -44,8 +47,11 @@ var (
 	bindRetryMax = time.Minute
 )
 
-// withdrawTimeout bounds the last publish of a device that opted out.
-const withdrawTimeout = 10 * time.Second
+// withdrawTimeout bounds the publish that takes a device that opted out from
+// the record. It is longer than one relay request may take, so a relay that
+// does not answer the lookup cannot use up the time for the publish to the
+// ones that did.
+const withdrawTimeout = 25 * time.Second
 
 // DeviceObserver hears about the iroh connections to own devices. The
 // callbacks run without any lock of the service held.
@@ -53,12 +59,20 @@ type DeviceObserver interface {
 	// DeviceConnected reports a live connection, dialed or accepted. It is
 	// called again when a new connection replaces the one reported before.
 	DeviceConnected(p peer.Peer)
-	// DeviceDisconnected reports that no iroh connection to the device is left.
-	DeviceDisconnected(peerId string)
+	// DeviceDisconnected reports that this connection closed. It names the
+	// connection, not the device: by the time it runs a newer connection to
+	// the same device may be live and reported, and what an observer keeps
+	// for that one must not be dropped with the old one.
+	DeviceDisconnected(p peer.Peer)
 }
 
 type peerDialer interface {
 	Dial(ctx context.Context, peerId string) (peer.Peer, error)
+}
+
+type peerServer interface {
+	ServeConn(ctx context.Context, conn net.Conn) (err error)
+	DrpcConfig() rpc.Config
 }
 
 type peerPool interface {
@@ -91,10 +105,15 @@ type Service struct {
 	book      *AddrBook
 	layer     *accountLayer
 	pool      peerPool
-	dialer    peerDialer
-	stats     debugstat.StatService
-	self      string
-	mobile    bool
+	// dialer replaces the checked transport in tests; nil otherwise
+	dialer   peerDialer
+	server   peerServer
+	observer peerobserver.Notifier
+	// nodeIds reports whether a peer id is one of the network's nodes
+	nodeIds func(peerId string) bool
+	stats   debugstat.StatService
+	self    string
+	mobile  bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -110,6 +129,9 @@ type Service struct {
 	foreground      bool
 	backgroundSince time.Time
 	reopen          bool
+	// withdrawPending: the device opted out and its entry is not taken out
+	// of the record yet
+	withdrawPending bool
 	observers       []DeviceObserver
 	// accountReady: the account is usable on this device (see AccountReady)
 	accountReady atomic.Bool
@@ -146,7 +168,13 @@ func (s *Service) Init(a *app.App) error {
 		return nil
 	}
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
-	s.dialer = a.MustComponent(peerservice.CName).(peerservice.PeerService)
+	s.server = a.MustComponent(server.CName).(server.DRPCServer)
+	s.observer = peerobserver.FromApp(a)
+	nodes := a.MustComponent(nodeconf.CName).(nodeconf.NodeConf)
+	s.nodeIds = func(peerId string) bool {
+		_, isNode := nodes.PeerAddresses(peerId)
+		return isNode
+	}
 	keys := app.MustComponent[accountservice.Service](a).Account()
 	s.self = keys.PeerId
 	var err error
@@ -224,9 +252,20 @@ func (s *Service) Enabled() bool {
 // SetEnabled persists the preference first and applies it at once, without a
 // restart.
 func (s *Service) SetEnabled(enabled bool) error {
+	if enabled && s.conf.GlobalP2PConfigError() != nil {
+		// The network's block is unusable and was only tolerated because
+		// this device had opted out. Clearing the opt-out would change
+		// nothing now and fail the next start.
+		return fmt.Errorf("set global p2p preference: %w", s.conf.GlobalP2PConfigError())
+	}
 	if err := s.conf.SetGlobalP2POptOut(!enabled); err != nil {
 		return fmt.Errorf("set global p2p preference: %w", err)
 	}
+	s.mu.Lock()
+	// the entry is withdrawn whether or not the endpoint is open right now
+	// (a mobile app in the background has closed it already)
+	s.withdrawPending = !enabled && s.cfg.Enabled
+	s.mu.Unlock()
 	s.wakeLifecycle()
 	return nil
 }
@@ -255,7 +294,7 @@ func (s *Service) StateChange(state int) {
 			// The process may have been suspended before the grace timer
 			// fired: the endpoint then looks open, with dead sockets under
 			// it. A long background always gets a fresh endpoint.
-			if time.Since(s.backgroundSince) >= backgroundGrace {
+			if sinceWithSleep(s.backgroundSince) >= backgroundGrace {
 				s.reopen = true
 			}
 		}
@@ -284,10 +323,20 @@ func (s *Service) wantOpen(now time.Time) (want, reopen bool) {
 	if s.closed || optedOut {
 		return false, false
 	}
-	if s.mobile && !s.foreground && now.Sub(s.backgroundSince) >= backgroundGrace {
+	if s.mobile && !s.foreground && sinceWithSleep(s.backgroundSince) >= backgroundGrace {
 		return false, false
 	}
 	return true, reopen
+}
+
+// sinceWithSleep is the time since t, counting the time the device slept. Go's
+// monotonic clock stands still during sleep on iOS and Android, so a phone
+// that slept for an hour would look like it was in the background for a
+// moment; the wall clock counts the sleep. The larger of the two is taken, so
+// a wall clock set back does not shorten the interval.
+func sinceWithSleep(t time.Time) time.Duration {
+	now := time.Now()
+	return max(now.Sub(t), now.Round(0).Sub(t.Round(0)))
 }
 
 // lifecycle is the only goroutine that opens and closes the endpoint. It
@@ -300,8 +349,9 @@ func (s *Service) lifecycle() {
 	for {
 		want, reopen := s.wantOpen(time.Now())
 		if s.session != nil && (!want || reopen) {
-			s.closeSession(!want && s.conf.GlobalP2POptedOut())
+			s.closeSession()
 		}
+		s.withdrawIfPending()
 		retry = nil
 		if s.session == nil && want {
 			if err := s.openSession(); err != nil {
@@ -315,7 +365,7 @@ func (s *Service) lifecycle() {
 		select {
 		case <-s.ctx.Done():
 			if s.session != nil {
-				s.closeSession(false)
+				s.closeSession()
 			}
 			return
 		case <-s.kick:
@@ -358,22 +408,38 @@ func (s *Service) openSession() error {
 	return nil
 }
 
+// withdrawIfPending takes this device's entry out of the account record after
+// an opt-out. It needs no endpoint, only the relays, and runs with no session:
+// the record cycle and this are the layer's only users, one at a time. A
+// withdrawal that fails stays pending and is tried again at the next wake-up.
+func (s *Service) withdrawIfPending() {
+	s.mu.Lock()
+	pending := s.withdrawPending && s.session == nil && !s.closed
+	s.mu.Unlock()
+	if !pending || !s.conf.GlobalP2POptedOut() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, withdrawTimeout)
+	err := s.layer.withdrawOnce(ctx)
+	cancel()
+	s.layer.client.Close()
+	if err != nil {
+		log.Info("own account record entry not withdrawn", zap.Error(err))
+		return
+	}
+	s.mu.Lock()
+	s.withdrawPending = false
+	s.mu.Unlock()
+}
+
 // closeSession stops the record cycle and the connector, then closes the
-// endpoint with every connection on it. withdraw publishes the record once
-// more without this device's entry (a device that opted out). No lock is held
-// while anything here closes.
-func (s *Service) closeSession(withdraw bool) {
+// endpoint with every connection on it. No lock is held while anything here
+// closes.
+func (s *Service) closeSession() {
 	ss := s.session
 	s.session = nil
 	ss.cancel()
 	ss.wg.Wait()
-	if withdraw {
-		ctx, cancel := context.WithTimeout(s.ctx, withdrawTimeout)
-		if err := s.layer.withdrawOnce(ctx); err != nil {
-			log.Info("own account record entry not withdrawn", zap.Error(err))
-		}
-		cancel()
-	}
 	s.mu.Lock()
 	s.opened = false
 	live := make([]peer.Peer, 0, len(s.live))

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,6 +31,19 @@ const (
 	accountRefreshAfter = 30 * time.Minute
 	accountRetry        = time.Minute
 )
+
+// withdrawnRelay marks the entry of a device that took itself out of the
+// record (it opted out). The entry stays, as a tombstone: a sibling merges
+// the relays' records with the one it cached, and an entry that is merely
+// absent would come back from that cache. The tombstone is the device's
+// newest entry, so it wins every merge until it expires like any other entry.
+// It is a well-formed relay URL that no network lists, so no device, of this
+// or an earlier version, builds a ticket from it.
+const withdrawnRelay = "https://withdrawn.invalid"
+
+// errSequenceExhausted: a relay holds a packet with the largest timestamp
+// there is, so no newer one can be published.
+var errSequenceExhausted = errors.New("account record: packet timestamp cannot advance")
 
 type relayClient interface {
 	ResolveAll(context.Context, account.PublicKey, func(*account.SignedPacket)) []account.RelayResult
@@ -168,6 +182,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	var (
 		earlyMu      sync.Mutex
 		earlyDevices []account.Device
+		// exposeMu applies the snapshots in the order they were merged: two
+		// relays answering together must not leave the smaller one installed
+		exposeMu sync.Mutex
 	)
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
@@ -179,6 +196,8 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		if err != nil {
 			return
 		}
+		exposeMu.Lock()
+		defer exposeMu.Unlock()
 		earlyMu.Lock()
 		earlyDevices = append(earlyDevices, rec.Devices...)
 		merged := a.merge(earlyDevices, now)
@@ -232,7 +251,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	}
 	a.mu.Unlock()
 	if a.withdraw {
+		// the tombstone replaces every entry of this device
 		devices = slices.DeleteFunc(devices, func(d account.Device) bool { return d.PeerId == a.self })
+		devices = append(devices, account.Device{PeerId: a.self, Relay: withdrawnRelay, LastSeen: now})
 	}
 	merged := a.merge(devices, now)
 	a.expose(merged, now)
@@ -266,6 +287,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	}
 	// The codec may further trim to the packet-size limit. Compare each
 	// relay against the record that can actually be published.
+	if latest == math.MaxUint64 {
+		return errSequenceExhausted
+	}
 	packet, err := account.SealAt(a.keys, merged, latest+1)
 	if err != nil {
 		return fmt.Errorf("seal account record: %w", err)
@@ -277,10 +301,6 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	repair := false
 	for i, rec := range records {
 		if !writable[i] {
-			continue
-		}
-		if a.withdraw && rec.Version == 0 {
-			// nothing of ours there to take back
 			continue
 		}
 		if rec.Version == 0 || !slices.Equal(a.merge(rec.Devices, now).Devices, target.Devices) {
@@ -329,7 +349,7 @@ func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Re
 			d.LastSeen = now
 		}
 		prev, ok := fresh[d.PeerId]
-		if !ok || d.LastSeen.After(prev.LastSeen) || (d.LastSeen.Equal(prev.LastSeen) && d.Relay < prev.Relay) {
+		if !ok || d.LastSeen.After(prev.LastSeen) || (d.LastSeen.Equal(prev.LastSeen) && preferOnTie(d.Relay, prev.Relay)) {
 			fresh[d.PeerId] = d
 		}
 	}
@@ -347,6 +367,16 @@ func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Re
 		out = out[:account.MaxDevices]
 	}
 	return account.Record{Version: account.RecordVersion, Devices: out}
+}
+
+// preferOnTie orders two entries of one device stamped in the same second: a
+// withdrawal wins, so a sibling's cached entry of that second cannot undo it;
+// otherwise the smaller relay, so every device merges the same way.
+func preferOnTie(relay, over string) bool {
+	if (relay == withdrawnRelay) != (over == withdrawnRelay) {
+		return relay == withdrawnRelay
+	}
+	return relay < over
 }
 
 // expose hands the dialable siblings to the service. merge sorts newest

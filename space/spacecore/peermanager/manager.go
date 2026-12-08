@@ -130,6 +130,10 @@ type clientPeerManager struct {
 	// devices hinted for the space. One of them is served per round, and
 	// only while no node is (see devices.go).
 	devicePeers []peer.Peer
+	// deviceRound picks the device of the round; deviceRoundAt is when it
+	// last moved (see advanceDeviceRoundLocked)
+	deviceRound   uint64
+	deviceRoundAt time.Time
 	// nodeLookupRunning keeps one node lookup in flight at a time: a fetch that
 	// finds it set runs only the local pass. nodeLookupDone receives a signal
 	// after each lookup, so the manage loop re-arms its cadence from the verdict.
@@ -294,6 +298,11 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 	}
 	if dropped := len(n.responsiblePeers) - len(peers); dropped > 0 && n.p != nil {
 		n.p.stats.closedPeersFiltered.Add(int64(dropped))
+	}
+	if counted {
+		// a head-sync round, or another reader of the responsible peers:
+		// broadcasts follow the round, they do not advance it
+		n.advanceDeviceRoundLocked(n.now())
 	}
 	if device := n.deviceOfRoundLocked(n.now()); device != nil {
 		if counted && n.p != nil && n.p.headSyncStats != nil {

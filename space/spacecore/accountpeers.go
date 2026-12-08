@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
@@ -59,14 +60,26 @@ type accountPeers struct {
 	// devices holds what each own device connected over iroh confirmed to
 	// hold (see devicepeers.go)
 	devices map[string][]string
+	// deviceConn is the connection each device's hints belong to, and
+	// devicesMu makes "is this still the device's connection" and the write
+	// to the peer store one step: an old connection's disconnect must not
+	// drop the hints of the one that replaced it, and a probe that finishes
+	// late must not put a closed connection's hints back.
+	deviceConn map[string]peer.Peer
+	devicesMu  sync.Mutex
+	// deviceAsked is what each device last asked about and we hold. A
+	// change says the device's own space list changed, and it is probed.
+	deviceAsked map[string][]string
 }
 
 func newAccountPeers() *accountPeers {
 	return &accountPeers{
-		proven:   map[string]struct{}{},
-		outbound: map[string][]string{},
-		inbound:  map[string][]string{},
-		devices:  map[string][]string{},
+		proven:      map[string]struct{}{},
+		outbound:    map[string][]string{},
+		inbound:     map[string][]string{},
+		devices:     map[string][]string{},
+		deviceConn:  map[string]peer.Peer{},
+		deviceAsked: map[string][]string{},
 	}
 }
 
@@ -149,7 +162,7 @@ func (s *service) refreshProvenPeers(loading ...string) {
 		s.peerStore.UpdateLocalPeer(e.peerId, s.provenListLocked(e.confirmed, tech.id, pending))
 	}
 	for _, e := range devices {
-		s.peerStore.UpdateDevicePeer(e.peerId, union(e.confirmed, pending))
+		s.republishDevicePeer(e.peerId, pending)
 	}
 }
 

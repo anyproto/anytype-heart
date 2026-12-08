@@ -72,7 +72,7 @@ func (p *provider) DeviceConnected(device peer.Peer) {
 
 // DeviceDisconnected implements accountp2p.DeviceObserver. The peer store
 // drops the device and reports it; nothing more to do here.
-func (p *provider) DeviceDisconnected(string) {}
+func (p *provider) DeviceDisconnected(peer.Peer) {}
 
 // headSyncRPC is the diff request of a head-sync round.
 const headSyncRPC = "/spacesync.SpaceSync/HeadSync"
@@ -138,8 +138,24 @@ func (n *clientPeerManager) deviceOfRoundLocked(now time.Time) peer.Peer {
 	if len(live) == 0 {
 		return nil
 	}
-	slot := now.Unix() / int64(deviceSlot/time.Second)
-	return live[int(slot%int64(len(live)))]
+	return live[int(n.deviceRound%uint64(len(live)))]
+}
+
+// advanceDeviceRoundLocked moves on to the next device for a new head-sync
+// round. The round is a counter, not the clock: a device that holds its
+// connection open and never answers costs a round its whole deadline, and a
+// deadline that is a multiple of the slot would land on the same device every
+// time. The counter still moves at most once per deviceSlot, so the reads of
+// one round (the diff, its keep-alive, the broadcasts) see one device.
+func (n *clientPeerManager) advanceDeviceRoundLocked(now time.Time) {
+	if n.deviceRoundAt.IsZero() {
+		n.deviceRoundAt = now
+		return
+	}
+	if now.Sub(n.deviceRoundAt) >= deviceSlot {
+		n.deviceRound++
+		n.deviceRoundAt = now
+	}
 }
 
 // pushToSubscribedDevices sends a head update to the devices that subscribed
@@ -180,8 +196,17 @@ func (n *clientPeerManager) pushToSubscribedDevices(ctx context.Context, msg drp
 	if len(ids) == 0 {
 		return
 	}
-	if err := n.streamPool.SendById(ctx, msg, ids...); err != nil {
-		log.Debug("push to subscribed devices", zap.String("spaceId", n.spaceId), zap.Error(err))
+	n.sendToEach(ctx, msg, ids, "push to subscribed devices")
+}
+
+// sendToEach sends msg on the existing stream of every peer. The stream
+// pool's SendById stops at the first peer it could write to, so it is called
+// once per peer.
+func (n *clientPeerManager) sendToEach(ctx context.Context, msg drpc.Message, peerIds []string, what string) {
+	for _, id := range peerIds {
+		if err := n.streamPool.SendById(ctx, msg, id); err != nil {
+			log.Debug(what, zap.String("spaceId", n.spaceId), zap.String("peerId", id), zap.Error(err))
+		}
 	}
 }
 
@@ -201,9 +226,33 @@ func (n *clientPeerManager) unsubscribeFromDevices(devices []peer.Peer) {
 	if len(ids) == 0 {
 		return
 	}
-	if err := n.streamPool.SendById(n.ctx, n.unsubscribeMessage, ids...); err != nil {
-		log.Debug("unsubscribe from devices", zap.String("spaceId", n.spaceId), zap.Error(err))
+	n.sendToEach(n.ctx, n.unsubscribeMessage, ids, "unsubscribe from devices")
+}
+
+// SpacesWithoutNode keeps the spaces whose manager serves no node connection
+// right now. A space without a manager here is kept: nothing says it has one.
+func (p *provider) SpacesWithoutNode(spaceIds []string) []string {
+	served := map[string]struct{}{}
+	p.mu.Lock()
+	managers := make([]*clientPeerManager, 0, len(p.managers))
+	for m := range p.managers {
+		managers = append(managers, m)
 	}
+	p.mu.Unlock()
+	for _, m := range managers {
+		m.Lock()
+		if m.nodeServedLocked() {
+			served[m.spaceId] = struct{}{}
+		}
+		m.Unlock()
+	}
+	out := make([]string, 0, len(spaceIds))
+	for _, id := range spaceIds {
+		if _, ok := served[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func newSubscriptionMessage(spaceId string, action spacesyncproto.SpaceSubscriptionAction) (drpc.Message, error) {
@@ -240,14 +289,14 @@ func (c *countedPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
 		c.Peer.ReleaseDrpcConn(ctx, conn)
 		return
 	}
-	c.stats.Initiated(c.spaceId, c.Id(), counted.rpcs, counted.sent, counted.received)
+	c.stats.Initiated(c.spaceId, c.Id(), counted.rpcs, counted.failed, counted.sent, counted.received)
 	c.Peer.ReleaseDrpcConn(ctx, counted.Conn)
 }
 
 // ObserveTreesSynced is called by the tree syncer with the trees a round
-// went on to sync.
+// handed to tree sync.
 func (c *countedPeer) ObserveTreesSynced(trees int) {
-	c.stats.TreesSynced(c.spaceId, c.Id(), trees)
+	c.stats.TreesHandedToSync(c.spaceId, c.Id(), trees)
 }
 
 // countedConn counts the head-sync requests on one sub-connection. A
@@ -255,6 +304,7 @@ func (c *countedPeer) ObserveTreesSynced(trees int) {
 type countedConn struct {
 	drpc.Conn
 	rpcs     int
+	failed   int
 	sent     int64
 	received int64
 }
@@ -269,6 +319,9 @@ func (c *countedConn) Invoke(ctx context.Context, rpc string, enc drpc.Encoding,
 		return err
 	}
 	c.rpcs++
+	if err != nil {
+		c.failed++
+	}
 	if m, ok := in.(sizedMessage); ok {
 		c.sent += int64(m.SizeVT())
 	}

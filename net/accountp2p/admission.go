@@ -37,6 +37,17 @@ type unknownBudget struct {
 	denied   map[string]time.Time
 }
 
+// isDenied reports whether the peer id is barred after a failed identity
+// check. It holds for every id, also one the account record names: a record
+// entry does not vouch for whoever answers at it.
+func (b *unknownBudget) isDenied(now time.Time, peerId string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	until, ok := b.denied[peerId]
+	return ok && now.Before(until)
+}
+
 // allow admits one attempt by an unknown peer id.
 func (b *unknownBudget) allow(now time.Time, peerId string) bool {
 	b.mu.Lock()
@@ -85,7 +96,14 @@ func (b *unknownBudget) pruneLocked(now time.Time) {
 	}
 	for id, at := range b.inflight {
 		if now.Sub(at) >= unknownInflightTTL {
+			// No verdict came: the transport turned the handshake down
+			// before the filter saw it (bad credentials), or it hung. Either
+			// way the id did not prove the account.
 			delete(b.inflight, id)
+			if b.denied == nil {
+				b.denied = map[string]time.Time{}
+			}
+			b.denied[id] = at.Add(unknownInflightTTL + unknownDenyFor)
 		}
 	}
 	for id, until := range b.denied {

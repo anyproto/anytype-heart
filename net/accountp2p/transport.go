@@ -16,6 +16,7 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/tmc/go-iroh/endpointticket"
+	"github.com/tmc/go-iroh/netaddr"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 )
@@ -37,6 +38,7 @@ type globalConfig interface {
 	GlobalP2PConfig() config.GlobalP2P
 	GlobalP2POptedOut() bool
 	SetGlobalP2POptOut(optOut bool) error
+	GlobalP2PConfigError() error
 	GetNodeConf() nodeconf.Configuration
 	GetRepoPath() string
 }
@@ -175,11 +177,14 @@ func (t *Transport) validateTicket(ticket string) error {
 		return errUnconfiguredRelay
 	}
 	addr, err := endpointticket.Decode(ticket)
-	if err != nil || len(addr.IPAddrs()) != 0 || len(addr.RelayURLs()) == 0 {
+	if err != nil || addr.IsEmpty() {
 		return errUnconfiguredRelay
 	}
-	for _, relay := range addr.RelayURLs() {
-		if !t.cfg.AllowsRelay(relay.String()) {
+	// relay-only: an IP address or a custom transport address has no place
+	// in a ticket built from the account record
+	for _, transportAddr := range addr.Addrs() {
+		relay, ok := transportAddr.(netaddr.RelayAddr)
+		if !ok || !t.cfg.AllowsRelay(relay.URL.String()) {
 			return errUnconfiguredRelay
 		}
 	}

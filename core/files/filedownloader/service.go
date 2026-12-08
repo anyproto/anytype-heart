@@ -294,7 +294,7 @@ func (s *service) DeviceConnected(peer.Peer) {
 }
 
 // DeviceDisconnected implements accountp2p.DeviceObserver.
-func (s *service) DeviceDisconnected(string) {}
+func (s *service) DeviceDisconnected(peer.Peer) {}
 
 func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int) error {
 	return s.downloadToLocalStore(ctx, spaceId, fileCid, blocksLimit, false)

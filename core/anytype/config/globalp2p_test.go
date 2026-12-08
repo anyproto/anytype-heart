@@ -175,6 +175,43 @@ func TestGlobalP2POptOut(t *testing.T) {
 		assert.False(t, c.GlobalP2PConfig().Enabled)
 		assert.Equal(t, "custom", c.GetNodeConf().NetworkId)
 	})
+	t.Run("a block that does not even parse does not stop a device that opted out", func(t *testing.T) {
+		// given: a type error in the block, and valid nodes around it
+		malformed := "networkId: custom\np2p:\n  global:\n    enabled: true\n    relayUrls: 42\n"
+		dir := t.TempDir()
+		first := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PDisabled)
+		require.NoError(t, first.initFromFileAndEnv(dir))
+		c := newCustomNetworkConfig(t, malformed, pb.RpcAccount_GlobalP2PUseSaved)
+
+		// when
+		err := c.initFromFileAndEnv(dir)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, "custom", c.GetNodeConf().NetworkId)
+		assert.False(t, c.GlobalP2PConfig().Enabled)
+		assert.Error(t, c.GlobalP2PConfigError())
+
+		// and it stops a device that would use it
+		other := newCustomNetworkConfig(t, malformed, pb.RpcAccount_GlobalP2PUseSaved)
+		require.ErrorIs(t, other.initFromFileAndEnv(t.TempDir()), ErrNetworkFileFailedToRead)
+	})
+	t.Run("asking to enable an unusable block fails and keeps the saved opt-out", func(t *testing.T) {
+		// given
+		dir := t.TempDir()
+		first := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PDisabled)
+		require.NoError(t, first.initFromFileAndEnv(dir))
+		c := newCustomNetworkConfig(t, invalidGlobalNetwork, pb.RpcAccount_GlobalP2PEnabled)
+
+		// when
+		err := c.initFromFileAndEnv(dir)
+
+		// then
+		require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+		again := newCustomNetworkConfig(t, invalidGlobalNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+		require.NoError(t, again.initFromFileAndEnv(dir))
+		assert.True(t, again.GlobalP2POptedOut())
+	})
 	t.Run("an unknown preference is refused", func(t *testing.T) {
 		// given
 		c := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccountGlobalP2PPreference(7))

@@ -33,6 +33,9 @@ const deviceProbeRetryMax = time.Minute
 // connection is retried: at a cold start the connection can be up before the
 // remote's space service answers.
 func (s *service) DeviceConnected(p peer.Peer) {
+	s.accountPeers.devicesMu.Lock()
+	s.accountPeers.deviceConn[p.Id()] = p
+	s.accountPeers.devicesMu.Unlock()
 	go func() {
 		delay := time.Second
 		for !s.probeDevice(s.componentCtx, p) {
@@ -51,12 +54,20 @@ func (s *service) DeviceConnected(p peer.Peer) {
 	}()
 }
 
-// DeviceDisconnected implements accountp2p.DeviceObserver.
-func (s *service) DeviceDisconnected(peerId string) {
+// DeviceDisconnected implements accountp2p.DeviceObserver. The device's hints
+// go only if p is still the connection they belong to.
+func (s *service) DeviceDisconnected(p peer.Peer) {
+	s.accountPeers.devicesMu.Lock()
+	defer s.accountPeers.devicesMu.Unlock()
+	if s.accountPeers.deviceConn[p.Id()] != p {
+		return
+	}
+	delete(s.accountPeers.deviceConn, p.Id())
+	delete(s.accountPeers.deviceAsked, p.Id())
 	s.accountPeers.mu.Lock()
-	delete(s.accountPeers.devices, peerId)
+	delete(s.accountPeers.devices, p.Id())
 	s.accountPeers.mu.Unlock()
-	s.peerStore.RemoveDevicePeer(peerId)
+	s.peerStore.RemoveDevicePeer(p.Id())
 }
 
 // probeDevice asks one connected device which of our spaces it holds and
@@ -78,18 +89,68 @@ func (s *service) probeDevice(ctx context.Context, p peer.Peer) bool {
 		log.Debug("device probe failed", zap.String("peerId", p.Id()), zap.Error(err))
 		return false
 	}
-	if p.IsClosed() {
-		return true
-	}
-	s.publishDevicePeer(p.Id(), shared)
+	s.publishDevicePeer(p, shared)
 	return true
 }
 
-func (s *service) publishDevicePeer(peerId string, confirmed []string) {
+// publishDevicePeer publishes what a device confirmed over connection p. A
+// result for a connection that is no longer the device's is dropped.
+func (s *service) publishDevicePeer(p peer.Peer, confirmed []string) {
+	pending := s.pendingSpaceIds()
+	s.accountPeers.devicesMu.Lock()
+	defer s.accountPeers.devicesMu.Unlock()
+	if s.accountPeers.deviceConn[p.Id()] != p || p.IsClosed() {
+		return
+	}
 	s.accountPeers.mu.Lock()
-	s.accountPeers.devices[peerId] = slices.Clone(confirmed)
+	s.accountPeers.devices[p.Id()] = slices.Clone(confirmed)
 	s.accountPeers.mu.Unlock()
-	s.peerStore.UpdateDevicePeer(peerId, union(confirmed, s.pendingSpaceIds()))
+	s.peerStore.UpdateDevicePeer(p.Id(), union(confirmed, pending))
+}
+
+// republishDevicePeer publishes a connected device's list again after the
+// spaces this device lacks changed.
+func (s *service) republishDevicePeer(peerId string, pending []string) {
+	s.accountPeers.devicesMu.Lock()
+	defer s.accountPeers.devicesMu.Unlock()
+	if _, connected := s.accountPeers.deviceConn[peerId]; !connected {
+		return
+	}
+	s.accountPeers.mu.Lock()
+	confirmed, ok := s.accountPeers.devices[peerId]
+	s.accountPeers.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.peerStore.UpdateDevicePeer(peerId, union(confirmed, pending))
+}
+
+// deviceAsked is called when an own device probed us over iroh. Its probe
+// tells it what we hold and tells us nothing: the request carries no
+// LocalServer and is not recorded. But a device asks about the spaces it
+// holds, so a change in what it asked about (and we hold) means it got or
+// lost a space, and it is probed back. Without this a device that receives a
+// space after the first probe would stay unknown for that space here. An
+// unchanged request starts nothing, so two devices do not probe each other in
+// a loop.
+func (s *service) deviceAsked(peerId string, shared []string) {
+	if s.devices == nil {
+		return
+	}
+	asked := slices.Clone(shared)
+	slices.Sort(asked)
+	s.accountPeers.devicesMu.Lock()
+	p, connected := s.accountPeers.deviceConn[peerId]
+	before, known := s.accountPeers.deviceAsked[peerId]
+	changed := !known || !slices.Equal(before, asked)
+	if connected && changed {
+		s.accountPeers.deviceAsked[peerId] = asked
+	}
+	s.accountPeers.devicesMu.Unlock()
+	if !connected || !changed {
+		return
+	}
+	go s.probeDevice(s.componentCtx, p)
 }
 
 // probeConnectedDevices is the device part of a re-exchange round: our space
@@ -104,4 +165,34 @@ func (s *service) probeConnectedDevices() {
 		}
 		s.probeDevice(s.componentCtx, p)
 	}
+}
+
+// nodeStates is the part of the peer manager provider that knows which spaces
+// have a node connection served right now.
+type nodeStates interface {
+	SpacesWithoutNode(spaceIds []string) []string
+}
+
+// spacesWithoutNode keeps the spaces that have no node connection served.
+func (s *service) spacesWithoutNode(spaceIds []string) []string {
+	states, ok := s.poolManager.(nodeStates)
+	if !ok {
+		return spaceIds
+	}
+	return states.SpacesWithoutNode(spaceIds)
+}
+
+// openedOf keeps the space ids that are open on this device.
+func (s *service) openedOf(spaceIds []string) []string {
+	if len(spaceIds) == 0 {
+		return nil
+	}
+	opened := s.getOpenedSpaceIds()
+	out := make([]string, 0, min(len(spaceIds), len(opened)))
+	for _, id := range opened {
+		if slices.Contains(spaceIds, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }

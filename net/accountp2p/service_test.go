@@ -1,6 +1,7 @@
 package accountp2p
 
 import (
+	"fmt"
 	"context"
 	"errors"
 	"net/http/httptest"
@@ -165,6 +166,7 @@ type fakeConf struct {
 	mu       sync.Mutex
 	optedOut bool
 	cfg      config.GlobalP2P
+	cfgErr   error
 }
 
 func (c *fakeConf) GlobalP2PConfig() config.GlobalP2P { return c.cfg }
@@ -179,6 +181,7 @@ func (c *fakeConf) SetGlobalP2POptOut(optOut bool) error {
 	c.optedOut = optOut
 	return nil
 }
+func (c *fakeConf) GlobalP2PConfigError() error { return c.cfgErr }
 func (c *fakeConf) GetNodeConf() nodeconf.Configuration {
 	return nodeconf.Configuration{NetworkId: "test"}
 }
@@ -216,9 +219,9 @@ func (d *deviceEvents) DeviceConnected(p peer.Peer) {
 	d.mu.Unlock()
 }
 
-func (d *deviceEvents) DeviceDisconnected(peerId string) {
+func (d *deviceEvents) DeviceDisconnected(p peer.Peer) {
 	d.mu.Lock()
-	d.disconnected = append(d.disconnected, peerId)
+	d.disconnected = append(d.disconnected, p.Id())
 	d.mu.Unlock()
 }
 
@@ -272,6 +275,8 @@ func newFixture(t *testing.T, self string) *fixture {
 	s.layer.ready = s.accountReady.Load
 	book.setOnChange(s.peerAddrChanged)
 	s.AddObserver(fx.events)
+	// the account is ready on this device, unless a test says otherwise
+	s.accountReady.Store(true)
 	fx.dialer.dial = func(context.Context, string) (peer.Peer, error) { return nil, errors.New("unreachable") }
 	t.Cleanup(func() { require.NoError(t, s.Close(context.Background())) })
 	return fx
@@ -363,9 +368,9 @@ func TestConnectorDial(t *testing.T) {
 		fx.dialer.dial = func(context.Context, string) (peer.Peer, error) { return dialed, nil }
 
 		// when
-		id, _ := fx.nextDial(time.Now())
+		id, ticket, _ := fx.nextDial(time.Now())
 		require.Equal(t, "a-device", id)
-		go fx.dial(fx.ctx, id)
+		go fx.dial(fx.ctx, id, ticket)
 
 		// then
 		require.Eventually(t, func() bool { _, ok := fx.ConnectedDevice("a-device"); return ok }, 2*time.Second, 5*time.Millisecond)
@@ -388,8 +393,8 @@ func TestConnectorDial(t *testing.T) {
 		}
 
 		// when
-		id, _ := fx.nextDial(time.Now())
-		fx.dial(fx.ctx, id)
+		id, ticket, _ := fx.nextDial(time.Now())
+		fx.dial(fx.ctx, id, ticket)
 
 		// then
 		live, ok := fx.ConnectedDevice("a-device")
@@ -411,8 +416,8 @@ func TestConnectorDial(t *testing.T) {
 		}
 
 		// when
-		id, _ := fx.nextDial(time.Now())
-		fx.dial(fx.ctx, id)
+		id, ticket, _ := fx.nextDial(time.Now())
+		fx.dial(fx.ctx, id, ticket)
 
 		// then
 		_, ok := fx.ConnectedDevice("a-device")
@@ -426,11 +431,11 @@ func TestConnectorDial(t *testing.T) {
 		fx.know("z-device")
 
 		// when
-		id, _ := fx.nextDial(time.Now())
-		fx.dial(fx.ctx, id)
+		id, ticket, _ := fx.nextDial(time.Now())
+		fx.dial(fx.ctx, id, ticket)
 		first := fx.retryOf("z-device")
-		none, wait := fx.nextDial(time.Now())
-		fx.dialFailed(fx.ctx, "z-device", 0, errors.New("unreachable"))
+		none, _, wait := fx.nextDial(time.Now())
+		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, errors.New("unreachable"))
 		second := fx.retryOf("z-device")
 
 		// then
@@ -456,7 +461,7 @@ func TestConnectorDial(t *testing.T) {
 				fx.endpoints.relayUp.Store(tc.relayUp)
 
 				// when
-				fx.dialFailed(fx.ctx, "z-device", 0, tc.err)
+				fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, tc.err)
 
 				// then
 				got := fx.retryOf("z-device")
@@ -473,7 +478,7 @@ func TestConnectorDial(t *testing.T) {
 		fx.endpoints.relayUp.Store(false)
 
 		// when
-		id, _ := fx.nextDial(time.Now())
+		id, _, _ := fx.nextDial(time.Now())
 
 		// then
 		assert.Empty(t, id)
@@ -488,7 +493,7 @@ func TestConnectorDial(t *testing.T) {
 			fx.mu.Lock()
 			generation := fx.generation
 			fx.mu.Unlock()
-			fx.dialFailed(fx.ctx, "z-device", generation, errors.New("unreachable"))
+			fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", generation, errors.New("unreachable"))
 			require.Equal(t, backoffMin, fx.retryOf("z-device").delay)
 		}
 
@@ -516,7 +521,7 @@ func TestConnectorDial(t *testing.T) {
 		fx.connectivityChanged(true)
 
 		// when: the dial started on generation 0
-		fx.dialFailed(fx.ctx, "z-device", 0, errors.New("unreachable"))
+		fx.dialFailed(fx.ctx, "z-device", "ticket-z-device", 0, errors.New("unreachable"))
 
 		// then
 		assert.Equal(t, retry{}, fx.retryOf("z-device"))
@@ -530,7 +535,7 @@ func TestConnectorDial(t *testing.T) {
 		fx.book.SetLANActive("z-device", true)
 
 		// when
-		id, _ := fx.nextDial(time.Now())
+		id, _, _ := fx.nextDial(time.Now())
 
 		// then
 		assert.Empty(t, id)
@@ -777,6 +782,7 @@ func TestAccountReady(t *testing.T) {
 	fx := newFixture(t, "m-self")
 
 	// when / then
+	fx.accountReady.Store(false)
 	assert.False(t, fx.layer.ready(), "a device publishes nothing before its account is ready")
 	fx.AccountReady()
 	fx.AccountReady()
@@ -830,7 +836,7 @@ func TestHeadSyncStats(t *testing.T) {
 		InitiatedRPCs:          4,
 		InitiatedBytesSent:     40,
 		InitiatedBytesReceived: 400,
-		TreesSynced:            3,
+		TreesHandedToSync:      3,
 		ReceivedRounds:         3,
 		ReceivedNoDifference:   1,
 		ReceivedRPCs:           5,
@@ -839,10 +845,10 @@ func TestHeadSyncStats(t *testing.T) {
 	}}
 
 	// when
-	stats.Initiated("space", "device", 1, 10, 100)
-	stats.Initiated("space", "device", 3, 30, 300)
-	stats.Initiated("space", "device", 0, 0, 0)
-	stats.TreesSynced("space", "device", 3)
+	stats.Initiated("space", "device", 1, 0, 10, 100)
+	stats.Initiated("space", "device", 3, 0, 30, 300)
+	stats.Initiated("space", "device", 0, 0, 0, 0)
+	stats.TreesHandedToSync("space", "device", 3)
 	clock := time.Now()
 	stats.now = func() time.Time { return clock }
 	// a round without a difference: the hash check alone
@@ -859,4 +865,35 @@ func TestHeadSyncStats(t *testing.T) {
 
 	// then
 	assert.Equal(t, want, got)
+}
+
+func TestHeadSyncStatsFailedRoundsAndBound(t *testing.T) {
+	t.Run("a round with a failed request is not a round without a difference", func(t *testing.T) {
+		// given
+		stats := NewHeadSyncStats()
+		want := []HeadSyncStat{{SpaceId: "space", PeerId: "device", InitiatedRounds: 1, InitiatedFailed: 1, InitiatedRPCs: 1, InitiatedBytesSent: 10}}
+
+		// when: the hash check itself failed
+		stats.Initiated("space", "device", 1, 1, 10, 0)
+
+		// then
+		assert.Equal(t, want, stats.snapshot())
+	})
+	t.Run("the pairs kept are bounded, the oldest goes first", func(t *testing.T) {
+		// given
+		stats := NewHeadSyncStats()
+		clock := time.Now()
+		stats.now = func() time.Time { return clock }
+
+		// when
+		for i := range maxHeadSyncEntries + 10 {
+			clock = clock.Add(time.Second)
+			stats.Initiated("space", fmt.Sprintf("device-%04d", i), 1, 0, 1, 1)
+		}
+		got := stats.snapshot()
+
+		// then
+		require.Len(t, got, maxHeadSyncEntries)
+		assert.Equal(t, "device-0010", got[0].PeerId)
+	})
 }

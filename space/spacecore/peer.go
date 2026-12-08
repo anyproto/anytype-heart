@@ -186,6 +186,10 @@ func (s *service) spaceExchangeV2(ctx context.Context, unaryPeer peer.Peer, peer
 	if err != nil {
 		return nil, fmt.Errorf("space exchange v2: %w", err)
 	}
+	// a reply cannot prove more spaces than were asked about
+	if len(resp.SpaceTokens) > len(tokens) {
+		return nil, fmt.Errorf("space exchange v2: %d proofs for %d tokens", len(resp.SpaceTokens), len(tokens))
+	}
 	return matchProofs(allIds, keys, resp.SpaceTokens, nonce, selfPeerId, peerId), nil
 }
 

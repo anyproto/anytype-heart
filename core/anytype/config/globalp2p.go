@@ -69,13 +69,30 @@ func (c *Config) readNetwork() (networkConfig, error) {
 			return n, errors.Join(ErrNetworkFileFailedToRead, err)
 		}
 	}
-	if err := yaml.Unmarshal(data, &n); err != nil {
+	// The nodes and the p2p.global block are decoded apart: a block that
+	// does not even parse must not take the node configuration with it, or a
+	// device that opted out could not open its account.
+	if err := yaml.Unmarshal(data, &n.Configuration); err != nil {
 		return n, errors.Join(ErrNetworkFileFailedToRead, err)
+	}
+	var block struct {
+		P2P struct {
+			Global GlobalP2P `yaml:"global"`
+		} `yaml:"p2p"`
+	}
+	if err := yaml.Unmarshal(data, &block); err != nil {
+		n.globalErr = errors.Join(ErrNetworkFileFailedToRead, fmt.Errorf("p2p.global: %w", err))
+	} else {
+		n.P2P.Global = block.P2P.Global
 	}
 	if id := c.NetworkId(); !c.DisableNetworkIdCheck && id != "" && id != n.NetworkId {
 		return n, fmt.Errorf("%w: %s != %s", ErrNetworkIdMismatch, id, n.NetworkId)
 	}
 	n.P2P.Global.allowLoopbackHTTP = c.loopbackTestRelays
+	if n.globalErr != nil {
+		n.P2P.Global = GlobalP2P{}
+		return n, nil
+	}
 	if err := n.P2P.Global.validate(); err != nil {
 		// The caller decides: a device that opted out must still start
 		n.globalErr = errors.Join(ErrNetworkFileFailedToRead, fmt.Errorf("p2p.global: %w", err))
@@ -143,6 +160,15 @@ func validateGlobalP2PPreference(p pb.RpcAccountGlobalP2PPreference) error {
 // file of its own: config.json is rewritten from scratch when it is found
 // corrupted, which would silently clear a flag kept there.
 const globalP2POptOutFile = "globalp2p.off"
+
+// GlobalP2PConfigError is why the network's p2p.global block was rejected,
+// nil when it is usable or absent. A device that opted out starts with a
+// rejected block; it cannot opt back in while the block stays rejected.
+func (c *Config) GlobalP2PConfigError() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.globalP2PErr
+}
 
 // GlobalP2POptedOut reports whether this device opted out of global P2P.
 func (c *Config) GlobalP2POptedOut() bool {
@@ -219,18 +245,24 @@ func (c *Config) initGlobalP2P(repoPath string, network networkConfig) error {
 	if err != nil {
 		log.Errorf("global p2p stays off: %v", err)
 	}
-	if req := c.RequestedGlobalP2P; req != pb.RpcAccount_GlobalP2PUseSaved {
-		optOut = req == pb.RpcAccount_GlobalP2PDisabled
+	requested := c.RequestedGlobalP2P != pb.RpcAccount_GlobalP2PUseSaved
+	if requested {
+		optOut = c.RequestedGlobalP2P == pb.RpcAccount_GlobalP2PDisabled
+	}
+	// checked before anything is written: a request to enable an unusable
+	// block must not clear a saved opt-out on its way to failing
+	if network.globalErr != nil && !optOut {
+		return network.globalErr
+	}
+	if requested {
 		if err = writeGlobalP2POptOut(c.globalP2POptOutPath, optOut); err != nil {
 			return fmt.Errorf("persist global p2p preference: %w", err)
 		}
 	}
 	c.globalP2POptOut = optOut
 	c.globalP2P = network.P2P.Global
+	c.globalP2PErr = network.globalErr
 	if network.globalErr != nil {
-		if !optOut {
-			return network.globalErr
-		}
 		log.Warnf("ignoring the network's p2p.global block, this device opted out: %v", network.globalErr)
 	}
 	return nil

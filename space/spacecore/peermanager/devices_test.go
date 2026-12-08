@@ -207,6 +207,44 @@ func TestDevicePeersInResponsiblePeers(t *testing.T) {
 		// then
 		assert.Equal(t, want, got)
 	})
+	t.Run("a round that used up its deadline moves on by one device", func(t *testing.T) {
+		// given: three devices; the first holds its connection and never
+		// answers, so its round takes the whole minute, three slots
+		f := newDeviceFixture(t)
+		f.connect("a")
+		f.connect("b")
+		f.connect("c")
+		f.cm.fetchDevicePeers()
+		want := [][]string{{"a"}, {"b"}, {"c"}}
+
+		// when
+		var got [][]string
+		got = append(got, f.served(t))
+		f.clock = f.clock.Add(3 * deviceSlot)
+		got = append(got, f.served(t))
+		f.clock = f.clock.Add(3 * deviceSlot)
+		got = append(got, f.served(t))
+
+		// then: not the same device again
+		assert.Equal(t, want, got)
+	})
+	t.Run("a broadcast follows the round and does not advance it", func(t *testing.T) {
+		// given
+		f := newDeviceFixture(t)
+		f.connect("a")
+		f.connect("b")
+		f.cm.fetchDevicePeers()
+		require.Equal(t, []string{"a"}, f.served(t))
+		f.clock = f.clock.Add(deviceSlot)
+
+		// when
+		peers, err := f.cm.responsible(context.Background(), false)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a"}, peerIds(peers))
+		assert.Equal(t, []string{"b"}, f.served(t))
+	})
 	t.Run("a device that is not hinted for the space is not served", func(t *testing.T) {
 		// given
 		f := newDeviceFixture(t)
@@ -320,7 +358,8 @@ func TestHeadUpdatesToDevices(t *testing.T) {
 		f.cm.setNodePeer(newTestPeer("node"))
 		f.streams.byId = nil
 		f.streams.subscribers = []string{"lan", "subscribed", "other-subscribed", "subscribed"}
-		want := []sentById{{msg: headUpdate, ids: []string{"subscribed", "other-subscribed"}}}
+		// one call per device: SendById stops at the first peer it wrote to
+		want := []sentById{{msg: headUpdate, ids: []string{"subscribed"}}, {msg: headUpdate, ids: []string{"other-subscribed"}}}
 
 		// when
 		require.NoError(t, f.cm.BroadcastMessage(context.Background(), headUpdate))
@@ -345,12 +384,13 @@ func TestHeadUpdatesToDevices(t *testing.T) {
 		assert.Equal(t, [][]string{{"node"}}, f.streams.sent)
 		assert.Empty(t, f.streams.byId)
 	})
-	t.Run("the devices are unsubscribed when the node comes back", func(t *testing.T) {
+	t.Run("every device is unsubscribed when the node comes back", func(t *testing.T) {
 		// given
 		f := newDeviceFixture(t)
 		f.connect("device")
+		f.connect("other")
 		f.cm.fetchDevicePeers()
-		want := []sentById{{msg: f.cm.unsubscribeMessage, ids: []string{"device"}}}
+		want := []sentById{{msg: f.cm.unsubscribeMessage, ids: []string{"device"}}, {msg: f.cm.unsubscribeMessage, ids: []string{"other"}}}
 
 		// when: the node arrives, then a later lookup confirms it
 		node := newTestPeer("node")
@@ -418,7 +458,7 @@ func TestHeadSyncIsCounted(t *testing.T) {
 			InitiatedRPCs:          4,
 			InitiatedBytesSent:     int64(4 * request.SizeVT()),
 			InitiatedBytesReceived: int64(4 * response.SizeVT()),
-			TreesSynced:            5,
+			TreesHandedToSync:      5,
 		}}
 
 		// when: a round of one request, then a round of three that syncs
@@ -438,18 +478,18 @@ func TestHeadSyncIsCounted(t *testing.T) {
 		assert.Equal(t, want, stats.ProvideStat())
 		assert.Equal(t, []drpc.Conn{inner, inner}, device.released, "the connection itself is released, not the counter")
 	})
-	t.Run("a failed request counts what was sent only", func(t *testing.T) {
+	t.Run("a failed request counts what was sent and is no round without a difference", func(t *testing.T) {
 		// given
 		stats := accountp2p.NewHeadSyncStats()
 		device := &connPeer{testPeer: newTestPeer("device"), conn: headSyncConn{fail: fmt.Errorf("closed")}}
 		counted := &countedPeer{Peer: device, spaceId: deviceSpace, stats: stats}
 		want := []accountp2p.HeadSyncStat{{
-			SpaceId:               deviceSpace,
-			PeerId:                "device",
-			InitiatedRounds:       1,
-			InitiatedNoDifference: 1,
-			InitiatedRPCs:         1,
-			InitiatedBytesSent:    int64(request.SizeVT()),
+			SpaceId:            deviceSpace,
+			PeerId:             "device",
+			InitiatedRounds:    1,
+			InitiatedFailed:    1,
+			InitiatedRPCs:      1,
+			InitiatedBytesSent: int64(request.SizeVT()),
 		}}
 
 		// when
@@ -461,4 +501,21 @@ func TestHeadSyncIsCounted(t *testing.T) {
 		// then
 		assert.Equal(t, want, stats.ProvideStat())
 	})
+}
+
+func TestSpacesWithoutNode(t *testing.T) {
+	// given: one space with a node served, one whose node is gone, one this
+	// provider has no manager for
+	withNode := newDeviceFixture(t)
+	withNode.cm.spaceId = "with-node"
+	withNode.cm.setNodePeer(newTestPeer("node"))
+	withoutNode := newFixtureManager(t, "without-node")
+	p := &provider{managers: map[*clientPeerManager]struct{}{withNode.cm: {}, withoutNode.cm: {}}}
+	want := []string{"without-node", "unknown"}
+
+	// when
+	got := p.SpacesWithoutNode([]string{"with-node", "without-node", "unknown"})
+
+	// then
+	assert.Equal(t, want, got)
 }
