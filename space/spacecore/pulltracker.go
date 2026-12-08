@@ -13,21 +13,27 @@ import (
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 )
 
-// pullTracker remembers, per space, what the last node asked for it
+// pullTracker remembers what the last node asked for the tracked space
 // answered. A pull returns only the error of the last peer it tried, and that
 // peer can be a LAN peer or an own device: "this space is missing" is
 // authoritative only from a node responsible for the space, and the tracker
 // is how the caller can tell.
+//
+// One space is tracked, the Tech Space: its answer is the only one anybody
+// asks for, and the ids of failed pulls are remote input (a sibling's head
+// sync for a space this device lacks starts a load), so keeping one entry per
+// id would grow for the whole session.
 type pullTracker struct {
 	next    commonspace.PullObserver
 	nodeIds func(spaceId string) []string
+	tracked func() string
 
 	mu          sync.Mutex
-	nodeMissing map[string]bool
+	nodeMissing bool
 }
 
-func newPullTracker(next commonspace.PullObserver, nodeIds func(spaceId string) []string) *pullTracker {
-	return &pullTracker{next: next, nodeIds: nodeIds, nodeMissing: map[string]bool{}}
+func newPullTracker(next commonspace.PullObserver, nodeIds func(spaceId string) []string, tracked func() string) *pullTracker {
+	return &pullTracker{next: next, nodeIds: nodeIds, tracked: tracked}
 }
 
 func (t *pullTracker) ObservePullEvent(ev commonspace.PullEvent) {
@@ -40,26 +46,32 @@ func (t *pullTracker) ObservePullEvent(ev commonspace.PullEvent) {
 }
 
 func (t *pullTracker) record(ev commonspace.PullEvent) {
+	if ev.SpaceId == "" || ev.SpaceId != t.tracked() {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if ev.Err == nil {
 		// the space was pulled: it exists
-		delete(t.nodeMissing, ev.SpaceId)
+		t.nodeMissing = false
 		return
 	}
 	if !slices.Contains(t.nodeIds(ev.SpaceId), ev.PeerId) {
 		// a LAN peer or a device: its answer says what it holds, no more
 		return
 	}
-	t.nodeMissing[ev.SpaceId] = errors.Is(rpcerr.Unwrap(ev.Err), spacesyncproto.ErrSpaceMissing)
+	t.nodeMissing = errors.Is(rpcerr.Unwrap(ev.Err), spacesyncproto.ErrSpaceMissing)
 }
 
 // nodeAnsweredMissing reports whether the last answer of a node responsible
-// for the space was that the space does not exist.
+// for the tracked space was that the space does not exist.
 func (t *pullTracker) nodeAnsweredMissing(spaceId string) bool {
+	if spaceId == "" || spaceId != t.tracked() {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.nodeMissing[spaceId]
+	return t.nodeMissing
 }
 
 // NodeAnsweredSpaceMissing implements SpaceCoreService.

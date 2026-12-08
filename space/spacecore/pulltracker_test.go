@@ -19,7 +19,7 @@ func TestPullTracker(t *testing.T) {
 	}
 	newTracker := func() (*pullTracker, *recordedPulls) {
 		next := &recordedPulls{}
-		return newPullTracker(next, func(string) []string { return []string{"node"} }), next
+		return newPullTracker(next, func(string) []string { return []string{"node"} }, func() string { return "tech" }), next
 	}
 
 	t.Run("a device or a LAN peer saying the space is missing is no node's answer", func(t *testing.T) {
@@ -67,5 +67,20 @@ func TestPullTracker(t *testing.T) {
 
 		// then
 		assert.False(t, tracker.nodeAnsweredMissing("tech"))
+	})
+	t.Run("nothing is kept for the failed pulls of other spaces", func(t *testing.T) {
+		// given: a sibling's head sync named spaces this device lacks, and
+		// a node answered for each of them
+		tracker, next := newTracker()
+
+		// when
+		for _, spaceId := range []string{"s1", "s2", "s3"} {
+			tracker.ObservePullEvent(commonspace.PullEvent{Kind: commonspace.PullEventResult, SpaceId: spaceId, PeerId: "node", Err: spacesyncproto.ErrSpaceMissing})
+		}
+
+		// then
+		assert.False(t, tracker.nodeAnsweredMissing("s1"))
+		assert.False(t, tracker.nodeAnsweredMissing("tech"))
+		assert.Len(t, next.events, 3)
 	})
 }

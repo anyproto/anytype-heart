@@ -475,7 +475,29 @@ func (s *storageService) SpaceExists(id string) bool {
 	return true
 }
 
+// ErrUnexpectedSpaceId: a storage was about to be created for another space
+// than the one that was asked for.
+var ErrUnexpectedSpaceId = errors.New("space payload is for another space")
+
+type ctxExpectedSpaceIdKey struct{}
+
+// CtxWithExpectedSpaceId names the space a load is for. A storage created
+// under ctx must be that space's. A pull validates the header, the ACL and
+// the settings of the answer against each other, and never against the id
+// that was asked for: without this, a peer asked for one space could have
+// another one installed, the Tech Space included.
+func CtxWithExpectedSpaceId(ctx context.Context, spaceId string) context.Context {
+	return context.WithValue(ctx, ctxExpectedSpaceIdKey{}, spaceId)
+}
+
 func (s *storageService) CreateSpaceStorage(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) (spacestorage.SpaceStorage, error) {
+	if payload.SpaceHeaderWithId == nil {
+		return nil, fmt.Errorf("create space storage: %w", spacestorage.ErrIncorrectSpaceHeader)
+	}
+	// before anything is created or locked
+	if want, ok := ctx.Value(ctxExpectedSpaceIdKey{}).(string); ok && want != "" && payload.SpaceHeaderWithId.Id != want {
+		return nil, fmt.Errorf("create space storage: asked for %s, got %s: %w", want, payload.SpaceHeaderWithId.Id, ErrUnexpectedSpaceId)
+	}
 	if err := validateSpaceType(payload.SpaceHeaderWithId); err != nil {
 		return nil, err
 	}

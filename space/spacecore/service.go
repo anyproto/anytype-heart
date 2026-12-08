@@ -27,6 +27,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/server"
@@ -43,6 +44,7 @@ import (
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/anyproto/anytype-heart/space/spacecore/storage"
+	"github.com/anyproto/anytype-heart/space/spacecore/storage/anystorage"
 	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
@@ -119,8 +121,11 @@ type service struct {
 	headSyncStats *accountp2p.HeadSyncStats
 	poolManager   PoolManager
 	// held caches the spaces on disk for the asks of own devices (heldOf)
-	held          heldSpaces
-	discoveryKeys *discoveryKeySource
+	held heldSpaces
+	// probeDeviceExchange and beforeDevicePublish are seams for tests
+	probeDeviceExchange func(ctx context.Context, p peer.Peer, ids []string) ([]string, error)
+	beforeDevicePublish func()
+	discoveryKeys       *discoveryKeySource
 	// peerDiscoveryObserver is the recovery status tracker, when registered
 	peerDiscoveryObserver PeerDiscoveryObserver
 	// pullObserver is the same tracker, fed with SpacePull progress
@@ -191,7 +196,7 @@ func (s *service) Init(a *app.App) (err error) {
 	localDiscovery := a.MustComponent(localdiscovery.CName).(localdiscovery.LocalDiscovery)
 	localDiscovery.SetNotifier(s)
 	s.peerDiscoveryObserver = lookupPeerDiscoveryObserver(a)
-	s.pullTracker = newPullTracker(lookupPullObserver(a), s.nodeConf.NodeIds)
+	s.pullTracker = newPullTracker(lookupPullObserver(a), s.nodeConf.NodeIds, func() string { return s.techSpaceExchangeInfo().id })
 	s.pullObserver = s.pullTracker
 	s.exchangeFn = s.exchangeOutbound
 	s.reexchange = newReexchanger(reexchangeWindow, s.exchangeWithKnownPeers)
@@ -425,7 +430,8 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 		}
 		deps.AccountService = &customAccountService{acc}
 	}
-	cc, err := s.commonSpace.NewSpace(ctx, id, deps)
+	// a pull under this ctx may only store the space that was asked for
+	cc, err := s.commonSpace.NewSpace(anystorage.CtxWithExpectedSpaceId(ctx, id), id, deps)
 
 	if err != nil {
 		return

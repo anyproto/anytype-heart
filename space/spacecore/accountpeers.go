@@ -3,6 +3,7 @@ package spacecore
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/net/peer"
@@ -70,16 +71,23 @@ type accountPeers struct {
 	// deviceAsked is what each device last asked about and we hold. A
 	// change says the device's own space list changed, and it is probed.
 	deviceAsked map[string][]string
+	// deviceProbes holds the probe running for each device (devicesMu)
+	deviceProbes map[string]*deviceProbeState
+	// pendingGen counts the refreshes of the spaces this device lacks. What
+	// is published for a device includes that list, read outside devicesMu:
+	// it is published only if no refresh ran since it was read.
+	pendingGen atomic.Uint64
 }
 
 func newAccountPeers() *accountPeers {
 	return &accountPeers{
-		proven:      map[string]struct{}{},
-		outbound:    map[string][]string{},
-		inbound:     map[string][]string{},
-		devices:     map[string][]string{},
-		deviceConn:  map[string]peer.Peer{},
-		deviceAsked: map[string][]string{},
+		proven:       map[string]struct{}{},
+		outbound:     map[string][]string{},
+		inbound:      map[string][]string{},
+		devices:      map[string][]string{},
+		deviceConn:   map[string]peer.Peer{},
+		deviceAsked:  map[string][]string{},
+		deviceProbes: map[string]*deviceProbeState{},
 	}
 }
 
@@ -138,6 +146,10 @@ func (s *service) provenListLocked(confirmed []string, techId string, pending []
 // refreshProvenPeers republishes every proven peer's list. loading names a
 // space about to be pulled that the space service may not list yet.
 func (s *service) refreshProvenPeers(loading ...string) {
+	// before anything is read: a device publication that read the spaces
+	// this device lacks earlier reads them again, also when no device is
+	// published yet
+	gen := s.accountPeers.pendingGen.Add(1)
 	tech := s.techSpaceExchangeInfo()
 	s.accountPeers.mu.Lock()
 	type entry struct {
@@ -162,7 +174,7 @@ func (s *service) refreshProvenPeers(loading ...string) {
 		s.peerStore.UpdateLocalPeer(e.peerId, s.provenListLocked(e.confirmed, tech.id, pending))
 	}
 	for _, e := range devices {
-		s.republishDevicePeer(e.peerId, pending)
+		s.republishDevicePeer(e.peerId, pending, gen)
 	}
 }
 

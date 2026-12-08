@@ -134,6 +134,8 @@ type clientPeerManager struct {
 	// last moved (see advanceDeviceRoundLocked)
 	deviceRound   uint64
 	deviceRoundAt time.Time
+	// deviceServed: a device was handed out by this manager
+	deviceServed bool
 	// leaseAsked: the last ask round asked the devices for this space's
 	// head updates (no node was served), so one withdrawal is due when a
 	// node is served again. leaseAskWake makes the ask loop plan at once.
@@ -318,6 +320,7 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 		n.advanceDeviceRoundLocked(n.now())
 	}
 	if device := n.deviceOfRoundLocked(n.now()); device != nil {
+		n.deviceServed = true
 		if counted && n.p != nil && n.p.headSyncStats != nil {
 			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats}
 		}
@@ -756,6 +759,15 @@ func (n *clientPeerManager) KeepAlive(ctx context.Context) {
 func (n *clientPeerManager) Close(ctx context.Context) (err error) {
 	if n.p != nil {
 		n.p.unregisterManager(n)
+		if n.p.devices != nil {
+			n.Lock()
+			round, served := n.deviceRound, n.deviceServed
+			n.Unlock()
+			if served {
+				// the next manager of the space goes on with the next device
+				n.p.keepDeviceRound(n.spaceId, round)
+			}
+		}
 	}
 	n.ctxCancel()
 	n.peerToPeerStatus.UnregisterSpace(n.spaceId)

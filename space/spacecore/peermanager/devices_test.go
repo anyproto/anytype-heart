@@ -121,6 +121,7 @@ func newDeviceFixture(t *testing.T) *deviceFixture {
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cm.ctx = ctx
+	f.cm.ctxCancel = cancel
 	t.Cleanup(cancel)
 	return f
 }
@@ -466,5 +467,61 @@ func TestHeadSyncIsCounted(t *testing.T) {
 
 		// then
 		assert.Equal(t, want, stats.ProvideStat())
+	})
+}
+
+// A space that is not on this device is pulled with a peer manager made for
+// that one attempt. Every attempt asks the device of the manager's round, so
+// the round has to go on from one manager to the next.
+func TestSpacePullRotatesOverDevices(t *testing.T) {
+	// pullAttempt is what one stock pull does: make a manager, read its
+	// responsible peers once, close it
+	pullAttempt := func(t *testing.T, f *deviceFixture) []string {
+		pm, err := f.cm.p.NewPeerManager(context.Background(), deviceSpace)
+		require.NoError(t, err)
+		cm := pm.(*clientPeerManager)
+		ctx, cancel := context.WithCancel(context.Background())
+		cm.ctx, cm.ctxCancel = ctx, cancel
+		cm.watchingPeers = map[string]struct{}{}
+		cm.peerToPeerStatus = f.peerToPeerStatus
+		cm.timeNow = func() time.Time { return f.clock }
+		cm.fetchDevicePeers()
+		peers, err := cm.GetResponsiblePeers(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, cm.Close(context.Background()))
+		ids := make([]string, 0, len(peers))
+		for _, p := range peers {
+			ids = append(ids, p.Id())
+		}
+		return ids
+	}
+
+	t.Run("each attempt asks the next device, so the one that holds the space is reached", func(t *testing.T) {
+		// given: two connected devices; the first in order lacks the space
+		f := newDeviceFixture(t)
+		f.peerToPeerStatus.EXPECT().UnregisterSpace(deviceSpace)
+		f.connect("a-lacks-it")
+		f.connect("b-holds-it")
+		want := [][]string{{"a-lacks-it"}, {"b-holds-it"}, {"a-lacks-it"}}
+
+		// when: three attempts in a row, within one head-sync period
+		got := [][]string{pullAttempt(t, f), pullAttempt(t, f), pullAttempt(t, f)}
+
+		// then
+		assert.Equal(t, want, got)
+	})
+	t.Run("the rotation of other spaces is not touched, and the table is bounded", func(t *testing.T) {
+		// given
+		p := &provider{}
+
+		// when
+		p.keepDeviceRound("s1", 4)
+		for i := 0; i < maxDeviceRounds+10; i++ {
+			p.keepDeviceRound(fmt.Sprintf("space%d", i), 0)
+		}
+
+		// then
+		assert.LessOrEqual(t, len(p.deviceRounds), maxDeviceRounds)
+		assert.Zero(t, p.deviceRoundOf("never-pulled"))
 	})
 }

@@ -3,7 +3,9 @@ package spacecore
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/commonspace/clientspaceproto"
 	"github.com/anyproto/any-sync/net/peer"
@@ -183,7 +185,7 @@ func TestExchangeOverIroh(t *testing.T) {
 
 type noDevices struct{}
 
-func (noDevices) ConnectedDevices() []peer.Peer             { return nil }
+func (noDevices) ConnectedDevices() []peer.Peer            { return nil }
 func (noDevices) ConnectedDevice(string) (peer.Peer, bool) { return nil, false }
 
 // dialingPeerService records LAN addresses and serves direct dials.
@@ -354,4 +356,141 @@ func TestLANPresenceInAddrBook(t *testing.T) {
 		assert.True(t, book.HasLAN("mac"))
 		assert.Equal(t, want, f.installed("mac"))
 	})
+}
+
+// closablePeer is a device connection a test can close.
+type closablePeer struct {
+	peer.Peer
+	id     string
+	closed chan struct{}
+}
+
+func newClosablePeer(id string) *closablePeer {
+	return &closablePeer{id: id, closed: make(chan struct{})}
+}
+
+func (c *closablePeer) Id() string                 { return c.id }
+func (c *closablePeer) CloseChan() <-chan struct{} { return c.closed }
+func (c *closablePeer) IsClosed() bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestDeviceProbes(t *testing.T) {
+	shortRetry := func(t *testing.T) {
+		retryMin, retryMax := deviceProbeRetryMin, deviceProbeRetryMax
+		deviceProbeRetryMin, deviceProbeRetryMax = time.Millisecond, 2*time.Millisecond
+		t.Cleanup(func() { deviceProbeRetryMin, deviceProbeRetryMax = retryMin, retryMax })
+	}
+
+	t.Run("a probe that failed is repeated until the device answers", func(t *testing.T) {
+		// given: the device's reply times out once
+		shortRetry(t)
+		s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
+		s.devices = noDevices{}
+		s.componentCtx = context.Background()
+		dev := newClosablePeer("dev")
+		t.Cleanup(func() { close(dev.closed) })
+		answered := make(chan struct{})
+		calls := 0
+		s.probeDeviceExchange = func(context.Context, peer.Peer, []string) ([]string, error) {
+			calls++
+			if calls == 1 {
+				return nil, errors.New("timed out")
+			}
+			defer close(answered)
+			return []string{"s1"}, nil
+		}
+
+		// when: the device asked about a changed list, and is probed back
+		s.DeviceConnected(dev)
+
+		// then
+		select {
+		case <-answered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the failed probe was not repeated")
+		}
+		require.Eventually(t, func() bool { return len(s.peerStore.DevicePeerIds("s1")) == 1 }, 5*time.Second, time.Millisecond)
+	})
+	t.Run("probes of one connection never overlap, and requests during one make one more", func(t *testing.T) {
+		// given: the first probe is in flight
+		s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
+		s.devices = noDevices{}
+		s.componentCtx = context.Background()
+		dev := newClosablePeer("dev")
+		t.Cleanup(func() { close(dev.closed) })
+		started := make(chan int, 8)
+		release := make(chan struct{})
+		var mu sync.Mutex
+		running, maxRunning, calls := 0, 0, 0
+		s.probeDeviceExchange = func(context.Context, peer.Peer, []string) ([]string, error) {
+			mu.Lock()
+			calls++
+			call := calls
+			running++
+			maxRunning = max(maxRunning, running)
+			mu.Unlock()
+			started <- call
+			<-release
+			mu.Lock()
+			running--
+			mu.Unlock()
+			// the older answer names less than the newer one
+			if call == 1 {
+				return nil, nil
+			}
+			return []string{"s1"}, nil
+		}
+		s.DeviceConnected(dev)
+		require.Equal(t, 1, <-started)
+
+		// when: the device asks three more times while it runs
+		s.deviceAsked("dev", []string{"s1"})
+		s.deviceAsked("dev", []string{"s1", "s2"})
+		s.deviceAsked("dev", []string{"s2"})
+		release <- struct{}{}
+
+		// then: one more probe, after the first, and its answer stands
+		require.Equal(t, 2, <-started)
+		release <- struct{}{}
+		require.Eventually(t, func() bool {
+			s.accountPeers.devicesMu.Lock()
+			defer s.accountPeers.devicesMu.Unlock()
+			return len(s.accountPeers.deviceProbes) == 0
+		}, 5*time.Second, time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, 2, calls)
+		assert.Equal(t, 1, maxRunning)
+		assert.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s1"))
+	})
+}
+
+func TestDeviceIsNotHintedForASpacePulledDuringItsProbe(t *testing.T) {
+	// given: this device lacks s2 when the probe's answer comes in, so the
+	// device is a candidate to pull it from
+	s, views, _ := newAccountPeersService(t, []string{"s1", "s2"}, []string{"s1"})
+	dev := connectDevice(s, "dev")
+	once := false
+	s.beforeDevicePublish = func() {
+		if once {
+			return
+		}
+		once = true
+		// s2 arrives from another source before the answer is published
+		views.ids = []string{"s1"}
+		s.refreshProvenPeers()
+	}
+
+	// when: the device confirmed s1 only
+	s.publishDevicePeer(dev, []string{"s1"})
+
+	// then
+	assert.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s1"))
+	assert.Empty(t, s.peerStore.DevicePeerIds("s2"), "it never confirmed s2: head sync must not make it pull the space")
 }

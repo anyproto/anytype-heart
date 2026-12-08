@@ -200,6 +200,10 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 }
 
 func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePushRequest) (resp *spacesyncproto.SpacePushResponse, err error) {
+	// both are optional on the wire, and nothing recovers a panic here
+	if req.GetPayload() == nil || req.Payload.SpaceHeader == nil {
+		return nil, spacesyncproto.ErrUnexpected
+	}
 	description := commonspace.SpaceDescription{
 		SpaceHeader:          req.Payload.SpaceHeader,
 		AclId:                req.Payload.AclPayloadId,

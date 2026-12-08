@@ -72,6 +72,37 @@ func (p *provider) DeviceConnected(device peer.Peer) {
 // drops the device and reports it; nothing more to do here.
 func (p *provider) DeviceDisconnected(peer.Peer) {}
 
+// maxDeviceRounds bounds the spaces whose rotation is remembered. The ids
+// of spaces that failed to pull can come from a peer.
+const maxDeviceRounds = 1024
+
+// deviceRoundOf is where the rotation over the devices stands for a space.
+//
+// It outlives the manager. A space that is not on this device is pulled with
+// a manager made for that one attempt, which asks the device of its round
+// and is closed. A counter starting at zero in every one of them would ask
+// the same first device for ever, while the second one holds the space.
+func (p *provider) deviceRoundOf(spaceId string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.deviceRounds[spaceId]
+}
+
+// keepDeviceRound remembers where a closing manager's rotation stood, one
+// further: the next manager of the space starts with the next device.
+func (p *provider) keepDeviceRound(spaceId string, round uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.deviceRounds == nil {
+		p.deviceRounds = map[string]uint64{}
+	}
+	if _, known := p.deviceRounds[spaceId]; !known && len(p.deviceRounds) >= maxDeviceRounds {
+		// starting over costs a space at most one repeated device
+		clear(p.deviceRounds)
+	}
+	p.deviceRounds[spaceId] = round + 1
+}
+
 // headSyncRPC is the diff request of a head-sync round.
 const headSyncRPC = "/spacesync.SpaceSync/HeadSync"
 

@@ -65,6 +65,9 @@ type provider struct {
 	headSyncStats *accountp2p.HeadSyncStats
 	// leases holds the asks of own devices for head updates (leases.go)
 	leases *deviceLeases
+	// deviceRounds is where each space's rotation over the devices stands,
+	// kept across its managers (devices.go)
+	deviceRounds map[string]uint64
 
 	mu       sync.Mutex
 	managers map[*clientPeerManager]struct{}
@@ -234,6 +237,8 @@ func (p *provider) NewPeerManager(ctx context.Context, spaceId string) (peermana
 		p:         p,
 		spaceId:   spaceId,
 		peerStore: p.peerStore,
+		// a pull of the space gets a manager of its own every time
+		deviceRound: p.deviceRoundOf(spaceId),
 	}
 	return pm, nil
 }
