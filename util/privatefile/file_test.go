@@ -1,12 +1,11 @@
-package privatecache
+package privatefile
 
 import (
-	"os"
 	"testing"
 )
 
 func TestPrivateCacheRoundTrip(t *testing.T) {
-	f, err := Create(t.TempDir())
+	f, err := Create(t.TempDir(), ".account-devices-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17,7 +16,7 @@ func TestPrivateCacheRoundTrip(t *testing.T) {
 	if err = f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f, err = os.Open(name)
+	f, err = Open(name)
 	if err != nil {
 		t.Fatal(err)
 	}

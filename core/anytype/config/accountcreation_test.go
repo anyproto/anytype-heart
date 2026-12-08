@@ -124,6 +124,36 @@ func TestAccountCreationMarkerAuthorizesOnlyWhenValid(t *testing.T) {
 	})
 }
 
+func TestAccountCreationMarkerSomebodyElseCanWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes")
+	}
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	valid := []byte(`{"version":1,"accountId":"account"}`)
+	for name, tc := range map[string]struct {
+		mode os.FileMode
+		want bool
+	}{
+		"private":               {0600, true},
+		"readable by others":    {0644, true},
+		"writable by the group": {0660, false},
+		"writable by everybody": {0666, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// given: a marker as a restore may have left it
+			repo := t.TempDir()
+			c := New()
+			require.NoError(t, c.initFromFileAndEnv(repo))
+			path := filepath.Join(repo, accountCreationFile)
+			require.NoError(t, os.WriteFile(path, valid, 0600))
+			require.NoError(t, os.Chmod(path, tc.mode))
+
+			// when / then: what somebody else can write authorizes nothing
+			assert.Equal(t, tc.want, c.AccountCreationInProgress("account"))
+		})
+	}
+}
+
 func TestOptOutFileIsNotReadThroughALink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("needs symlinks")

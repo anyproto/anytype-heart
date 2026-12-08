@@ -18,7 +18,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
-	"github.com/anyproto/anytype-heart/net/accountp2p/internal/privatecache"
+	"github.com/anyproto/anytype-heart/util/privatefile"
 )
 
 const testRelay = "https://relay.example"
@@ -135,7 +135,7 @@ func TestDivergentDiscoveryAndCache(t *testing.T) {
 	require.NoError(t, err)
 	info, err := f.Stat()
 	require.NoError(t, err)
-	require.True(t, privatecache.IsPrivate(f, info))
+	require.True(t, privatefile.IsPrivate(f, info))
 	require.NoError(t, f.Close())
 	restored := testLayer(t, identity, dir, s2.URL, s1.URL)
 	require.Equal(t, a.cachePath, restored.cachePath)

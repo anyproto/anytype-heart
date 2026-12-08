@@ -23,7 +23,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
-	"github.com/anyproto/anytype-heart/net/accountp2p/internal/privatecache"
+	"github.com/anyproto/anytype-heart/util/privatefile"
 )
 
 const (
@@ -442,7 +442,7 @@ func (a *accountLayer) remember(p *account.SignedPacket, at time.Time) error {
 	if err != nil {
 		return fmt.Errorf("encode account record cache: %w", err)
 	}
-	f, err := privatecache.Create(filepath.Dir(a.cachePath))
+	f, err := privatefile.Create(filepath.Dir(a.cachePath), ".account-devices-")
 	if err != nil {
 		return fmt.Errorf("create account record cache: %w", err)
 	}
@@ -464,13 +464,15 @@ func (a *accountLayer) loadCache() {
 	if a.cachePath == "" {
 		return
 	}
-	f, err := os.Open(a.cachePath)
+	// without waiting and without following a link: the type is checked on
+	// the handle, and a FIFO at the path must not hold the worker
+	f, err := privatefile.Open(a.cachePath)
 	if err != nil {
 		return
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 || !privatecache.IsPrivate(f, info) {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 || !privatefile.IsPrivate(f, info) {
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 8193))

@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/anyproto/anytype-heart/util/privatefile"
 )
 
 // The marker files of the account repository (the global P2P opt-out, the
@@ -14,7 +16,9 @@ import (
 //   - to a private temporary file created exclusively next to the target,
 //     synced, then renamed over it: the target is replaced as a directory
 //     entry, never opened, so a link at its path is not followed and a
-//     half-written marker is never seen;
+//     half-written marker is never seen. Private means that only the user
+//     who runs the app can open it: mode 0600, and on Windows an owner-only
+//     DACL instead of the one inherited from the directory;
 //   - the directory is synced after a rename or a removal, so an acknowledged
 //     change survives a power loss where the filesystem allows it.
 
@@ -23,7 +27,7 @@ const maxMarkerSize = 4096
 
 func writeMarkerFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	tmp, err := privatefile.Create(dir, "."+filepath.Base(path)+".")
 	if err != nil {
 		return fmt.Errorf("create temporary marker: %w", err)
 	}
@@ -83,12 +87,23 @@ func markerEntryExists(path string) (bool, error) {
 	return true, nil
 }
 
-// readMarkerFile reads a marker that is a regular file of a sane size. A link
-// or anything else at the path is not read.
+// readMarkerFile reads a marker whose content authorizes something. Every
+// check is made on the handle that is then read, so nothing can be swapped
+// in between a check and the read: the marker must be a regular file of a
+// sane size, owned by the user who runs the app, that nobody else can write.
+// A link at the path is not followed, and a FIFO does not hold the open.
 func readMarkerFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	f, err := privatefile.Open(path)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		return nil, fmt.Errorf("open marker %s: %w", filepath.Base(path), err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat marker %s: %w", filepath.Base(path), err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("marker %s is not a regular file", filepath.Base(path))
@@ -96,10 +111,12 @@ func readMarkerFile(path string) ([]byte, error) {
 	if info.Size() > maxMarkerSize {
 		return nil, fmt.Errorf("marker %s is too large", filepath.Base(path))
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+	if !privatefile.IsOnlyUserWritable(f, info) {
+		return nil, fmt.Errorf("marker %s can be written by somebody else", filepath.Base(path))
 	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxMarkerSize))
+	data, err := io.ReadAll(io.LimitReader(f, maxMarkerSize))
+	if err != nil {
+		return nil, fmt.Errorf("read marker %s: %w", filepath.Base(path), err)
+	}
+	return data, nil
 }

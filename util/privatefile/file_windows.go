@@ -1,4 +1,4 @@
-package privatecache
+package privatefile
 
 import (
 	"crypto/rand"
@@ -9,8 +9,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Create the file with a protected, owner-only DACL before writing any data.
-func Create(dir string) (*os.File, error) {
+// Create makes a new file in dir with a protected, owner-only DACL before any
+// data is written. Its name starts with prefix.
+func Create(dir, prefix string) (*os.File, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, err
@@ -22,7 +23,7 @@ func Create(dir string) (*os.File, error) {
 	}
 	sa := windows.SecurityAttributes{SecurityDescriptor: sd}
 	sa.Length = uint32(unsafe.Sizeof(sa))
-	path := filepath.Join(dir, ".account-devices-"+rand.Text())
+	path := filepath.Join(dir, prefix+rand.Text())
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -56,4 +57,16 @@ func IsPrivate(f *os.File, _ os.FileInfo) bool {
 		return false
 	}
 	return owner.Equals((*windows.SID)(unsafe.Pointer(&ace.SidStart)))
+}
+
+// Open opens path for reading. Windows has no FIFO at a file path that an
+// open would wait on; the caller checks the type on the handle it got.
+func Open(path string) (*os.File, error) {
+	return os.Open(path)
+}
+
+// IsOnlyUserWritable reports whether the open file belongs to the current
+// user and nobody else can write it: the owner-only DACL Create sets.
+func IsOnlyUserWritable(f *os.File, info os.FileInfo) bool {
+	return IsPrivate(f, info)
 }
