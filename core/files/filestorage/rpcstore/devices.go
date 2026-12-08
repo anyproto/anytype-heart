@@ -14,9 +14,9 @@ import (
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/hashicorp/yamux"
-	"github.com/quic-go/quic-go"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
+	"github.com/quic-go/quic-go"
 )
 
 // deviceSource is the part of the own-device layer the store needs: the live
