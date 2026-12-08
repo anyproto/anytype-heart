@@ -1,0 +1,478 @@
+// Package accountp2p connects this account's own devices over iroh. The
+// devices find each other through the signed pkarr account record; a device
+// is admitted when the handshake proves the account's signing key.
+//
+// The connections live in any-sync's single pool, one per device: the
+// transport is registered under any-sync's iroh name, the address book gives
+// each device either its LAN addresses or its ticket, and the connector is the
+// only caller that dials iroh. See docs/AccountDeviceP2P.md.
+package accountp2p
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/anyproto/any-sync/accountservice"
+	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/debugstat"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerobserver"
+	"github.com/anyproto/any-sync/net/peerservice"
+	"github.com/anyproto/any-sync/net/pool"
+	"github.com/anyproto/any-sync/net/transport"
+	"go.uber.org/zap"
+
+	"github.com/anyproto/anytype-heart/core/anytype/config"
+	"github.com/anyproto/anytype-heart/core/domain"
+)
+
+const CName = "net.accountp2p"
+
+// Timings of the endpoint lifecycle; variables so tests can shorten them.
+var (
+	// backgroundGrace is how long a mobile app may stay in the background
+	// before the endpoint closes: a quick switch to another app and back
+	// keeps its connections.
+	backgroundGrace = 3 * time.Second
+	// bindRetryMin / bindRetryMax bound the backoff of a failed endpoint bind.
+	bindRetryMin = time.Second
+	bindRetryMax = time.Minute
+)
+
+// withdrawTimeout bounds the last publish of a device that opted out.
+const withdrawTimeout = 10 * time.Second
+
+// DeviceObserver hears about the iroh connections to own devices. The
+// callbacks run without any lock of the service held.
+type DeviceObserver interface {
+	// DeviceConnected reports a live connection, dialed or accepted. It is
+	// called again when a new connection replaces the one reported before.
+	DeviceConnected(p peer.Peer)
+	// DeviceDisconnected reports that no iroh connection to the device is left.
+	DeviceDisconnected(peerId string)
+}
+
+type peerDialer interface {
+	Dial(ctx context.Context, peerId string) (peer.Peer, error)
+}
+
+type peerPool interface {
+	Pick(ctx context.Context, id string) (peer.Peer, error)
+	AddPeer(ctx context.Context, p peer.Peer) error
+}
+
+type observerRegistry interface {
+	Add(o peerobserver.Observer)
+}
+
+type connectivityHooks interface {
+	RegisterConnectivityHook(hook func(online bool))
+}
+
+// deviceNetworkStateCName mirrors core/device.CName (import cycle).
+const deviceNetworkStateCName = "networkState"
+
+// session is one open endpoint with the goroutines that live on it.
+type session struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+type Service struct {
+	conf      globalConfig
+	cfg       config.GlobalP2P
+	transport *Transport
+	book      *AddrBook
+	layer     *accountLayer
+	pool      peerPool
+	dialer    peerDialer
+	stats     debugstat.StatService
+	self      string
+	mobile    bool
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	// kick wakes the lifecycle goroutine: the desired state may have changed
+	kick chan struct{}
+	// session is owned by the lifecycle goroutine
+	session *session
+
+	mu              sync.Mutex
+	closed          bool
+	opened          bool
+	foreground      bool
+	backgroundSince time.Time
+	reopen          bool
+	observers       []DeviceObserver
+
+	connectorState
+}
+
+// New returns the three components of the layer: the address book, the
+// transport and the service.
+func New() (*AddrBook, *Transport, *Service) {
+	book := NewAddrBook()
+	tr := newTransport()
+	s := &Service{
+		transport:      tr,
+		book:           book,
+		kick:           make(chan struct{}, 1),
+		foreground:     true,
+		mobile:         runtime.GOOS == "android" || runtime.GOOS == "ios",
+		connectorState: newConnectorState(),
+	}
+	tr.allowIncoming = s.allowIncoming
+	tr.allowHandshake = s.allowHandshake
+	return book, tr, s
+}
+
+func (s *Service) Name() string { return CName }
+
+func (s *Service) Init(a *app.App) error {
+	s.conf = app.MustComponent[globalConfig](a)
+	s.cfg = s.conf.GlobalP2PConfig()
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	if !s.cfg.Enabled {
+		// the network offers no global P2P: the preference is still stored
+		return nil
+	}
+	s.pool = a.MustComponent(pool.CName).(pool.Pool)
+	s.dialer = a.MustComponent(peerservice.CName).(peerservice.PeerService)
+	keys := app.MustComponent[accountservice.Service](a).Account()
+	s.self = keys.PeerId
+	var err error
+	s.layer, err = newAccountLayer(keys.SignKey, keys.PeerId, s.cfg, s.conf.GetNodeConf().NetworkId, s.conf.GetRepoPath(), s.transport.ticket, s.onDevices)
+	if err != nil {
+		return fmt.Errorf("init account layer: %w", err)
+	}
+	s.book.setOnChange(s.peerAddrChanged)
+	if registry, ok := a.Component(peerobserver.CName).(observerRegistry); ok {
+		registry.Add(s)
+	}
+	if nc, ok := a.Component(deviceNetworkStateCName).(connectivityHooks); ok {
+		nc.RegisterConnectivityHook(s.connectivityChanged)
+	}
+	if stats, err := app.GetComponent[debugstat.StatService](a); err == nil {
+		s.stats = stats
+		stats.AddProvider(s)
+	}
+	return nil
+}
+
+func (s *Service) Run(context.Context) error {
+	if !s.cfg.Enabled {
+		return nil
+	}
+	s.wg.Add(1)
+	go s.lifecycle()
+	return nil
+}
+
+func (s *Service) Close(context.Context) error {
+	if s.stats != nil {
+		s.stats.RemoveProvider(s)
+	}
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.wg.Wait()
+	if s.layer != nil {
+		s.layer.client.Close()
+	}
+	return nil
+}
+
+// AddObserver registers an observer. Call it at Init.
+func (s *Service) AddObserver(o DeviceObserver) {
+	s.mu.Lock()
+	s.observers = append(s.observers, o)
+	s.mu.Unlock()
+}
+
+// Enabled reports whether this device takes part in global P2P: the network
+// offers it and the device did not opt out. The endpoint may still be closed,
+// for example while a mobile app is in the background.
+func (s *Service) Enabled() bool {
+	return s.cfg.Enabled && !s.conf.GlobalP2POptedOut()
+}
+
+// SetEnabled persists the preference first and applies it at once, without a
+// restart.
+func (s *Service) SetEnabled(enabled bool) error {
+	if err := s.conf.SetGlobalP2POptOut(!enabled); err != nil {
+		return fmt.Errorf("set global p2p preference: %w", err)
+	}
+	s.wakeLifecycle()
+	return nil
+}
+
+// StateChange follows the app state: on mobile the endpoint and the relay
+// connection exist in the foreground only.
+func (s *Service) StateChange(state int) {
+	if !s.mobile || !s.cfg.Enabled {
+		return
+	}
+	switch domain.CompState(state) {
+	case domain.CompStateAppWentBackground:
+		s.mu.Lock()
+		if s.foreground {
+			s.foreground = false
+			s.backgroundSince = time.Now()
+		}
+		s.mu.Unlock()
+		// the lifecycle goroutine decides when the grace is over; a
+		// foreground report in between leaves nothing for it to do
+		time.AfterFunc(backgroundGrace, s.wakeLifecycle)
+	case domain.CompStateAppWentForeground:
+		s.mu.Lock()
+		if !s.foreground {
+			s.foreground = true
+			// The process may have been suspended before the grace timer
+			// fired: the endpoint then looks open, with dead sockets under
+			// it. A long background always gets a fresh endpoint.
+			if time.Since(s.backgroundSince) >= backgroundGrace {
+				s.reopen = true
+			}
+		}
+		s.mu.Unlock()
+		s.wakeLifecycle()
+	}
+}
+
+func (s *Service) wakeLifecycle() { signal(s.kick) }
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// wantOpen is the desired state of the endpoint. The latest state wins: the
+// lifecycle goroutine reads it after every wake-up, so a burst of events
+// costs one transition.
+func (s *Service) wantOpen(now time.Time) (want, reopen bool) {
+	optedOut := s.conf.GlobalP2POptedOut()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reopen, s.reopen = s.reopen, false
+	if s.closed || optedOut {
+		return false, false
+	}
+	if s.mobile && !s.foreground && now.Sub(s.backgroundSince) >= backgroundGrace {
+		return false, false
+	}
+	return true, reopen
+}
+
+// lifecycle is the only goroutine that opens and closes the endpoint. It
+// runs on the service's own context, so a bind that fails at start keeps
+// being retried for as long as the service lives.
+func (s *Service) lifecycle() {
+	defer s.wg.Done()
+	bindDelay := bindRetryMin
+	var retry <-chan time.Time
+	for {
+		want, reopen := s.wantOpen(time.Now())
+		if s.session != nil && (!want || reopen) {
+			s.closeSession(!want && s.conf.GlobalP2POptedOut())
+		}
+		retry = nil
+		if s.session == nil && want {
+			if err := s.openSession(); err != nil {
+				log.Warn("iroh endpoint unavailable, retrying", zap.Duration("in", bindDelay), zap.Error(err))
+				retry = time.After(bindDelay)
+				bindDelay = min(2*bindDelay, bindRetryMax)
+			} else {
+				bindDelay = bindRetryMin
+			}
+		}
+		select {
+		case <-s.ctx.Done():
+			if s.session != nil {
+				s.closeSession(false)
+			}
+			return
+		case <-s.kick:
+		case <-retry:
+		}
+	}
+}
+
+func (s *Service) openSession() error {
+	if err := s.transport.open(s.ctx); err != nil {
+		return fmt.Errorf("open iroh endpoint: %w", err)
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	ss := &session{ctx: ctx, cancel: cancel}
+	s.session = ss
+	s.mu.Lock()
+	s.opened = true
+	s.mu.Unlock()
+	updates := s.transport.ticketUpdates()
+	ss.wg.Add(3)
+	go func() {
+		defer ss.wg.Done()
+		s.layer.run(ctx, s.resolve)
+	}()
+	go func() {
+		defer ss.wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-updates:
+				s.ticketChanged()
+			}
+		}
+	}()
+	go func() {
+		defer ss.wg.Done()
+		s.connectLoop(ctx)
+	}()
+	return nil
+}
+
+// closeSession stops the record cycle and the connector, then closes the
+// endpoint with every connection on it. withdraw publishes the record once
+// more without this device's entry (a device that opted out). No lock is held
+// while anything here closes.
+func (s *Service) closeSession(withdraw bool) {
+	ss := s.session
+	s.session = nil
+	ss.cancel()
+	ss.wg.Wait()
+	if withdraw {
+		ctx, cancel := context.WithTimeout(s.ctx, withdrawTimeout)
+		if err := s.layer.withdrawOnce(ctx); err != nil {
+			log.Info("own account record entry not withdrawn", zap.Error(err))
+		}
+		cancel()
+	}
+	s.mu.Lock()
+	s.opened = false
+	live := make([]peer.Peer, 0, len(s.live))
+	for _, p := range s.live {
+		live = append(live, p)
+	}
+	s.mu.Unlock()
+	for _, p := range live {
+		_ = p.Close()
+	}
+	s.transport.close()
+	// the tickets go: every device falls back to its LAN list, if it has one
+	s.book.setTickets(nil)
+	s.resetConnector()
+	s.layer.client.Close()
+}
+
+// onDevices receives the siblings the account record names.
+func (s *Service) onDevices(devices []deviceTicket) {
+	s.mu.Lock()
+	opened := s.opened
+	s.mu.Unlock()
+	if !opened {
+		return
+	}
+	s.book.setTickets(devices)
+	signal(s.wake)
+}
+
+// ConnectedDevices lists the own devices with a live iroh connection.
+func (s *Service) ConnectedDevices() []peer.Peer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]peer.Peer, 0, len(s.live))
+	for _, p := range s.live {
+		if !p.IsClosed() {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b peer.Peer) int {
+		switch {
+		case a.Id() < b.Id():
+			return -1
+		case a.Id() > b.Id():
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// ConnectedDevice returns the live iroh connection to an own device.
+func (s *Service) ConnectedDevice(peerId string) (peer.Peer, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.live[peerId]
+	if !ok || p.IsClosed() {
+		return nil, false
+	}
+	return p, true
+}
+
+type serviceStat struct {
+	Enabled        bool      `json:"enabled"`
+	OptedOut       bool      `json:"optedOut"`
+	EndpointOpen   bool      `json:"endpointOpen"`
+	RelayConnected bool      `json:"relayConnected"`
+	KnownDevices   int       `json:"knownDevices"`
+	LiveDevices    int       `json:"liveDevices"`
+	Outbound       int       `json:"outbound"`
+	InBackoff      int       `json:"inBackoff"`
+	LastResolve    time.Time `json:"lastResolve"`
+	LastPublish    time.Time `json:"lastPublish"`
+}
+
+func (s *Service) ProvideStat() any {
+	st := serviceStat{
+		Enabled:        s.cfg.Enabled,
+		OptedOut:       s.conf.GlobalP2POptedOut(),
+		RelayConnected: s.transport.relayConnected(),
+		KnownDevices:   s.book.knownDevices(),
+	}
+	now := time.Now()
+	s.mu.Lock()
+	st.EndpointOpen = s.opened
+	for _, p := range s.live {
+		if !p.IsClosed() {
+			st.LiveDevices++
+		}
+	}
+	st.Outbound = len(s.outbound)
+	for _, r := range s.retry {
+		if r.next.After(now) {
+			st.InBackoff++
+		}
+	}
+	s.mu.Unlock()
+	if s.layer != nil {
+		s.layer.mu.RLock()
+		st.LastResolve, st.LastPublish = s.layer.resolved, s.layer.published
+		s.layer.mu.RUnlock()
+	}
+	return st
+}
+
+func (s *Service) StatId() string   { return CName }
+func (s *Service) StatType() string { return CName }
+
+// IsIroh reports whether the connection runs over iroh.
+func IsIroh(p peer.Peer) bool {
+	return p != nil && isIrohAddr(peer.CtxPeerAddr(p.Context()))
+}
+
+func isIrohAddr(addr string) bool {
+	return len(addr) >= len(IrohPrefix) && addr[:len(IrohPrefix)] == IrohPrefix
+}
+
+var _ transport.Transport = (*Transport)(nil)

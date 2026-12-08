@@ -1,0 +1,457 @@
+package accountp2p
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anyproto/any-sync/net/transport/iroh"
+	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/tmc/go-iroh/endpointticket"
+	"github.com/tmc/go-iroh/pkarr"
+
+	"github.com/anyproto/anytype-heart/core/anytype/config"
+	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
+	"github.com/anyproto/anytype-heart/net/accountp2p/internal/privatecache"
+)
+
+const (
+	accountInterval     = 10 * time.Minute
+	accountRefreshAfter = 30 * time.Minute
+	accountRetry        = time.Minute
+)
+
+type relayClient interface {
+	ResolveAll(context.Context, account.PublicKey, func(*account.SignedPacket)) []account.RelayResult
+	PublishAll(context.Context, *account.SignedPacket, []bool) []error
+	Close()
+}
+
+// deviceTicket is one sibling the account record names, with the relay-only
+// ticket built from its entry.
+type deviceTicket struct {
+	peerId string
+	ticket string
+}
+
+type accountLayer struct {
+	keys      *account.Keys
+	client    relayClient
+	cfg       config.GlobalP2P
+	cachePath string
+	self      string
+	ticket    func() string
+	// onChange receives the siblings the record names, most recently seen first
+	onChange func([]deviceTicket)
+	now      func() time.Time
+	// withdraw makes the cycle publish the record without this device's entry
+	withdraw bool
+
+	// cycle and cache are owned by the account worker.
+	last                *account.SignedPacket
+	readAt              time.Time
+	mu                  sync.RWMutex
+	resolved, published time.Time
+	known               int
+}
+
+func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, networkID, repo string, ticket func() string, onChange func([]deviceTicket)) (*accountLayer, error) {
+	sign, enc, err := crypto.DeriveDiscoveryKeys(signKey)
+	if err != nil {
+		return nil, fmt.Errorf("derive discovery keys: %w", err)
+	}
+	keys, err := account.NewKeys(sign, enc)
+	if err != nil {
+		return nil, fmt.Errorf("account record keys: %w", err)
+	}
+	client, err := account.NewClient(cfg.PkarrRelayURLs)
+	if err != nil {
+		return nil, fmt.Errorf("account record client: %w", err)
+	}
+	a := &accountLayer{keys: keys, client: client, cfg: cfg, self: self, ticket: ticket, onChange: onChange, now: time.Now}
+	if repo != "" {
+		lists := [][]string{slices.Clone(cfg.RelayURLs), slices.Clone(cfg.PkarrRelayURLs)}
+		for _, l := range lists {
+			slices.Sort(l)
+		}
+		b, err := json.Marshal([]any{networkID, lists, keys.Z32()})
+		if err != nil {
+			return nil, fmt.Errorf("account record cache scope: %w", err)
+		}
+		scope := sha256.Sum256(b)
+		a.cachePath = filepath.Join(repo, "account-devices-"+hex.EncodeToString(scope[:])+".json")
+	}
+	return a, nil
+}
+
+// homeRelay extracts only the transport's home relay from its current ticket.
+func homeRelay(ticket string) string {
+	addr, err := endpointticket.Decode(ticket)
+	if err != nil {
+		return ""
+	}
+	if urls := addr.RelayURLs(); len(urls) > 0 {
+		return urls[0].String()
+	}
+	return ""
+}
+
+// run is the resolve → merge → publish cycle. One run at a time: the service
+// starts it when the endpoint opens and joins it before the next one.
+func (a *accountLayer) run(ctx context.Context, wake <-chan struct{}) {
+	if a.last == nil {
+		a.loadCache()
+	}
+	if a.last != nil {
+		if rec, err := account.Open(a.keys, a.last); err == nil {
+			a.expose(rec, a.now())
+		}
+	}
+	delay := accountRetry
+	for ctx.Err() == nil {
+		err := a.cycle(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		next := accountInterval
+		if err != nil {
+			next = delay
+			delay = min(delay*2, accountInterval)
+		} else {
+			delay = accountRetry
+		}
+		timer := time.NewTimer(next)
+		select {
+		case <-timer.C:
+		case <-wake:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+	}
+}
+
+func (a *accountLayer) cycle(ctx context.Context) error {
+	// Retry a split PUT after refetching from all relays. Further churn waits
+	// for backoff, so concurrent devices cannot keep a cycle busy indefinitely.
+	for range 2 {
+		err := a.resolveAndPublish(ctx)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, account.ErrStale) || ctx.Err() != nil {
+			return fmt.Errorf("account record cycle: %w", err)
+		}
+	}
+	return account.ErrStale
+}
+
+func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
+	now := a.now().UTC().Truncate(time.Second)
+	// The first valid record any relay returns is used at once: a dead relay
+	// answers only after its timeout, and the siblings must be dialable
+	// before that. Later answers are merged in as they arrive.
+	var (
+		earlyMu      sync.Mutex
+		earlyDevices []account.Device
+	)
+	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
+		if rec, err := account.Open(a.keys, a.last); err == nil {
+			earlyDevices = append(earlyDevices, rec.Devices...)
+		}
+	}
+	results := a.client.ResolveAll(ctx, a.keys.Public(), func(packet *account.SignedPacket) {
+		rec, err := account.Open(a.keys, packet)
+		if err != nil {
+			return
+		}
+		earlyMu.Lock()
+		earlyDevices = append(earlyDevices, rec.Devices...)
+		merged := a.merge(earlyDevices, now)
+		earlyMu.Unlock()
+		a.expose(merged, now)
+	})
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("resolve account record: %w", err)
+	}
+	records := make([]account.Record, len(results))
+	writable := make([]bool, len(results))
+	var devices []account.Device
+	var future *account.SignedPacket
+	var latest account.Timestamp
+	var failures []error
+	var reachable, withRecords int
+
+	collect := func(packet *account.SignedPacket, rec account.Record) {
+		latest = max(latest, packet.Timestamp())
+		devices = append(devices, rec.Devices...)
+		if rec.Version > account.RecordVersion && (future == nil || packet.MoreRecentThan(future)) {
+			future = packet
+		}
+	}
+	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
+		if rec, err := account.Open(a.keys, a.last); err == nil {
+			collect(a.last, rec)
+		}
+	}
+	for i, result := range results {
+		if result.Err != nil {
+			failures = append(failures, result.Err)
+			continue
+		}
+		if result.Packet != nil {
+			rec, err := account.Open(a.keys, result.Packet)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			collect(result.Packet, rec)
+			records[i] = rec
+			withRecords++
+		}
+		reachable++
+		writable[i] = true
+	}
+	a.mu.Lock()
+	if reachable > 0 {
+		a.resolved = now
+	}
+	a.mu.Unlock()
+	if a.withdraw {
+		devices = slices.DeleteFunc(devices, func(d account.Device) bool { return d.PeerId == a.self })
+	}
+	merged := a.merge(devices, now)
+	a.expose(merged, now)
+	if reachable == 0 {
+		return errors.Join(failures...)
+	}
+	if future != nil {
+		// Never downgrade even when a stale-write retry or cached packet
+		// reveals a version none of the other responding relays knows.
+		if a.last != future || withRecords > 0 {
+			return a.remember(future, now)
+		}
+		return errors.Join(failures...)
+	}
+	relay := homeRelay(a.ticket())
+	if !a.withdraw {
+		if !a.cfg.AllowsRelay(relay) {
+			// no usable own entry yet: read only
+			if withRecords > 0 {
+				if err := a.rememberMerged(merged, latest, now); err != nil {
+					return fmt.Errorf("remember merged record: %w", err)
+				}
+			}
+			return errors.Join(failures...)
+		}
+		ownIndex := slices.IndexFunc(merged.Devices, func(d account.Device) bool { return d.PeerId == a.self })
+		refresh := ownIndex < 0 || merged.Devices[ownIndex].Relay != relay || now.Sub(merged.Devices[ownIndex].LastSeen) >= accountRefreshAfter
+		if refresh {
+			merged = account.Merge(merged, account.Device{PeerId: a.self, Relay: relay, LastSeen: now}, now, account.MaxAge)
+		}
+	}
+	// The codec may further trim to the packet-size limit. Compare each
+	// relay against the record that can actually be published.
+	packet, err := account.SealAt(a.keys, merged, latest+1)
+	if err != nil {
+		return fmt.Errorf("seal account record: %w", err)
+	}
+	target, err := account.Open(a.keys, packet)
+	if err != nil {
+		return fmt.Errorf("open sealed account record: %w", err)
+	}
+	repair := false
+	for i, rec := range records {
+		if !writable[i] {
+			continue
+		}
+		if a.withdraw && rec.Version == 0 {
+			// nothing of ours there to take back
+			continue
+		}
+		if rec.Version == 0 || !slices.Equal(a.merge(rec.Devices, now).Devices, target.Devices) {
+			repair = true
+			break
+		}
+	}
+	if !repair {
+		// All writable relays already contain the merged record.
+		if err := a.rememberLatest(results, writable, latest, now); err != nil {
+			return fmt.Errorf("remember latest record: %w", err)
+		}
+		return errors.Join(failures...)
+	}
+	success := false
+	for i, e := range a.client.PublishAll(ctx, packet, writable) {
+		if e != nil {
+			failures = append(failures, e)
+		} else if writable[i] {
+			success = true
+		}
+	}
+	if success {
+		a.mu.Lock()
+		a.published = now
+		a.mu.Unlock()
+		if err = a.remember(packet, now); err != nil {
+			failures = append(failures, err)
+		}
+	} else if withRecords > 0 {
+		if err = a.rememberMerged(merged, latest, now); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// merge resolves disjoint stores and equal-second publications deterministically.
+func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Record {
+	fresh := make(map[string]account.Device)
+	for _, d := range devices {
+		if now.Sub(d.LastSeen) > account.MaxAge {
+			continue
+		}
+		if d.LastSeen.After(now) {
+			d.LastSeen = now
+		}
+		prev, ok := fresh[d.PeerId]
+		if !ok || d.LastSeen.After(prev.LastSeen) || (d.LastSeen.Equal(prev.LastSeen) && d.Relay < prev.Relay) {
+			fresh[d.PeerId] = d
+		}
+	}
+	var out []account.Device
+	for _, d := range fresh {
+		out = append(out, d)
+	}
+	slices.SortFunc(out, func(a, b account.Device) int {
+		if c := b.LastSeen.Compare(a.LastSeen); c != 0 {
+			return c
+		}
+		return strings.Compare(a.PeerId, b.PeerId)
+	})
+	if len(out) > account.MaxDevices {
+		out = out[:account.MaxDevices]
+	}
+	return account.Record{Version: account.RecordVersion, Devices: out}
+}
+
+// expose hands the dialable siblings to the service. merge sorts newest
+// first, and that order is the connector's dial order. No lock is held
+// across the callback.
+func (a *accountLayer) expose(rec account.Record, now time.Time) {
+	var devices []deviceTicket
+	for _, d := range a.merge(rec.Devices, now).Devices {
+		if d.PeerId == a.self || !a.cfg.AllowsRelay(d.Relay) {
+			continue
+		}
+		// HTTP has already been restricted to the test configuration.
+		ticket, err := iroh.TicketForPeer(d.PeerId, d.Relay, strings.HasPrefix(d.Relay, "http://"))
+		if err == nil {
+			devices = append(devices, deviceTicket{peerId: d.PeerId, ticket: ticket})
+		}
+	}
+	a.mu.Lock()
+	a.known = len(devices)
+	a.mu.Unlock()
+	a.onChange(devices)
+}
+
+// withdrawOnce publishes the record once without this device's entry, so the
+// siblings stop dialing a device that opted out. Best effort.
+func (a *accountLayer) withdrawOnce(ctx context.Context) error {
+	a.withdraw = true
+	defer func() { a.withdraw = false }()
+	if err := a.cycle(ctx); err != nil {
+		return fmt.Errorf("withdraw own account record entry: %w", err)
+	}
+	return nil
+}
+
+type recordCache struct {
+	ReadAt time.Time
+	Packet []byte
+}
+
+func (a *accountLayer) rememberLatest(results []account.RelayResult, writable []bool, latest account.Timestamp, now time.Time) error {
+	for i, result := range results {
+		if writable[i] && result.Packet != nil && result.Packet.Timestamp() == latest {
+			return a.remember(result.Packet, now)
+		}
+	}
+	return nil
+}
+
+func (a *accountLayer) rememberMerged(rec account.Record, ts account.Timestamp, now time.Time) error {
+	p, err := account.SealAt(a.keys, rec, ts)
+	if err != nil {
+		return fmt.Errorf("seal merged account record: %w", err)
+	}
+	return a.remember(p, now)
+}
+
+func (a *accountLayer) remember(p *account.SignedPacket, at time.Time) error {
+	a.last, a.readAt = p, at
+	if a.cachePath == "" {
+		return nil
+	}
+	b, err := json.Marshal(recordCache{at, p.RelayPayload()})
+	if err != nil {
+		return fmt.Errorf("encode account record cache: %w", err)
+	}
+	f, err := privatecache.Create(filepath.Dir(a.cachePath))
+	if err != nil {
+		return fmt.Errorf("create account record cache: %w", err)
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = os.Rename(f.Name(), a.cachePath)
+	}
+	if err != nil {
+		return fmt.Errorf("write account record cache: %w", err)
+	}
+	return nil
+}
+
+func (a *accountLayer) loadCache() {
+	if a.cachePath == "" {
+		return
+	}
+	f, err := os.Open(a.cachePath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 || !privatecache.IsPrivate(f, info) {
+		return
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 8193))
+	if err != nil {
+		return
+	}
+	var c recordCache
+	if err = json.Unmarshal(b, &c); err != nil || c.ReadAt.After(a.now().Add(5*time.Minute)) || a.now().Sub(c.ReadAt) > account.MaxAge {
+		return
+	}
+	p, err := pkarr.FromRelayPayload(a.keys.Public(), c.Packet)
+	if err != nil {
+		return
+	}
+	if _, err = account.Open(a.keys, p); err != nil {
+		return
+	}
+	a.last, a.readAt = p, c.ReadAt
+}

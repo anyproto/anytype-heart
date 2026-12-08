@@ -1,0 +1,254 @@
+package accountp2p
+
+import (
+	"context"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/debugstat"
+	"go.uber.org/zap"
+)
+
+const HeadSyncStatsCName = "net.accountp2p.headsync"
+
+// headSyncLogInterval is the pace of the summary log line.
+const headSyncLogInterval = 10 * time.Minute
+
+// HeadSyncStats counts what head sync with own devices over iroh costs, per
+// space and device. Two devices that both lack a node diff each other in both
+// directions, and nothing deduplicates that yet: these numbers are there to
+// decide whether it is worth it. They are a debug stat and a low-rate log
+// line, not telemetry.
+type HeadSyncStats struct {
+	stats debugstat.StatService
+
+	mu      sync.Mutex
+	entries map[headSyncKey]*headSyncEntry
+	dirty   bool
+
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type headSyncKey struct {
+	spaceId string
+	peerId  string
+}
+
+type headSyncEntry struct {
+	// initiated rounds: this device asked. A round is one diff with the
+	// device; a round of a single request found the space hashes equal.
+	initiated       int64
+	initiatedNoDiff int64
+	initiatedRPCs   int64
+	initiatedSent   int64
+	initiatedRecv   int64
+	treesSynced     int64
+
+	// received rounds: the device asked. A round starts with the request for
+	// the whole key range; its length is known only once the next one starts.
+	received       int64
+	receivedNoDiff int64
+	receivedRPCs   int64
+	receivedSent   int64
+	receivedRecv   int64
+	openRoundRPCs  int
+}
+
+// HeadSyncStat is one row of the debug stat.
+type HeadSyncStat struct {
+	SpaceId string `json:"spaceId"`
+	PeerId  string `json:"peerId"`
+
+	InitiatedRounds        int64 `json:"initiatedRounds"`
+	InitiatedNoDifference  int64 `json:"initiatedNoDifference"`
+	InitiatedRPCs          int64 `json:"initiatedRpcs"`
+	InitiatedBytesSent     int64 `json:"initiatedBytesSent"`
+	InitiatedBytesReceived int64 `json:"initiatedBytesReceived"`
+	TreesSynced            int64 `json:"treesSynced"`
+
+	ReceivedRounds        int64 `json:"receivedRounds"`
+	ReceivedNoDifference  int64 `json:"receivedNoDifference"`
+	ReceivedRPCs          int64 `json:"receivedRpcs"`
+	ReceivedBytesSent     int64 `json:"receivedBytesSent"`
+	ReceivedBytesReceived int64 `json:"receivedBytesReceived"`
+}
+
+func NewHeadSyncStats() *HeadSyncStats {
+	return &HeadSyncStats{entries: map[headSyncKey]*headSyncEntry{}}
+}
+
+func (h *HeadSyncStats) Name() string { return HeadSyncStatsCName }
+
+func (h *HeadSyncStats) Init(a *app.App) error {
+	if stats, err := app.GetComponent[debugstat.StatService](a); err == nil {
+		h.stats = stats
+		stats.AddProvider(h)
+	}
+	return nil
+}
+
+func (h *HeadSyncStats) Run(context.Context) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	h.done = make(chan struct{})
+	go func() {
+		defer close(h.done)
+		ticker := time.NewTicker(headSyncLogInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.logSummary()
+			}
+		}
+	}()
+	return nil
+}
+
+func (h *HeadSyncStats) Close(context.Context) error {
+	if h.stats != nil {
+		h.stats.RemoveProvider(h)
+	}
+	if h.cancel != nil {
+		h.cancel()
+		<-h.done
+	}
+	return nil
+}
+
+func (h *HeadSyncStats) entryLocked(spaceId, peerId string) *headSyncEntry {
+	key := headSyncKey{spaceId, peerId}
+	e, ok := h.entries[key]
+	if !ok {
+		e = &headSyncEntry{}
+		h.entries[key] = e
+	}
+	h.dirty = true
+	return e
+}
+
+// Initiated records one diff round this device ran against a device: rpcs is
+// the number of diff requests, sent and received their payload bytes.
+func (h *HeadSyncStats) Initiated(spaceId, peerId string, rpcs int, sent, received int64) {
+	if h == nil || rpcs == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.entryLocked(spaceId, peerId)
+	e.initiated++
+	if rpcs == 1 {
+		e.initiatedNoDiff++
+	}
+	e.initiatedRPCs += int64(rpcs)
+	e.initiatedSent += sent
+	e.initiatedRecv += received
+}
+
+// TreesSynced records the trees an initiated round went on to sync.
+func (h *HeadSyncStats) TreesSynced(spaceId, peerId string, trees int) {
+	if h == nil || trees == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.entryLocked(spaceId, peerId).treesSynced += int64(trees)
+}
+
+// Received records one diff request a device sent us. roundStart marks the
+// request for the whole key range, which opens every round.
+func (h *HeadSyncStats) Received(spaceId, peerId string, roundStart bool, received, sent int64) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e := h.entryLocked(spaceId, peerId)
+	if roundStart {
+		if e.openRoundRPCs == 1 {
+			e.receivedNoDiff++
+		}
+		e.received++
+		e.openRoundRPCs = 0
+	}
+	e.openRoundRPCs++
+	e.receivedRPCs++
+	e.receivedRecv += received
+	e.receivedSent += sent
+}
+
+func (h *HeadSyncStats) snapshot() []HeadSyncStat {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]HeadSyncStat, 0, len(h.entries))
+	for key, e := range h.entries {
+		out = append(out, HeadSyncStat{
+			SpaceId:                key.spaceId,
+			PeerId:                 key.peerId,
+			InitiatedRounds:        e.initiated,
+			InitiatedNoDifference:  e.initiatedNoDiff,
+			InitiatedRPCs:          e.initiatedRPCs,
+			InitiatedBytesSent:     e.initiatedSent,
+			InitiatedBytesReceived: e.initiatedRecv,
+			TreesSynced:            e.treesSynced,
+			ReceivedRounds:         e.received,
+			ReceivedNoDifference:   e.receivedNoDiff,
+			ReceivedRPCs:           e.receivedRPCs,
+			ReceivedBytesSent:      e.receivedSent,
+			ReceivedBytesReceived:  e.receivedRecv,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SpaceId != out[j].SpaceId {
+			return out[i].SpaceId < out[j].SpaceId
+		}
+		return out[i].PeerId < out[j].PeerId
+	})
+	return out
+}
+
+func (h *HeadSyncStats) ProvideStat() any { return h.snapshot() }
+func (h *HeadSyncStats) StatId() string   { return HeadSyncStatsCName }
+func (h *HeadSyncStats) StatType() string { return HeadSyncStatsCName }
+
+// logSummary writes the totals, only when something was counted since the
+// last line.
+func (h *HeadSyncStats) logSummary() {
+	h.mu.Lock()
+	dirty := h.dirty
+	h.dirty = false
+	h.mu.Unlock()
+	if !dirty {
+		return
+	}
+	var total HeadSyncStat
+	rows := h.snapshot()
+	for _, r := range rows {
+		total.InitiatedRounds += r.InitiatedRounds
+		total.InitiatedNoDifference += r.InitiatedNoDifference
+		total.InitiatedBytesSent += r.InitiatedBytesSent
+		total.InitiatedBytesReceived += r.InitiatedBytesReceived
+		total.TreesSynced += r.TreesSynced
+		total.ReceivedRounds += r.ReceivedRounds
+		total.ReceivedNoDifference += r.ReceivedNoDifference
+		total.ReceivedBytesSent += r.ReceivedBytesSent
+		total.ReceivedBytesReceived += r.ReceivedBytesReceived
+	}
+	log.Info("head sync with own devices over iroh",
+		zap.Int("spacePeerPairs", len(rows)),
+		zap.Int64("initiatedRounds", total.InitiatedRounds),
+		zap.Int64("initiatedNoDifference", total.InitiatedNoDifference),
+		zap.Int64("initiatedBytesSent", total.InitiatedBytesSent),
+		zap.Int64("initiatedBytesReceived", total.InitiatedBytesReceived),
+		zap.Int64("treesSynced", total.TreesSynced),
+		zap.Int64("receivedRounds", total.ReceivedRounds),
+		zap.Int64("receivedNoDifference", total.ReceivedNoDifference),
+		zap.Int64("receivedBytesSent", total.ReceivedBytesSent),
+		zap.Int64("receivedBytesReceived", total.ReceivedBytesReceived),
+	)
+}

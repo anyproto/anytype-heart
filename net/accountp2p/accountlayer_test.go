@@ -1,0 +1,365 @@
+package accountp2p
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/anyproto/any-sync/net/transport/iroh"
+	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/stretchr/testify/require"
+	"github.com/tmc/go-iroh/dnsserver"
+
+	"github.com/anyproto/anytype-heart/core/anytype/config"
+	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
+	"github.com/anyproto/anytype-heart/net/accountp2p/internal/privatecache"
+)
+
+const testRelay = "https://relay.example"
+
+func deviceID(t *testing.T) string {
+	t.Helper()
+	_, p, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	return p.PeerId()
+}
+
+type testDevice struct {
+	*accountLayer
+	id, ticket string
+	mu         sync.Mutex
+	peers      map[string]string
+	exposed    int
+}
+
+func (d *testDevice) knows(id string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.peers[id]
+	return ok
+}
+
+func testLayer(t *testing.T, identity crypto.PrivKey, repo string, urls ...string) *testDevice {
+	t.Helper()
+	d := &testDevice{id: deviceID(t)}
+	cfg := config.GlobalP2P{Enabled: true, RelayURLs: []string{testRelay}, PkarrRelayURLs: urls}
+	a, err := newAccountLayer(identity, d.id, cfg, "isolated", repo, func() string { return d.ticket }, func(devices []deviceTicket) {
+		peers := make(map[string]string, len(devices))
+		for _, dev := range devices {
+			peers[dev.peerId] = dev.ticket
+		}
+		d.mu.Lock()
+		d.peers = peers
+		d.exposed++
+		d.mu.Unlock()
+	})
+	require.NoError(t, err)
+	d.accountLayer = a
+	return d
+}
+
+func (d *testDevice) online(t *testing.T) {
+	var err error
+	d.ticket, err = iroh.TicketForPeer(d.id, testRelay, false)
+	require.NoError(t, err)
+}
+
+func TestDiscoveryWithEmptyAndUnavailableRelay(t *testing.T) {
+	ctx := context.Background()
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	good := httptest.NewServer(dnsserver.New())
+	defer good.Close()
+	bad := httptest.NewServer(http.NotFoundHandler())
+	bad.Close()
+	a := testLayer(t, identity, t.TempDir(), good.URL, bad.URL)
+	a.online(t)
+	require.Error(t, a.cycle(ctx), "partial failure schedules a retry")
+	b := testLayer(t, identity, t.TempDir(), good.URL, bad.URL)
+	require.Error(t, b.cycle(ctx))
+	require.Contains(t, b.peers, a.id, "a new device resolves before it has a ticket")
+	require.Empty(t, b.ticket)
+
+	// A store restart cannot erase a sibling or suppress repair while self is fresh.
+	empty := httptest.NewServer(dnsserver.New())
+	defer empty.Close()
+	a.client, err = account.NewClient([]string{good.URL, empty.URL})
+	require.NoError(t, err)
+	require.NoError(t, a.cycle(ctx))
+	fresh := testLayer(t, identity, "", empty.URL)
+	require.NoError(t, fresh.cycle(ctx))
+	require.Contains(t, fresh.peers, a.id)
+}
+
+func putTestRecord(t *testing.T, url string, keys *account.Keys, rec account.Record) *account.SignedPacket {
+	t.Helper()
+	c, err := account.NewClient([]string{url})
+	require.NoError(t, err)
+	p, err := account.Seal(keys, rec)
+	require.NoError(t, err)
+	require.NoError(t, c.PublishAll(context.Background(), p, []bool{true})[0])
+	return p
+}
+
+func TestDivergentDiscoveryAndCache(t *testing.T) {
+	ctx := context.Background()
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	s1 := httptest.NewServer(dnsserver.New())
+	defer s1.Close()
+	s2 := httptest.NewServer(dnsserver.New())
+	defer s2.Close()
+	dir := t.TempDir()
+	a := testLayer(t, identity, dir, s1.URL, s2.URL)
+	a.online(t)
+	dev1, dev2, excluded := deviceID(t), deviceID(t), deviceID(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	putTestRecord(t, s1.URL, a.keys, account.Record{Devices: []account.Device{{PeerId: dev1, Relay: testRelay, LastSeen: now}}})
+	putTestRecord(t, s2.URL, a.keys, account.Record{Devices: []account.Device{{PeerId: dev2, Relay: testRelay, LastSeen: now}, {PeerId: excluded, Relay: "https://relay-fr-1.anytype.io", LastSeen: now}}})
+	require.NoError(t, a.cycle(ctx))
+	for _, url := range []string{s1.URL, s2.URL} {
+		fresh := testLayer(t, identity, "", url)
+		require.NoError(t, fresh.cycle(ctx))
+		require.Len(t, fresh.peers, 3)
+		require.Contains(t, fresh.peers, dev1)
+		require.Contains(t, fresh.peers, dev2)
+		require.NotContains(t, fresh.peers, excluded)
+	}
+	f, err := os.Open(a.cachePath)
+	require.NoError(t, err)
+	info, err := f.Stat()
+	require.NoError(t, err)
+	require.True(t, privatecache.IsPrivate(f, info))
+	require.NoError(t, f.Close())
+	restored := testLayer(t, identity, dir, s2.URL, s1.URL)
+	require.Equal(t, a.cachePath, restored.cachePath)
+	restored.loadCache()
+	require.NotNil(t, restored.last)
+	other := testLayer(t, identity, dir, s2.URL)
+	other.loadCache()
+	require.Nil(t, other.last)
+	old := testLayer(t, identity, dir, s2.URL, s1.URL)
+	old.now = func() time.Time { return now.Add(account.MaxAge + time.Hour) }
+	old.loadCache()
+	require.Nil(t, old.last)
+	require.NoError(t, os.WriteFile(a.cachePath, []byte("corrupt"), 0600))
+	restored.last = nil
+	restored.loadCache()
+	require.Nil(t, restored.last)
+}
+
+func TestDiscoveryCacheScopedToSelectedNetwork(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	store := httptest.NewServer(dnsserver.New())
+	repo := t.TempDir()
+	writer := testLayer(t, identity, repo, store.URL)
+	writer.online(t)
+	require.NoError(t, writer.cycle(t.Context()))
+	store.Close()
+	other, err := newAccountLayer(identity, deviceID(t), writer.cfg, "other", repo, func() string { return "" }, func([]deviceTicket) {})
+	require.NoError(t, err)
+	other.loadCache()
+	require.Nil(t, other.last)
+	require.Error(t, other.cycle(t.Context()))
+	require.Zero(t, other.known)
+}
+
+func TestPublishPreservesDevicesOnOtherRelays(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	store := httptest.NewServer(dnsserver.New())
+	defer store.Close()
+	a := testLayer(t, identity, "", store.URL)
+	b := testLayer(t, identity, "", store.URL)
+	a.online(t)
+	b.cfg.RelayURLs = []string{"https://other.example"}
+	b.ticket, err = iroh.TicketForPeer(b.id, b.cfg.RelayURLs[0], false)
+	require.NoError(t, err)
+	for _, d := range []*testDevice{a, b, a, b} {
+		require.NoError(t, d.cycle(t.Context()))
+		require.Empty(t, d.peers)
+	}
+	reader := testLayer(t, identity, "", store.URL)
+	reader.cfg.RelayURLs = append(reader.cfg.RelayURLs, b.cfg.RelayURLs...)
+	require.NoError(t, reader.cycle(t.Context()))
+	require.Len(t, reader.peers, 2)
+}
+
+type conflictRelay struct {
+	first, second *account.SignedPacket
+	reads, puts   int
+	proposed      *account.SignedPacket
+}
+
+func (c *conflictRelay) Close() {}
+
+func (c *conflictRelay) ResolveAll(context.Context, account.PublicKey, func(*account.SignedPacket)) []account.RelayResult {
+	c.reads++
+	if c.reads == 1 {
+		return []account.RelayResult{{Packet: c.first}, {}}
+	}
+	return []account.RelayResult{{Packet: c.proposed}, {Packet: c.second}}
+}
+func (c *conflictRelay) PublishAll(_ context.Context, p *account.SignedPacket, _ []bool) []error {
+	c.puts++
+	c.proposed = p
+	if c.puts == 1 {
+		return []error{nil, account.ErrStale}
+	}
+	return []error{nil, nil}
+}
+
+func TestCacheUsesOpenedPacketAtLatestTimestamp(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	bad := httptest.NewServer(dnsserver.New())
+	defer bad.Close()
+	good := httptest.NewServer(dnsserver.New())
+	defer good.Close()
+	a := testLayer(t, identity, t.TempDir(), bad.URL, good.URL)
+	a.online(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	a.now = func() time.Time { return now }
+	stamp := account.Timestamp(now.Add(time.Minute).UnixMicro())
+	record := account.Record{Devices: []account.Device{{PeerId: a.id, Relay: homeRelay(a.ticket), LastSeen: now}}}
+	valid, err := account.SealAt(a.keys, record, stamp)
+	require.NoError(t, err)
+	invalid, err := account.SealRaw(a.keys, []byte{0}, stamp)
+	require.NoError(t, err)
+	require.Equal(t, valid.Timestamp(), invalid.Timestamp())
+	require.NoError(t, a.client.PublishAll(t.Context(), invalid, []bool{true, false})[0])
+	require.NoError(t, a.client.PublishAll(t.Context(), valid, []bool{false, true})[1])
+
+	require.ErrorIs(t, a.cycle(t.Context()), account.ErrBadRecord)
+	a.last = nil
+	a.loadCache()
+	require.NotNil(t, a.last)
+	require.Equal(t, valid.RelayPayload(), a.last.RelayPayload())
+}
+
+func TestSplitConflictRetry(t *testing.T) {
+	for _, future := range []bool{false, true} {
+		identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		a := testLayer(t, identity, t.TempDir(), "https://pkarr.example")
+		a.online(t)
+		first, second := deviceID(t), deviceID(t)
+		record := func(peer string) account.Record {
+			return account.Record{Devices: []account.Device{{PeerId: peer, Relay: testRelay, LastSeen: time.Now()}}}
+		}
+		c := new(conflictRelay)
+		c.first, err = account.Seal(a.keys, record(first))
+		require.NoError(t, err)
+		b, err := account.Encode(record(second))
+		require.NoError(t, err)
+		if future {
+			b[0]++
+		}
+		c.second, err = account.SealRaw(a.keys, b, 0)
+		require.NoError(t, err)
+		a.client = c
+		require.NoError(t, a.cycle(context.Background()))
+		require.Equal(t, 2, c.reads)
+		require.Contains(t, a.peers, first)
+		require.Contains(t, a.peers, second)
+		if future {
+			require.Equal(t, 1, c.puts)
+			a.last = nil
+			a.loadCache()
+			rec, err := account.Open(a.keys, a.last)
+			require.NoError(t, err)
+			require.Equal(t, uint8(account.RecordVersion+1), rec.Version)
+		} else {
+			require.Equal(t, 2, c.puts)
+			rec, err := account.Open(a.keys, c.proposed)
+			require.NoError(t, err)
+			require.Len(t, rec.Devices, 3)
+		}
+	}
+}
+
+func TestPKARRRefusesRedirect(t *testing.T) {
+	var reached atomic.Int32
+	dst := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Add(1) }))
+	defer dst.Close()
+	src := httptest.NewServer(http.RedirectHandler(dst.URL, 307))
+	defer src.Close()
+	sk, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	a := testLayer(t, sk, "", src.URL)
+	err = a.cycle(context.Background())
+	require.Error(t, err)
+	require.False(t, errors.Is(err, account.ErrStale))
+	require.Zero(t, reached.Load())
+}
+
+func TestFirstValidRecordIsUsedBeforeSlowRelayAnswers(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	good := httptest.NewServer(dnsserver.New())
+	defer good.Close()
+	release := make(chan struct{})
+	var slowAsked atomic.Int32
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowAsked.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		http.NotFound(w, r)
+	}))
+	defer slow.Close()
+
+	writer := testLayer(t, identity, "", good.URL)
+	writer.online(t)
+	require.NoError(t, writer.cycle(t.Context()))
+
+	reader := testLayer(t, identity, "", good.URL, slow.URL)
+	done := make(chan error, 1)
+	go func() { done <- reader.cycle(t.Context()) }()
+
+	// the sibling is known while the slow relay still holds its answer back
+	require.Eventually(t, func() bool { return reader.knows(writer.id) }, 5*time.Second, 5*time.Millisecond)
+	require.EqualValues(t, 1, slowAsked.Load())
+	select {
+	case err := <-done:
+		t.Fatalf("the cycle ended before the slow relay answered: %v", err)
+	default:
+	}
+	close(release)
+	require.NoError(t, <-done)
+	require.True(t, reader.knows(writer.id))
+}
+
+func TestWithdrawRemovesOwnEntry(t *testing.T) {
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	store := httptest.NewServer(dnsserver.New())
+	defer store.Close()
+	a := testLayer(t, identity, "", store.URL)
+	a.online(t)
+	b := testLayer(t, identity, "", store.URL)
+	b.online(t)
+	require.NoError(t, a.cycle(t.Context()))
+	require.NoError(t, b.cycle(t.Context()))
+
+	reader := testLayer(t, identity, "", store.URL)
+	require.NoError(t, reader.cycle(t.Context()))
+	require.True(t, reader.knows(a.id))
+	require.True(t, reader.knows(b.id))
+
+	require.NoError(t, a.withdrawOnce(t.Context()))
+
+	reader = testLayer(t, identity, "", store.URL)
+	require.NoError(t, reader.cycle(t.Context()))
+	require.False(t, reader.knows(a.id))
+	require.True(t, reader.knows(b.id), "the withdrawal keeps the other devices")
+	require.False(t, a.withdraw)
+}

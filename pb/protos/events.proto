@@ -1454,7 +1454,12 @@ message Event {
     message Update {
       string spaceId = 1;
       Status status = 2;
+      // distinct devices of both lists below; a device is in one of them
       int64 devicesCounter = 3;
+      // peers available for this space through LAN discovery (mDNS)
+      repeated string localDiscoveryPeerIds = 4;
+      // own devices connected for this space over iroh
+      repeated string irohPeerIds = 5;
     }
 
     enum Status {

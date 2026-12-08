@@ -1,0 +1,207 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/anytype-heart/pb"
+)
+
+const enabledNetwork = "networkId: custom\np2p:\n  global:\n    enabled: true\n    relayUrls: [https://relay.example]\n    pkarrRelayUrls: [https://pkarr.example]\n"
+
+const invalidGlobalNetwork = "networkId: custom\np2p: {global: {enabled: true}}\n"
+
+func writeNetwork(t *testing.T, data string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "network.yml")
+	require.NoError(t, os.WriteFile(path, []byte(data), 0600))
+	return path
+}
+
+func TestGlobalP2PNetwork(t *testing.T) {
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	for _, tt := range []struct {
+		name, data            string
+		mode                  pb.RpcAccountNetworkMode
+		env, enabled, invalid bool
+	}{
+		{"custom explicitly enabled", enabledNetwork, pb.RpcAccount_CustomConfig, false, true, false},
+		{"custom omitted", "networkId: custom", pb.RpcAccount_CustomConfig, false, false, false},
+		{"environment is custom", "networkId: custom", pb.RpcAccount_DefaultConfig, true, false, false},
+		{"environment endpoints", enabledNetwork, pb.RpcAccount_DefaultConfig, true, true, false},
+		{"local only", enabledNetwork, pb.RpcAccount_LocalOnly, true, false, false},
+		{"missing endpoints", invalidGlobalNetwork, pb.RpcAccount_CustomConfig, false, false, true},
+		{"http", "p2p: {global: {enabled: true, relayUrls: [http://127.0.0.1], pkarrRelayUrls: [https://p]}}", pb.RpcAccount_CustomConfig, false, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			if tt.mode == pb.RpcAccount_LocalOnly {
+				t.Setenv("ANYTYPE_NETWORKMODE", "0")
+			}
+			path := writeNetwork(t, tt.data)
+			c := New(DisableFileConfig(true), WithDisabledLocalNetworkSync())
+			c.NetworkMode = tt.mode
+			if tt.env {
+				t.Setenv("ANY_SYNC_NETWORK", path)
+			} else {
+				c.NetworkCustomConfigFilePath = path
+			}
+
+			// when
+			err := c.initFromFileAndEnv(t.TempDir())
+
+			// then
+			if tt.invalid {
+				require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+				return
+			}
+			require.NoError(t, err)
+			g := c.GlobalP2PConfig()
+			assert.Equal(t, tt.enabled, g.Enabled)
+			assert.False(t, g.AllowsRelay("https://relay-fr-1.anytype.io/"))
+			assert.Equal(t, tt.enabled, g.AllowsRelay("https://relay.example/"))
+			assert.False(t, c.GlobalP2POptedOut(), "on by default")
+		})
+	}
+	t.Run("the embedded production network offers it to everybody", func(t *testing.T) {
+		// given
+		c := New(DisableFileConfig(true))
+
+		// when
+		require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+
+		// then
+		assert.Equal(t, embeddedProduction, c.GlobalP2PConfig().Enabled)
+		assert.Equal(t, embeddedProduction, c.GlobalP2PConfig().AllowsRelay("https://relay-fr-1.anytype.io"))
+		assert.False(t, c.GlobalP2POptedOut())
+	})
+}
+
+func newCustomNetworkConfig(t *testing.T, network string, pref pb.RpcAccountGlobalP2PPreference) *Config {
+	t.Helper()
+	c := New()
+	c.NetworkMode, c.NetworkCustomConfigFilePath = pb.RpcAccount_CustomConfig, writeNetwork(t, network)
+	c.RequestedGlobalP2P = pref
+	return c
+}
+
+func TestGlobalP2POptOut(t *testing.T) {
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	t.Run("the requested preference is persisted and UseSaved keeps it", func(t *testing.T) {
+		// given
+		dir := t.TempDir()
+		for _, tc := range []struct {
+			pref     pb.RpcAccountGlobalP2PPreference
+			optedOut bool
+		}{
+			{pb.RpcAccount_GlobalP2PUseSaved, false},
+			{pb.RpcAccount_GlobalP2PDisabled, true},
+			{pb.RpcAccount_GlobalP2PUseSaved, true},
+			{pb.RpcAccount_GlobalP2PEnabled, false},
+			{pb.RpcAccount_GlobalP2PUseSaved, false},
+		} {
+			c := newCustomNetworkConfig(t, enabledNetwork, tc.pref)
+
+			// when
+			require.NoError(t, c.initFromFileAndEnv(dir))
+
+			// then
+			assert.Equal(t, tc.optedOut, c.GlobalP2POptedOut())
+			assert.True(t, c.GlobalP2PConfig().Enabled, "the opt-out does not change what the network offers")
+		}
+	})
+	t.Run("the runtime setter is persisted", func(t *testing.T) {
+		// given
+		dir := t.TempDir()
+		c := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+		require.NoError(t, c.initFromFileAndEnv(dir))
+
+		// when
+		require.NoError(t, c.SetGlobalP2POptOut(true))
+		restarted := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+		require.NoError(t, restarted.initFromFileAndEnv(dir))
+
+		// then
+		assert.True(t, restarted.GlobalP2POptedOut())
+
+		// when
+		require.NoError(t, restarted.SetGlobalP2POptOut(false))
+		again := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+		require.NoError(t, again.initFromFileAndEnv(dir))
+
+		// then
+		assert.False(t, again.GlobalP2POptedOut())
+	})
+	t.Run("a corrupted config.json does not clear the opt-out", func(t *testing.T) {
+		// given
+		dir := t.TempDir()
+		c := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PDisabled)
+		require.NoError(t, c.initFromFileAndEnv(dir))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ConfigFileName), []byte("{corrupt"), 0600))
+
+		// when
+		restarted := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+		require.NoError(t, restarted.initFromFileAndEnv(dir))
+
+		// then
+		assert.True(t, restarted.GlobalP2POptedOut())
+	})
+	t.Run("an invalid p2p.global block stops a device that would use it", func(t *testing.T) {
+		// given
+		c := newCustomNetworkConfig(t, invalidGlobalNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+
+		// when
+		err := c.initFromFileAndEnv(t.TempDir())
+
+		// then
+		require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+	})
+	t.Run("an invalid p2p.global block does not stop a device that opted out", func(t *testing.T) {
+		// given
+		dir := t.TempDir()
+		first := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PDisabled)
+		require.NoError(t, first.initFromFileAndEnv(dir))
+		c := newCustomNetworkConfig(t, invalidGlobalNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+
+		// when
+		err := c.initFromFileAndEnv(dir)
+
+		// then
+		require.NoError(t, err)
+		assert.False(t, c.GlobalP2PConfig().Enabled)
+		assert.Equal(t, "custom", c.GetNodeConf().NetworkId)
+	})
+	t.Run("an unknown preference is refused", func(t *testing.T) {
+		// given
+		c := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccountGlobalP2PPreference(7))
+
+		// when
+		err := c.initFromFileAndEnv(t.TempDir())
+
+		// then
+		require.ErrorIs(t, err, ErrNetworkFileFailedToRead)
+	})
+}
+
+func TestActiveProfileUsesSelectedNetworkID(t *testing.T) {
+	c := New(DisableFileConfig(true))
+	c.DisableNetworkIdCheck = true
+	c.persisted.NetworkId = "previous"
+	c.NetworkMode, c.NetworkCustomConfigFilePath = pb.RpcAccount_CustomConfig, writeNetwork(t, enabledNetwork)
+	require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+	require.Equal(t, "previous", c.NetworkId())
+	require.Equal(t, "custom", c.GetNodeConf().NetworkId)
+}
+
+func TestGlobalP2PTestRelay(t *testing.T) {
+	g := GlobalP2P{Enabled: true, allowLoopbackHTTP: true, RelayURLs: []string{"http://127.0.0.1:8080/"}, PkarrRelayURLs: []string{"http://[::1]:8080/"}}
+	require.NoError(t, g.validate())
+	require.True(t, g.AllowsRelay("http://127.0.0.1:8080/"))
+	for _, raw := range []string{"http://relay.example", "https://127.0.0.1:8080", "http://127.0.0.1:8081/", "http://user@127.0.0.1:8080"} {
+		require.False(t, g.AllowsRelay(raw))
+	}
+}

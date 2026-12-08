@@ -101,6 +101,10 @@
     - [Rpc.Account.GetConfig](#anytype-Rpc-Account-GetConfig)
     - [Rpc.Account.GetConfig.Get](#anytype-Rpc-Account-GetConfig-Get)
     - [Rpc.Account.GetConfig.Get.Request](#anytype-Rpc-Account-GetConfig-Get-Request)
+    - [Rpc.Account.GlobalP2PSet](#anytype-Rpc-Account-GlobalP2PSet)
+    - [Rpc.Account.GlobalP2PSet.Request](#anytype-Rpc-Account-GlobalP2PSet-Request)
+    - [Rpc.Account.GlobalP2PSet.Response](#anytype-Rpc-Account-GlobalP2PSet-Response)
+    - [Rpc.Account.GlobalP2PSet.Response.Error](#anytype-Rpc-Account-GlobalP2PSet-Response-Error)
     - [Rpc.Account.LocalLink](#anytype-Rpc-Account-LocalLink)
     - [Rpc.Account.LocalLink.ApproveChallenge](#anytype-Rpc-Account-LocalLink-ApproveChallenge)
     - [Rpc.Account.LocalLink.ApproveChallenge.Request](#anytype-Rpc-Account-LocalLink-ApproveChallenge-Request)
@@ -1588,6 +1592,8 @@
     - [Rpc.Account.Create.Response.Error.Code](#anytype-Rpc-Account-Create-Response-Error-Code)
     - [Rpc.Account.Delete.Response.Error.Code](#anytype-Rpc-Account-Delete-Response-Error-Code)
     - [Rpc.Account.EnableLocalNetworkSync.Response.Error.Code](#anytype-Rpc-Account-EnableLocalNetworkSync-Response-Error-Code)
+    - [Rpc.Account.GlobalP2PPreference](#anytype-Rpc-Account-GlobalP2PPreference)
+    - [Rpc.Account.GlobalP2PSet.Response.Error.Code](#anytype-Rpc-Account-GlobalP2PSet-Response-Error-Code)
     - [Rpc.Account.LocalLink.ApproveChallenge.Response.Error.Code](#anytype-Rpc-Account-LocalLink-ApproveChallenge-Response-Error-Code)
     - [Rpc.Account.LocalLink.CreateApp.Response.Error.Code](#anytype-Rpc-Account-LocalLink-CreateApp-Response-Error-Code)
     - [Rpc.Account.LocalLink.ListApps.Response.Error.Code](#anytype-Rpc-Account-LocalLink-ListApps-Response-Error-Code)
@@ -2520,6 +2526,7 @@
 | AccountRevertDeletion | [Rpc.Account.RevertDeletion.Request](#anytype-Rpc-Account-RevertDeletion-Request) | [Rpc.Account.RevertDeletion.Response](#anytype-Rpc-Account-RevertDeletion-Response) |  |
 | AccountSelect | [Rpc.Account.Select.Request](#anytype-Rpc-Account-Select-Request) | [Rpc.Account.Select.Response](#anytype-Rpc-Account-Select-Response) |  |
 | AccountEnableLocalNetworkSync | [Rpc.Account.EnableLocalNetworkSync.Request](#anytype-Rpc-Account-EnableLocalNetworkSync-Request) | [Rpc.Account.EnableLocalNetworkSync.Response](#anytype-Rpc-Account-EnableLocalNetworkSync-Response) |  |
+| AccountGlobalP2PSet | [Rpc.Account.GlobalP2PSet.Request](#anytype-Rpc-Account-GlobalP2PSet-Request) | [Rpc.Account.GlobalP2PSet.Response](#anytype-Rpc-Account-GlobalP2PSet-Response) |  |
 | AccountChangeJsonApiAddr | [Rpc.Account.ChangeJsonApiAddr.Request](#anytype-Rpc-Account-ChangeJsonApiAddr-Request) | [Rpc.Account.ChangeJsonApiAddr.Response](#anytype-Rpc-Account-ChangeJsonApiAddr-Response) |  |
 | AccountStop | [Rpc.Account.Stop.Request](#anytype-Rpc-Account-Stop-Request) | [Rpc.Account.Stop.Response](#anytype-Rpc-Account-Stop-Response) |  |
 | AccountMove | [Rpc.Account.Move.Request](#anytype-Rpc-Account-Move-Request) | [Rpc.Account.Move.Response](#anytype-Rpc-Account-Move-Response) |  |
@@ -4105,6 +4112,7 @@ Front end to middleware request-to-create-an account
 | enableMembershipV2 | [bool](#bool) |  | if true - will run membership v2 polling loop, v2 methods will be available if false - will run membership v1 polling loop, v2 methods will return error
 
 optional, default is false |
+| globalP2P | [Rpc.Account.GlobalP2PPreference](#anytype-Rpc-Account-GlobalP2PPreference) |  | optional initial value of the per-device global P2P preference; applied without a restart |
 
 
 
@@ -4271,6 +4279,63 @@ TODO: Remove this request if we do not need it, GO-1926
 
 ### Rpc.Account.GetConfig.Get.Request
 
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-GlobalP2PSet"></a>
+
+### Rpc.Account.GlobalP2PSet
+GlobalP2PSet turns discovery and sync with this account&#39;s other devices over the global
+network on or off for this device. Applied at once, without a restart, and persisted.
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-GlobalP2PSet-Request"></a>
+
+### Rpc.Account.GlobalP2PSet.Request
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| enabled | [bool](#bool) |  |  |
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-GlobalP2PSet-Response"></a>
+
+### Rpc.Account.GlobalP2PSet.Response
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| error | [Rpc.Account.GlobalP2PSet.Response.Error](#anytype-Rpc-Account-GlobalP2PSet-Response-Error) |  |  |
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-GlobalP2PSet-Response-Error"></a>
+
+### Rpc.Account.GlobalP2PSet.Response.Error
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| code | [Rpc.Account.GlobalP2PSet.Response.Error.Code](#anytype-Rpc-Account-GlobalP2PSet-Response-Error-Code) |  |  |
+| description | [string](#string) |  |  |
 
 
 
@@ -5177,6 +5242,7 @@ User can select an account from those, that came with an AccountAdd events
 
 optional, default is false |
 | preferredSpaceId | [string](#string) |  | optional. If set and resolvable, only this space &#43; tech space load eagerly at start; the rest are deferred until AccountPreloadRemainingSpaces, a 10s timer, or this space fails. Empty = today&#39;s eager behavior. |
+| globalP2P | [Rpc.Account.GlobalP2PPreference](#anytype-Rpc-Account-GlobalP2PPreference) |  | optional; GlobalP2PUseSaved keeps the stored preference |
 
 
 
@@ -26021,6 +26087,33 @@ Middleware-to-front-end response, that can contain a NULL error or a non-NULL er
 
 
 
+<a name="anytype-Rpc-Account-GlobalP2PPreference"></a>
+
+### Rpc.Account.GlobalP2PPreference
+Per-device preference for discovery and sync with this account&#39;s other devices.
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| GlobalP2PUseSaved | 0 |  |
+| GlobalP2PEnabled | 1 |  |
+| GlobalP2PDisabled | 2 |  |
+
+
+
+<a name="anytype-Rpc-Account-GlobalP2PSet-Response-Error-Code"></a>
+
+### Rpc.Account.GlobalP2PSet.Response.Error.Code
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| NULL | 0 |  |
+| UNKNOWN_ERROR | 1 |  |
+| BAD_INPUT | 2 |  |
+| ACCOUNT_IS_NOT_RUNNING | 4 |  |
+
+
+
 <a name="anytype-Rpc-Account-LocalLink-ApproveChallenge-Response-Error-Code"></a>
 
 ### Rpc.Account.LocalLink.ApproveChallenge.Response.Error.Code
@@ -34743,7 +34836,9 @@ Removes document from subscription
 | ----- | ---- | ----- | ----------- |
 | spaceId | [string](#string) |  |  |
 | status | [Event.P2PStatus.Status](#anytype-Event-P2PStatus-Status) |  |  |
-| devicesCounter | [int64](#int64) |  |  |
+| devicesCounter | [int64](#int64) |  | distinct devices of both lists below; a device is in one of them |
+| localDiscoveryPeerIds | [string](#string) | repeated | peers available for this space through LAN discovery (mDNS) |
+| irohPeerIds | [string](#string) | repeated | own devices connected for this space over iroh |
 
 
 

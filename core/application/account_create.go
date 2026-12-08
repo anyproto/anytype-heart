@@ -75,6 +75,7 @@ func (s *Service) AccountCreate(ctx context.Context, req *pb.RpcAccountCreateReq
 	if req.JsonApiListenAddr != "" {
 		cfg.JsonApiListenAddr = req.JsonApiListenAddr
 	}
+	cfg.RequestedGlobalP2P = req.GlobalP2P
 	comps := []app.Component{
 		cfg,
 		anytype.BootstrapWallet(s.rootPath, *s.derivedKeys, s.fulltextPrimaryLanguage),
