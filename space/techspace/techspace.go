@@ -80,7 +80,10 @@ type AccountObject interface {
 
 type TechSpace interface {
 	app.Component
-	Run(techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) (err error)
+	// Run starts the tech space. createAccountObject says whether this start
+	// may create the account Object: false for every existing account, which
+	// then waits for the real one, however long that takes, until ctx ends.
+	Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, createAccountObject bool) (err error)
 	Close(ctx context.Context) (err error)
 
 	TechSpaceId() string
@@ -157,21 +160,20 @@ func (s *techSpace) Name() (name string) {
 	return CName
 }
 
-func (s *techSpace) Run(techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) (err error) {
+func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, createAccountObject bool) (err error) {
 	s.techCore = techCoreSpace
 	s.objectCache = objectCache
-	needCreateAccount := create
-	if !create {
-		exists, err := s.accountObjectExists(s.ctx)
-		if err != nil {
-			return err
+	// the start's ctx, and the tech space's own: Close ends the wait too
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	if createAccountObject {
+		if err = s.accountObjectCreate(ctx); err != nil {
+			return fmt.Errorf("create account object: %w", err)
 		}
-		needCreateAccount = !exists
-	}
-	if needCreateAccount {
-		if err = s.accountObjectCreate(s.ctx); err != nil {
-			return err
-		}
+	} else if err = s.waitAccountObject(ctx); err != nil {
+		return err
 	}
 
 	go func() {
@@ -230,16 +232,54 @@ func (s *techSpace) SpaceViewExists(ctx context.Context, spaceId string) (exists
 	return getErr == nil, nil
 }
 
-func (s *techSpace) accountObjectExists(ctx context.Context) (exists bool, err error) {
+// Timings of the wait for the account Object; variables so tests can shorten
+// them.
+var (
+	// accountObjectAttemptTimeout bounds one attempt to open the account
+	// Object: a stream that hangs must not hold the wait.
+	accountObjectAttemptTimeout = spaceViewCheckTimeout
+	// accountObjectRetryMin / accountObjectRetryMax bound the pause between
+	// attempts.
+	accountObjectRetryMin = time.Second
+	accountObjectRetryMax = 10 * time.Second
+)
+
+// waitAccountObject opens the account Object of an existing account, asking
+// the responsible peers for it when it is not on this device: the node, LAN
+// peers, and own devices over iroh while no node is up.
+//
+// It never creates the Object. An empty derived root is harmless, but
+// whatever is written on top of one is a parallel branch that can win over
+// the account's real Object once the two meet (the profile migration alone
+// writes an analytics id and the profile details). So a failed attempt, a
+// dropped stream or a timeout is retried, and the wait ends only when the
+// Object is open or ctx is done.
+func (s *techSpace) waitAccountObject(ctx context.Context) error {
 	objId, err := s.AccountObjectId()
 	if err != nil {
-		return
+		return fmt.Errorf("account object id: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, spaceViewCheckTimeout)
-	defer cancel()
-	ctx = peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers)
-	_, getErr := s.objectCache.GetObject(ctx, objId)
-	return getErr == nil, nil
+	delay := accountObjectRetryMin
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, accountObjectAttemptTimeout)
+		_, err = s.objectCache.GetObject(peer.CtxWithPeerId(attemptCtx, peer.CtxResponsiblePeers), objId)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("wait for account object: %w", context.Cause(ctx))
+		}
+		log.Info("account object not available yet, retrying", zap.Duration("in", delay), zap.Error(err))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("wait for account object: %w", context.Cause(ctx))
+		case <-timer.C:
+		}
+		delay = min(2*delay, accountObjectRetryMax)
+	}
 }
 
 func (s *techSpace) GetSpaceView(ctx context.Context, spaceId string) (SpaceView, error) {

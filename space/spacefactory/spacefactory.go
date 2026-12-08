@@ -32,7 +32,10 @@ import (
 
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/util/crypto"
+	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/core/block/object/objectcache"
 	"github.com/anyproto/anytype-heart/space/clientspace"
@@ -49,6 +52,8 @@ import (
 	"github.com/anyproto/anytype-heart/space/spaceinfo"
 	"github.com/anyproto/anytype-heart/space/techspace"
 )
+
+var log = logger.NewNamed("client.space.factory")
 
 type SpaceFactory interface {
 	app.Component
@@ -159,14 +164,32 @@ func (s *spaceFactory) CreateAndSetTechSpace(ctx context.Context) (*clientspace.
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
 
+	// the caller decided that this start may create the account Object (see
+	// space.service.mayCreateAccountObject)
+	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, true); err != nil {
+		return nil, err
+	}
+	s.setTechSpace(ts)
+	return ts, nil
+}
+
+// runTechSpace runs a tech space that is not registered anywhere yet. When
+// the run fails or is cancelled, the tech space is closed and dropped: a
+// failed start leaves none behind, and the next attempt builds a new one.
+func (s *spaceFactory) runTechSpace(ctx context.Context, ts techspace.TechSpace, techCoreSpace commonspace.Space, cache objectcache.Cache, createAccountObject bool) error {
+	if err := ts.Run(ctx, techCoreSpace, cache, createAccountObject); err != nil {
+		if closeErr := ts.Close(context.Background()); closeErr != nil {
+			log.Error("close tech space after a failed run", zap.Error(closeErr))
+		}
+		return fmt.Errorf("run tech space: %w", err)
+	}
+	return nil
+}
+
+func (s *spaceFactory) setTechSpace(ts *clientspace.TechSpace) {
 	s.techSpace = ts
 	s.app = s.app.ChildApp()
 	s.app.Register(s.techSpace)
-	err = ts.Run(techCoreSpace, ts.Cache, true)
-	if err != nil {
-		return nil, fmt.Errorf("run tech space: %w", err)
-	}
-	return ts, nil
 }
 
 func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.TechSpace, error) {
@@ -194,17 +217,18 @@ func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.Te
 	if err != nil {
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
-	s.techSpace = ts
-	s.app = s.app.ChildApp()
-	s.app.Register(s.techSpace)
-	err = ts.Run(techCoreSpace, ts.Cache, false)
-	if err != nil {
-		return nil, fmt.Errorf("run tech space: %w", err)
+	// an existing account: wait for its account Object, never create it
+	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, false); err != nil {
+		return nil, err
 	}
 	err = s.indexer.ReindexSpace(ts)
 	if err != nil {
+		if closeErr := ts.TechSpace.Close(context.Background()); closeErr != nil {
+			log.Error("close tech space after a failed reindex", zap.Error(closeErr))
+		}
 		return nil, fmt.Errorf("reindex tech space: %w", err)
 	}
+	s.setTechSpace(ts)
 	return ts, nil
 }
 

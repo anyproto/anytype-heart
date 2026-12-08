@@ -91,6 +91,9 @@ type Config struct {
 	// globalP2POptOut mirrors the opt-out file at globalP2POptOutPath
 	globalP2POptOut     bool
 	globalP2POptOutPath string
+	// accountCreating mirrors the marker at accountCreationPath
+	accountCreating     bool
+	accountCreationPath string
 	nodeConf            nodeconf.Configuration
 }
 
@@ -485,6 +488,7 @@ func (c *Config) initFromFileAndEnv(repoPath string) error {
 	if err = c.initGlobalP2P(repoPath, network); err != nil {
 		return err
 	}
+	c.initAccountCreation(repoPath)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.nodeConf = network.Configuration

@@ -174,7 +174,8 @@ type service struct {
 	repKey                 uint64
 	spaceLoaderListener    aclobjectmanager.SpaceLoaderListener
 	watcher                *spaceWatcher
-	recovery               recoveryObserver // optional; nil when the tracker is not registered
+	recovery               recoveryObserver     // optional; nil when the tracker is not registered
+	devices                accountReadyObserver // optional; the own-device layer over iroh
 
 	mu        sync.Mutex
 	ctx       context.Context // use ctx for the long operations within the lifecycle of the service, excluding Run
@@ -210,6 +211,16 @@ type openedObjectsProvider interface {
 // tracker lives above this package, so it is looked up by name. A drift test
 // keeps the two equal.
 const recoveryCName = "core.recovery"
+
+// accountReadyObserver is the part of the own-device layer (net/accountp2p)
+// this package needs: a device publishes itself to its siblings only once its
+// account is ready.
+type accountReadyObserver interface {
+	AccountReady()
+}
+
+// deviceLayerCName mirrors accountp2p.CName.
+const deviceLayerCName = "net.accountp2p"
 
 // recoveryObserver is the part of the recovery status tracker this package
 // feeds: which space is the account's (before the pull starts) and when the
@@ -280,6 +291,7 @@ func (s *service) Init(a *app.App) (err error) {
 	if c := a.Component(recoveryCName); c != nil {
 		s.recovery, _ = c.(recoveryObserver)
 	}
+	s.devices, _ = a.Component(deviceLayerCName).(accountReadyObserver)
 	if s.recovery != nil {
 		s.recovery.OnTechSpaceId(s.techSpaceId)
 	}
@@ -314,7 +326,66 @@ func (s *service) Run(ctx context.Context) (err error) {
 	return s.initAccount(ctx)
 }
 
+// accountCreationReason says why a start asks to create the account Object.
+type accountCreationReason int
+
+const (
+	// newAccountCreation: AccountCreate, or an AccountCreate this device did
+	// not finish.
+	newAccountCreation accountCreationReason = iota
+	// legacyTechSpaceCreation: an account from before the Tech Space, whose
+	// Tech Space this start is about to create.
+	legacyTechSpaceCreation
+)
+
+// mayCreateAccountObject is the one place that decides whether a start may
+// create the account Object or has to wait for the existing one.
+//
+// The account Object is never created for an account that exists. An empty
+// derived root is harmless, but what is written on top of it is a parallel
+// branch that can win over the real Object once the two meet. So an existing
+// account waits for its Object, from a node, a LAN peer or an own device,
+// for as long as it takes.
+//
+// It may be created:
+//   - by AccountCreate;
+//   - by the device whose AccountCreate was interrupted before the Object
+//     existed: the marker in its repository says so, and no other device of
+//     the account has that marker;
+//   - with the Tech Space of an account from before the Tech Space, and only
+//     while this device has no Tech Space at all. Once the Tech Space is on
+//     disk the account has one, and its Object is waited for.
+//
+// Known gap: an account that no device has opened since the account Object
+// was introduced (September 2024) but that has a Tech Space has no account
+// Object anywhere, and waits forever. Creating it there would need a node
+// that holds the Tech Space to answer that the tree does not exist.
+func (s *service) mayCreateAccountObject(ctx context.Context, reason accountCreationReason) (bool, error) {
+	if s.newAccount || s.config.AccountCreationInProgress() {
+		return true, nil
+	}
+	if reason != legacyTechSpaceCreation {
+		return false, nil
+	}
+	techExists, err := s.spaceCore.StorageExistsLocally(ctx, s.techSpaceId)
+	if err != nil {
+		return false, fmt.Errorf("check tech space: %w", err)
+	}
+	return !techExists, nil
+}
+
 func (s *service) createTechSpaceForOldAccounts(ctx context.Context) (err error) {
+	create, err := s.mayCreateAccountObject(ctx, legacyTechSpaceCreation)
+	if err != nil {
+		return err
+	}
+	if !create {
+		// the account has a Tech Space: wait for its account Object
+		if err = s.loadTechSpace(ctx); err != nil {
+			return fmt.Errorf("load tech space: %w", err)
+		}
+		return nil
+	}
 	// check if we have a personal space
 	_, err = s.spaceCore.Get(ctx, s.personalSpaceId)
 	if err != nil {
@@ -341,9 +412,21 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 		return fmt.Errorf("init marketplace space: %w", err)
 	}
 	s.spaceLoaderListener.OnSpaceLoad(addr.AnytypeMarketplaceWorkspace)
-	timeoutCtx, cancel := context.WithTimeout(ctx, loadTechSpaceDeadline)
-	err = s.loadTechSpace(timeoutCtx)
-	cancel()
+	resume, err := s.mayCreateAccountObject(ctx, newAccountCreation)
+	if err != nil {
+		return fmt.Errorf("init tech space: %w", err)
+	}
+	if resume {
+		// an AccountCreate on this device stopped before the account Object
+		// existed: finish it here, where it began
+		if err = s.createAccountTechSpace(ctx); err != nil {
+			return fmt.Errorf("resume account creation: %w", err)
+		}
+	} else {
+		timeoutCtx, cancel := context.WithTimeout(ctx, loadTechSpaceDeadline)
+		err = s.loadTechSpace(timeoutCtx)
+		cancel()
+	}
 	// this crazy logic is needed if the person is restoring the old account locally with no connection and no tech space
 	// nolint:nestif
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -401,12 +484,28 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 	return nil
 }
 
+// createAccountTechSpace creates the Tech Space and the account Object of a
+// new account. The marker is written before anything exists and removed once
+// the account Object does: a start that finds it finishes the creation.
+func (s *service) createAccountTechSpace(ctx context.Context) error {
+	if err := s.config.SetAccountCreationInProgress(true); err != nil {
+		return fmt.Errorf("mark account creation: %w", err)
+	}
+	if err := s.createTechSpace(ctx); err != nil {
+		return err
+	}
+	if err := s.config.SetAccountCreationInProgress(false); err != nil {
+		return fmt.Errorf("clear account creation mark: %w", err)
+	}
+	return nil
+}
+
 func (s *service) createAccount(ctx context.Context) (err error) {
 	err = s.initMarketplaceSpace(ctx)
 	if err != nil {
 		return fmt.Errorf("init marketplace space: %w", err)
 	}
-	err = s.createTechSpace(ctx)
+	err = s.createAccountTechSpace(ctx)
 	if err != nil {
 		return fmt.Errorf("init tech space: %w", err)
 	}

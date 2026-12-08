@@ -2,8 +2,10 @@ package space
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -118,6 +120,7 @@ func TestService_Init(t *testing.T) {
 		newFixture(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
@@ -129,6 +132,7 @@ func TestService_Init(t *testing.T) {
 	t.Run("very old account without tech space", func(t *testing.T) {
 		newFixture(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
@@ -255,6 +259,7 @@ func prepareFixture(t *testing.T, newAccount bool, startCtx context.Context) *fi
 	t.Cleanup(func() { _ = os.RemoveAll(path) })
 	wallet.EXPECT().Account().Return(keys)
 	wallet.EXPECT().RepoPath().Return(path)
+	fx.repoPath = path
 
 	eventQueue := mb.New[*pb.EventMessage](0)
 	kanbanService := mock_kanban.NewMockService(t)
@@ -311,6 +316,8 @@ type fixture struct {
 	techSpace          *mock_techspace.MockTechSpace
 	clientSpace        *mock_clientspace.MockSpace
 	objectStore        *objectstore.StoreFixture
+	// repoPath is the account's repository on this device
+	repoPath string
 }
 
 type lwMock struct {
@@ -900,6 +907,7 @@ func TestService_RecoveryObserver(t *testing.T) {
 		fx := newFixture(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
@@ -976,4 +984,77 @@ func TestNotifySpaceViewJoining(t *testing.T) {
 
 func TestSpaceCoreCNameDrift(t *testing.T) {
 	assert.Equal(t, CName, spacecore.SpaceServiceCName)
+}
+
+// The account Object is created by AccountCreate and by nothing else, with
+// one exception: the device whose AccountCreate was interrupted.
+func TestAccountObjectIsNeverCreatedForAnExistingAccount(t *testing.T) {
+	const creationMarker = "account.creating"
+
+	t.Run("an existing account loads its tech space and creates nothing", func(t *testing.T) {
+		// given / when: no CreateAndSetTechSpace is expected
+		fx := newFixture(t, func(t *testing.T, fx *fixture) {
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+			fx.techSpace.EXPECT().StartSync()
+		})
+
+		// then
+		assert.False(t, fx.config.AccountCreationInProgress())
+	})
+	t.Run("the open timing out does not lead to a creation while the tech space is on disk", func(t *testing.T) {
+		// given / when: the personal space and the tech space are on this
+		// device, the account Object is not, and nobody answers in time
+		newFixture(t, func(t *testing.T, fx *fixture) {
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(true, nil)
+			// then: the load is repeated without a deadline; no
+			// CreateAndSetTechSpace is expected, so a creation fails the test
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+			fx.techSpace.EXPECT().StartSync()
+		})
+	})
+	t.Run("the device whose AccountCreate was interrupted finishes the creation", func(t *testing.T) {
+		// given: the marker of the interrupted AccountCreate is in this
+		// device's repository
+		fx := prepareFixture(t, false, ctx)
+		require.NoError(t, os.WriteFile(filepath.Join(fx.repoPath, creationMarker), nil, 0600))
+		fx.expectRun(t, func(t *testing.T, fx *fixture) {
+			// then: the tech space is created, not loaded
+			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+			fx.techSpace.EXPECT().StartSync()
+		})
+
+		// when
+		require.NoError(t, fx.a.Start(ctx))
+		t.Cleanup(func() { fx.closeApp(t) })
+
+		// then
+		assert.False(t, fx.config.AccountCreationInProgress(), "the marker goes once the account Object exists")
+		assert.NoFileExists(t, filepath.Join(fx.repoPath, creationMarker))
+	})
+	t.Run("a creation that fails again keeps the marker", func(t *testing.T) {
+		// given
+		fx := prepareFixture(t, false, ctx)
+		require.NoError(t, os.WriteFile(filepath.Join(fx.repoPath, creationMarker), nil, 0600))
+		failed := errors.New("disk full")
+		fx.expectRun(t, func(t *testing.T, fx *fixture) {
+			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(nil, failed)
+		})
+
+		// when
+		err := fx.a.Start(ctx)
+
+		// then
+		require.ErrorIs(t, err, failed)
+		assert.FileExists(t, filepath.Join(fx.repoPath, creationMarker))
+	})
+	t.Run("AccountCreate leaves no marker behind", func(t *testing.T) {
+		// given / when
+		fx := newFixture(t, nil)
+
+		// then
+		assert.False(t, fx.config.AccountCreationInProgress())
+		assert.NoFileExists(t, filepath.Join(fx.repoPath, creationMarker))
+	})
 }

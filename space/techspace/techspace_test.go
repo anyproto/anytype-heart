@@ -329,7 +329,7 @@ func newFixture(t *testing.T, storeIDs []string) *fixture {
 	fx.objectCache.EXPECT().DeriveTreeObject(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 
 	require.NoError(t, fx.a.Start(ctx))
-	err := fx.TechSpace.Run(fx.techCore, fx.objectCache, false)
+	err := fx.TechSpace.Run(ctx, fx.techCore, fx.objectCache, false)
 	require.NoError(t, err)
 
 	// do not cancel wakeUpIds func

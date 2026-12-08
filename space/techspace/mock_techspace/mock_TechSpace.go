@@ -480,17 +480,17 @@ func (_c *MockTechSpace_PersonalFavoritesObjectId_Call) RunAndReturn(run func() 
 	return _c
 }
 
-// Run provides a mock function with given fields: techCoreSpace, objectCache, create
-func (_m *MockTechSpace) Run(techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool) error {
-	ret := _m.Called(techCoreSpace, objectCache, create)
+// Run provides a mock function with given fields: ctx, techCoreSpace, objectCache, createAccountObject
+func (_m *MockTechSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, createAccountObject bool) error {
+	ret := _m.Called(ctx, techCoreSpace, objectCache, createAccountObject)
 
 	if len(ret) == 0 {
 		panic("no return value specified for Run")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(commonspace.Space, objectcache.Cache, bool) error); ok {
-		r0 = rf(techCoreSpace, objectCache, create)
+	if rf, ok := ret.Get(0).(func(context.Context, commonspace.Space, objectcache.Cache, bool) error); ok {
+		r0 = rf(ctx, techCoreSpace, objectCache, createAccountObject)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -504,16 +504,17 @@ type MockTechSpace_Run_Call struct {
 }
 
 // Run is a helper method to define mock.On call
+//   - ctx context.Context
 //   - techCoreSpace commonspace.Space
 //   - objectCache objectcache.Cache
-//   - create bool
-func (_e *MockTechSpace_Expecter) Run(techCoreSpace interface{}, objectCache interface{}, create interface{}) *MockTechSpace_Run_Call {
-	return &MockTechSpace_Run_Call{Call: _e.mock.On("Run", techCoreSpace, objectCache, create)}
+//   - createAccountObject bool
+func (_e *MockTechSpace_Expecter) Run(ctx interface{}, techCoreSpace interface{}, objectCache interface{}, createAccountObject interface{}) *MockTechSpace_Run_Call {
+	return &MockTechSpace_Run_Call{Call: _e.mock.On("Run", ctx, techCoreSpace, objectCache, createAccountObject)}
 }
 
-func (_c *MockTechSpace_Run_Call) Run(run func(techCoreSpace commonspace.Space, objectCache objectcache.Cache, create bool)) *MockTechSpace_Run_Call {
+func (_c *MockTechSpace_Run_Call) Run(run func(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, createAccountObject bool)) *MockTechSpace_Run_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(commonspace.Space), args[1].(objectcache.Cache), args[2].(bool))
+		run(args[0].(context.Context), args[1].(commonspace.Space), args[2].(objectcache.Cache), args[3].(bool))
 	})
 	return _c
 }
@@ -523,7 +524,7 @@ func (_c *MockTechSpace_Run_Call) Return(err error) *MockTechSpace_Run_Call {
 	return _c
 }
 
-func (_c *MockTechSpace_Run_Call) RunAndReturn(run func(commonspace.Space, objectcache.Cache, bool) error) *MockTechSpace_Run_Call {
+func (_c *MockTechSpace_Run_Call) RunAndReturn(run func(context.Context, commonspace.Space, objectcache.Cache, bool) error) *MockTechSpace_Run_Call {
 	_c.Call.Return(run)
 	return _c
 }
