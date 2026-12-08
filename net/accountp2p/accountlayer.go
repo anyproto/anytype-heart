@@ -359,6 +359,10 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("open sealed account record: %w", err)
 	}
+	// A withdrawal is settled only by a record that carries the tombstone:
+	// one that the cap or the packet-size trim left without it would leave
+	// a sibling's cached entry of this device free to come back.
+	withdrawn := a.withdraw && slices.ContainsFunc(target.Devices, a.isOwnTombstone)
 	repair := false
 	for i, rec := range records {
 		if !writable[i] {
@@ -371,7 +375,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	}
 	if !repair {
 		// every relay answered and holds the record with the tombstone
-		a.tombstoned = a.withdraw && len(failures) == 0 && reachable == len(results)
+		a.tombstoned = withdrawn && len(failures) == 0 && reachable == len(results)
 		// All writable relays already contain the merged record.
 		if err := a.rememberLatest(results, writable, latest, now); err != nil {
 			return fmt.Errorf("remember latest record: %w", err)
@@ -388,7 +392,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	}
 	// per relay: every relay of the set was reachable and took the record,
 	// with none refusing it and none left out
-	a.tombstoned = a.withdraw && success && len(failures) == 0 && reachable == len(results)
+	a.tombstoned = withdrawn && success && len(failures) == 0 && reachable == len(results)
 	if success {
 		a.mu.Lock()
 		a.published = now
@@ -423,16 +427,32 @@ func (a *accountLayer) merge(devices []account.Device, now time.Time) account.Re
 	for _, d := range fresh {
 		out = append(out, d)
 	}
-	slices.SortFunc(out, func(a, b account.Device) int {
-		if c := b.LastSeen.Compare(a.LastSeen); c != 0 {
+	// This device's own tombstone goes first among the entries of its
+	// second. A withdrawal stamps it now and every other entry is clamped to
+	// now at the latest, so it is never the entry that the cap below, or the
+	// packet-size trim of the seal, drops: twelve siblings stamped in the
+	// same second with smaller ids used to push it out.
+	slices.SortFunc(out, func(x, y account.Device) int {
+		if c := y.LastSeen.Compare(x.LastSeen); c != 0 {
 			return c
 		}
-		return strings.Compare(a.PeerId, b.PeerId)
+		if ox, oy := a.isOwnTombstone(x), a.isOwnTombstone(y); ox != oy {
+			if ox {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(x.PeerId, y.PeerId)
 	})
 	if len(out) > account.MaxDevices {
 		out = out[:account.MaxDevices]
 	}
 	return account.Record{Version: account.RecordVersion, Devices: out}
+}
+
+// isOwnTombstone says whether d is the tombstone of this device.
+func (a *accountLayer) isOwnTombstone(d account.Device) bool {
+	return d.PeerId == a.self && d.Relay == withdrawnRelay
 }
 
 // preferOnTie orders two entries of one device stamped in the same second: a

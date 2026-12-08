@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -439,6 +440,80 @@ func TestWithdrawalBeatsAnEntryStampedByAClockThatRanAhead(t *testing.T) {
 	require.NoError(t, reader.cycle(t.Context()))
 	require.False(t, reader.knows(a.id))
 	require.True(t, reader.knows(b.id))
+}
+
+// relayRecord reads the record one relay holds.
+func relayRecord(t *testing.T, url string, keys *account.Keys) account.Record {
+	t.Helper()
+	c, err := account.NewClient([]string{url})
+	require.NoError(t, err)
+	results := c.ResolveAll(t.Context(), keys.Public(), nil)
+	require.NoError(t, results[0].Err)
+	require.NotNil(t, results[0].Packet)
+	rec, err := account.Open(keys, results[0].Packet)
+	require.NoError(t, err)
+	return rec
+}
+
+// Twelve siblings stamped in the same second as the withdrawal, whose ids
+// sort before this device's, fill the record. The cap used to drop the
+// tombstone, and the withdrawal was settled all the same.
+func TestWithdrawalKeepsItsTombstoneWhenTheRecordIsFull(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// ownEntryOnSecondRelay: a second relay holds this device's live
+		// entry, so the pass publishes; otherwise the only relay holds the
+		// twelve siblings already, so the pass finds nothing to repair
+		ownEntryOnSecondRelay bool
+	}{
+		{name: "the relay holds the twelve siblings already"},
+		{name: "a second relay holds the live entry of this device", ownEntryOnSecondRelay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+			require.NoError(t, err)
+			first := httptest.NewServer(dnsserver.New())
+			t.Cleanup(first.Close)
+			urls := []string{first.URL}
+			if tc.ownEntryOnSecondRelay {
+				second := httptest.NewServer(dnsserver.New())
+				t.Cleanup(second.Close)
+				urls = append(urls, second.URL)
+			}
+			ids := make([]string, account.MaxDevices+1)
+			for i := range ids {
+				ids[i] = deviceID(t)
+			}
+			slices.Sort(ids)
+			self := ids[account.MaxDevices]
+			now := time.Now().UTC().Truncate(time.Second)
+			a := testLayer(t, identity, "", urls...)
+			a.id, a.self = self, self
+			a.now = func() time.Time { return now }
+			siblings := make([]account.Device, 0, account.MaxDevices)
+			for _, id := range ids[:account.MaxDevices] {
+				siblings = append(siblings, account.Device{PeerId: id, Relay: testRelay, LastSeen: now})
+			}
+			putTestRecord(t, first.URL, a.keys, account.Record{Devices: siblings})
+			if tc.ownEntryOnSecondRelay {
+				putTestRecord(t, urls[1], a.keys, account.Record{Devices: []account.Device{{PeerId: self, Relay: testRelay, LastSeen: now.Add(-time.Minute)}}})
+			}
+			want := account.Device{PeerId: self, Relay: account.WithdrawnRelay, LastSeen: now}
+
+			// when
+			err = a.withdrawOnce(t.Context())
+
+			// then: the withdrawal is settled, and every relay holds the
+			// tombstone in a full record
+			require.NoError(t, err)
+			for _, url := range urls {
+				got := relayRecord(t, url, a.keys)
+				assert.Contains(t, got.Devices, want, "relay %s", url)
+				assert.Len(t, got.Devices, account.MaxDevices, "relay %s", url)
+			}
+		})
+	}
 }
 
 // cutShortRelay answers a lookup with one packet and then the lookup is cut
