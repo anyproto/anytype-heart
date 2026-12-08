@@ -12,6 +12,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
+	"github.com/anyproto/anytype-heart/core/syncstatus/filesyncstatus"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/storage"
@@ -160,6 +161,29 @@ func (f *file) Reader(ctx context.Context) (io.ReadSeeker, error) {
 	// the block reads below learn from ctx whether the file node has the file
 	ctx = rpcstore.ContextWithBackupState(ctx, f.backupState)
 	return f.fileService.GetContentReader(ctx, f.spaceID, f.info.Hash, f.info.Key)
+}
+
+// BackupStateOf maps a file backup status to what it means for reading the
+// file's blocks. Unknown and the legacy value say nothing, which reads as
+// backed up, the order before own devices existed.
+func BackupStateOf(status filesyncstatus.Status) rpcstore.BackupState {
+	switch status {
+	case filesyncstatus.Synced:
+		return rpcstore.BackedUp
+	case filesyncstatus.Queued, filesyncstatus.Syncing, filesyncstatus.Limited:
+		return rpcstore.NotBackedUp
+	case filesyncstatus.Unknown, filesyncstatus.SyncedLegacy:
+		return rpcstore.BackupUnknown
+	}
+	return rpcstore.BackupUnknown
+}
+
+// ContextWithBackupStatus carries a file object's backup status to the
+// block reads made under ctx. Every read of a file's blocks that knows the
+// file object goes through it: the readers of a File or an Image, and the
+// read of the file's variants while the object is initialized or indexed.
+func ContextWithBackupStatus(ctx context.Context, status filesyncstatus.Status) context.Context {
+	return rpcstore.ContextWithBackupState(ctx, BackupStateOf(status))
 }
 
 // Option adjusts a File or an Image built from a file object.

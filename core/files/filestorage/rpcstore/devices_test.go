@@ -3,12 +3,14 @@ package rpcstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/hashicorp/yamux"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
 	"github.com/stretchr/testify/assert"
@@ -309,6 +311,8 @@ func TestNodeUnreachable(t *testing.T) {
 	}{
 		"no node could be connected":                            {nodeUnreachableError{errors.New("dial")}, true},
 		"the connection closed during the sub-connection setup": {io.EOF, true},
+		"the new stream was reset in its handshake":             {fmt.Errorf("open drpc conn: %w", yamux.ErrConnectionReset), true},
+		"the new stream was closed in its handshake":            {fmt.Errorf("open drpc conn: %w", yamux.ErrStreamClosed), true},
 		"the node answered not found":                           {format.ErrNotFound{Cid: testCid("a")}, false},
 		"the node answered another error":                       {errors.New("limit exceeded"), false},
 	} {

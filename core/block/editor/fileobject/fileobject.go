@@ -58,18 +58,9 @@ func (f *fileObject) backupState() rpcstore.BackupState {
 }
 
 // BackupStateOf maps a file backup status to what it means for reading the
-// file's blocks. Unknown and the legacy value say nothing, which reads as
-// backed up, the order before own devices existed.
+// file's blocks (files.BackupStateOf).
 func BackupStateOf(status filesyncstatus.Status) rpcstore.BackupState {
-	switch status {
-	case filesyncstatus.Synced:
-		return rpcstore.BackedUp
-	case filesyncstatus.Queued, filesyncstatus.Syncing, filesyncstatus.Limited:
-		return rpcstore.NotBackedUp
-	case filesyncstatus.Unknown, filesyncstatus.SyncedLegacy:
-		return rpcstore.BackupUnknown
-	}
-	return rpcstore.BackupUnknown
+	return files.BackupStateOf(status)
 }
 
 func (f *fileObject) GetImage() (files.Image, error) {

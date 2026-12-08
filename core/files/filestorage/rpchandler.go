@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
@@ -16,12 +17,19 @@ import (
 
 var errFileStoreNotReady = errors.New("file store is not ready yet")
 
-// maxBlocksCheckCids bounds the blocks one BlocksCheck asks about: each one
-// costs a lookup in the store.
-const maxBlocksCheckCids = 4096
+const (
+	// maxBlocksCheckCids bounds the blocks one BlocksCheck asks about: each
+	// one costs a lookup in the store.
+	maxBlocksCheckCids = 4096
+	// maxBlocksCheckCidLen bounds one cid of a BlocksCheck. A cid of a file
+	// block is under 40 bytes; an identity cid may carry more.
+	maxBlocksCheckCidLen = 256
+)
 
 type rpcHandler struct {
-	store        *flatStore
+	// store is published once, by Run. The handler is registered at Init,
+	// so a peer can call while Run is still opening the store.
+	store        atomic.Pointer[flatStore]
 	spaceStorage storage.ClientStorage
 }
 
@@ -77,7 +85,8 @@ func (r *rpcHandler) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 	if err != nil {
 		return nil, err
 	}
-	if r.store == nil {
+	store := r.store.Load()
+	if store == nil {
 		// the handler is registered at Init, the store opens at Run: a peer
 		// that connects in between gets an error, not a nil store
 		return nil, errFileStoreNotReady
@@ -85,7 +94,7 @@ func (r *rpcHandler) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 	if err = beforeBlockRead(ctx); err != nil {
 		return nil, err
 	}
-	b, err := r.store.Get(fileblockstore.CtxWithSpaceId(ctx, req.SpaceId), c)
+	b, err := store.Get(fileblockstore.CtxWithSpaceId(ctx, req.SpaceId), c)
 	if format.IsNotFound(err) {
 		// the answer a reader recognizes as "this peer does not have the
 		// block", as a file node gives it
@@ -100,6 +109,19 @@ func (r *rpcHandler) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 }
 
 func (r *rpcHandler) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheckRequest) (*fileproto.BlocksCheckResponse, error) {
+	// the bounds come before anything is parsed or allocated for the answer
+	if len(req.Cids) > maxBlocksCheckCids {
+		return nil, fmt.Errorf("blocks check asks about %d blocks, at most %d are answered", len(req.Cids), maxBlocksCheckCids)
+	}
+	for _, cd := range req.Cids {
+		if len(cd) > maxBlocksCheckCidLen {
+			return nil, fmt.Errorf("blocks check names a cid of %d bytes, at most %d are accepted", len(cd), maxBlocksCheckCidLen)
+		}
+	}
+	store := r.store.Load()
+	if store == nil {
+		return nil, errFileStoreNotReady
+	}
 	cids := make([]cid.Cid, 0, len(req.Cids))
 	for _, cd := range req.Cids {
 		c, err := cid.Cast(cd)
@@ -107,13 +129,7 @@ func (r *rpcHandler) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheck
 			cids = append(cids, c)
 		}
 	}
-	if r.store == nil {
-		return nil, errFileStoreNotReady
-	}
-	if len(cids) > maxBlocksCheckCids {
-		return nil, fmt.Errorf("blocks check asks about %d blocks, at most %d are answered", len(cids), maxBlocksCheckCids)
-	}
-	availability, err := r.store.BlockAvailability(ctx, cids)
+	availability, err := store.BlockAvailability(ctx, cids)
 	if err != nil {
 		return nil, err
 	}

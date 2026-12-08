@@ -128,7 +128,10 @@ func (f *File) Init(ctx *smartblock.InitContext) error {
 		// Migrate file to the new file index. The old file index was in the separate database. Now all file info is stored
 		// in the object store directly
 		if len(ctx.State.Details().GetStringList(bundle.RelationKeyFileVariantIds)) == 0 {
-			infos, err := f.fileService.GetFileVariants(ctx.Ctx, fileId, ctx.State.GetFileInfo().EncryptionKeys)
+			// the root is read with what the object says about its backup: a
+			// file that is not backed up is on an own device, not on the node
+			variantsCtx := files.ContextWithBackupStatus(ctx.Ctx, filesyncstatus.Status(ctx.State.Details().GetInt64(bundle.RelationKeyFileBackupStatus)))
+			infos, err := f.fileService.GetFileVariants(variantsCtx, fileId, ctx.State.GetFileInfo().EncryptionKeys)
 			if err != nil {
 				log.Errorf("get infos for indexing: %v", err)
 			}

@@ -8,10 +8,12 @@ import (
 	gonet "net"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/hashicorp/yamux"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
 )
@@ -63,11 +65,17 @@ func (e nodeUnreachableError) Unwrap() error { return e.cause }
 func isNodeUnreachable(err error) bool {
 	var unreachable nodeUnreachableError
 	// io.EOF: the node's connection closed while the sub-connection was set
-	// up, before the request went out
+	// up, before the request went out. A yamux reset or a closed stream: the
+	// new stream died in its protocol handshake while the session lived on,
+	// which any-sync hands up as the stream's own error.
 	return errors.As(err, &unreachable) ||
 		errors.Is(err, net.ErrUnableToConnect) ||
 		errors.Is(err, gonet.ErrClosed) ||
-		errors.Is(err, io.EOF)
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, yamux.ErrConnectionReset) ||
+		errors.Is(err, yamux.ErrStreamClosed) ||
+		errors.Is(err, yamux.ErrSessionShutdown) ||
+		errors.Is(err, syscall.ECONNRESET)
 }
 
 // deviceCandidates lists the connected own devices to ask for a block of the

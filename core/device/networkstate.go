@@ -511,9 +511,21 @@ func (n *networkState) SetNetworkState(networkState model.DeviceNetworkType, net
 	n.stats.networkReports.Inc()
 	n.networkMu.Lock()
 	first := !n.networkStateReported
+	// The type this report is compared with is the one the hooks' owners
+	// have been reading (GetNetworkState): before the first report of this
+	// app that is the type carried over from the app before it, not this
+	// one's zero value. Otherwise a Wi-Fi report after a restart on cellular
+	// would look like no change, and a Wi-Fi-only downloader that started
+	// paused would stay paused.
+	previous := n.networkState
+	if first {
+		if carried := lastReportedNetworkType.Load(); carried > 0 {
+			previous = model.DeviceNetworkType(carried - 1)
+		}
+	}
 	n.networkStateReported = true
 	lastReportedNetworkType.Store(int32(networkState) + 1)
-	typeChanged := n.networkState != networkState
+	typeChanged := previous != networkState
 	// The identity only counts as changed when known both before and after —
 	// an empty id (older clients, callbacks without one) keeps type-only
 	// semantics instead of registering spurious changes.
