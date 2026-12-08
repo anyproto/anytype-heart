@@ -7,6 +7,7 @@ import (
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/ipfs/go-cid"
+	format "github.com/ipfs/go-ipld-format"
 
 	"github.com/anyproto/anytype-heart/space/spacecore/storage"
 )
@@ -68,7 +69,15 @@ func (r *rpcHandler) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 	if err != nil {
 		return nil, err
 	}
+	if err = beforeBlockRead(ctx); err != nil {
+		return nil, err
+	}
 	b, err := r.store.Get(fileblockstore.CtxWithSpaceId(ctx, req.SpaceId), c)
+	if format.IsNotFound(err) {
+		// the answer a reader recognizes as "this peer does not have the
+		// block", as a file node gives it
+		return nil, fileprotoerr.ErrCIDNotFound
+	}
 	if err != nil {
 		return nil, err
 	} else {
