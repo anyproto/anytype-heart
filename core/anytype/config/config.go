@@ -91,9 +91,11 @@ type Config struct {
 	// globalP2POptOut mirrors the opt-out file at globalP2POptOutPath
 	globalP2POptOut     bool
 	globalP2POptOutPath string
-	// globalP2PPublished mirrors the file at globalP2PPublishedPath
-	globalP2PPublished     bool
-	globalP2PPublishedPath string
+	// globalP2PPublishedSets mirrors the file at globalP2PPublishedPath;
+	// globalP2PPublishedUnknown: the file is there and cannot be read
+	globalP2PPublishedSets    []string
+	globalP2PPublishedUnknown bool
+	globalP2PPublishedPath    string
 	// globalP2PErr is why the network's block was rejected (opted-out device)
 	globalP2PErr error
 	// accountCreating mirrors the marker at accountCreationPath

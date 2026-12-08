@@ -188,8 +188,8 @@ func (f *fakeInner) RelayConnected() bool           { return f.shared.relayUp.Lo
 type fakeConf struct {
 	mu       sync.Mutex
 	optedOut bool
-	// published: this device's entry may be in the account record
-	published bool
+	// published: the relay sets this device's entry may be on
+	published map[string]bool
 	cfg       config.GlobalP2P
 	cfgErr    error
 }
@@ -206,15 +206,22 @@ func (c *fakeConf) SetGlobalP2POptOut(optOut bool) error {
 	c.optedOut = optOut
 	return nil
 }
-func (c *fakeConf) GlobalP2PPublished() bool {
+func (c *fakeConf) GlobalP2PPublishedOn(scope string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.published
+	return c.published[scope]
 }
-func (c *fakeConf) SetGlobalP2PPublished(published bool) error {
+func (c *fakeConf) SetGlobalP2PPublishedOn(scope string, published bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.published = published
+	if c.published == nil {
+		c.published = map[string]bool{}
+	}
+	if published {
+		c.published[scope] = true
+	} else {
+		delete(c.published, scope)
+	}
 	return nil
 }
 func (c *fakeConf) GlobalP2PConfigError() error { return c.cfgErr }
@@ -309,7 +316,7 @@ func newFixture(t *testing.T, self string) *fixture {
 	s.layer, err = newAccountLayer(identity, self, s.cfg, "test", "", tr.ticket, s.onDevices)
 	require.NoError(t, err)
 	s.layer.ready = s.accountReady.Load
-	s.layer.beforeOwnEntry = func() error { return fx.conf.SetGlobalP2PPublished(true) }
+	s.layer.beforeOwnEntry = func() error { return fx.conf.SetGlobalP2PPublishedOn(s.layer.scope, true) }
 	book.setOnChange(s.peerAddrChanged)
 	s.AddObserver(fx.events)
 	// the account is ready on this device, unless a test says otherwise
@@ -950,3 +957,7 @@ func TestHeadSyncStatsFailedRoundsAndBound(t *testing.T) {
 		assert.Equal(t, "device-0010", got[0].PeerId)
 	})
 }
+
+// published says whether the device's entry may be on the relay set the
+// fixture's layer uses.
+func (fx *fixture) published() bool { return fx.conf.GlobalP2PPublishedOn(fx.layer.scope) }

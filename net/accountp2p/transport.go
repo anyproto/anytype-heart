@@ -38,8 +38,8 @@ type globalConfig interface {
 	GlobalP2PConfig() config.GlobalP2P
 	GlobalP2POptedOut() bool
 	SetGlobalP2POptOut(optOut bool) error
-	GlobalP2PPublished() bool
-	SetGlobalP2PPublished(published bool) error
+	GlobalP2PPublishedOn(scope string) bool
+	SetGlobalP2PPublishedOn(scope string, published bool) error
 	GlobalP2PConfigError() error
 	GetNodeConf() nodeconf.Configuration
 	GetRepoPath() string

@@ -507,14 +507,14 @@ func TestPendingWithdrawalRunsWithoutASession(t *testing.T) {
 	fx.backgroundSince = time.Now().Add(-time.Hour)
 	fx.mu.Unlock()
 	// and it published itself while it was in the foreground
-	require.NoError(t, fx.conf.SetGlobalP2PPublished(true))
+	require.NoError(t, fx.conf.SetGlobalP2PPublishedOn(fx.layer.scope, true))
 	require.NoError(t, fx.Run(context.Background()))
 
 	// when: the user opts out
 	require.NoError(t, fx.SetEnabled(false))
 
 	// then: the entry is withdrawn although no session was open
-	require.Eventually(t, func() bool { return !fx.conf.GlobalP2PPublished() },
+	require.Eventually(t, func() bool { return !fx.published() },
 		10*time.Second, 10*time.Millisecond, "the withdrawal never ran")
 	assert.Zero(t, fx.endpoints.runs.Load())
 }

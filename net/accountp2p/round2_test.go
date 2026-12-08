@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/transport/iroh"
+	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/dnsserver"
@@ -181,7 +182,7 @@ func TestOptOutAtStartupWithdrawsTheDevice(t *testing.T) {
 		entry, ok := fx.ownEntry(t)
 		require.True(t, ok)
 		require.Equal(t, homeRelay(fx.layer.ticket()), entry.Relay)
-		require.True(t, fx.conf.GlobalP2PPublished(), "publishing was not recorded")
+		require.True(t, fx.published(), "publishing was not recorded")
 
 		// when: it is started opted out, as by AccountSelect with the
 		// preference disabled. No SetEnabled is called in this run.
@@ -189,7 +190,7 @@ func TestOptOutAtStartupWithdrawsTheDevice(t *testing.T) {
 		require.NoError(t, fx.Run(context.Background()))
 
 		// then: the entry is a tombstone, with the endpoint never bound
-		require.Eventually(t, func() bool { return !fx.conf.GlobalP2PPublished() },
+		require.Eventually(t, func() bool { return !fx.published() },
 			10*time.Second, 5*time.Millisecond, "the withdrawal never ran")
 		entry, ok = fx.ownEntry(t)
 		require.True(t, ok)
@@ -250,11 +251,11 @@ func TestOptOutAtStartupWithdrawsTheDevice(t *testing.T) {
 				t.Fatal("the withdrawal was not tried again")
 			}
 		}
-		require.True(t, fx.conf.GlobalP2PPublished(), "a failed withdrawal was taken for done")
+		require.True(t, fx.published(), "a failed withdrawal was taken for done")
 		offline.Store(false)
 
 		// then
-		require.Eventually(t, func() bool { return !fx.conf.GlobalP2PPublished() },
+		require.Eventually(t, func() bool { return !fx.published() },
 			10*time.Second, 5*time.Millisecond, "the withdrawal was given up")
 		entry, ok := fx.ownEntry(t)
 		require.True(t, ok)
@@ -884,4 +885,110 @@ func TestEarlyRefusalWaitsForTheLAN(t *testing.T) {
 	assert.GreaterOrEqual(t, looks, 3)
 	assert.Zero(t, fx.retryOf("z-device").delay, "an early refusal was charged although the device came up on the LAN")
 	assert.Zero(t, fx.attemptCount())
+}
+
+func TestWithdrawalIsSettledOnlyByATombstoneOnItsRelaySet(t *testing.T) {
+	t.Run("a record of a later layout leaves the withdrawal owed", func(t *testing.T) {
+		// given: the relay holds a record of a later layout, which this
+		// version reads and does not overwrite
+		identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		store := httptest.NewServer(dnsserver.New())
+		t.Cleanup(store.Close)
+		a := testLayer(t, identity, "", store.URL)
+		a.online(t)
+		plain, err := account.Encode(account.Record{Devices: []account.Device{{PeerId: a.id, Relay: testRelay, LastSeen: time.Now()}}})
+		require.NoError(t, err)
+		plain[0]++
+		newer, err := account.SealRaw(a.keys, plain, 0)
+		require.NoError(t, err)
+		require.NoError(t, a.client.PublishAll(t.Context(), newer, []bool{true})[0])
+
+		// when
+		err = a.withdrawOnce(t.Context())
+
+		// then: nothing was written, and the caller is told so
+		require.ErrorIs(t, err, errWithdrawalNotWritten)
+	})
+	t.Run("a withdrawal that wrote its tombstone reports success", func(t *testing.T) {
+		// given
+		identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		store := httptest.NewServer(dnsserver.New())
+		t.Cleanup(store.Close)
+		a := testLayer(t, identity, "", store.URL)
+		a.online(t)
+		require.NoError(t, a.cycle(t.Context()))
+
+		// when / then: also when asked a second time, with the tombstone
+		// already there
+		require.NoError(t, a.withdrawOnce(t.Context()))
+		require.NoError(t, a.withdrawOnce(t.Context()))
+	})
+	t.Run("the service keeps the marker when the withdrawal was not written", func(t *testing.T) {
+		// given: an opted-out device that published before; its relay holds
+		// a record of a later layout
+		shortLifecycle(t)
+		shortWithdrawRetry(t)
+		fx := newFixture(t, deviceID(t))
+		plain, err := account.Encode(account.Record{Devices: []account.Device{{PeerId: fx.self, Relay: testRelay, LastSeen: time.Now()}}})
+		require.NoError(t, err)
+		plain[0]++
+		newer, err := account.SealRaw(fx.layer.keys, plain, 0)
+		require.NoError(t, err)
+		require.NoError(t, fx.layer.client.PublishAll(t.Context(), newer, []bool{true})[0])
+		require.NoError(t, fx.conf.SetGlobalP2PPublishedOn(fx.layer.scope, true))
+		require.NoError(t, fx.conf.SetGlobalP2POptOut(true))
+		attempts := make(chan struct{}, 64)
+		fx.layer.client = &countingRelay{relayClient: fx.layer.client, resolved: attempts}
+
+		// when: the withdrawal ran, twice
+		require.NoError(t, fx.Run(context.Background()))
+		for i := 0; i < 2; i++ {
+			select {
+			case <-attempts:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the withdrawal was not tried")
+			}
+		}
+		require.NoError(t, fx.Close(context.Background()))
+
+		// then: it is still owed
+		assert.True(t, fx.published(), "the marker was cleared although no tombstone was written")
+	})
+	t.Run("a withdrawal on one relay set does not settle another", func(t *testing.T) {
+		// given: the device published on another relay set, and on the one
+		// this run is configured with
+		shortLifecycle(t)
+		fx := newFixture(t, deviceID(t))
+		fx.ownTicket(t)
+		require.NoError(t, fx.layer.cycle(context.Background()))
+		require.NoError(t, fx.conf.SetGlobalP2PPublishedOn("another-relay-set", true))
+		require.NoError(t, fx.conf.SetGlobalP2POptOut(true))
+
+		// when
+		require.NoError(t, fx.Run(context.Background()))
+		require.Eventually(t, func() bool { return !fx.published() },
+			10*time.Second, 5*time.Millisecond, "the withdrawal never ran")
+
+		// then: the other set is still owed its withdrawal
+		assert.True(t, fx.conf.GlobalP2PPublishedOn("another-relay-set"))
+	})
+	t.Run("nothing is withdrawn on a relay set the device never published on", func(t *testing.T) {
+		// given: it published on another relay set only
+		shortLifecycle(t)
+		fx := newFixture(t, deviceID(t))
+		lookups := make(chan struct{}, 8)
+		fx.layer.client = &countingRelay{relayClient: fx.layer.client, resolved: lookups}
+		require.NoError(t, fx.conf.SetGlobalP2PPublishedOn("another-relay-set", true))
+		require.NoError(t, fx.conf.SetGlobalP2POptOut(true))
+
+		// when
+		require.NoError(t, fx.Run(context.Background()))
+		require.NoError(t, fx.Close(context.Background()))
+
+		// then
+		assert.Empty(t, lookups)
+		assert.True(t, fx.conf.GlobalP2PPublishedOn("another-relay-set"))
+	})
 }

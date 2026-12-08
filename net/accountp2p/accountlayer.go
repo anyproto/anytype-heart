@@ -37,6 +37,10 @@ const (
 // entry, so it wins every merge until it expires like any other entry.
 const withdrawnRelay = account.WithdrawnRelay
 
+// errWithdrawalNotWritten: a withdrawal ran to its end and no tombstone was
+// written or found on the relays.
+var errWithdrawalNotWritten = errors.New("account record: the withdrawal was not written")
+
 // errSequenceExhausted: a relay holds a packet with the largest timestamp
 // there is, so no newer one can be published.
 var errSequenceExhausted = errors.New("account record: packet timestamp cannot advance")
@@ -71,6 +75,12 @@ type accountLayer struct {
 	// record and dials out; a restore that never finishes leaves no entry
 	// for its siblings to dial.
 	ready func() bool
+	// scope names the relay set and network this layer reads and writes:
+	// where an entry of this device is published or withdrawn
+	scope string
+	// tombstoned: the withdrawal that is running got its tombstone onto the
+	// relays, or found it there
+	tombstoned bool
 	// beforeOwnEntry runs before this device's entry is published: the
 	// service records that the device may be in the record from now on
 	beforeOwnEntry func() error
@@ -97,17 +107,18 @@ func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, 
 		return nil, fmt.Errorf("account record client: %w", err)
 	}
 	a := &accountLayer{keys: keys, client: client, cfg: cfg, self: self, ticket: ticket, onChange: onChange, now: time.Now, ready: func() bool { return true }}
+	lists := [][]string{slices.Clone(cfg.RelayURLs), slices.Clone(cfg.PkarrRelayURLs)}
+	for _, l := range lists {
+		slices.Sort(l)
+	}
+	b, err := json.Marshal([]any{networkID, lists, keys.Z32()})
+	if err != nil {
+		return nil, fmt.Errorf("account record cache scope: %w", err)
+	}
+	scope := sha256.Sum256(b)
+	a.scope = hex.EncodeToString(scope[:])
 	if repo != "" {
-		lists := [][]string{slices.Clone(cfg.RelayURLs), slices.Clone(cfg.PkarrRelayURLs)}
-		for _, l := range lists {
-			slices.Sort(l)
-		}
-		b, err := json.Marshal([]any{networkID, lists, keys.Z32()})
-		if err != nil {
-			return nil, fmt.Errorf("account record cache scope: %w", err)
-		}
-		scope := sha256.Sum256(b)
-		a.cachePath = filepath.Join(repo, "account-devices-"+hex.EncodeToString(scope[:])+".json")
+		a.cachePath = filepath.Join(repo, "account-devices-"+a.scope+".json")
 	}
 	return a, nil
 }
@@ -356,6 +367,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		}
 	}
 	if !repair {
+		if a.withdraw {
+			a.tombstoned = true
+		}
 		// All writable relays already contain the merged record.
 		if err := a.rememberLatest(results, writable, latest, now); err != nil {
 			return fmt.Errorf("remember latest record: %w", err)
@@ -371,6 +385,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		}
 	}
 	if success {
+		if a.withdraw {
+			a.tombstoned = true
+		}
 		a.mu.Lock()
 		a.published = now
 		a.mu.Unlock()
@@ -454,10 +471,16 @@ func (a *accountLayer) withdrawOnce(ctx context.Context) error {
 		// what this device cached may hold its newest entry
 		a.loadCache()
 	}
-	a.withdraw = true
+	a.withdraw, a.tombstoned = true, false
 	defer func() { a.withdraw = false }()
 	if err := a.cycle(ctx); err != nil {
 		return fmt.Errorf("withdraw own account record entry: %w", err)
+	}
+	if !a.tombstoned {
+		// The cycle ended without an error and without writing: the relays
+		// hold a record of a later layout, which this version reads and
+		// never overwrites. The entry is still there.
+		return errWithdrawalNotWritten
 	}
 	return nil
 }

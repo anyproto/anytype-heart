@@ -229,7 +229,7 @@ func (s *Service) Init(a *app.App) error {
 	// written before the first publication of this device's entry, removed
 	// after its withdrawal: an opt-out finds out from it whether a
 	// withdrawal is owed, whenever and however the device opted out
-	s.layer.beforeOwnEntry = func() error { return s.conf.SetGlobalP2PPublished(true) }
+	s.layer.beforeOwnEntry = func() error { return s.conf.SetGlobalP2PPublishedOn(s.layer.scope, true) }
 	s.book.setOnChange(s.peerAddrChanged)
 	if registry, ok := a.Component(peerobserver.CName).(observerRegistry); ok {
 		registry.Add(s)
@@ -473,7 +473,7 @@ func (s *Service) openSession() error {
 // the device opted out and may still be in the record. It reports false when
 // a withdrawal is owed and did not go through.
 //
-// What is owed is read from the repository (GlobalP2PPublished), not from a
+// What is owed is read from the repository (GlobalP2PPublishedOn), not from a
 // flag of this process: the device may have opted out at runtime, with an
 // AccountSelect that started it opted out, or while it was offline and then
 // restarted. In each case the entry it published earlier would stay dialable
@@ -485,7 +485,9 @@ func (s *Service) withdrawIfOwed() (settled bool) {
 	s.mu.Lock()
 	idle := s.session == nil && !s.closed
 	s.mu.Unlock()
-	if !idle || s.layer == nil || !s.conf.GlobalP2POptedOut() || !s.conf.GlobalP2PPublished() {
+	// per relay set: the entry is withdrawn where this run can reach it, and
+	// a set this run is not configured with stays owed until a run is
+	if !idle || s.layer == nil || !s.conf.GlobalP2POptedOut() || !s.conf.GlobalP2PPublishedOn(s.layer.scope) {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, withdrawTimeout)
@@ -496,7 +498,8 @@ func (s *Service) withdrawIfOwed() (settled bool) {
 		log.Info("own account record entry not withdrawn", zap.Error(err))
 		return s.ctx.Err() != nil
 	}
-	if err = s.conf.SetGlobalP2PPublished(false); err != nil {
+	// only now: the tombstone is on the relays of this set
+	if err = s.conf.SetGlobalP2PPublishedOn(s.layer.scope, false); err != nil {
 		// the withdrawal is repeated at the next start: harmless
 		log.Warn("record the withdrawal of the own account record entry", zap.Error(err))
 	}

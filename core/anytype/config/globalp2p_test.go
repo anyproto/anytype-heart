@@ -243,7 +243,7 @@ func TestGlobalP2PTestRelay(t *testing.T) {
 	}
 }
 
-func TestGlobalP2PPublishedSurvivesARestart(t *testing.T) {
+func TestGlobalP2PPublishedIsKeptPerRelaySet(t *testing.T) {
 	t.Setenv("ANY_SYNC_NETWORK", "")
 	repo := t.TempDir()
 	start := func(t *testing.T) *Config {
@@ -252,22 +252,42 @@ func TestGlobalP2PPublishedSurvivesARestart(t *testing.T) {
 		return c
 	}
 
-	// given: a device that never published owes nothing
-	c := start(t)
-	require.False(t, c.GlobalP2PPublished())
+	t.Run("a device that never published owes nothing", func(t *testing.T) {
+		assert.False(t, start(t).GlobalP2PPublishedOn("set-a"))
+	})
+	t.Run("what was published survives a restart, per relay set", func(t *testing.T) {
+		// given: published on two relay sets, then opted out
+		c := start(t)
+		require.NoError(t, c.SetGlobalP2PPublishedOn("set-a", true))
+		require.NoError(t, c.SetGlobalP2PPublishedOn("set-b", true))
+		require.NoError(t, c.SetGlobalP2POptOut(true))
 
-	// when: it publishes itself, opts out and restarts before the withdrawal
-	require.NoError(t, c.SetGlobalP2PPublished(true))
-	require.NoError(t, c.SetGlobalP2POptOut(true))
-	restarted := start(t)
+		// when: restarted, and the entry on set b is withdrawn
+		restarted := start(t)
+		require.True(t, restarted.GlobalP2PPublishedOn("set-a"))
+		require.True(t, restarted.GlobalP2PPublishedOn("set-b"))
+		require.NoError(t, restarted.SetGlobalP2PPublishedOn("set-b", false))
 
-	// then: the restarted device still knows that its entry is out there
-	assert.True(t, restarted.GlobalP2POptedOut())
-	assert.True(t, restarted.GlobalP2PPublished())
+		// then: set a is still owed its withdrawal
+		again := start(t)
+		assert.True(t, again.GlobalP2PPublishedOn("set-a"), "a withdrawal on another relay set settled this one")
+		assert.False(t, again.GlobalP2PPublishedOn("set-b"))
+		assert.False(t, again.GlobalP2PPublishedOn("set-c"))
 
-	// and once the entry was withdrawn, it stays withdrawn
-	require.NoError(t, restarted.SetGlobalP2PPublished(false))
-	assert.False(t, start(t).GlobalP2PPublished())
+		// and once that one is withdrawn too, nothing is
+		require.NoError(t, again.SetGlobalP2PPublishedOn("set-a", false))
+		assert.False(t, start(t).GlobalP2PPublishedOn("set-a"))
+	})
+	t.Run("a file that cannot be read counts as published wherever asked", func(t *testing.T) {
+		// given
+		require.NoError(t, os.WriteFile(filepath.Join(repo, globalP2PPublishedFile), []byte("not the file"), 0600))
+		c := start(t)
+
+		// when / then
+		assert.True(t, c.GlobalP2PPublishedOn("any-set"))
+		require.NoError(t, c.SetGlobalP2PPublishedOn("any-set", false))
+		assert.False(t, start(t).GlobalP2PPublishedOn("any-set"))
+	})
 }
 
 func TestValidateGlobalP2PBlock(t *testing.T) {

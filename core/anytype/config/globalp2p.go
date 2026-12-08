@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -181,43 +182,90 @@ func validateGlobalP2PPreference(p pb.RpcAccountGlobalP2PPreference) error {
 // corrupted, which would silently clear a flag kept there.
 const globalP2POptOutFile = "globalp2p.off"
 
-// globalP2PPublishedFile marks a device whose entry may be in the account
-// record: it is written before the device first publishes itself and removed
-// once the entry was withdrawn. A device that opted out and still has the
-// file owes the record a withdrawal, whenever it opted out: at runtime, with
-// an AccountSelect that starts it opted out, or while it was offline. It is a
-// file so that the debt survives a restart.
+// globalP2PPublishedFile records where this device's entry may be in the
+// account record: the relay sets it published itself on. A set is added
+// before the device first publishes on it and removed once its entry was
+// withdrawn there. A device that opted out and still has a set in the file
+// owes that set a withdrawal, whenever it opted out: at runtime, with an
+// AccountSelect that starts it opted out, or while it was offline. It is a
+// file so that the debt survives a restart, and it is kept per relay set so
+// that a withdrawal on one set never settles another.
 const globalP2PPublishedFile = "globalp2p.published"
 
-// GlobalP2PPublished reports whether this device's entry may be in the
-// account record.
-func (c *Config) GlobalP2PPublished() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.globalP2PPublished
+// maxPublishedRelaySets bounds the relay sets the file keeps.
+const maxPublishedRelaySets = 16
+
+type globalP2PPublished struct {
+	Version   int      `json:"version"`
+	RelaySets []string `json:"relaySets"`
 }
 
-// SetGlobalP2PPublished persists whether this device's entry may be in the
-// account record, then makes it current.
-func (c *Config) SetGlobalP2PPublished(published bool) error {
+// GlobalP2PPublishedOn reports whether this device's entry may be in the
+// account record on the relay set named by scope.
+func (c *Config) GlobalP2PPublishedOn(scope string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.globalP2PPublishedUnknown || slices.Contains(c.globalP2PPublishedSets, scope)
+}
+
+// SetGlobalP2PPublishedOn persists whether this device's entry may be in the
+// account record on the relay set named by scope, then makes it current.
+func (c *Config) SetGlobalP2PPublishedOn(scope string, published bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.globalP2PPublished == published {
+	has := slices.Contains(c.globalP2PPublishedSets, scope)
+	if has == published && !c.globalP2PPublishedUnknown {
 		return nil
+	}
+	sets := slices.DeleteFunc(slices.Clone(c.globalP2PPublishedSets), func(s string) bool { return s == scope })
+	if published {
+		sets = append(sets, scope)
+		if len(sets) > maxPublishedRelaySets {
+			sets = sets[len(sets)-maxPublishedRelaySets:]
+		}
 	}
 	if c.globalP2PPublishedPath != "" {
 		var err error
-		if published {
-			err = writeMarkerFile(c.globalP2PPublishedPath, []byte("this device is in the account record\n"))
-		} else {
+		if len(sets) == 0 {
 			err = removeMarkerFile(c.globalP2PPublishedPath)
+		} else {
+			var data []byte
+			if data, err = json.Marshal(globalP2PPublished{Version: 1, RelaySets: sets}); err == nil {
+				err = writeMarkerFile(c.globalP2PPublishedPath, data)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("persist global p2p publication: %w", err)
 		}
 	}
-	c.globalP2PPublished = published
+	c.globalP2PPublishedSets = sets
+	// a file that could not be read is replaced by what is known now
+	c.globalP2PPublishedUnknown = false
 	return nil
+}
+
+// readGlobalP2PPublished reads the relay sets from the file. unknown is true
+// when something is at the path that cannot be read as the file: the device
+// then counts as published wherever it is asked about, since an entry
+// withdrawn once too often costs one publication and one that is never
+// withdrawn is dialed by the siblings for weeks.
+func readGlobalP2PPublished(path string) (sets []string, unknown bool) {
+	exists, err := markerEntryExists(path)
+	if err != nil {
+		return nil, true
+	}
+	if !exists {
+		return nil, false
+	}
+	data, err := readMarkerFile(path)
+	if err != nil {
+		return nil, true
+	}
+	var file globalP2PPublished
+	if err = json.Unmarshal(data, &file); err != nil || file.Version != 1 {
+		return nil, true
+	}
+	return file.RelaySets, false
 }
 
 // GlobalP2PConfigError is why the network's p2p.global block was rejected,
@@ -290,11 +338,7 @@ func (c *Config) initGlobalP2P(repoPath string, network networkConfig) error {
 	}
 	if !c.DisableFileConfig {
 		c.globalP2PPublishedPath = filepath.Join(repoPath, globalP2PPublishedFile)
-		// anything at the path counts, also what cannot be read: an entry
-		// withdrawn once too often costs one publication, one that is never
-		// withdrawn is dialed by the siblings for weeks
-		published, statErr := markerEntryExists(c.globalP2PPublishedPath)
-		c.globalP2PPublished = published || statErr != nil
+		c.globalP2PPublishedSets, c.globalP2PPublishedUnknown = readGlobalP2PPublished(c.globalP2PPublishedPath)
 	}
 	requested := c.RequestedGlobalP2P != pb.RpcAccount_GlobalP2PUseSaved
 	if requested {
