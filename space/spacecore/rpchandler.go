@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
 type rpcHandler struct {
@@ -169,6 +170,9 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 	// from disk: Get would load the space and, if absent, pull it on the
 	// caller's behalf — which recurses back to a caller whose own load of
 	// that space is what is waiting on us.
+	if !spacedomain.ValidSpaceId(request.Id) {
+		return nil, spacesyncproto.ErrUnexpected
+	}
 	if !r.s.spaceStorageProvider.SpaceExists(request.Id) {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
@@ -202,7 +206,7 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 
 func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePushRequest) (resp *spacesyncproto.SpacePushResponse, err error) {
 	// both are optional on the wire, and nothing recovers a panic here
-	if req.GetPayload() == nil || req.Payload.SpaceHeader == nil {
+	if req.GetPayload() == nil || req.Payload.SpaceHeader == nil || !spacedomain.ValidSpaceId(req.Payload.SpaceHeader.GetId()) {
 		return nil, spacesyncproto.ErrUnexpected
 	}
 	description := commonspace.SpaceDescription{
@@ -222,6 +226,10 @@ func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePus
 }
 
 func (r *rpcHandler) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncRequest) (*spacesyncproto.HeadSyncResponse, error) {
+	// validate space ids before anything is looked up or loaded
+	if !spacedomain.ValidSpaceId(req.SpaceId) {
+		return nil, spacesyncproto.ErrUnexpected
+	}
 	sp, err := r.s.Get(ctx, req.SpaceId)
 	if err != nil {
 		return nil, spacesyncproto.ErrSpaceMissing

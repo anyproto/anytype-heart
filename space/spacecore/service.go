@@ -28,6 +28,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/server"
@@ -122,6 +123,9 @@ type service struct {
 	poolManager   PoolManager
 	// held caches the spaces on disk for the asks of own devices (heldOf)
 	held heldSpaces
+	// peerEvents reports the connections this package opens outside the
+	// pool to the peer observer; a no-op without one
+	peerEvents peerobserver.Notifier
 	// probeDeviceExchange and beforeDevicePublish are seams for tests
 	probeDeviceExchange func(ctx context.Context, p peer.Peer, ids []string) ([]string, error)
 	beforeDevicePublish func()
@@ -189,6 +193,7 @@ func (s *service) Init(a *app.App) (err error) {
 	s.wallet = a.MustComponent(wallet.CName).(wallet.Wallet)
 	s.coordinator = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	s.poolManager = a.MustComponent(peermanager.CName).(PoolManager)
+	s.peerEvents = peerobserver.FromApp(a)
 	s.spaceStorageProvider = a.MustComponent(spacestorage.CName).(storage.ClientStorage)
 	s.discoveryKeys = newDiscoveryKeySource(s.spaceStorageProvider, s.accountKeys)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
@@ -334,6 +339,10 @@ func (s *service) Create(ctx context.Context, spaceType spacedomain.SpaceType, r
 }
 
 func (s *service) Get(ctx context.Context, id string) (space *AnySpace, err error) {
+	// validate space ids before the cache, which loads, and may pull, by id
+	if !spacedomain.ValidSpaceId(id) {
+		return nil, fmt.Errorf("get space: %w", spacedomain.ErrInvalidSpaceId)
+	}
 	v, err := s.spaceCache.Get(ctx, id)
 	if err != nil {
 		return
@@ -342,6 +351,9 @@ func (s *service) Get(ctx context.Context, id string) (space *AnySpace, err erro
 }
 
 func (s *service) Pick(ctx context.Context, id string) (space *AnySpace, err error) {
+	if !spacedomain.ValidSpaceId(id) {
+		return nil, fmt.Errorf("pick space: %w", spacedomain.ErrInvalidSpaceId)
+	}
 	v, err := s.spaceCache.Pick(ctx, id)
 	if err != nil {
 		return
