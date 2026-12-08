@@ -35,10 +35,10 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
-	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/core/block/object/treesyncer"
 	"github.com/anyproto/anytype-heart/core/syncstatus/objectsyncstatus"
 	"github.com/anyproto/anytype-heart/core/wallet"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/keyvalueobserver"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
@@ -113,8 +113,8 @@ type service struct {
 	devices deviceLayer
 	// headSyncStats counts head sync with own devices over iroh; nil-safe
 	headSyncStats *accountp2p.HeadSyncStats
-	poolManager          PoolManager
-	discoveryKeys        *discoveryKeySource
+	poolManager   PoolManager
+	discoveryKeys *discoveryKeySource
 	// peerDiscoveryObserver is the recovery status tracker, when registered
 	peerDiscoveryObserver PeerDiscoveryObserver
 	// pullObserver is the same tracker, fed with SpacePull progress
