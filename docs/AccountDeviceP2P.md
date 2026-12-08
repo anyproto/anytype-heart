@@ -1,6 +1,6 @@
 # Account-device P2P v2: Phase A design
 
-Own devices find each other through the signed pkarr account record and connect over iroh. Phase A covers transport, discovery, warm sync and file reads. The startup path changes in one place: the account Object is never created for an existing account (2.10). The note reflects the code after review round 3; what rounds 2 and 3 changed is listed in section 6, decisions 12 to 19. Anchors are `file:line` in develop at `82584925f`; "old PR" is `6f2b6defc`; "SDK" is any-sync-sdk v0.8.5; "any-sync" is v0.13.9.
+Own devices find each other through the signed pkarr account record and connect over iroh. Phase A covers transport, discovery, warm sync and file reads. The startup path changes in one place: the account Object is never created for an existing account (2.10). The note reflects the code after review round 3; what rounds 2 and 3 changed is listed in section 6, decisions 12 to 19. Anchors are `file:line` in develop at `82584925f`; "old PR" is `6f2b6defc`; "SDK" is any-sync-sdk v0.8.5. Heart is on any-sync v0.13.11 (go-iroh v0.5.1, quic-go v0.66, drpc v1.1); the any-sync line anchors were taken at v0.13.9, whose iroh transport, peer service and pool code v0.13.11 does not change.
 
 ## 1. Component map
 
@@ -182,6 +182,7 @@ With devices as sources, a fresh device can pull the Tech Space from a device th
 - **Decision 1 and LAN arrival.** The SDK lets a LAN entry take over while the pooled connection is still iroh (`p2p/exchange.go:140-147`, `pool.go:332-345`). In Heart that would let a relay connection act as a LAN peer for head sync and file reads. 2.1 adds the make-before-break dial. It uses only stock `peerservice.Dial` and `pool.AddPeer`.
 
 - **Decisions 9 and 13, a reopened endpoint.** Found while implementing, with a probe against two real endpoints and a local relay (eight dials in a row failed the same way; `TestTransportReopens` dials from a third device for this reason). After a device reopens its endpoint, a dial from an endpoint that connected to the old one fails with `0-RTT rejected`, every time, until the dialing endpoint is reopened too. The dialer resumes the session of the old endpoint, and the stock `Dial` (any-sync `net/transport/iroh/iroh.go:446-468`) closes the connection instead of continuing without early data; go-iroh keeps the error and the session cache internal. The device that reopened has an empty cache and dials out fine, so the pair still connects, from that side only. The connector counts the failed direction as an ordinary failure with backoff. An app restart should behave the same way; that was not measured. The clean fix is in any-sync's iroh transport. **Accepted for PR A**; the fix is tracked upstream.
+  - Checked again after the bump to any-sync v0.13.11 (go-iroh v0.5.1, quic-go v0.66, whose 0-RTT tickets are bound to the version): unchanged. Against a local relay, eight dials in a row from the endpoint that knew the old one failed with `0-RTT rejected`; the reopened endpoint dials out and accepts a third device fine.
 
 Nothing else needs an any-sync change.
 

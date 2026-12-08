@@ -195,7 +195,8 @@ func (t *Transport) validateTicket(ticket string) error {
 
 // Dial connects to an own device.
 //
-// Known limit of the stock transport (any-sync v0.13.9 with go-iroh v0.3.0):
+// Known limit of the stock transport (seen with any-sync v0.13.9 and go-iroh
+// v0.3.0, and again with any-sync v0.13.11, go-iroh v0.5.1 and quic-go 0.66):
 // once the remote device has reopened its endpoint, a dial from an endpoint
 // that connected to the old one fails with "0-RTT rejected", every time,
 // until this endpoint is reopened too: the resumed session belongs to the old
