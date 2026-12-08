@@ -161,7 +161,6 @@ func TestExchangeOverIroh(t *testing.T) {
 		// given
 		s, _, _ := newAccountPeersService(t, nil, nil)
 		s.devices = noDevices{}
-		s.componentCtx = context.Background()
 		// closed, so the probe that is started returns at once
 		connectDevice(s, "dev").closed = true
 		asked := func() []string {
@@ -381,18 +380,16 @@ func (c *closablePeer) IsClosed() bool {
 }
 
 func TestDeviceProbes(t *testing.T) {
-	shortRetry := func(t *testing.T) {
-		retryMin, retryMax := deviceProbeRetryMin, deviceProbeRetryMax
-		deviceProbeRetryMin, deviceProbeRetryMax = time.Millisecond, 2*time.Millisecond
-		t.Cleanup(func() { deviceProbeRetryMin, deviceProbeRetryMax = retryMin, retryMax })
+	// the bounds are the service's own: no other test's probes read them
+	shortRetry := func(s *service) {
+		s.accountPeers.probeRetryMin, s.accountPeers.probeRetryMax = time.Millisecond, 2*time.Millisecond
 	}
 
 	t.Run("a probe that failed is repeated until the device answers", func(t *testing.T) {
 		// given: the device's reply times out once
-		shortRetry(t)
 		s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
+		shortRetry(s)
 		s.devices = noDevices{}
-		s.componentCtx = context.Background()
 		dev := newClosablePeer("dev")
 		t.Cleanup(func() { close(dev.closed) })
 		answered := make(chan struct{})
@@ -421,7 +418,6 @@ func TestDeviceProbes(t *testing.T) {
 		// given: the first probe is in flight
 		s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
 		s.devices = noDevices{}
-		s.componentCtx = context.Background()
 		dev := newClosablePeer("dev")
 		t.Cleanup(func() { close(dev.closed) })
 		started := make(chan int, 8)
@@ -512,7 +508,6 @@ func TestHintsBelongToTheirConnection(t *testing.T) {
 	// given: the device confirmed s1 over its first connection
 	s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
 	s.devices = noDevices{}
-	s.componentCtx = context.Background()
 	first := connectDevice(s, "dev")
 	s.publishDevicePeer(first, []string{"s1"})
 	require.Equal(t, []string{"dev"}, s.peerStore.DevicePeerIds("s1"))
@@ -548,9 +543,6 @@ func TestConnectedDevicesAreProbedAgainPeriodically(t *testing.T) {
 	// nothing that would ask for another probe: no connection event, no
 	// change of the space list
 	s, _, _ := newAccountPeersService(t, []string{"s1"}, []string{"s1"})
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	s.componentCtx = ctx
 	dev := newClosablePeer("dev")
 	t.Cleanup(func() { close(dev.closed) })
 	s.devices = recordingDevices{live: []peer.Peer{dev}}

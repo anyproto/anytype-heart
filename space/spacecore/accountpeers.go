@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/net/peer"
@@ -71,8 +72,13 @@ type accountPeers struct {
 	// deviceAsked is what each device last asked about and we hold. A
 	// change says the device's own space list changed, and it is probed.
 	deviceAsked map[string][]string
-	// deviceProbes holds the probe running for each device (devicesMu)
+	// deviceProbes holds the probe running for each device (devicesMu);
+	// probeWg its goroutines
 	deviceProbes map[string]*deviceProbeState
+	probeWg      sync.WaitGroup
+	// probeRetryMin / probeRetryMax replace the bounds of a failed probe's
+	// backoff in tests; zero means the default
+	probeRetryMin, probeRetryMax time.Duration
 	// pendingGen counts the refreshes of the spaces this device lacks. What
 	// is published for a device includes that list, read outside devicesMu:
 	// it is published only if no refresh ran since it was read.

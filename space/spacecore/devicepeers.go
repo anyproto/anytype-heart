@@ -34,10 +34,23 @@ type deviceLayer interface {
 
 // deviceProbeRetryMin / deviceProbeRetryMax bound the backoff of a probe
 // that failed.
-var (
+const (
 	deviceProbeRetryMin = time.Second
 	deviceProbeRetryMax = time.Minute
 )
+
+// probeRetryBounds returns the bounds of the backoff: the service's own
+// when a test set them, the defaults otherwise.
+func (s *service) probeRetryBounds() (lo, hi time.Duration) {
+	lo, hi = s.accountPeers.probeRetryMin, s.accountPeers.probeRetryMax
+	if lo <= 0 {
+		lo = deviceProbeRetryMin
+	}
+	if hi <= 0 {
+		hi = deviceProbeRetryMax
+	}
+	return lo, hi
+}
 
 // deviceProbeState is the probing of one device connection. At most one
 // probe of a connection runs at a time: two that overlap can finish in
@@ -148,15 +161,20 @@ func (s *service) requestDeviceProbe(p peer.Peer) {
 	// connection is closed, and its state is not this one
 	state := &deviceProbeState{conn: p}
 	s.accountPeers.deviceProbes[p.Id()] = state
+	s.accountPeers.probeWg.Add(1)
 	s.accountPeers.devicesMu.Unlock()
-	go s.runDeviceProbes(state)
+	go func() {
+		defer s.accountPeers.probeWg.Done()
+		s.runDeviceProbes(state)
+	}()
 }
 
 // runDeviceProbes probes one connection until an answer is in and nothing
 // asked for another probe meanwhile.
 func (s *service) runDeviceProbes(state *deviceProbeState) {
 	p := state.conn
-	delay := deviceProbeRetryMin
+	retryMin, retryMax := s.probeRetryBounds()
+	delay := retryMin
 	for {
 		answered := s.probeDevice(s.componentCtx, p)
 		s.accountPeers.devicesMu.Lock()
@@ -173,7 +191,7 @@ func (s *service) runDeviceProbes(state *deviceProbeState) {
 		s.accountPeers.devicesMu.Unlock()
 		if answered {
 			// asked for again while it ran
-			delay = deviceProbeRetryMin
+			delay = retryMin
 			continue
 		}
 		timer := time.NewTimer(delay)
@@ -184,7 +202,7 @@ func (s *service) runDeviceProbes(state *deviceProbeState) {
 			timer.Stop()
 		case <-timer.C:
 		}
-		delay = min(2*delay, deviceProbeRetryMax)
+		delay = min(2*delay, retryMax)
 	}
 }
 

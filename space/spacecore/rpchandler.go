@@ -59,7 +59,9 @@ func (r *rpcHandler) SpaceExchange(ctx context.Context, request *clientspaceprot
 		if err != nil {
 			return nil, err
 		}
-		r.s.recordLocalPeer(ctx, peerId, request.LocalServer, request.SpaceIds, false)
+		// validate space ids: the list is the peer's, and goes to the peer
+		// store
+		r.s.recordLocalPeer(ctx, peerId, request.LocalServer, validSpaceIds(request.SpaceIds), false)
 	}
 	log.Debug("returning list with ids", zap.Int("spaceIds", len(allIds)))
 	resp = &clientspaceproto.SpaceExchangeResponse{SpaceIds: allIds}

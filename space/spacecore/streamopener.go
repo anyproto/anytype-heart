@@ -118,13 +118,21 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 		}
 		// A LAN peer or a node: the stream is tagged with every valid space
 		// id of the message, loaded here or not, as it always was. The ids
-		// are validated and their number is capped.
-		spaceIds := validSubscriptionSpaceIds(msg.SpaceIds)
+		// are validated, and the number one message may add is capped. An
+		// unsubscribe is not capped: removing cannot grow anything, and a
+		// tag that a cut-off list left behind would keep the updates
+		// flowing. Its size is bounded by the message's.
+		subscribe := msg.Action == spacesyncproto.SpaceSubscriptionAction_Subscribe
+		ids := msg.SpaceIds
+		if subscribe && len(ids) > maxSubscriptionSpaces {
+			ids = ids[:maxSubscriptionSpaces]
+		}
+		spaceIds := validSpaceIds(ids)
 		log.InfoCtx(peerCtx, "got subscription message", zap.Int("spaceIds", len(spaceIds)))
 		if len(spaceIds) == 0 {
 			return nil
 		}
-		if msg.Action == spacesyncproto.SpaceSubscriptionAction_Subscribe {
+		if subscribe {
 			return s.streamPool.AddTagsCtx(peerCtx, spaceIds...)
 		}
 		return s.streamPool.RemoveTagsCtx(peerCtx, spaceIds...)
@@ -141,12 +149,8 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 	return sp.HandleMessage(peerCtx, syncMsg)
 }
 
-// validSubscriptionSpaceIds keeps the well-formed space ids of a
-// subscription message, at most maxSubscriptionSpaces of them.
-func validSubscriptionSpaceIds(ids []string) []string {
-	if len(ids) > maxSubscriptionSpaces {
-		ids = ids[:maxSubscriptionSpaces]
-	}
+// validSpaceIds keeps the well-formed space ids of a list a peer sent.
+func validSpaceIds(ids []string) []string {
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if spacedomain.ValidSpaceId(id) {

@@ -214,7 +214,8 @@ func (s *service) spaceExchangeV1(ctx context.Context, unaryPeer peer.Peer, allI
 	if err != nil {
 		return nil, fmt.Errorf("space exchange: %w", err)
 	}
-	return resp.SpaceIds, nil
+	// validate space ids: the list is the peer's
+	return validSpaceIds(resp.SpaceIds), nil
 }
 
 // localServerOf describes this device's listening endpoint to a LAN peer

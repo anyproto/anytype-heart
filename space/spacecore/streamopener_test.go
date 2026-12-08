@@ -201,6 +201,23 @@ func TestSubscriptionOfALANPeerTagsItsStream(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, fx.tags.removed)
 	})
+	t.Run("an unsubscribe is applied to every id it names, however many", func(t *testing.T) {
+		// given: more ids than one subscription may add, subscribed over
+		// several messages
+		ids := make([]string, maxSubscriptionSpaces+10)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("space%d", i)
+		}
+		fx := newStreamOpenerFixture(t, nil)
+
+		// when: one message takes them all off
+		err := fx.HandleMessage(lanCtx(), "lan", subscriptionMessage(t, unsubscribe, ids...))
+
+		// then: no tag is left behind by a cut-off list
+		require.NoError(t, err)
+		require.Len(t, fx.tags.removed, 1)
+		assert.Equal(t, ids, fx.tags.removed[0])
+	})
 	t.Run("more ids than one message may tag are cut", func(t *testing.T) {
 		// given
 		ids := make([]string, maxSubscriptionSpaces+10)

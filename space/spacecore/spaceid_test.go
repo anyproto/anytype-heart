@@ -43,3 +43,12 @@ func TestHandlersValidateSpaceIds(t *testing.T) {
 		})
 	}
 }
+
+func TestSpaceExchangeV1KeepsOnlyValidSpaceIds(t *testing.T) {
+	// given: a list from a LAN peer with ids that are no space ids
+	ids := []string{"s1", "", "../outside", "a/b", "s2"}
+	want := []string{"s1", "s2"}
+
+	// when / then: what reaches the peer store is the valid ones
+	require.Equal(t, want, validSpaceIds(ids))
+}
