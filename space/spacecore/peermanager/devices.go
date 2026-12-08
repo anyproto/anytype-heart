@@ -212,7 +212,16 @@ func (c *countedPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
 		c.Peer.ReleaseDrpcConn(ctx, conn)
 		return
 	}
-	c.stats.Initiated(c.spaceId, c.Id(), counted.rpcs, counted.failed, counted.sent, counted.received)
+	failed := counted.failed
+	if failed == 0 && ctx.Err() != nil {
+		// The round's deadline passed with every request answered. A diff
+		// that saw unequal hashes in its first answer and ran out of time
+		// before asking for the ranges looks exactly like one that found
+		// the hashes equal: one request, no failure. It is counted as a
+		// round that did not finish.
+		failed = 1
+	}
+	c.stats.Initiated(c.spaceId, c.Id(), counted.rpcs, failed, counted.sent, counted.received)
 	c.Peer.ReleaseDrpcConn(ctx, counted.Conn)
 }
 

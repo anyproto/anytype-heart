@@ -121,7 +121,8 @@ func (s *service) recordLocalPeer(ctx context.Context, peerId string, localServe
 	s.localAddrsMu.Unlock()
 	s.setLANActive(peerId, true)
 	s.publishLocalPeer(peerId, spaceIds, proof, directionInbound)
-	log.Info("updated local peer", zap.Strings("ips", installed), zap.String("peerId", peerId), zap.Int("spaceIds", len(spaceIds)))
+	// counts, not lists: both come from the peer
+	log.Info("updated local peer", zap.Int("ips", len(installed)), zap.String("peerId", peerId), zap.Int("spaceIds", len(spaceIds)))
 }
 
 // SpaceExchangeV2 is the inbound side of the token handshake: compute this
