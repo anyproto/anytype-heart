@@ -1,11 +1,16 @@
 package accountp2p
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,7 +21,9 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tmc/go-iroh/netaddr"
 	"github.com/tmc/go-iroh/relayserver"
 	"go.uber.org/mock/gomock"
 
@@ -145,5 +152,101 @@ func TestTransportReopens(t *testing.T) {
 		defer conn.Close()
 	case <-time.After(5 * time.Second):
 		t.Fatal("the reopened endpoint did not accept")
+	}
+}
+
+// negotiatedVersions records the relay protocol every relay connection
+// settled on: the subprotocol of the server's switching response.
+type negotiatedVersions struct {
+	mu   sync.Mutex
+	wire []string
+}
+
+func (n *negotiatedVersions) got() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.wire)
+}
+
+type recordingWriter struct {
+	http.ResponseWriter
+	versions *negotiatedVersions
+}
+
+func (w recordingWriter) WriteHeader(code int) {
+	if code == http.StatusSwitchingProtocols {
+		w.versions.mu.Lock()
+		w.versions.wire = append(w.versions.wire, w.Header().Get("Sec-WebSocket-Protocol"))
+		w.versions.mu.Unlock()
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w recordingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.ResponseWriter.(http.Hijacker).Hijack()
+}
+
+// relayOfVersion runs a local relay. With a pinned version the client's
+// offer is cut down to it, so the relay answers as one of an earlier release
+// that speaks only that version would; without one it offers every version
+// it has, v3 included (v3 binds the handshake to the relay's own URL, so the
+// relay is told its URL).
+func relayOfVersion(t *testing.T, pinned string) (string, *negotiatedVersions) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(nil)
+	url := "http://" + srv.Listener.Addr().String()
+	var relay http.Handler = relayserver.New()
+	if pinned == "" {
+		own, err := netaddr.ParseRelayURL(url)
+		require.NoError(t, err)
+		relay = relayserver.NewWithOptions(relayserver.WithRelayURLs(own))
+	}
+	versions := &negotiatedVersions{}
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pinned != "" && r.Header.Get("Sec-WebSocket-Protocol") != "" {
+			r.Header.Set("Sec-WebSocket-Protocol", pinned)
+		}
+		relay.ServeHTTP(recordingWriter{ResponseWriter: w, versions: versions}, r)
+	})
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return url, versions
+}
+
+// The transport offers every relay protocol version it knows, so a relay of
+// an earlier release, which speaks v1 or v2 only, still serves it.
+func TestTransportConnectsThroughRelaysOfEveryProtocolVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, pinned, want string
+	}{
+		{name: "a relay that speaks v1 only", pinned: "iroh-relay-v1", want: "iroh-relay-v1"},
+		{name: "a relay that speaks v2 only", pinned: "iroh-relay-v2", want: "iroh-relay-v2"},
+		{name: "a relay that speaks v3", want: "iroh-relay-v3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given: two devices of one account homed at the relay
+			relay, versions := relayOfVersion(t, tc.pinned)
+			key, _, err := crypto.GenerateRandomEd25519KeyPair()
+			require.NoError(t, err)
+			a, b := startEndpoint(t, key, relay), startEndpoint(t, key, relay)
+
+			// when
+			mc, err := dialEndpoint(a, b)
+
+			// then: they connect through it, on the version it speaks
+			require.NoError(t, err)
+			defer mc.Close()
+			select {
+			case conn := <-b.incoming:
+				defer conn.Close()
+			case <-time.After(5 * time.Second):
+				t.Fatal("the sibling's connection did not reach the accepter")
+			}
+			got := versions.got()
+			require.NotEmpty(t, got)
+			for _, v := range got {
+				assert.Equal(t, tc.want, v)
+			}
+		})
 	}
 }
