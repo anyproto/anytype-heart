@@ -1,6 +1,6 @@
 # Account-device P2P v2: Phase A design
 
-Own devices find each other through the signed pkarr account record and connect over iroh. Phase A covers transport, discovery, warm sync and file reads. The startup path changes in one place: the account Object is never created for an existing account (2.10). The note reflects the code after review round 3; what rounds 2 and 3 and the verification of round 3 changed is listed in section 6, decisions 12 to 21. Anchors are `file:line` in develop at `82584925f`; "old PR" is `6f2b6defc`; "SDK" is any-sync-sdk v0.8.5. Heart is on any-sync v0.13.11 (go-iroh v0.5.1, quic-go v0.66, drpc v1.1); the any-sync line anchors were taken at v0.13.9, whose iroh transport, peer service and pool code v0.13.11 does not change.
+Own devices find each other through the signed pkarr account record and connect over iroh. Phase A covers transport, discovery, warm sync and file reads. The startup path changes in one place: the account Object is never created for an existing account (2.10). The note reflects the code after review round 3 and the verification of the bump; what rounds 2 and 3 and the two verifications changed is listed in section 6, decisions 12 to 22. Anchors are `file:line` in develop at `82584925f`; "old PR" is `6f2b6defc`; "SDK" is any-sync-sdk v0.8.5. Heart is on any-sync v0.13.11 (go-iroh v0.5.1, quic-go v0.66, drpc v1.1); the any-sync line anchors were taken at v0.13.9, whose iroh transport, peer service and pool code v0.13.11 does not change.
 
 ## 1. Component map
 
@@ -202,6 +202,7 @@ Nothing else needs an any-sync change.
 - **A resumed `AccountCreate` does not create the first Space** if the process died before it existed. Separate ticket.
 - **The existing auto-download lane drops the error of a broken DAG walk**, as on develop. Separate ticket.
 - **A withdrawn ticket leaves a nil entry in the peer service's address map**: stock `SetPeerAddrs` has no delete.
+- **Some valid tiled TIFFs get no preview.** `golang.org/x/image` v0.48, which any-sync v0.13.11 requires, refuses a tile that exceeds the image by more than 16 pixels in one dimension when the tile is over 1024 pixels in either (`tile size exceeds image size`), for example a 2048×128 image stored in one 2048×256 tile; v0.27 decoded it. The decode fails soft, as for any image that does not decode: the mill error is an `ErrProcessing`, and the uploader stores the file as a plain file, without image variants (checked with such a TIFF). `x/image` is not downgraded. Separate ticket.
 
 ### Tickets outside PR A
 
@@ -219,6 +220,7 @@ Found while building or reviewing PR A, and not changed by it:
 - any-sync: the stock `SpacePull` client dereferences a missing payload (Heart's `SpacePush` handler checks it).
 - any-sync: Snappy allocates to the declared decoded length before validating.
 - any-sync: a pool `AddPeer` that refuses to replace a connection of another transport (the LAN window above).
+- x/image v0.48 refusing some valid tiled TIFFs, which then upload without a preview (section 4).
 
 Deferred in review round 3:
 
@@ -279,6 +281,10 @@ After the verification of round 3:
 
 20. **any-sync is bumped to v0.13.11** (go-iroh v0.5.1, quic-go v0.66, drpc v1.1). The reopened-endpoint limit was checked again and stands (section 3).
 21. **The fixes of round 3 were corrected where they fell short**: the device call's deadline is inside the call; the tombstone is tracked per relay and per pass; the publication marker forgets no relay set; `KeepAlive` leaves devices to the lease path; a bulk unsubscribe is not cut.
+
+After the verification of the bump:
+
+22. **Final narrow fixes**: a withdrawal keeps its own tombstone in a full record and is settled only by a record that carries it (2.2, 2.7); a device call ends at the earlier of the caller's deadline and its own 30 seconds (2.4); an iroh relay URL with a path is refused (2.7); a go-iroh stream reset is a transient pull failure (2.10). The TIFF regression of `x/image` v0.48 is a ticket (section 4).
 
 How the counters of decision 7 are taken:
 
