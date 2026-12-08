@@ -252,6 +252,14 @@ func (s *store) filterBannedPeers(peerIds []string) []string {
 		}
 		result = append(result, id)
 	}
+	// An entry that has been quiet for a whole max period starts over at the
+	// next strike anyway (strikeLocalPeer): it carries nothing any more, and
+	// device ids come and go over a long session.
+	for id, ban := range s.bannedLocalMap {
+		if now.After(ban.until.Add(localPeerBanMax)) {
+			delete(s.bannedLocalMap, id)
+		}
+	}
 	return result
 }
 
