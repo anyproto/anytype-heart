@@ -16,6 +16,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peermanager"
+	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
 var (
@@ -79,9 +80,14 @@ func (s *streamOpener) OpenStream(ctx context.Context, p peer.Peer) (stream drpc
 	return objectStream, nil, 300, nil
 }
 
-// maxSubscriptionSpaces bounds the spaces one subscription message of a LAN
-// peer or a node names.
-const maxSubscriptionSpaces = 4096
+const (
+	// maxSubscriptionSpaces bounds the spaces one subscription message of a
+	// LAN peer or a node tags a stream with.
+	maxSubscriptionSpaces = 4096
+	// maxSubscriptionPayload bounds a subscription message before it is
+	// decoded. A message at the cap above is well under it.
+	maxSubscriptionPayload = 512 * 1024
+)
 
 // deviceLeaseRegistry is the part of the peer manager provider that keeps
 // the asks of own devices for head updates.
@@ -97,6 +103,11 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 		return
 	}
 	if syncMsg.SpaceId() == "" {
+		// the size is checked on the raw bytes: decoding allocates for
+		// every id the message claims to carry
+		if len(syncMsg.Bytes) > maxSubscriptionPayload {
+			return fmt.Errorf("subscription message of %d bytes, at most %d are accepted", len(syncMsg.Bytes), maxSubscriptionPayload)
+		}
 		var msg = &spacesyncproto.SpaceSubscription{}
 		if err = msg.UnmarshalVT(syncMsg.Bytes); err != nil {
 			return
@@ -105,27 +116,44 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 			s.handleDeviceLease(peerId, msg)
 			return nil
 		}
-		if len(msg.SpaceIds) > maxSubscriptionSpaces {
-			return fmt.Errorf("subscription names %d spaces, at most %d are accepted", len(msg.SpaceIds), maxSubscriptionSpaces)
+		// A LAN peer or a node: the stream is tagged with every valid space
+		// id of the message, loaded here or not, as it always was. The ids
+		// are validated and their number is capped.
+		spaceIds := validSubscriptionSpaceIds(msg.SpaceIds)
+		log.InfoCtx(peerCtx, "got subscription message", zap.Int("spaceIds", len(spaceIds)))
+		if len(spaceIds) == 0 {
+			return nil
 		}
-		log.InfoCtx(peerCtx, "got subscription message", zap.Int("spaceIds", len(msg.SpaceIds)))
 		if msg.Action == spacesyncproto.SpaceSubscriptionAction_Subscribe {
-			// Only spaces open here are tagged: a tag is used to push this
-			// device's head updates, so one for a space it does not have open
-			// is never read, and a peer could otherwise grow a stream's tags
-			// without bound. The subscription is renewed after every head
-			// sync round, so a space opened later is picked up then.
-			return s.streamPool.AddTagsCtx(peerCtx, s.spaceCore.openedOf(msg.SpaceIds)...)
+			return s.streamPool.AddTagsCtx(peerCtx, spaceIds...)
 		}
-		// every tag asked for goes, also of a space that is closed here by
-		// now: it would be live again when the space reopens
-		return s.streamPool.RemoveTagsCtx(peerCtx, msg.SpaceIds...)
+		return s.streamPool.RemoveTagsCtx(peerCtx, spaceIds...)
 	}
 	sp, err := s.spaceCore.Pick(peerCtx, syncMsg.SpaceId())
 	if err != nil {
-		return
+		// A message for a space that is not loaded here (closed since the
+		// peer learned of it, never opened, or not a space id at all) is
+		// dropped. Returning the error would end the stream, which carries
+		// every other space of this peer too.
+		log.DebugCtx(peerCtx, "drop a message for a space that is not loaded", zap.Error(err))
+		return nil
 	}
 	return sp.HandleMessage(peerCtx, syncMsg)
+}
+
+// validSubscriptionSpaceIds keeps the well-formed space ids of a
+// subscription message, at most maxSubscriptionSpaces of them.
+func validSubscriptionSpaceIds(ids []string) []string {
+	if len(ids) > maxSubscriptionSpaces {
+		ids = ids[:maxSubscriptionSpaces]
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if spacedomain.ValidSpaceId(id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // handleDeviceLease takes a subscription message of an own device over

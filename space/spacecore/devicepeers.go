@@ -3,11 +3,14 @@ package spacecore
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 )
 
 // An own device connected over iroh proved the account in the handshake, so
@@ -253,31 +256,18 @@ func (s *service) probeConnectedDevices() {
 	}
 }
 
-// openedOf keeps the space ids that are open on this device.
-func (s *service) openedOf(spaceIds []string) []string {
-	if len(spaceIds) == 0 {
-		return nil
-	}
-	opened := s.getOpenedSpaceIds()
-	out := make([]string, 0, min(len(spaceIds), len(opened)))
-	for _, id := range opened {
-		if slices.Contains(spaceIds, id) {
-			out = append(out, id)
-		}
-	}
-	return out
-}
-
 // isOwnDeviceOverIroh reports whether a stream message came from an own
-// device over iroh. The context of an incoming stream names the transport;
-// a stream this device opened is told by the connector's live set, which
-// holds iroh connections only, one per device.
+// device over iroh. The context of the stream says which transport it runs
+// on, and that decides: during a handover a device can have a LAN stream
+// and an iroh connection at once, and its LAN subscription is no lease.
+// Only a context that names no transport is told by the connector's live
+// set, which holds iroh connections only.
 func (s *service) isOwnDeviceOverIroh(peerCtx context.Context, peerId string) bool {
 	if s.devices == nil {
 		return false
 	}
-	if isIrohCaller(peerCtx) {
-		return true
+	if addr := peer.CtxPeerAddr(peerCtx); addr != "" {
+		return strings.HasPrefix(addr, accountp2p.IrohPrefix)
 	}
 	_, connected := s.devices.ConnectedDevice(peerId)
 	return connected

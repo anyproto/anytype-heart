@@ -2,9 +2,11 @@ package spacecore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/net/peer"
@@ -167,18 +169,106 @@ func TestSubscriptionOfAnOwnDeviceIsALease(t *testing.T) {
 	})
 }
 
+func lanCtx() context.Context {
+	return peer.CtxWithPeerAddr(context.Background(), "yamux://192.168.1.2:4000")
+}
+
 func TestSubscriptionOfALANPeerTagsItsStream(t *testing.T) {
-	t.Run("an unsubscribe takes every tag off, also of a space closed here", func(t *testing.T) {
-		// given: a LAN peer; no space is open on this device
+	const subscribe, unsubscribe = spacesyncproto.SpaceSubscriptionAction_Subscribe, spacesyncproto.SpaceSubscriptionAction_Unsubscribe
+
+	t.Run("a subscription tags every valid space id, loaded here or not", func(t *testing.T) {
+		// given: a LAN peer; no space is loaded on this device
+		fx := newStreamOpenerFixture(t, nil)
+		want := [][]string{{"s1", "s2"}}
+
+		// when
+		err := fx.HandleMessage(lanCtx(), "lan", subscriptionMessage(t, subscribe, "s1", "not/a/space", "", "s2"))
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, fx.tags.added)
+		assert.Empty(t, fx.leases.calls, "a LAN peer's subscription is no lease")
+	})
+	t.Run("an unsubscribe takes every named tag off", func(t *testing.T) {
+		// given
 		fx := newStreamOpenerFixture(t, []string{"s1"})
 		want := [][]string{{"s1", "s2"}}
 
 		// when
-		err := fx.HandleMessage(context.Background(), "lan", subscriptionMessage(t, spacesyncproto.SpaceSubscriptionAction_Unsubscribe, "s1", "s2"))
+		err := fx.HandleMessage(lanCtx(), "lan", subscriptionMessage(t, unsubscribe, "s1", "s2"))
 
 		// then
 		require.NoError(t, err)
 		assert.Equal(t, want, fx.tags.removed)
-		assert.Empty(t, fx.leases.calls, "a LAN peer's subscription is no lease")
 	})
+	t.Run("more ids than one message may tag are cut", func(t *testing.T) {
+		// given
+		ids := make([]string, maxSubscriptionSpaces+10)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("space%d", i)
+		}
+		fx := newStreamOpenerFixture(t, nil)
+
+		// when
+		err := fx.HandleMessage(lanCtx(), "lan", subscriptionMessage(t, subscribe, ids...))
+
+		// then
+		require.NoError(t, err)
+		require.Len(t, fx.tags.added, 1)
+		assert.Len(t, fx.tags.added[0], maxSubscriptionSpaces)
+	})
+	t.Run("the LAN subscription of a device that is also connected over iroh is no lease", func(t *testing.T) {
+		// given: during a handover the device has a LAN stream and is still
+		// in the connector's live set
+		fx := newStreamOpenerFixture(t, []string{"s1"})
+		want := [][]string{{"s1"}}
+
+		// when: the message arrives on the LAN stream
+		err := fx.HandleMessage(lanCtx(), "device", subscriptionMessage(t, subscribe, "s1"))
+
+		// then: the transport of the stream decides
+		require.NoError(t, err)
+		assert.Equal(t, want, fx.tags.added)
+		assert.Empty(t, fx.leases.calls)
+	})
+}
+
+func TestOversizedSubscriptionMessageIsNotDecoded(t *testing.T) {
+	// given: a payload over the ceiling. It is no valid message: decoding it
+	// would fail too, with another error
+	fx := newStreamOpenerFixture(t, nil)
+	payload := make([]byte, maxSubscriptionPayload+1)
+	for i := range payload {
+		payload[i] = 0xff
+	}
+
+	// when
+	err := fx.HandleMessage(irohCtx(), "device", &objectmessages.HeadUpdate{Bytes: payload})
+
+	// then: refused on its size
+	require.ErrorContains(t, err, "at most")
+	assert.Empty(t, fx.leases.calls)
+	assert.Empty(t, fx.tags.added)
+}
+
+func TestMessageForASpaceThatIsNotLoadedIsDropped(t *testing.T) {
+	// given: a stream shared by every space of the peer
+	fx := newStreamOpenerFixture(t, nil)
+	fx.spaceCore.spaceCache = ocache.New(func(context.Context, string) (ocache.Object, error) {
+		return nil, errors.New("never loaded by a pick")
+	})
+	t.Cleanup(func() { _ = fx.spaceCore.spaceCache.Close() })
+
+	for name, spaceId := range map[string]string{
+		"a space closed since the peer learned of it": "bafyreifhyhdwrhwc23yi52w42osr4erqhiu2domqd3vwnngdee23kulpre.3aop5yrnf383q",
+		"an id that is no space id":                   "../not/a/space",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// when
+			err := fx.HandleMessage(irohCtx(), "device", &objectmessages.HeadUpdate{Meta: objectmessages.ObjectMeta{SpaceId: spaceId}})
+
+			// then: no error, which would end the stream for every space
+			require.NoError(t, err)
+		})
+	}
 }

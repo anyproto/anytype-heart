@@ -86,7 +86,7 @@ func TestValidLeaseSpaceIds(t *testing.T) {
 
 	t.Run("only well-formed space ids are kept", func(t *testing.T) {
 		// given
-		ids := []string{wellFormed, "", "space/tag", "with space", strings.Repeat("a", maxLeaseSpaceIdLen+1), "ok.1"}
+		ids := []string{wellFormed, "", "space/tag", "with space", strings.Repeat("a", 200), "ok.1"}
 		want := []string{wellFormed, "ok.1"}
 
 		// when

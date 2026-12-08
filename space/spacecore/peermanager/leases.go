@@ -16,6 +16,8 @@ import (
 	"github.com/anyproto/any-sync/net/streampool/streamhandler"
 	"go.uber.org/zap"
 	"storj.io/drpc"
+
+	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
 // Head updates to own devices over iroh are pushed on leases.
@@ -55,26 +57,7 @@ const (
 	// maxLeaseSpaceIds bounds the spaces of one ask or withdrawal: the ids
 	// are remote input, and each one costs a lookup and may cost an entry.
 	maxLeaseSpaceIds = 64
-	// maxLeaseSpaceIdLen bounds a space id (a cid, a dot, a replication key).
-	maxLeaseSpaceIdLen = 128
 )
-
-// validLeaseSpaceId reports a well-formed space id: the alphabets of a cid
-// and a replication key, and the dot between them.
-func validLeaseSpaceId(id string) bool {
-	if id == "" || len(id) > maxLeaseSpaceIdLen {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		switch {
-		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '.':
-		default:
-			return false
-		}
-	}
-	return true
-}
 
 // ValidLeaseSpaceIds keeps the well-formed ids of a control message, at most
 // maxLeaseSpaceIds of them. Nothing is allocated for what is dropped.
@@ -84,7 +67,7 @@ func ValidLeaseSpaceIds(ids []string) []string {
 	}
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if validLeaseSpaceId(id) {
+		if spacedomain.ValidSpaceId(id) {
 			out = append(out, id)
 		}
 	}

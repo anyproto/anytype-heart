@@ -15,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/clientspaceproto"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/transport"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
@@ -119,6 +120,10 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 	}
 	if err = s.poolManager.UnaryPeerPool().AddPeer(ctx, lan); err != nil {
 		_ = lan.Close()
+		// The dial reported the connection. The pool never had it, so
+		// nothing else reports its close, and it would be counted as open
+		// for good.
+		s.peerEvents.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: peerId})
 		return nil, fmt.Errorf("pool lan peer: %w", err)
 	}
 	return lan, nil
