@@ -12,6 +12,7 @@ import (
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/anyproto/anytype-heart/core/event/mock_event"
@@ -539,4 +540,31 @@ func checkStatus(t *testing.T, spaceId string, statusSender *p2pStatus, expected
 	} else {
 		assert.Equal(t, expectedStatus, status.status)
 	}
+}
+
+func TestP2PStatus_NoWorkerBeforeRun(t *testing.T) {
+	// given: a status that was initialized and never ran, as after a start
+	// that failed in a component before it
+	p := New().(*p2pStatus)
+	p.ctx, p.contextCancel = context.WithCancel(context.Background())
+	done := make(chan error, 1)
+
+	// when: everything that used to hand work to the worker is called
+	go func() {
+		p.RegisterSpace("spaceId")
+		if err := p.refreshSpaces([]string{"spaceId"}); err != nil {
+			done <- err
+			return
+		}
+		done <- p.Close(context.Background())
+	}()
+
+	// then: nothing waits for a worker that does not exist
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a call waits for the worker before Run")
+	}
+	assert.Contains(t, p.spaceIds, "spaceId", "the space is kept for the first refresh in Run")
 }

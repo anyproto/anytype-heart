@@ -112,6 +112,8 @@ type p2pStatus struct {
 	sync.Mutex
 	p2pLastState   localdiscovery.DiscoveryPossibility
 	workerFinished chan struct{}
+	// running: Run started the worker
+	running        bool
 	refreshSpaceId chan string
 
 	peersConnectionPool pool.Pool
@@ -141,7 +143,12 @@ func (p *p2pStatus) Init(a *app.App) (err error) {
 
 	// we need to update status for all spaces that were either added or removed to some local peer
 	// because we start this observer on init we can be sure that the spaceIdsBefore is empty on the first run for peer
-	go p.worker()
+	//
+	// The worker starts in Run. A start that fails or is cancelled in a
+	// component before this one closes only the components before it, so a
+	// worker started here would outlive every cancelled start, with the app
+	// it refers to. Until Run nothing is refreshed: the registered spaces
+	// are kept and get their first status when the worker starts.
 	p.peerStore.AddObserver(p.onPeerUpdated)
 	// own devices connected over iroh count too: a space is Connected with
 	// one of them alone, also where LAN discovery is not possible
@@ -174,6 +181,12 @@ func (p *p2pStatus) sendStatusForNewSession(ctx session.Context) error {
 }
 
 func (p *p2pStatus) Run(ctx context.Context) error {
+	p.Lock()
+	p.running = true
+	p.Unlock()
+	go p.worker()
+	// the spaces registered before the worker existed
+	go p.refreshAllSpaces()
 	return nil
 }
 
@@ -181,8 +194,19 @@ func (p *p2pStatus) Close(ctx context.Context) error {
 	if p.contextCancel != nil {
 		p.contextCancel()
 	}
-	<-p.workerFinished
+	p.Lock()
+	running := p.running
+	p.Unlock()
+	if running {
+		<-p.workerFinished
+	}
 	return nil
+}
+
+func (p *p2pStatus) isRunning() bool {
+	p.Lock()
+	defer p.Unlock()
+	return p.running
 }
 
 func (p *p2pStatus) Name() (name string) {
@@ -210,7 +234,12 @@ func (p *p2pStatus) RegisterSpace(spaceId string) {
 	if _, ok := p.spaceIds[spaceId]; !ok {
 		p.spaceIds[spaceId] = &spaceStatus{status: Unknown}
 	}
+	running := p.running
 	p.Unlock()
+	if !running {
+		// Run refreshes it
+		return
+	}
 	select {
 	case <-p.ctx.Done():
 		return
@@ -254,6 +283,10 @@ func (p *p2pStatus) refreshAllSpaces() {
 }
 
 func (p *p2pStatus) refreshSpaces(spaceIds []string) error {
+	if !p.isRunning() {
+		// no worker yet: Run refreshes every registered space
+		return nil
+	}
 	for _, spaceId := range spaceIds {
 		select {
 		case <-p.ctx.Done():
