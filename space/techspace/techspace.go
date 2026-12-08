@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -80,10 +82,10 @@ type AccountObject interface {
 
 type TechSpace interface {
 	app.Component
-	// Run starts the tech space. createAccountObject says whether this start
-	// may create the account Object: false for every existing account, which
-	// then waits for the real one, however long that takes, until ctx ends.
-	Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, createAccountObject bool) (err error)
+	// Run starts the tech space. start says how this start treats the
+	// account Object: an existing account waits for the real one, however
+	// long that takes, until ctx ends.
+	Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, start AccountObjectStart) (err error)
 	Close(ctx context.Context) (err error)
 
 	TechSpaceId() string
@@ -150,6 +152,7 @@ type techSpace struct {
 	idsWokenUp chan struct{}
 	isClosed   bool
 	viewIds    map[string]string
+	startSync  sync.Once
 }
 
 func (s *techSpace) Init(a *app.App) (err error) {
@@ -160,7 +163,7 @@ func (s *techSpace) Name() (name string) {
 	return CName
 }
 
-func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, createAccountObject bool) (err error) {
+func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, objectCache objectcache.Cache, start AccountObjectStart) (err error) {
 	s.techCore = techCoreSpace
 	s.objectCache = objectCache
 	// the start's ctx, and the tech space's own: Close ends the wait too
@@ -168,11 +171,11 @@ func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, ob
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
-	if createAccountObject {
+	if start.Create {
 		if err = s.accountObjectCreate(ctx); err != nil {
 			return fmt.Errorf("create account object: %w", err)
 		}
-	} else if err = s.waitAccountObject(ctx); err != nil {
+	} else if err = s.waitAccountObject(ctx, start); err != nil {
 		return err
 	}
 
@@ -185,8 +188,12 @@ func (s *techSpace) Run(ctx context.Context, techCoreSpace commonspace.Space, ob
 	return nil
 }
 
+// StartSync starts the tech space's tree sync, once: the wait for the
+// account Object may have started it already.
 func (s *techSpace) StartSync() {
-	s.techCore.TreeSyncer().StartSync()
+	s.startSync.Do(func() {
+		s.techCore.TreeSyncer().StartSync()
+	})
 }
 
 func (s *techSpace) TechSpaceId() string {
@@ -232,6 +239,22 @@ func (s *techSpace) SpaceViewExists(ctx context.Context, spaceId string) (exists
 	return getErr == nil, nil
 }
 
+// AccountObjectStart is how a start treats the account Object.
+type AccountObjectStart struct {
+	// Create: this start may create the account Object (AccountCreate, or
+	// the device whose AccountCreate was interrupted). Every other start
+	// waits for the Object that exists.
+	Create bool
+	// Peers lists the peers that may hold the account Object, to be asked
+	// one by one, and which of them are nodes. Optional.
+	Peers func() (peers, nodes []string)
+	// MayCreateMissing is asked when a node that holds the Tech Space
+	// answered that the account Object's tree does not exist, and no other
+	// peer left the question open. It returns whether the Object may be
+	// created then. Optional; without it the wait goes on.
+	MayCreateMissing func(ctx context.Context) bool
+}
+
 // Timings of the wait for the account Object; variables so tests can shorten
 // them.
 var (
@@ -239,38 +262,60 @@ var (
 	// Object: a stream that hangs must not hold the wait.
 	accountObjectAttemptTimeout = spaceViewCheckTimeout
 	// accountObjectRetryMin / accountObjectRetryMax bound the pause between
-	// attempts.
+	// passes over the peers.
 	accountObjectRetryMin = time.Second
 	accountObjectRetryMax = 10 * time.Second
 )
 
+// errEmptyAccountObject: the account Object opened, and it is only the
+// derived root: nothing was ever written to it on this device. That is what
+// an earlier start that got no further leaves behind, and it is not the
+// account's Object.
+var errEmptyAccountObject = errors.New("account object is an empty root")
+
 // waitAccountObject opens the account Object of an existing account, asking
-// the responsible peers for it when it is not on this device: the node, LAN
-// peers, and own devices over iroh while no node is up.
+// peers for it when it is not on this device.
 //
-// It never creates the Object. An empty derived root is harmless, but
-// whatever is written on top of one is a parallel branch that can win over
-// the account's real Object once the two meet (the profile migration alone
-// writes an analytics id and the profile details). So a failed attempt, a
-// dropped stream or a timeout is retried, and the wait ends only when the
-// Object is open or ctx is done.
-func (s *techSpace) waitAccountObject(ctx context.Context) error {
+// It never creates the Object on its own account. An empty derived root is
+// harmless, but whatever is written on top of one is a parallel branch that
+// can win over the account's real Object once the two meet (the profile
+// migration alone writes an analytics id and the profile details). So:
+//   - "open" means the real Object: one with a change beyond its derived
+//     root, or with its analytics id, which every account Object gets when it
+//     is created or migrated. A bare root has neither;
+//   - a failed attempt, a dropped stream or a timeout is retried, and the
+//     wait ends only when the Object is open or ctx is done;
+//   - every peer that may hold the Object is asked by name. Asking "the
+//     responsible peers" reaches only the first of them, which can be a node
+//     or a LAN peer that lacks the Object while a sibling has it;
+//   - after the first pass tree sync is started, so head sync can bring the
+//     Object, or the changes of a root that is here already, from any peer.
+//
+// The one way out of the wait other than the Object is MayCreateMissing.
+func (s *techSpace) waitAccountObject(ctx context.Context, start AccountObjectStart) error {
 	objId, err := s.AccountObjectId()
 	if err != nil {
 		return fmt.Errorf("account object id: %w", err)
 	}
 	delay := accountObjectRetryMin
 	for {
-		attemptCtx, cancel := context.WithTimeout(ctx, accountObjectAttemptTimeout)
-		_, err = s.objectCache.GetObject(peer.CtxWithPeerId(attemptCtx, peer.CtxResponsiblePeers), objId)
-		cancel()
+		nodeSaysMissing, err := s.accountObjectPass(ctx, objId, start)
 		if err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			return fmt.Errorf("wait for account object: %w", context.Cause(ctx))
 		}
+		if nodeSaysMissing && start.MayCreateMissing != nil && start.MayCreateMissing(ctx) {
+			log.Warn("a node holding the tech space has no account object: creating it")
+			if err = s.accountObjectCreate(ctx); err != nil {
+				return fmt.Errorf("create account object: %w", err)
+			}
+			return nil
+		}
 		log.Info("account object not available yet, retrying", zap.Duration("in", delay), zap.Error(err))
+		// from here on head sync may fetch it from whoever has it
+		s.StartSync()
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -280,6 +325,75 @@ func (s *techSpace) waitAccountObject(ctx context.Context) error {
 		}
 		delay = min(2*delay, accountObjectRetryMax)
 	}
+}
+
+// accountObjectPass asks for the account Object once: first the way an open
+// always did (locally, then the first responsible peer), then every peer by
+// name. nodeSaysMissing is true when a node answered that the tree does not
+// exist and no LAN peer or device left the question open: one that failed
+// for another reason may still hold the Object.
+func (s *techSpace) accountObjectPass(ctx context.Context, objId string, start AccountObjectStart) (nodeSaysMissing bool, err error) {
+	err = s.openAccountObject(peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers), objId)
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, errEmptyAccountObject) || ctx.Err() != nil || start.Peers == nil {
+		// a root that is here already is not fetched by asking for the tree
+		// again: its changes come with head sync
+		return false, err
+	}
+	peers, nodes := start.Peers()
+	open := false
+	for _, peerId := range peers {
+		peerErr := s.openAccountObject(peer.CtxWithPeerId(ctx, peerId), objId)
+		if peerErr == nil {
+			return false, nil
+		}
+		if ctx.Err() != nil {
+			return false, peerErr
+		}
+		missing := errors.Is(peerErr, treechangeproto.ErrGetTree)
+		switch {
+		case slices.Contains(nodes, peerId):
+			if missing {
+				nodeSaysMissing = true
+			}
+		case !missing:
+			open = true
+		}
+		err = peerErr
+	}
+	return nodeSaysMissing && !open, err
+}
+
+// openAccountObject is one bounded attempt to open the real account Object.
+func (s *techSpace) openAccountObject(ctx context.Context, objId string) error {
+	ctx, cancel := context.WithTimeout(ctx, accountObjectAttemptTimeout)
+	defer cancel()
+	obj, err := s.objectCache.GetObject(ctx, objId)
+	if err != nil {
+		return err
+	}
+	accountObject, ok := obj.(AccountObject)
+	if !ok {
+		return ErrNotAnAccountObject
+	}
+	accountObject.Lock()
+	defer accountObject.Unlock()
+	// changes beyond the derived root: something was written to it
+	if tree := accountObject.Tree(); tree != nil {
+		if root, heads := tree.Root(), tree.Heads(); root != nil && !(len(heads) == 1 && heads[0] == root.Id) {
+			return nil
+		}
+	}
+	analyticsId, err := accountObject.GetAnalyticsId()
+	if err != nil {
+		return fmt.Errorf("read account object: %w", err)
+	}
+	if analyticsId == "" {
+		return errEmptyAccountObject
+	}
+	return nil
 }
 
 func (s *techSpace) GetSpaceView(ctx context.Context, spaceId string) (SpaceView, error) {

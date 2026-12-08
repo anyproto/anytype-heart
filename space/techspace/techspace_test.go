@@ -322,14 +322,14 @@ func newFixture(t *testing.T, storeIDs []string) *fixture {
 		peerId, err := peer.CtxPeerId(ctx)
 		require.NoError(t, err)
 		require.Equal(t, peer.CtxResponsiblePeers, peerId)
-		return nil, nil
+		return realAccountObject(t), nil
 	}).Times(1)
 
 	// techspace.Run derives the personal favorites store after accountObject.
 	fx.objectCache.EXPECT().DeriveTreeObject(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 
 	require.NoError(t, fx.a.Start(ctx))
-	err := fx.TechSpace.Run(ctx, fx.techCore, fx.objectCache, false)
+	err := fx.TechSpace.Run(ctx, fx.techCore, fx.objectCache, AccountObjectStart{})
 	require.NoError(t, err)
 
 	// do not cancel wakeUpIds func

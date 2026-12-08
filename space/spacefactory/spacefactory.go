@@ -166,7 +166,7 @@ func (s *spaceFactory) CreateAndSetTechSpace(ctx context.Context) (*clientspace.
 
 	// the caller decided that this start may create the account Object (see
 	// space.service.mayCreateAccountObject)
-	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, true); err != nil {
+	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, techspace.AccountObjectStart{Create: true}); err != nil {
 		return nil, err
 	}
 	s.setTechSpace(ts)
@@ -176,14 +176,58 @@ func (s *spaceFactory) CreateAndSetTechSpace(ctx context.Context) (*clientspace.
 // runTechSpace runs a tech space that is not registered anywhere yet. When
 // the run fails or is cancelled, the tech space is closed and dropped: a
 // failed start leaves none behind, and the next attempt builds a new one.
-func (s *spaceFactory) runTechSpace(ctx context.Context, ts techspace.TechSpace, techCoreSpace commonspace.Space, cache objectcache.Cache, createAccountObject bool) error {
-	if err := ts.Run(ctx, techCoreSpace, cache, createAccountObject); err != nil {
-		if closeErr := ts.Close(context.Background()); closeErr != nil {
-			log.Error("close tech space after a failed run", zap.Error(closeErr))
-		}
+func (s *spaceFactory) runTechSpace(ctx context.Context, ts techspace.TechSpace, techCoreSpace commonspace.Space, cache objectcache.Cache, start techspace.AccountObjectStart) error {
+	if err := ts.Run(ctx, techCoreSpace, cache, start); err != nil {
+		s.dropTechSpace(ts, cache)
 		return fmt.Errorf("run tech space: %w", err)
 	}
 	return nil
+}
+
+// dropTechSpace closes what a tech space that never ran to the end holds:
+// the inner tech space and the object cache built for it, whose collector
+// would otherwise run for the rest of the session. The common space is not
+// closed: it belongs to the space core, and the next attempt uses it again.
+func (s *spaceFactory) dropTechSpace(ts techspace.TechSpace, cache objectcache.Cache) {
+	if err := ts.Close(context.Background()); err != nil {
+		log.Error("close tech space after a failed run", zap.Error(err))
+	}
+	if cache != nil {
+		if err := cache.Close(context.Background()); err != nil {
+			log.Error("close object cache after a failed run", zap.Error(err))
+		}
+	}
+}
+
+// accountObjectPeerSource is the part of the space core that lists the peers
+// to ask for the account Object.
+type accountObjectPeerSource interface {
+	AccountObjectPeers(spaceId string) (peers, nodes []string)
+}
+
+// accountObjectDecider is the part of the space service that decides whether
+// the account Object may be created (space.service.mayCreateAccountObject).
+type accountObjectDecider interface {
+	MayCreateMissingAccountObject(ctx context.Context) bool
+}
+
+// spaceServiceCName mirrors space.CName: the space service imports this
+// package.
+const spaceServiceCName = "client.space"
+
+// waitForAccountObject is how the start of an existing account treats the
+// account Object: it waits, asks every peer, and leaves the one decision to
+// create it to the space service.
+func (s *spaceFactory) waitForAccountObject(spaceId string) techspace.AccountObjectStart {
+	start := techspace.AccountObjectStart{}
+	if source, ok := s.spaceCore.(accountObjectPeerSource); ok {
+		start.Peers = func() (peers, nodes []string) { return source.AccountObjectPeers(spaceId) }
+	}
+	start.MayCreateMissing = func(ctx context.Context) bool {
+		decider, ok := s.app.Component(spaceServiceCName).(accountObjectDecider)
+		return ok && decider.MayCreateMissingAccountObject(ctx)
+	}
+	return start
 }
 
 func (s *spaceFactory) setTechSpace(ts *clientspace.TechSpace) {
@@ -218,14 +262,12 @@ func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.Te
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
 	// an existing account: wait for its account Object, never create it
-	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, false); err != nil {
+	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, s.waitForAccountObject(id)); err != nil {
 		return nil, err
 	}
 	err = s.indexer.ReindexSpace(ts)
 	if err != nil {
-		if closeErr := ts.TechSpace.Close(context.Background()); closeErr != nil {
-			log.Error("close tech space after a failed reindex", zap.Error(closeErr))
-		}
+		s.dropTechSpace(techSpace, ts.Cache)
 		return nil, fmt.Errorf("reindex tech space: %w", err)
 	}
 	s.setTechSpace(ts)

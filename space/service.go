@@ -73,8 +73,7 @@ const CName = "client.space"
 var log = logger.NewNamed(CName)
 
 var (
-	waitSpaceDelay        = 500 * time.Millisecond
-	loadTechSpaceDeadline = 15 * time.Second
+	waitSpaceDelay = 500 * time.Millisecond
 	// Tunables for client-driven lazy multi-space loading. Vars (not consts) so
 	// tests and benchmarks can override them.
 	preloadRemainingSpacesTimeout = 10 * time.Second
@@ -336,6 +335,9 @@ const (
 	// legacyTechSpaceCreation: an account from before the Tech Space, whose
 	// Tech Space this start is about to create.
 	legacyTechSpaceCreation
+	// nodeSaysObjectMissing: a node that holds the Tech Space answered that
+	// the account Object's tree does not exist.
+	nodeSaysObjectMissing
 )
 
 // mayCreateAccountObject is the one place that decides whether a start may
@@ -345,51 +347,113 @@ const (
 // derived root is harmless, but what is written on top of it is a parallel
 // branch that can win over the real Object once the two meet. So an existing
 // account waits for its Object, from a node, a LAN peer or an own device,
-// for as long as it takes.
+// for as long as it takes. No timeout, no answer of a device or a LAN peer
+// and no unreachable node ever leads to a creation.
 //
 // It may be created:
 //   - by AccountCreate;
 //   - by the device whose AccountCreate was interrupted before the Object
 //     existed: the marker in its repository says so, and no other device of
 //     the account has that marker;
-//   - with the Tech Space of an account from before the Tech Space, and only
-//     while this device has no Tech Space at all. Once the Tech Space is on
-//     disk the account has one, and its Object is waited for.
-//
-// Known gap: an account that no device has opened since the account Object
-// was introduced (September 2024) but that has a Tech Space has no account
-// Object anywhere, and waits forever. Creating it there would need a node
-// that holds the Tech Space to answer that the tree does not exist.
+//   - with the Tech Space of an account from before the Tech Space, when a
+//     node responsible for the Tech Space answered that it does not exist,
+//     the personal space is on this device already, and this device has no
+//     Tech Space. Such an account cannot start offline or while its nodes
+//     are slow; that is the price of never guessing;
+//   - for an account that has a Tech Space and no account Object anywhere
+//     (last opened before the account Object existed, September 2024), when
+//     a node that holds the Tech Space answered that the Object's tree does
+//     not exist. The wait for the Object asks every peer by name, so the
+//     answer is known to be a node's.
 func (s *service) mayCreateAccountObject(ctx context.Context, reason accountCreationReason) (bool, error) {
-	if s.newAccount || s.config.AccountCreationInProgress() {
+	if s.newAccount || s.config.AccountCreationInProgress(s.accountId()) {
 		return true, nil
 	}
-	if reason != legacyTechSpaceCreation {
-		return false, nil
+	switch reason {
+	case legacyTechSpaceCreation:
+		if !s.spaceCore.NodeAnsweredSpaceMissing(s.techSpaceId) {
+			return false, nil
+		}
+		techExists, err := s.spaceCore.StorageExistsLocally(ctx, s.techSpaceId)
+		if err != nil {
+			return false, fmt.Errorf("check tech space: %w", err)
+		}
+		if techExists {
+			return false, nil
+		}
+		// on disk, not through a Get that would pull it from whoever has it
+		personalExists, err := s.spaceCore.StorageExistsLocally(ctx, s.personalSpaceId)
+		if err != nil {
+			return false, fmt.Errorf("check personal space: %w", err)
+		}
+		return personalExists, nil
+	case nodeSaysObjectMissing:
+		return true, nil
 	}
-	techExists, err := s.spaceCore.StorageExistsLocally(ctx, s.techSpaceId)
-	if err != nil {
-		return false, fmt.Errorf("check tech space: %w", err)
-	}
-	return !techExists, nil
+	return false, nil
 }
 
-func (s *service) createTechSpaceForOldAccounts(ctx context.Context) (err error) {
-	create, err := s.mayCreateAccountObject(ctx, legacyTechSpaceCreation)
+// MayCreateMissingAccountObject is asked by the wait for the account Object
+// when a node that holds the Tech Space answered that the Object's tree does
+// not exist (spacefactory.accountObjectDecider).
+func (s *service) MayCreateMissingAccountObject(ctx context.Context) bool {
+	create, err := s.mayCreateAccountObject(ctx, nodeSaysObjectMissing)
 	if err != nil {
-		return err
+		log.Error("decide on creating the account object", zap.Error(err))
+		return false
 	}
-	if !create {
-		// the account has a Tech Space: wait for its account Object
-		if err = s.loadTechSpace(ctx); err != nil {
-			return fmt.Errorf("load tech space: %w", err)
+	return create
+}
+
+func (s *service) accountId() string {
+	return s.accountService.Account().SignKey.GetPublic().Account()
+}
+
+// techSpaceRetryMin / techSpaceRetryMax bound the pause between loads of the
+// Tech Space while only peers that are no nodes say they do not have it.
+var (
+	techSpaceRetryMin = 2 * time.Second
+	techSpaceRetryMax = 30 * time.Second
+)
+
+// loadExistingTechSpace loads the Tech Space of an existing account, and
+// waits for it for as long as it takes. "The space is missing" ends the wait
+// only when it leads to the legacy creation, which needs a node's answer:
+// a device or a LAN peer that lacks the Tech Space says nothing about the
+// account.
+func (s *service) loadExistingTechSpace(ctx context.Context) error {
+	delay := techSpaceRetryMin
+	for {
+		err := s.loadTechSpace(ctx)
+		if err == nil || !errors.Is(err, spacesyncproto.ErrSpaceMissing) {
+			return err
 		}
-		return nil
+		create, decideErr := s.mayCreateAccountObject(ctx, legacyTechSpaceCreation)
+		if decideErr != nil {
+			return decideErr
+		}
+		if create {
+			return s.createTechSpaceForOldAccounts(ctx)
+		}
+		log.Info("tech space not found on the peers asked, retrying", zap.Duration("in", delay))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("wait for tech space: %w", context.Cause(ctx))
+		case <-timer.C:
+		}
+		delay = min(2*delay, techSpaceRetryMax)
 	}
-	// check if we have a personal space
+}
+
+// createTechSpaceForOldAccounts creates the Tech Space of an account from
+// before the Tech Space. The caller has asked mayCreateAccountObject.
+func (s *service) createTechSpaceForOldAccounts(ctx context.Context) (err error) {
+	// the personal space is on this device (mayCreateAccountObject): this
+	// loads it, it pulls nothing
 	_, err = s.spaceCore.Get(ctx, s.personalSpaceId)
 	if err != nil {
-		// then we don't have a personal space, so we have nothing, sorry, there is no point in creating tech space
 		return fmt.Errorf("init tech space: %w", err)
 	}
 	// this is an old account
@@ -422,42 +486,8 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 		if err = s.createAccountTechSpace(ctx); err != nil {
 			return fmt.Errorf("resume account creation: %w", err)
 		}
-	} else {
-		timeoutCtx, cancel := context.WithTimeout(ctx, loadTechSpaceDeadline)
-		err = s.loadTechSpace(timeoutCtx)
-		cancel()
-	}
-	// this crazy logic is needed if the person is restoring the old account locally with no connection and no tech space
-	// nolint:nestif
-	if errors.Is(err, context.DeadlineExceeded) {
-		var personalExists bool
-		// checking if personal space exists locally
-		personalExists, err = s.spaceCore.StorageExistsLocally(ctx, s.personalSpaceId)
-		if err != nil {
-			return fmt.Errorf("check personal space: %w", err)
-		}
-		// ok no space locally, then we have to get a reply from server to know if we have a tech space
-		if !personalExists {
-			// trying again to load space with normal ctx
-			err = s.loadTechSpace(ctx)
-		} else {
-			// personal exists, then we have to create tech space
-			err = s.createTechSpaceForOldAccounts(ctx)
-			if err != nil {
-				return fmt.Errorf("create tech space for old accounts: %w", err)
-			}
-		}
-	}
-	if err != nil && !errors.Is(err, spacesyncproto.ErrSpaceMissing) {
+	} else if err = s.loadExistingTechSpace(ctx); err != nil {
 		return fmt.Errorf("init tech space: %w", err)
-	}
-	// nolint:nestif
-	if errors.Is(err, spacesyncproto.ErrSpaceMissing) {
-		// no tech space on nodes, this is our only chance
-		err = s.createTechSpaceForOldAccounts(ctx)
-		if err != nil {
-			return fmt.Errorf("create tech space for old accounts: %w", err)
-		}
 	}
 	s.lazyMode = s.computeLazyMode(ctx, s.techSpace)
 	err = s.watcher.Run()
@@ -488,13 +518,13 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 // new account. The marker is written before anything exists and removed once
 // the account Object does: a start that finds it finishes the creation.
 func (s *service) createAccountTechSpace(ctx context.Context) error {
-	if err := s.config.SetAccountCreationInProgress(true); err != nil {
+	if err := s.config.SetAccountCreationInProgress(s.accountId(), true); err != nil {
 		return fmt.Errorf("mark account creation: %w", err)
 	}
 	if err := s.createTechSpace(ctx); err != nil {
 		return err
 	}
-	if err := s.config.SetAccountCreationInProgress(false); err != nil {
+	if err := s.config.SetAccountCreationInProgress(s.accountId(), false); err != nil {
 		return fmt.Errorf("clear account creation mark: %w", err)
 	}
 	return nil

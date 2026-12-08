@@ -1,9 +1,9 @@
 package accountp2p
 
 import (
-	"fmt"
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"

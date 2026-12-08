@@ -195,15 +195,13 @@ func readGlobalP2POptOut(path string) (bool, error) {
 	if path == "" {
 		return false, nil
 	}
-	_, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
+	// anything at the path is an opt-out, also a link that leads nowhere:
+	// what cannot be read must not switch global P2P on
+	exists, err := markerEntryExists(path)
 	if err != nil {
-		// unreadable: keep the device out rather than clear an opt-out
 		return true, fmt.Errorf("stat global p2p opt-out: %w", err)
 	}
-	return true, nil
+	return exists, nil
 }
 
 func writeGlobalP2POptOut(path string, optOut bool) error {
@@ -211,23 +209,9 @@ func writeGlobalP2POptOut(path string, optOut bool) error {
 		return nil
 	}
 	if !optOut {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove opt-out file: %w", err)
-		}
-		return nil
+		return removeMarkerFile(path)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return fmt.Errorf("create opt-out file: %w", err)
-	}
-	if err = f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync opt-out file: %w", err)
-	}
-	if err = f.Close(); err != nil {
-		return fmt.Errorf("close opt-out file: %w", err)
-	}
-	return nil
+	return writeMarkerFile(path, []byte("global p2p is switched off on this device\n"))
 }
 
 // initGlobalP2P settles the opt-out and the network's p2p.global block. An

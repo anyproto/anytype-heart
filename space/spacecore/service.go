@@ -90,6 +90,10 @@ type SpaceCoreService interface {
 	AllowLoad(id string)
 	IsLoadForbidden(id string) bool
 	StorageExistsLocally(ctx context.Context, spaceId string) (exists bool, err error)
+	// NodeAnsweredSpaceMissing reports whether the last answer of a node
+	// responsible for the space, to a pull of it, was that the space does not
+	// exist. An answer of a LAN peer or an own device never counts.
+	NodeAnsweredSpaceMissing(spaceId string) bool
 	app.ComponentRunnable
 }
 
@@ -119,6 +123,7 @@ type service struct {
 	peerDiscoveryObserver PeerDiscoveryObserver
 	// pullObserver is the same tracker, fed with SpacePull progress
 	pullObserver commonspace.PullObserver
+	pullTracker  *pullTracker
 
 	// GO-7492: the derived tech space in every outbound exchange request, and
 	// a re-exchange with known LAN peers once our own space list changes
@@ -184,7 +189,8 @@ func (s *service) Init(a *app.App) (err error) {
 	localDiscovery := a.MustComponent(localdiscovery.CName).(localdiscovery.LocalDiscovery)
 	localDiscovery.SetNotifier(s)
 	s.peerDiscoveryObserver = lookupPeerDiscoveryObserver(a)
-	s.pullObserver = lookupPullObserver(a)
+	s.pullTracker = newPullTracker(lookupPullObserver(a), s.nodeConf.NodeIds)
+	s.pullObserver = s.pullTracker
 	s.exchangeFn = s.exchangeOutbound
 	s.reexchange = newReexchanger(reexchangeWindow, s.exchangeWithKnownPeers)
 	s.accountPeers = newAccountPeers()

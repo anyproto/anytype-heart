@@ -108,31 +108,20 @@ func TestService_Init(t *testing.T) {
 			fx.techSpace.EXPECT().StartSync()
 		})
 	})
-	t.Run("old account, no internet, then internet appeared", func(t *testing.T) {
+	t.Run("old account, a peer that is no node lacks the tech space, then it is found", func(t *testing.T) {
 		newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(false, nil)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing).Times(1)
+			fx.spaceCore.EXPECT().NodeAnsweredSpaceMissing("techSpaceId").Return(false)
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
-			fx.techSpace.EXPECT().StartSync()
-		})
-	})
-	t.Run("old account, no internet, but personal space exists", func(t *testing.T) {
-		newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
-			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
-			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
-			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
-			fx.factory.EXPECT().NewPersonalSpace(mock.Anything, mock.Anything).Return(prCtrl, nil)
-			prCtrl.EXPECT().Close(mock.Anything).Return(nil)
 			fx.techSpace.EXPECT().StartSync()
 		})
 	})
 	t.Run("very old account without tech space", func(t *testing.T) {
 		newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing).Times(1)
+			fx.spaceCore.EXPECT().NodeAnsweredSpaceMissing("techSpaceId").Return(true)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
@@ -258,6 +247,7 @@ func prepareFixture(t *testing.T, newAccount bool, startCtx context.Context) *fi
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(path) })
 	wallet.EXPECT().Account().Return(keys)
+	fx.testAccountId = keys.SignKey.GetPublic().Account()
 	wallet.EXPECT().RepoPath().Return(path)
 	fx.repoPath = path
 
@@ -318,6 +308,8 @@ type fixture struct {
 	objectStore        *objectstore.StoreFixture
 	// repoPath is the account's repository on this device
 	repoPath string
+	// testAccountId is the account's id, known before the app starts
+	testAccountId string
 }
 
 type lwMock struct {
@@ -889,25 +881,26 @@ func TestService_RecoveryObserver(t *testing.T) {
 		assert.Equal(t, 1, fx.recovery.ready)
 	})
 
-	t.Run("existing account: the bounded load times out, the unbounded retry succeeds", func(t *testing.T) {
+	t.Run("existing account: a load that found no tech space is repeated and succeeds", func(t *testing.T) {
 		// given / when
 		fx := newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(false, nil)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing).Times(1)
+			fx.spaceCore.EXPECT().NodeAnsweredSpaceMissing("techSpaceId").Return(false)
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			fx.techSpace.EXPECT().StartSync()
 		})
 
 		// then
-		assert.Equal(t, 1, fx.recovery.ready, "the failed bounded load fires nothing; the retry fires once")
+		assert.Equal(t, 1, fx.recovery.ready, "the failed load fires nothing; the retry fires once")
 	})
 
 	t.Run("existing account: create-for-old-accounts fallback fires once", func(t *testing.T) {
 		// given / when
 		fx := newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing).Times(1)
+			fx.spaceCore.EXPECT().NodeAnsweredSpaceMissing("techSpaceId").Return(true)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
 			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
@@ -999,26 +992,78 @@ func TestAccountObjectIsNeverCreatedForAnExistingAccount(t *testing.T) {
 		})
 
 		// then
-		assert.False(t, fx.config.AccountCreationInProgress())
+		assert.False(t, fx.config.AccountCreationInProgress(fx.testAccountId))
 	})
-	t.Run("the open timing out does not lead to a creation while the tech space is on disk", func(t *testing.T) {
-		// given / when: the personal space and the tech space are on this
-		// device, the account Object is not, and nobody answers in time
+	for name, tc := range map[string]struct {
+		nodeSaysMissing bool
+		techOnDisk      *bool
+		personalOnDisk  *bool
+	}{
+		"a device or a LAN peer answered that the tech space is missing": {nodeSaysMissing: false},
+		"a node said so, but the tech space is on this device":           {nodeSaysMissing: true, techOnDisk: ptr(true)},
+		"a node said so, but the personal space is not on this device":   {nodeSaysMissing: true, techOnDisk: ptr(false), personalOnDisk: ptr(false)},
+	} {
+		t.Run("no legacy creation when "+name, func(t *testing.T) {
+			// given / when: no CreateAndSetTechSpace and no Get of the
+			// personal space is expected, so either fails the test
+			newFixture(t, func(t *testing.T, fx *fixture) {
+				fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing).Times(1)
+				fx.spaceCore.EXPECT().NodeAnsweredSpaceMissing("techSpaceId").Return(tc.nodeSaysMissing)
+				if tc.techOnDisk != nil {
+					fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(*tc.techOnDisk, nil)
+				}
+				if tc.personalOnDisk != nil {
+					fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(*tc.personalOnDisk, nil)
+				}
+				// then: the load is repeated instead
+				fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+				fx.techSpace.EXPECT().StartSync()
+			})
+		})
+	}
+	t.Run("a load that fails for another reason fails the start and creates nothing", func(t *testing.T) {
+		// given
+		fx := prepareFixture(t, false, ctx)
+		fx.expectRun(t, func(t *testing.T, fx *fixture) {
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded)
+		})
+
+		// when
+		err := fx.a.Start(ctx)
+
+		// then
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+	t.Run("the legacy creation needs a node's answer and the personal space on disk", func(t *testing.T) {
+		// given / when
 		newFixture(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded).Times(1)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, spacesyncproto.ErrSpaceMissing).Times(1)
+			fx.spaceCore.EXPECT().NodeAnsweredSpaceMissing("techSpaceId").Return(true)
+			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(false, nil)
 			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, fx.spaceId).Return(true, nil)
-			fx.spaceCore.EXPECT().StorageExistsLocally(mock.Anything, "techSpaceId").Return(true, nil)
-			// then: the load is repeated without a deadline; no
-			// CreateAndSetTechSpace is expected, so a creation fails the test
+			fx.spaceCore.EXPECT().Get(mock.Anything, fx.spaceId).Return(nil, nil)
+			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+			prCtrl := mock_spacecontroller.NewMockSpaceController(t)
+			fx.factory.EXPECT().NewPersonalSpace(mock.Anything, mock.Anything).Return(prCtrl, nil)
+			prCtrl.EXPECT().Close(mock.Anything).Return(nil)
+			fx.techSpace.EXPECT().StartSync()
+		})
+	})
+	t.Run("a node holding the tech space without the account Object allows its creation", func(t *testing.T) {
+		// given
+		fx := newFixture(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
 			fx.techSpace.EXPECT().StartSync()
 		})
+
+		// when / then: the wait asks only after a node's answer
+		assert.True(t, fx.MayCreateMissingAccountObject(ctx))
 	})
 	t.Run("the device whose AccountCreate was interrupted finishes the creation", func(t *testing.T) {
 		// given: the marker of the interrupted AccountCreate is in this
 		// device's repository
 		fx := prepareFixture(t, false, ctx)
-		require.NoError(t, os.WriteFile(filepath.Join(fx.repoPath, creationMarker), nil, 0600))
+		require.NoError(t, config.WriteAccountCreationMarker(fx.repoPath, fx.testAccountId))
 		fx.expectRun(t, func(t *testing.T, fx *fixture) {
 			// then: the tech space is created, not loaded
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
@@ -1030,13 +1075,13 @@ func TestAccountObjectIsNeverCreatedForAnExistingAccount(t *testing.T) {
 		t.Cleanup(func() { fx.closeApp(t) })
 
 		// then
-		assert.False(t, fx.config.AccountCreationInProgress(), "the marker goes once the account Object exists")
+		assert.False(t, fx.config.AccountCreationInProgress(fx.testAccountId), "the marker goes once the account Object exists")
 		assert.NoFileExists(t, filepath.Join(fx.repoPath, creationMarker))
 	})
 	t.Run("a creation that fails again keeps the marker", func(t *testing.T) {
 		// given
 		fx := prepareFixture(t, false, ctx)
-		require.NoError(t, os.WriteFile(filepath.Join(fx.repoPath, creationMarker), nil, 0600))
+		require.NoError(t, config.WriteAccountCreationMarker(fx.repoPath, fx.testAccountId))
 		failed := errors.New("disk full")
 		fx.expectRun(t, func(t *testing.T, fx *fixture) {
 			fx.factory.EXPECT().CreateAndSetTechSpace(mock.Anything).Return(nil, failed)
@@ -1054,7 +1099,29 @@ func TestAccountObjectIsNeverCreatedForAnExistingAccount(t *testing.T) {
 		fx := newFixture(t, nil)
 
 		// then
-		assert.False(t, fx.config.AccountCreationInProgress())
+		assert.False(t, fx.config.AccountCreationInProgress(fx.testAccountId))
 		assert.NoFileExists(t, filepath.Join(fx.repoPath, creationMarker))
 	})
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func init() {
+	// the pause between loads of the tech space, for the tests that repeat one
+	techSpaceRetryMin, techSpaceRetryMax = time.Millisecond, 2*time.Millisecond
+}
+
+func TestCorruptCreationMarkerAuthorizesNothing(t *testing.T) {
+	// given: junk at the marker's path in the repository of an existing account
+	fx := prepareFixture(t, false, ctx)
+	require.NoError(t, os.WriteFile(filepath.Join(fx.repoPath, "account.creating"), []byte("junk"), 0600))
+	fx.expectRun(t, func(t *testing.T, fx *fixture) {
+		// then: the tech space is loaded, the account Object waited for
+		fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+		fx.techSpace.EXPECT().StartSync()
+	})
+
+	// when
+	require.NoError(t, fx.a.Start(ctx))
+	t.Cleanup(func() { fx.closeApp(t) })
 }
