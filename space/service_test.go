@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient/mock_coordinatorclient"
+	anynet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/testutil/accounttest"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/ipfs/go-cid"
@@ -1023,17 +1026,35 @@ func TestAccountObjectIsNeverCreatedForAnExistingAccount(t *testing.T) {
 	}
 	t.Run("a load that fails for another reason fails the start and creates nothing", func(t *testing.T) {
 		// given
+		broken := errors.New("tech space storage is broken")
 		fx := prepareFixture(t, false, ctx)
 		fx.expectRun(t, func(t *testing.T, fx *fixture) {
-			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, context.DeadlineExceeded)
+			fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, broken)
 		})
 
 		// when
 		err := fx.a.Start(ctx)
 
 		// then
-		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, broken)
 	})
+	for name, transient := range map[string]error{
+		"the stream closed":        fmt.Errorf("space pull: %w", io.EOF),
+		"the connection was reset": fmt.Errorf("space pull: %w", syscall.ECONNRESET),
+		"the pull timed out":       fmt.Errorf("space pull: %w", context.DeadlineExceeded),
+		"no peer could be reached": fmt.Errorf("space pull: %w", anynet.ErrUnableToConnect),
+	} {
+		t.Run("a tech space pull is repeated when "+name, func(t *testing.T) {
+			// given / when: the first pull breaks off, the second succeeds.
+			// Nothing decides about a creation in between, and nothing is
+			// created: neither is expected
+			newFixture(t, func(t *testing.T, fx *fixture) {
+				fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(nil, transient).Times(1)
+				fx.factory.EXPECT().LoadAndSetTechSpace(mock.Anything).Return(&clientspace.TechSpace{TechSpace: fx.techSpace}, nil)
+				fx.techSpace.EXPECT().StartSync()
+			})
+		})
+	}
 	t.Run("the legacy creation needs a node's answer and the personal space on disk", func(t *testing.T) {
 		// given / when
 		newFixture(t, func(t *testing.T, fx *fixture) {
@@ -1114,4 +1135,93 @@ func TestCorruptCreationMarkerAuthorizesNothing(t *testing.T) {
 	// when
 	require.NoError(t, fx.a.Start(ctx))
 	t.Cleanup(func() { fx.closeApp(t) })
+}
+
+func TestStartingTechSpace(t *testing.T) {
+	const accountObjectId = "accountObjectId"
+	newService := func(t *testing.T) (*service, *clientspace.TechSpace) {
+		inner := mock_techspace.NewMockTechSpace(t)
+		inner.EXPECT().AccountObjectId().Return(accountObjectId, nil).Maybe()
+		return &service{techSpaceId: "techSpaceId"}, &clientspace.TechSpace{TechSpace: inner}
+	}
+
+	t.Run("tree sync reaches the account object of a start that waits for it", func(t *testing.T) {
+		// given
+		s, starting := newService(t)
+		s.SetStartingTechSpace(starting)
+
+		// when
+		got, ok := s.StartingTechSpace("techSpaceId", accountObjectId)
+
+		// then
+		require.True(t, ok)
+		assert.Same(t, starting, got)
+	})
+	t.Run("no other object and no other space is reached early", func(t *testing.T) {
+		// given
+		s, starting := newService(t)
+		s.SetStartingTechSpace(starting)
+
+		// when
+		_, otherObject := s.StartingTechSpace("techSpaceId", "spaceViewId")
+		_, otherSpace := s.StartingTechSpace("spaceId", accountObjectId)
+
+		// then
+		assert.False(t, otherObject)
+		assert.False(t, otherSpace)
+	})
+	t.Run("nothing is reached early once the start failed", func(t *testing.T) {
+		// given
+		s, starting := newService(t)
+		s.SetStartingTechSpace(starting)
+		s.SetStartingTechSpace(nil)
+
+		// when
+		_, ok := s.StartingTechSpace("techSpaceId", accountObjectId)
+
+		// then
+		assert.False(t, ok)
+	})
+}
+
+func TestGetTechSpaceEndsWithTheService(t *testing.T) {
+	// given: a start that was cancelled never opens techSpaceReady, and a
+	// sync worker asks for the tech space without a deadline
+	s := &service{techSpaceReady: make(chan struct{})}
+	s.ctx, s.ctxCancel = context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.getTechSpace(context.Background())
+		done <- err
+	}()
+
+	// when: the failed start closes the service
+	s.ctxCancel()
+
+	// then
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrSpaceIsClosing)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker still waits for the tech space")
+	}
+}
+
+func TestIsTransientPullError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"a closed stream":          {fmt.Errorf("pull: %w", io.EOF), true},
+		"a reset connection":       {fmt.Errorf("pull: %w", syscall.ECONNRESET), true},
+		"a timeout":                {fmt.Errorf("pull: %w", context.DeadlineExceeded), true},
+		"no connection":            {fmt.Errorf("pull: %w", anynet.ErrUnableToConnect), true},
+		"the peer lacks the space": {spacesyncproto.ErrSpaceMissing, false},
+		"a local failure":          {errors.New("open storage: disk is full"), false},
+		"the start was cancelled":  {context.Canceled, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isTransientPullError(tc.err))
+		})
+	}
 }

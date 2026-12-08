@@ -290,21 +290,105 @@ func TestAccountObjectIsAskedFromEveryPeer(t *testing.T) {
 	})
 }
 
+// bareRootTree is the tree of an account Object that is only its derived
+// root. It records the peers it was asked to sync with.
+type bareRootTree struct {
+	objecttree.ObjectTree
+	mu     sync.Mutex
+	synced []string
+}
+
+func (b *bareRootTree) Root() *objecttree.Change { return &objecttree.Change{Id: "root"} }
+func (b *bareRootTree) Heads() []string          { return []string{"root"} }
+func (b *bareRootTree) SyncWithPeer(_ context.Context, p peer.Peer) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.synced = append(b.synced, p.Id())
+	return nil
+}
+
+func (b *bareRootTree) syncedWith() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.synced...)
+}
+
+type bareRootObject struct {
+	fakeAccountObject
+	tree *bareRootTree
+}
+
+func (b *bareRootObject) Tree() objecttree.ObjectTree { return b.tree }
+
+type namedPeer struct {
+	peer.Peer
+	id string
+}
+
+func (n namedPeer) Id() string { return n.id }
+
 func TestEmptyAccountRootIsNotTheAccountObject(t *testing.T) {
-	// given: a derived root an earlier start left on this device opens
-	// locally; its changes arrive with head sync later
-	fx := newAccountObjectFixture(t, errEmptyRoot, errEmptyRoot, nil)
-	start := AccountObjectStart{Peers: func() []string { return []string{"node"} }}
-	want := []string{peer.CtxResponsiblePeers, peer.CtxResponsiblePeers, peer.CtxResponsiblePeers}
+	t.Run("the wait goes on until the real Object is there", func(t *testing.T) {
+		// given: a derived root an earlier start left on this device opens
+		// locally; its changes arrive later
+		fx := newAccountObjectFixture(t, errEmptyRoot, errEmptyRoot, errEmptyRoot, errEmptyRoot, nil)
+		start := AccountObjectStart{Peers: func() []string { return []string{"node"} }}
 
-	// when
-	err := fx.Run(context.Background(), fx.techCore, fx.objectCache, start)
+		// when
+		err := fx.Run(context.Background(), fx.techCore, fx.objectCache, start)
 
-	// then: the wait went on until the real Object was there
-	require.NoError(t, err)
-	assert.Equal(t, want, fx.asked(), "a root that is here is not asked for again by name")
-	assert.Zero(t, fx.created.Load())
-	assert.EqualValues(t, 1, fx.treeSyncer.started.Load(), "head sync has to bring its changes")
+		// then
+		require.NoError(t, err)
+		assert.NotContains(t, fx.asked(), "node", "a root that is here is not asked for again by name")
+		assert.Zero(t, fx.created.Load())
+		assert.EqualValues(t, 1, fx.treeSyncer.started.Load(), "head sync may bring its changes too")
+	})
+	t.Run("every named peer is asked for the changes of a root that is here already", func(t *testing.T) {
+		// given: this device holds only the derived root. A healthy node
+		// and a sibling hold the whole Object. The Object becomes real once
+		// both were asked for its changes
+		tree := &bareRootTree{}
+		fx := &accountObjectFixture{
+			techSpace:   New().(*techSpace),
+			techCore:    mock_commonspace.NewMockSpace(gomock.NewController(t)),
+			objectCache: mock_objectcache.NewMockCache(t),
+			treeSyncer:  &countingTreeSyncer{},
+		}
+		retryMin, retryMax := accountObjectRetryMin, accountObjectRetryMax
+		accountObjectRetryMin, accountObjectRetryMax = time.Millisecond, 2*time.Millisecond
+		t.Cleanup(func() { accountObjectRetryMin, accountObjectRetryMax = retryMin, retryMax })
+		t.Cleanup(func() { _ = fx.Close(context.Background()) })
+		fx.techCore.EXPECT().Id().Return(testTechSpaceId).AnyTimes()
+		fx.techCore.EXPECT().TreeSyncer().Return(fx.treeSyncer).AnyTimes()
+		fx.objectCache.EXPECT().DeriveTreePayload(mock.Anything, mock.Anything).Return(treestorage.TreeStorageCreatePayload{
+			RootRawChange: &treechangeproto.RawTreeChangeWithId{Id: accountObjectId},
+		}, nil).Maybe()
+		fx.objectCache.EXPECT().GetObject(mock.Anything, accountObjectId).RunAndReturn(func(context.Context, string) (editorsb.SmartBlock, error) {
+			if len(tree.syncedWith()) >= 2 {
+				// the peers' answers were applied
+				return realAccountObject(t), nil
+			}
+			return &bareRootObject{tree: tree}, nil
+		})
+		fx.objectCache.EXPECT().DeriveTreeObject(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+		var dialed []string
+		start := AccountObjectStart{
+			Peers: func() []string { return []string{"device", "node"} },
+			Peer: func(_ context.Context, peerId string) (peer.Peer, error) {
+				dialed = append(dialed, peerId)
+				return namedPeer{id: peerId}, nil
+			},
+		}
+		want := []string{"device", "node"}
+
+		// when
+		err := fx.Run(context.Background(), fx.techCore, fx.objectCache, start)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, tree.syncedWith())
+		assert.Equal(t, want, dialed)
+	})
 }
 
 func TestAccountObjectIsNeverCreatedOnAPeersAnswer(t *testing.T) {

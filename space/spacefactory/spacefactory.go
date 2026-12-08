@@ -34,6 +34,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
 
@@ -203,6 +204,25 @@ func (s *spaceFactory) dropTechSpace(ts techspace.TechSpace, cache objectcache.C
 // to ask for the account Object.
 type accountObjectPeerSource interface {
 	AccountObjectPeers(spaceId string) []string
+	AccountObjectPeer(ctx context.Context, peerId string) (peer.Peer, error)
+}
+
+// startingTechSpaces is the part of the space service that lets tree sync
+// reach the Tech Space of a start that still waits for its account Object.
+type startingTechSpaces interface {
+	SetStartingTechSpace(ts *clientspace.TechSpace)
+}
+
+// spaceServiceCName mirrors space.CName: the space service imports this
+// package.
+const spaceServiceCName = "client.space"
+
+// announceStarting tells the space service which Tech Space is being
+// started, or that none is (nil).
+func (s *spaceFactory) announceStarting(ts *clientspace.TechSpace) {
+	if starting, ok := s.app.Component(spaceServiceCName).(startingTechSpaces); ok {
+		starting.SetStartingTechSpace(ts)
+	}
 }
 
 // waitForAccountObject is how the start of an existing account treats the
@@ -211,6 +231,7 @@ func (s *spaceFactory) waitForAccountObject(spaceId string) techspace.AccountObj
 	start := techspace.AccountObjectStart{}
 	if source, ok := s.spaceCore.(accountObjectPeerSource); ok {
 		start.Peers = func() []string { return source.AccountObjectPeers(spaceId) }
+		start.Peer = source.AccountObjectPeer
 	}
 	return start
 }
@@ -246,12 +267,18 @@ func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.Te
 	if err != nil {
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
-	// an existing account: wait for its account Object, never create it
+	// an existing account: wait for its account Object, never create it.
+	// While it waits, tree sync has to reach this tech space to apply the
+	// Object's changes; the space service drops the announcement when the
+	// account is ready
+	s.announceStarting(ts)
 	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, s.waitForAccountObject(id)); err != nil {
+		s.announceStarting(nil)
 		return nil, err
 	}
 	err = s.indexer.ReindexSpace(ts)
 	if err != nil {
+		s.announceStarting(nil)
 		s.dropTechSpace(techSpace, ts.Cache)
 		return nil, fmt.Errorf("reindex tech space: %w", err)
 	}

@@ -1,12 +1,15 @@
 package spacecore
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 )
 
@@ -80,4 +83,13 @@ func (s *service) AccountObjectPeers(spaceId string) []string {
 		}
 	}
 	return peers
+}
+
+// AccountObjectPeer returns the connection to one of AccountObjectPeers.
+func (s *service) AccountObjectPeer(ctx context.Context, peerId string) (peer.Peer, error) {
+	p, err := s.poolManager.UnaryPeerPool().Get(ctx, peerId)
+	if err != nil {
+		return nil, fmt.Errorf("get peer: %w", err)
+	}
+	return p, nil
 }

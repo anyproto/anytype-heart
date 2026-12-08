@@ -246,6 +246,15 @@ type AccountObjectStart struct {
 	// Peers lists the peers that may hold the account Object, to be asked
 	// one by one. Optional.
 	Peers func() []string
+	// Peer returns the connection to one of them. It is used to ask a peer
+	// for the changes of a root that is on this device already. Optional.
+	Peer func(ctx context.Context, peerId string) (peer.Peer, error)
+}
+
+// peerSyncer is the part of a sync tree the wait uses: ask one peer for
+// whatever it has beyond this device's heads.
+type peerSyncer interface {
+	SyncWithPeer(ctx context.Context, p peer.Peer) error
 }
 
 // Timings of the wait for the account Object; variables so tests can shorten
@@ -281,8 +290,14 @@ var errEmptyAccountObject = errors.New("account object is an empty root")
 //   - every peer that may hold the Object is asked by name. Asking "the
 //     responsible peers" reaches only the first of them, which can be a node
 //     or a LAN peer that lacks the Object while a sibling has it;
-//   - after the first pass tree sync is started, so head sync can bring the
-//     Object, or the changes of a root that is here already, from any peer.
+//   - a root that is on this device already, with nothing written to it, is
+//     not fetched by asking for the tree: every named peer is asked for the
+//     changes beyond it (syncEmptyAccountObject). The answer is applied
+//     through the tree manager, which reaches the Tech Space of a start that
+//     is still waiting (space.service.StartingTechSpace): it must not wait
+//     for the account to be ready, which is what this wait decides;
+//   - after the first pass tree sync is started as well, so head sync can
+//     bring the Object or its changes from any peer.
 //
 // Nothing a peer answers leads to a creation. "The tree is missing" is what
 // a node also answers when it failed to read its storage, so no answer is
@@ -325,9 +340,14 @@ func (s *techSpace) accountObjectPass(ctx context.Context, objId string, start A
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errEmptyAccountObject) || ctx.Err() != nil || start.Peers == nil {
-		// a root that is here already is not fetched by asking for the tree
-		// again: its changes come with head sync
+	if ctx.Err() != nil || start.Peers == nil {
+		return err
+	}
+	if errors.Is(err, errEmptyAccountObject) {
+		// the root is here: asking for the tree again returns the same
+		// root. Its changes are asked for instead, and the next pass sees
+		// them
+		s.syncEmptyAccountObject(ctx, objId, start)
 		return err
 	}
 	for _, peerId := range start.Peers() {
@@ -341,6 +361,38 @@ func (s *techSpace) accountObjectPass(ctx context.Context, objId string, start A
 		err = peerErr
 	}
 	return err
+}
+
+// syncEmptyAccountObject asks every named peer for the changes of the
+// account Object beyond the root this device holds. The requests are queued;
+// the answers arrive through tree sync.
+func (s *techSpace) syncEmptyAccountObject(ctx context.Context, objId string, start AccountObjectStart) {
+	if start.Peer == nil {
+		return
+	}
+	obj, err := s.objectCache.GetObject(ctx, objId)
+	if err != nil {
+		return
+	}
+	// SyncWithPeer takes the tree's lock itself
+	syncer, ok := obj.Tree().(peerSyncer)
+	if !ok {
+		return
+	}
+	for _, peerId := range start.Peers() {
+		if ctx.Err() != nil {
+			return
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, accountObjectAttemptTimeout)
+		p, peerErr := start.Peer(attemptCtx, peerId)
+		if peerErr == nil {
+			peerErr = syncer.SyncWithPeer(attemptCtx, p)
+		}
+		cancel()
+		if peerErr != nil {
+			log.Debug("ask a peer for the account object's changes", zap.String("peerId", peerId), zap.Error(peerErr))
+		}
+	}
 }
 
 // openAccountObject is one bounded attempt to open the real account Object.

@@ -30,9 +30,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	gonet "net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/anyproto/any-sync/accountservice"
@@ -40,10 +43,13 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	anynet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/hashicorp/yamux"
 	"github.com/ipfs/go-cid"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
+	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/core/domain"
@@ -134,8 +140,11 @@ type AclJoiner interface {
 }
 
 type service struct {
-	techSpace           *clientspace.TechSpace
-	techSpaceReady      chan struct{}
+	techSpace      *clientspace.TechSpace
+	techSpaceReady chan struct{}
+	// startingTechSpace is the Tech Space of a start that waits for its
+	// account Object (StartingTechSpace)
+	startingTechSpace   atomic.Pointer[clientspace.TechSpace]
 	factory             spacefactory.SpaceFactory
 	spaceCore           spacecore.SpaceCoreService
 	aclJoiner           AclJoiner
@@ -401,25 +410,42 @@ var (
 )
 
 // loadExistingTechSpace loads the Tech Space of an existing account, and
-// waits for it for as long as it takes. "The space is missing" ends the wait
-// only when it leads to the legacy creation, which needs a node's answer:
-// a device or a LAN peer that lacks the Tech Space says nothing about the
-// account.
+// waits for it for as long as it takes: until it is loaded or ctx is done.
+//
+//   - "The space is missing" ends the wait only when it leads to the legacy
+//     creation, which needs a node's answer: a device or a LAN peer that
+//     lacks the Tech Space says nothing about the account.
+//   - A pull that broke off (a closed stream, a reset, a timeout, no
+//     connection) is retried: the peer that dropped can be back a moment
+//     later, and failing the start would also remove the repository of a
+//     device that is being restored.
+//
+// Any other error fails the start.
 func (s *service) loadExistingTechSpace(ctx context.Context) error {
 	delay := techSpaceRetryMin
 	for {
 		err := s.loadTechSpace(ctx)
-		if err == nil || !errors.Is(err, spacesyncproto.ErrSpaceMissing) {
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("wait for tech space: %w", errors.Join(context.Cause(ctx), err))
+		}
+		switch {
+		case errors.Is(err, spacesyncproto.ErrSpaceMissing):
+			create, decideErr := s.mayCreateAccountObject(ctx, legacyTechSpaceCreation)
+			if decideErr != nil {
+				return decideErr
+			}
+			if create {
+				return s.createTechSpaceForOldAccounts(ctx)
+			}
+			log.Info("tech space not found on the peers asked, retrying", zap.Duration("in", delay))
+		case isTransientPullError(err):
+			log.Info("tech space pull broke off, retrying", zap.Duration("in", delay), zap.Error(err))
+		default:
 			return err
 		}
-		create, decideErr := s.mayCreateAccountObject(ctx, legacyTechSpaceCreation)
-		if decideErr != nil {
-			return decideErr
-		}
-		if create {
-			return s.createTechSpaceForOldAccounts(ctx)
-		}
-		log.Info("tech space not found on the peers asked, retrying", zap.Duration("in", delay))
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -429,6 +455,35 @@ func (s *service) loadExistingTechSpace(ctx context.Context) error {
 		}
 		delay = min(2*delay, techSpaceRetryMax)
 	}
+}
+
+// isTransientPullError says whether a pull failed because the connection
+// did, as opposed to an answer of the peer or a local failure.
+func isTransientPullError(err error) bool {
+	for _, transient := range []error{
+		io.EOF,
+		io.ErrUnexpectedEOF,
+		gonet.ErrClosed,
+		context.DeadlineExceeded,
+		anynet.ErrUnableToConnect,
+		yamux.ErrConnectionReset,
+		yamux.ErrStreamClosed,
+		yamux.ErrSessionShutdown,
+		yamux.ErrConnectionWriteTimeout,
+		syscall.ECONNRESET,
+		syscall.ECONNREFUSED,
+		syscall.ECONNABORTED,
+		syscall.EPIPE,
+	} {
+		if errors.Is(err, transient) {
+			return true
+		}
+	}
+	if drpc.ClosedError.Has(err) {
+		return true
+	}
+	var netErr gonet.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // createTechSpaceForOldAccounts creates the Tech Space of an account from
@@ -1139,8 +1194,21 @@ func (s *service) getTechSpace(ctx context.Context) (*clientspace.TechSpace, err
 	select {
 	case <-s.techSpaceReady:
 		return s.techSpace, nil
+	default:
+	}
+	var closed <-chan struct{}
+	if s.ctx != nil {
+		closed = s.ctx.Done()
+	}
+	select {
+	case <-s.techSpaceReady:
+		return s.techSpace, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-closed:
+		// a start that was cancelled never opens techSpaceReady: a sync
+		// worker that asks without a deadline must not wait for it forever
+		return nil, ErrSpaceIsClosing
 	}
 }
 

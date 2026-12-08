@@ -2,6 +2,7 @@ package treemanager
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
@@ -16,6 +17,7 @@ import (
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/space"
+	"github.com/anyproto/anytype-heart/space/clientspace"
 )
 
 var log = logging.Logger("anytype-mw-tree-manager")
@@ -65,9 +67,33 @@ func (m *treeManager) Close(ctx context.Context) error {
 	return nil
 }
 
+// startingTechSpaces is the part of the space service that gives the Tech
+// Space of a start that still waits for its account Object, for the sync of
+// that Object (space.service.StartingTechSpace).
+type startingTechSpaces interface {
+	StartingTechSpace(spaceId, objectId string) (clientspace.Space, bool)
+}
+
+// spaceForTree returns the space a tree is synced in. It is the space
+// service's Get, except for the account Object of a start that waits for it:
+// Get would wait for the account to be ready, and the account is ready only
+// once this tree has its changes.
+func (m *treeManager) spaceForTree(ctx context.Context, spaceId, id string) (clientspace.Space, error) {
+	if starting, ok := m.spaceService.(startingTechSpaces); ok {
+		if spc, ok := starting.StartingTechSpace(spaceId, id); ok {
+			return spc, nil
+		}
+	}
+	spc, err := m.spaceService.Get(ctx, spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("get space: %w", err)
+	}
+	return spc, nil
+}
+
 // GetTree should only be called by either space services or debug apis, not the client code
 func (m *treeManager) GetTree(ctx context.Context, spaceId, id string) (tr objecttree.ObjectTree, err error) {
-	spc, err := m.spaceService.Get(ctx, spaceId)
+	spc, err := m.spaceForTree(ctx, spaceId, id)
 	if err != nil {
 		return
 	}
