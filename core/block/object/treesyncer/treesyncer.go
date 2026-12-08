@@ -207,6 +207,12 @@ func (t *treeSyncer) ShouldSync(peerId string) bool {
 	return t.isSyncing
 }
 
+// syncedTreesObserver is implemented by a peer that counts what a head-sync
+// round with it led to.
+type syncedTreesObserver interface {
+	ObserveTreesSynced(trees int)
+}
+
 func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) (err error) {
 	// Resolve priority order before taking the lock: the first GetPriorityIds call
 	// per space may run a store query (lazy subscription start), and blocking I/O
@@ -218,6 +224,11 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 		headIds = prioritizeFront(existing, t.priority.GetPriorityIds(t.spaceId))
 	}
 	peerId := p.Id()
+	if counted, ok := p.(syncedTreesObserver); ok {
+		// an own device over iroh: head sync with it is counted (see
+		// accountp2p.HeadSyncStats)
+		counted.ObserveTreesSynced(len(existing) + len(missing))
+	}
 	isResponsible := slices.Contains(t.nodeConf.NodeIds(t.spaceId), peerId)
 	if t.headSync != nil {
 		// before the lock: the observer is fast and lock-free, and a status

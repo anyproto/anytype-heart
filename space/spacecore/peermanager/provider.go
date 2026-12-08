@@ -30,6 +30,7 @@ import (
 	"github.com/samber/lo"
 	"go.uber.org/atomic"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -59,6 +60,9 @@ type provider struct {
 	pool         pool.Pool
 	peerStore    peerstore.PeerStore
 	connectivity networkConnectivity
+	// devices is the own-device layer over iroh; nil when not registered
+	devices       deviceSource
+	headSyncStats *accountp2p.HeadSyncStats
 
 	mu       sync.Mutex
 	managers map[*clientPeerManager]struct{}
@@ -112,6 +116,12 @@ func (p *provider) Init(a *app.App) (err error) {
 	p.pool = poolService
 	p.managers = make(map[*clientPeerManager]struct{})
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
+	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
+		p.devices = devices
+		p.headSyncStats, _ = a.Component(accountp2p.HeadSyncStatsCName).(*accountp2p.HeadSyncStats)
+		p.peerStore.AddDeviceObserver(p.onDevicePeerUpdated)
+		devices.AddObserver(p)
+	}
 	// optional: absent in some test apps
 	if c := a.Component(DeviceNetworkStateCName); c != nil {
 		if nc, ok := c.(networkConnectivity); ok {
@@ -166,6 +176,23 @@ func (p *provider) onLocalPeerUpdated(_ string, before, after []string, removed 
 	for m := range p.managers {
 		if slices.Contains(joined, m.spaceId) {
 			p.stats.localPeerSignals.Inc()
+			m.signalFetch()
+		}
+	}
+}
+
+// onDevicePeerUpdated signals a fetch to the managers of the spaces an own
+// device joined or left: its connection is served, or dropped, now instead of
+// at the next cadence tick.
+func (p *provider) onDevicePeerUpdated(_ string, before, after []string, _ bool) {
+	left, joined := lo.Difference(before, after)
+	if len(left)+len(joined) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for m := range p.managers {
+		if slices.Contains(joined, m.spaceId) || slices.Contains(left, m.spaceId) {
 			m.signalFetch()
 		}
 	}

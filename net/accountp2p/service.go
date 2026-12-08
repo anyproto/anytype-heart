@@ -468,7 +468,11 @@ func (s *Service) StatType() string { return CName }
 
 // IsIroh reports whether the connection runs over iroh.
 func IsIroh(p peer.Peer) bool {
-	return p != nil && isIrohAddr(peer.CtxPeerAddr(p.Context()))
+	if p == nil {
+		return false
+	}
+	ctx := p.Context()
+	return ctx != nil && isIrohAddr(peer.CtxPeerAddr(ctx))
 }
 
 func isIrohAddr(addr string) bool {

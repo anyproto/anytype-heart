@@ -397,3 +397,28 @@ func TestTreeSyncer_HeadSyncObserver(t *testing.T) {
 		fx.Close(ctx)
 	})
 }
+
+// treeCountingPeer is a peer that counts what a head-sync round led to, as
+// the peer manager's counter of an own device over iroh does.
+type treeCountingPeer struct {
+	rpctest.MockPeer
+	trees []int
+}
+
+func (p *treeCountingPeer) ObserveTreesSynced(trees int) { p.trees = append(p.trees, trees) }
+
+func TestTreeSyncer_ReportsSyncedTrees(t *testing.T) {
+	// given
+	fx := newFixture(t, "spaceId")
+	pr := &treeCountingPeer{}
+	fx.nodeConf.EXPECT().NodeIds("spaceId").Return([]string{})
+	fx.syncStatus.EXPECT().RemoveAllExcept("peerId", []string{"existing"}).Return()
+	want := []int{3}
+
+	// when
+	err := fx.SyncAll(context.Background(), pr, []string{"existing"}, []string{"missing1", "missing2"})
+
+	// then
+	require.NoError(t, err)
+	require.Equal(t, want, pr.trees)
+}

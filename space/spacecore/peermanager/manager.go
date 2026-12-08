@@ -22,10 +22,13 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
 type contextKey string
+
+var errLocalPeerOverIroh = errors.New("local peer is connected over iroh")
 
 var (
 	ContextPeerFindDeadlineKey  contextKey = "peerFindDeadline"
@@ -123,6 +126,10 @@ type clientPeerManager struct {
 	// waits for the other (see fetchResponsiblePeers).
 	nodePeer   peer.Peer
 	localPeers []peer.Peer
+	// devicePeers is the third source: the live iroh connections of the own
+	// devices hinted for the space. One of them is served per round, and
+	// only while no node is (see devices.go).
+	devicePeers []peer.Peer
 	// nodeLookupRunning keeps one node lookup in flight at a time: a fetch that
 	// finds it set runs only the local pass. nodeLookupDone receives a signal
 	// after each lookup, so the manage loop re-arms its cadence from the verdict.
@@ -145,8 +152,18 @@ type clientPeerManager struct {
 	ctxCancel context.CancelFunc
 	sync.Mutex
 
-	peerToPeerStatus PeerToPeerStatus
-	keepAliveMessage drpc.Message
+	peerToPeerStatus   PeerToPeerStatus
+	keepAliveMessage   drpc.Message
+	unsubscribeMessage drpc.Message
+	// timeNow is a seam for tests
+	timeNow func() time.Time
+}
+
+func (n *clientPeerManager) now() time.Time {
+	if n.timeNow != nil {
+		return n.timeNow()
+	}
+	return time.Now()
 }
 
 func (n *clientPeerManager) Init(a *app.App) (err error) {
@@ -177,6 +194,10 @@ func (n *clientPeerManager) Init(a *app.App) (err error) {
 	}
 	n.keepAliveMessage = &spacesyncproto.ObjectSyncMessage{
 		Payload: payload,
+	}
+	n.unsubscribeMessage, err = newSubscriptionMessage(n.spaceId, spacesyncproto.SpaceSubscriptionAction_Unsubscribe)
+	if err != nil {
+		return fmt.Errorf("unsubscribe message: %w", err)
 	}
 	return
 }
@@ -223,6 +244,14 @@ func (n *clientPeerManager) GetNodePeers(ctx context.Context) (peers []peer.Peer
 }
 
 func (n *clientPeerManager) BroadcastMessage(ctx context.Context, msg drpc.Message) (err error) {
+	err = n.broadcast(ctx, msg)
+	// own devices that asked for this space's head updates and are not among
+	// the responsible peers (this device has its node, they do not)
+	n.pushToSubscribedDevices(logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...), msg)
+	return err
+}
+
+func (n *clientPeerManager) broadcast(ctx context.Context, msg drpc.Message) (err error) {
 	// the context which comes here should not be used. It can be cancelled and thus kill the stream,
 	// because the stream can be opened with this context
 	ctx = logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...)
@@ -230,7 +259,7 @@ func (n *clientPeerManager) BroadcastMessage(ctx context.Context, msg drpc.Messa
 	// dial worker and must not park it until reconnect
 	ctx = context.WithValue(ctx, ContextPeerFindDeadlineKey, time.Now().Add(broadcastPeerFindDeadline))
 	return n.streamPool.Send(ctx, msg, func(ctx context.Context) (peers []peer.Peer, err error) {
-		return n.GetResponsiblePeers(ctx)
+		return n.responsible(ctx, false)
 	})
 }
 
@@ -243,7 +272,14 @@ func (n *clientPeerManager) SendMessage(ctx context.Context, peerId string, msg 
 	})
 }
 
+// GetResponsiblePeers serves the node, the LAN peers and, while no node is
+// served, the own device of the round. The device is handed out behind a
+// counter of its head-sync requests (see countedPeer).
 func (n *clientPeerManager) GetResponsiblePeers(ctx context.Context) (peers []peer.Peer, err error) {
+	return n.responsible(ctx, true)
+}
+
+func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peers []peer.Peer, err error) {
 	n.Lock()
 	// Serve only live peers. Right after a connection-pool flush (foreground
 	// resume, network switch) the cached list still holds the just-closed
@@ -259,6 +295,12 @@ func (n *clientPeerManager) GetResponsiblePeers(ctx context.Context) (peers []pe
 	if dropped := len(n.responsiblePeers) - len(peers); dropped > 0 && n.p != nil {
 		n.p.stats.closedPeersFiltered.Add(int64(dropped))
 	}
+	if device := n.deviceOfRoundLocked(n.now()); device != nil {
+		if counted && n.p != nil && n.p.headSyncStats != nil {
+			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats}
+		}
+		peers = append(peers, device)
+	}
 	if len(peers) == 0 {
 		if n.availableResponsiblePeers == nil {
 			n.availableResponsiblePeers = make(chan struct{})
@@ -268,7 +310,7 @@ func (n *clientPeerManager) GetResponsiblePeers(ctx context.Context) (peers []pe
 		if err = n.waitResponsiblePeers(ctx, ch); err != nil {
 			return nil, err
 		}
-		return n.GetResponsiblePeers(ctx)
+		return n.responsible(ctx, counted)
 	}
 	n.Unlock()
 	log.Debug("get responsible peers", zap.Int("peerCount", len(peers)), zap.String("spaceId", n.spaceId))
@@ -395,6 +437,7 @@ func (n *clientPeerManager) nextCheckInterval() time.Duration {
 func (n *clientPeerManager) fetchResponsiblePeers() {
 	n.startNodeLookup()
 	n.fetchLocalPeers()
+	n.fetchDevicePeers()
 }
 
 // startNodeLookup runs a node lookup in the background, unless one is already
@@ -508,6 +551,13 @@ func (n *clientPeerManager) fetchLocalPeers() {
 	peers := make([]peer.Peer, 0, len(peerIds))
 	for _, peerId := range peerIds {
 		p, err := n.getLocalPeer(peerId)
+		if err == nil && n.p != nil && n.p.devices != nil && accountp2p.IsIroh(p) {
+			// The LAN connection is gone and the device came back over
+			// iroh. It is no LAN peer then: dropping the entry hands its
+			// address over to the ticket, and the device goes on as a
+			// device peer. The next discovery puts it back on the LAN.
+			err = errLocalPeerOverIroh
+		}
 		if err != nil {
 			if n.ctx.Err() != nil {
 				// closing: the failure says nothing about the peer, and the
@@ -547,9 +597,16 @@ func (n *clientPeerManager) getLocalPeer(peerId string) (peer.Peer, error) {
 
 func (n *clientPeerManager) setNodePeer(p peer.Peer) {
 	n.Lock()
-	defer n.Unlock()
+	// the node is back while devices were serving the space: they may hold
+	// our subscription
+	var unsubscribe []peer.Peer
+	if p != nil && !p.IsClosed() && !n.nodeServedLocked() {
+		unsubscribe = n.liveDevicesLocked()
+	}
 	n.nodePeer = p
 	n.publishLocked()
+	n.Unlock()
+	n.unsubscribeFromDevices(unsubscribe)
 }
 
 // serveLocalPeer serves p in place of the entry with its id, or in addition.
@@ -603,7 +660,21 @@ func (n *clientPeerManager) publishLocked() {
 	}
 	log.Debug("set responsible peers", zap.Int("peerCount", len(peers)), zap.String("spaceId", n.spaceId))
 	n.responsiblePeers = peers
-	if len(peers) > 0 && n.availableResponsiblePeers != nil {
+	// the device of the round is picked when the list is read; here its
+	// candidates get their watchers and wake the waiters
+	devices := 0
+	if !n.nodeServedLocked() {
+		for _, p := range n.liveDevicesLocked() {
+			devices++
+			if _, ok := n.watchingPeers[p.Id()]; !ok {
+				n.watchingPeers[p.Id()] = struct{}{}
+				go func(pr peer.Peer) {
+					n.watchPeer(pr)
+				}(p)
+			}
+		}
+	}
+	if len(peers)+devices > 0 && n.availableResponsiblePeers != nil {
 		close(n.availableResponsiblePeers)
 		n.availableResponsiblePeers = nil
 	}
@@ -656,8 +727,10 @@ func (n *clientPeerManager) getNodeIds() []string {
 	return n.responsibleNodeIds
 }
 
+// KeepAlive renews the space subscription with the responsible peers only:
+// pushed to a subscribed device, it would subscribe this device to it.
 func (n *clientPeerManager) KeepAlive(ctx context.Context) {
-	_ = n.BroadcastMessage(ctx, n.keepAliveMessage)
+	_ = n.broadcast(ctx, n.keepAliveMessage)
 }
 
 func (n *clientPeerManager) Close(ctx context.Context) (err error) {
