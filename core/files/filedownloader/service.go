@@ -33,6 +33,7 @@ import (
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileservice"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
 	"go.uber.org/zap"
@@ -44,6 +45,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/files/filehelper"
 	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
@@ -79,6 +81,10 @@ type service struct {
 	// cacheWarmer, where those transitions happen.
 	skippedFiles atomic.Int64
 
+	// deviceBlocks asks the connected own devices which blocks they hold;
+	// nil when the app has no own-device layer
+	deviceBlocks deviceBlocks
+
 	lock        sync.Mutex
 	isEnabled   bool
 	wifiOnly    bool
@@ -107,6 +113,10 @@ func (s *service) Init(a *app.App) error {
 	s.config = app.MustComponent[*config.Config](a)
 	s.networkState = app.MustComponent[device.NetworkState](a)
 	s.networkState.RegisterHook(s.networkStateChanged)
+	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
+		s.deviceBlocks, _ = a.Component(rpcstore.CName).(deviceBlocks)
+		devices.AddObserver(s)
+	}
 
 	s.cacheWarmer = newCacheWarmer(s.ctx, 10, 20, 2*time.Minute, s.DownloadToLocalStore)
 
@@ -168,13 +178,30 @@ func (s *service) setDownloadState(enabled bool, wifiOnly bool, sizeLimitMb int6
 	oldLimit := s.sizeLimitMb
 	s.sizeLimitMb = sizeLimitMb
 
-	sizeLimitBytes := sizeLimitMb * 1024 * 1024
+	var networkState model.DeviceNetworkType
+	if s.networkState != nil {
+		networkState = s.networkState.GetNetworkState()
+	}
+	s.applyDownloadStateLocked(s.allowedOnLocked(networkState), oldLimit != sizeLimitMb)
+}
 
-	if enabled {
+// allowedOnLocked says whether the downloader runs on the given network:
+// the setting is on, and the network is Wi-Fi when the setting asks for it.
+func (s *service) allowedOnLocked(networkState model.DeviceNetworkType) bool {
+	return s.isEnabled && (!s.wifiOnly || networkState == model.DeviceNetworkType_WIFI)
+}
+
+// applyDownloadStateLocked starts or stops the downloader. The settings
+// (isEnabled, wifiOnly) are not touched: a downloader stopped because the
+// device left Wi-Fi starts again when it is back.
+func (s *service) applyDownloadStateLocked(run, limitChanged bool) {
+	sizeLimitBytes := s.sizeLimitMb * 1024 * 1024
+
+	if run {
 		if s.downloader == nil {
 			s.downloader = s.newDownloader(sizeLimitBytes)
 			s.downloader.start()
-		} else if oldLimit != sizeLimitMb {
+		} else if limitChanged {
 			// Size limit changed: restart downloader to update subscription filters
 			s.downloader.stop()
 			s.downloader = s.newDownloader(sizeLimitBytes)
@@ -251,25 +278,41 @@ func (s *service) CancelFileCaching(fileId domain.FileId) {
 
 func (s *service) networkStateChanged(networkState model.DeviceNetworkType) {
 	s.lock.Lock()
-	isEnabled := s.isEnabled
-	wifiOnly := s.wifiOnly
-	sizeLimitMb := s.sizeLimitMb
-	s.lock.Unlock()
+	defer s.lock.Unlock()
+	s.applyDownloadStateLocked(s.allowedOnLocked(networkState), false)
+}
 
-	if isEnabled {
-		if wifiOnly {
-			if networkState == model.DeviceNetworkType_WIFI {
-				s.setDownloadState(true, wifiOnly, sizeLimitMb)
-			} else {
-				s.setDownloadState(false, wifiOnly, sizeLimitMb)
-			}
-		} else {
-			s.setDownloadState(true, wifiOnly, sizeLimitMb)
-		}
+// DeviceConnected implements accountp2p.DeviceObserver: a device that just
+// connected may hold files that are not backed up.
+func (s *service) DeviceConnected(peer.Peer) {
+	s.lock.Lock()
+	d := s.downloader
+	s.lock.Unlock()
+	if d != nil && d.unbacked != nil {
+		d.unbacked.wake()
 	}
 }
 
+// DeviceDisconnected implements accountp2p.DeviceObserver.
+func (s *service) DeviceDisconnected(string) {}
+
 func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int) error {
+	return s.downloadToLocalStore(ctx, spaceId, fileCid, blocksLimit, false)
+}
+
+// downloadNotBackedUp downloads a file the file node does not hold: its
+// blocks are read from own devices before the node, and a block that cannot
+// be read fails the download, so the file is not marked as available offline
+// with a part of it missing.
+func (s *service) downloadNotBackedUp(ctx context.Context, spaceId string, fileCid domain.FileId) error {
+	ctx = rpcstore.ContextWithBackupState(ctx, rpcstore.NotBackedUp)
+	return s.downloadToLocalStore(ctx, spaceId, fileCid, 0, true)
+}
+
+// downloadToLocalStore walks the file's DAG, which pulls every block into the
+// local store. strict reports a walk that broke off; without it the walk's
+// error is dropped, as it always was for files the node holds.
+func (s *service) downloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int, strict bool) error {
 	ctx = rpcstore.ContextWithWaitAvailable(ctx)
 
 	dagService := s.dagServiceForSpace(spaceId)
@@ -300,6 +343,9 @@ func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, file
 	})
 	if errors.Is(err, ipld.EndOfDag) {
 		return nil
+	}
+	if strict && err != nil {
+		return fmt.Errorf("walk file dag: %w", err)
 	}
 	return nil
 }
