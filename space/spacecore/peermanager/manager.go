@@ -324,7 +324,7 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 		if counted && n.p != nil {
 			// behind a wrapper that counts its head-sync requests and bounds
 			// its unary calls (devices.go)
-			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats}
+			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats, callTimeout: n.p.deviceCallTimeout}
 		}
 		peers = append(peers, device)
 	}
@@ -754,8 +754,39 @@ func (n *clientPeerManager) getNodeIds() []string {
 // KeepAlive renews the space subscription with the responsible peers only:
 // pushed to a device that asked for head updates, it would ask that device
 // for its own.
+//
+// Own devices over iroh are left out as well, the device of the round
+// included. A device is asked for head updates by the lease path, on the
+// stream that is open to it; here the message would be sent by the workers
+// every Space shares, which open the stream with no deadline.
 func (n *clientPeerManager) KeepAlive(ctx context.Context) {
-	_ = n.broadcast(ctx, n.keepAliveMessage)
+	if n.onlyDevicesServed() {
+		// nothing to renew: waiting for a node or a LAN peer would hold a
+		// shared worker until the peer-find deadline, every round
+		return
+	}
+	ctx = logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...)
+	ctx = context.WithValue(ctx, ContextPeerFindDeadlineKey, time.Now().Add(broadcastPeerFindDeadline))
+	_ = n.streamPool.Send(ctx, n.keepAliveMessage, func(ctx context.Context) ([]peer.Peer, error) {
+		peers, err := n.responsible(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		return slices.DeleteFunc(peers, accountp2p.IsIroh), nil
+	})
+}
+
+// onlyDevicesServed reports whether the served list is an own device and
+// nothing else: no live node, no live LAN peer.
+func (n *clientPeerManager) onlyDevicesServed() bool {
+	n.Lock()
+	defer n.Unlock()
+	for _, p := range n.responsiblePeers {
+		if !p.IsClosed() && !accountp2p.IsIroh(p) {
+			return false
+		}
+	}
+	return n.deviceOfRoundLocked(n.now()) != nil
 }
 
 func (n *clientPeerManager) Close(ctx context.Context) (err error) {

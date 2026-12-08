@@ -287,8 +287,8 @@ func (n *clientPeerManager) sendToDevice(msg drpc.Message, device peer.Peer, wha
 	n.p.openDeviceStream(n.streamPool, device, msg)
 }
 
-// leaseStreamOpenTimeout bounds the opening of a stream to a device.
-var leaseStreamOpenTimeout = 10 * time.Second
+// leaseStreamOpenTimeoutDefault bounds the opening of a stream to a device.
+const leaseStreamOpenTimeoutDefault = 10 * time.Second
 
 // streamCtx is the context streams to devices are opened and written with:
 // the provider's. A sync stream is shared by every Space, so it must not end
@@ -301,15 +301,24 @@ func (p *provider) streamCtx() context.Context {
 	return context.Background()
 }
 
+func (p *provider) streamOpenTimeout() time.Duration {
+	if p.leaseStreamOpenTimeout > 0 {
+		return p.leaseStreamOpenTimeout
+	}
+	return leaseStreamOpenTimeoutDefault
+}
+
 // openDeviceStream opens the sync stream to a device in the background and
 // then sends msg on it. One opening runs per device at a time: a message
 // that arrives meanwhile is dropped, as it would be with no stream at all
 // (an ask is sent again at the next refresh, a head update is covered by the
-// next diff). The opening has a deadline, and ends with the connection.
+// next diff). The opening has a deadline. Its goroutine stays until the
+// stream is over, and no longer: it ends when the stream closes, when the
+// connection closes and when the provider closes, which waits for it.
 func (p *provider) openDeviceStream(pool streampool.StreamPool, device peer.Peer, msg drpc.Message) {
 	id := device.Id()
 	p.mu.Lock()
-	if _, opening := p.openingStreams[id]; opening || p.openStream == nil {
+	if _, opening := p.openingStreams[id]; opening || p.openStream == nil || p.streamCtx().Err() != nil {
 		p.mu.Unlock()
 		return
 	}
@@ -317,49 +326,70 @@ func (p *provider) openDeviceStream(pool streampool.StreamPool, device peer.Peer
 		p.openingStreams = map[string]struct{}{}
 	}
 	p.openingStreams[id] = struct{}{}
+	p.streamWg.Add(1)
 	p.mu.Unlock()
 	go func() {
-		defer func() {
-			p.mu.Lock()
-			delete(p.openingStreams, id)
-			p.mu.Unlock()
-		}()
+		defer p.streamWg.Done()
 		// the stream lives as long as this context: the provider's, not
 		// the deadline's
 		ctx, cancel := context.WithCancel(p.streamCtx())
-		opened := make(chan error, 1)
-		go func() { opened <- p.openStream(ctx, pool, device) }()
-		timer := time.NewTimer(leaseStreamOpenTimeout)
-		defer timer.Stop()
-		select {
-		case err := <-opened:
-			if err != nil {
-				cancel()
-				log.Debug("open stream to a device", zap.String("peerId", id), zap.Error(err))
-				return
-			}
-		case <-timer.C:
-			cancel()
-			log.Debug("open stream to a device: no answer", zap.String("peerId", id))
-			return
-		case <-device.CloseChan():
-			cancel()
+		defer cancel()
+		streamDone, err := p.openWithDeadline(ctx, pool, device)
+		p.mu.Lock()
+		delete(p.openingStreams, id)
+		p.mu.Unlock()
+		if err != nil {
+			log.Debug("open stream to a device", zap.String("peerId", id), zap.Error(err))
 			return
 		}
-		go func() {
-			<-device.CloseChan()
-			cancel()
-		}()
-		if err := pool.SendById(ctx, msg, id); err != nil {
+		if err = pool.SendById(ctx, msg, id); err != nil {
 			log.Debug("send on a new stream to a device", zap.String("peerId", id), zap.Error(err))
+		}
+		// the context is released with the stream
+		select {
+		case <-streamDone:
+		case <-device.CloseChan():
+		case <-ctx.Done():
 		}
 	}()
 }
 
+var errStreamOpenTimeout = errors.New("no answer to the stream's handshake")
+
+// openWithDeadline opens the stream and gives up at the deadline. The
+// opening itself runs under ctx, which the caller cancels when this returns
+// an error; streamDone closes when the stream that was opened is over.
+func (p *provider) openWithDeadline(ctx context.Context, pool streampool.StreamPool, device peer.Peer) (streamDone <-chan struct{}, err error) {
+	type opened struct {
+		done <-chan struct{}
+		err  error
+	}
+	result := make(chan opened, 1)
+	p.streamWg.Add(1)
+	go func() {
+		defer p.streamWg.Done()
+		done, openErr := p.openStream(ctx, pool, device)
+		result <- opened{done, openErr}
+	}()
+	timer := time.NewTimer(p.streamOpenTimeout())
+	defer timer.Stop()
+	select {
+	case r := <-result:
+		return r.done, r.err
+	case <-timer.C:
+		return nil, errStreamOpenTimeout
+	case <-device.CloseChan():
+		return nil, fmt.Errorf("open stream: %w", net.ErrUnableToConnect)
+	case <-ctx.Done():
+		return nil, fmt.Errorf("open stream: %w", ctx.Err())
+	}
+}
+
 // openStreamWith opens the sync stream to a peer with the app's stream
 // handler and gives it to the pool, as the pool does for its own sends.
-func openStreamWith(handler streamhandler.StreamHandler) func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) error {
-	return func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) error {
+// streamDone closes when the stream is over.
+func openStreamWith(handler streamhandler.StreamHandler) func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) (streamDone <-chan struct{}, err error) {
+	return func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) (<-chan struct{}, error) {
 		ctx = peer.CtxWithPeerId(ctx, p.Id())
 		protoVersion, err := peer.CtxProtoVersion(p.Context())
 		if err != nil {
@@ -368,12 +398,12 @@ func openStreamWith(handler streamhandler.StreamHandler) func(ctx context.Contex
 		ctx = peer.CtxWithProtoVersion(ctx, protoVersion)
 		stream, tags, queueSize, err := handler.OpenStream(ctx, p)
 		if err != nil {
-			return fmt.Errorf("open stream: %w", err)
+			return nil, fmt.Errorf("open stream: %w", err)
 		}
 		if err = pool.AddStream(stream, queueSize, tags...); err != nil {
-			return fmt.Errorf("add stream: %w", err)
+			return nil, fmt.Errorf("add stream: %w", err)
 		}
-		return nil
+		return stream.Context().Done(), nil
 	}
 }
 

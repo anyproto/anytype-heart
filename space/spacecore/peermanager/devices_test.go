@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +178,10 @@ func newDeviceFixture(t *testing.T) *deviceFixture {
 	f.cm.ctx = ctx
 	f.cm.ctxCancel = cancel
 	t.Cleanup(cancel)
+	// the provider's lifetime: what it starts in the background ends, and
+	// is waited for, with the test
+	f.cm.p.ctx, f.cm.p.ctxCancel = context.WithCancel(context.Background())
+	t.Cleanup(func() { _ = f.cm.p.Close(context.Background()) })
 	return f
 }
 
@@ -582,35 +587,47 @@ func TestSpacePullRotatesOverDevices(t *testing.T) {
 	})
 }
 
-// stalledPeer keeps its connection open and never answers a unary call, not
-// even when the call's context ends.
-type stalledPeer struct {
-	*testPeer
-	release chan struct{}
+// stalledConn is a sub-connection on which no request is ever answered: a
+// request returns when its context ends.
+type stalledConn struct {
+	drpc.Conn
+	invoked chan struct{}
 }
 
-func (p *stalledPeer) DoDrpc(context.Context, func(conn drpc.Conn) error) error {
-	<-p.release
-	return nil
+func (c *stalledConn) Invoke(ctx context.Context, _ string, _ drpc.Encoding, _, _ drpc.Message) error {
+	c.invoked <- struct{}{}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// stalledPeer keeps its connection open, grants a sub-connection and never
+// answers on it. It tells whether a call is still running.
+type stalledPeer struct {
+	*testPeer
+	conn    *stalledConn
+	running atomic.Int32
+}
+
+func (p *stalledPeer) DoDrpc(_ context.Context, do func(conn drpc.Conn) error) error {
+	p.running.Add(1)
+	defer p.running.Add(-1)
+	return do(p.conn)
 }
 
 func TestPullFromAStalledDeviceMovesOn(t *testing.T) {
-	// given: two devices; the first keeps its connection open and grants no
-	// stream. The pull runs under the context of the whole account start.
-	timeout := deviceCallTimeout
-	deviceCallTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { deviceCallTimeout = timeout })
+	// given: two devices; the first keeps its connection open and never
+	// answers. The pull runs under the context of the whole account start.
 	f := newDeviceFixture(t)
+	f.cm.p.deviceCallTimeout = 20 * time.Millisecond
 	f.peerToPeerStatus.EXPECT().UnregisterSpace(deviceSpace)
-	stalled := &stalledPeer{testPeer: f.connect("a-stalled"), release: make(chan struct{})}
-	t.Cleanup(func() { close(stalled.release) })
+	stalled := &stalledPeer{testPeer: f.connect("a-stalled"), conn: &stalledConn{invoked: make(chan struct{}, 4)}}
 	f.devices.mu.Lock()
 	f.devices.live["a-stalled"] = stalled
 	f.devices.mu.Unlock()
 	f.connect("b-healthy")
 	// attempt is one stock pull: a manager of its own, its responsible
-	// peers read once, one call, closed
-	attempt := func() (string, error) {
+	// peers read once, one call with the caller's own context, closed
+	attempt := func() (peerId string, callErr error, stillRunning int32) {
 		pm, err := f.cm.p.NewPeerManager(context.Background(), deviceSpace)
 		require.NoError(t, err)
 		cm := pm.(*clientPeerManager)
@@ -623,19 +640,27 @@ func TestPullFromAStalledDeviceMovesOn(t *testing.T) {
 		peers, err := cm.GetResponsiblePeers(context.Background())
 		require.NoError(t, err)
 		require.Len(t, peers, 1)
-		// the start's context: no deadline of its own
-		callErr := peers[0].DoDrpc(context.Background(), func(drpc.Conn) error { return nil })
+		// as the stock pull does: the request is made with the start's
+		// context, which has no deadline, not with the one DoDrpc was given
+		start := context.Background()
+		callErr = peers[0].DoDrpc(start, func(conn drpc.Conn) error {
+			return conn.Invoke(start, "/spacesync.SpaceSync/SpacePull", nil, nil, nil)
+		})
+		stillRunning = stalled.running.Load()
 		require.NoError(t, cm.Close(context.Background()))
-		return peers[0].Id(), callErr
+		return peers[0].Id(), callErr, stillRunning
 	}
 
 	// when
-	first, firstErr := attempt()
-	second, _ := attempt()
+	first, firstErr, running := attempt()
+	second, _, _ := attempt()
 
-	// then: the attempt at the stalled device ends on its own, and the next
-	// one asks the other device
+	// then: the request at the stalled device was made, ended at its own
+	// deadline, and was over when the call returned to the pull
 	assert.Equal(t, "a-stalled", first)
+	assert.Len(t, stalled.conn.invoked, 1)
 	require.ErrorIs(t, firstErr, context.DeadlineExceeded)
+	assert.Zero(t, running, "the call returned while its request was still running")
+	// and the next attempt asks the other device
 	assert.Equal(t, "b-healthy", second)
 }

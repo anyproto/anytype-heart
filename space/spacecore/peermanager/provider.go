@@ -21,6 +21,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
@@ -73,8 +74,14 @@ type provider struct {
 	// devices a stream is being opened to.
 	ctx            context.Context
 	ctxCancel      context.CancelFunc
-	openStream     func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) error
+	openStream     func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) (streamDone <-chan struct{}, err error)
 	openingStreams map[string]struct{}
+	// streamWg holds the goroutines of the streams opened to devices
+	streamWg sync.WaitGroup
+	// leaseStreamOpenTimeout and deviceCallTimeout replace the defaults in
+	// tests; zero means the default
+	leaseStreamOpenTimeout time.Duration
+	deviceCallTimeout      time.Duration
 	// deviceRounds is where each space's rotation over the devices stands,
 	// kept across its managers (devices.go)
 	deviceRounds map[string]uint64
@@ -165,11 +172,13 @@ func (p *provider) Name() (name string) {
 
 func (p *provider) Run(context.Context) error { return nil }
 
-// Close ends the streams the provider opened to devices.
+// Close ends the streams the provider opened to devices, and waits for the
+// goroutines that opened them.
 func (p *provider) Close(context.Context) error {
 	if p.ctxCancel != nil {
 		p.ctxCancel()
 	}
+	p.streamWg.Wait()
 	return nil
 }
 

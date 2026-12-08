@@ -329,19 +329,15 @@ func TestLeaseSendsStayOffTheSharedWorkers(t *testing.T) {
 		assert.Zero(t, f.streams.workerSends())
 	})
 	t.Run("a device that does not answer the stream's handshake holds no worker and gets one opening", func(t *testing.T) {
-		// given: the opening of the stream to the device never returns
+		// given: the opening of the stream to the device does not return
+		// before its context ends
 		f := newDeviceFixture(t)
 		noStream(f, "stalled")
 		started := make(chan struct{}, 8)
-		release := make(chan struct{})
-		t.Cleanup(func() { close(release) })
-		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, _ peer.Peer) error {
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, _ peer.Peer) (<-chan struct{}, error) {
 			started <- struct{}{}
-			select {
-			case <-release:
-			case <-ctx.Done():
-			}
-			return ctx.Err()
+			<-ctx.Done()
+			return nil, ctx.Err()
 		}
 		done := make(chan struct{})
 
@@ -365,16 +361,14 @@ func TestLeaseSendsStayOffTheSharedWorkers(t *testing.T) {
 	})
 	t.Run("an opening that gets no answer is given up at its deadline", func(t *testing.T) {
 		// given
-		timeout := leaseStreamOpenTimeout
-		leaseStreamOpenTimeout = 10 * time.Millisecond
-		t.Cleanup(func() { leaseStreamOpenTimeout = timeout })
 		f := newDeviceFixture(t)
+		f.cm.p.leaseStreamOpenTimeout = 10 * time.Millisecond
 		noStream(f, "stalled")
 		cancelled := make(chan struct{})
-		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, _ peer.Peer) error {
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, _ peer.Peer) (<-chan struct{}, error) {
 			<-ctx.Done()
 			close(cancelled)
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 
 		// when
@@ -394,10 +388,10 @@ func TestLeaseSendsStayOffTheSharedWorkers(t *testing.T) {
 		sends := make(chan sentTo, 4)
 		f.streams.notify = sends
 		streamCtx := make(chan context.Context, 1)
-		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, p peer.Peer) error {
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, p peer.Peer) (<-chan struct{}, error) {
 			f.streams.setOpen(p.Id())
 			streamCtx <- ctx
-			return nil
+			return make(chan struct{}), nil
 		}
 		want := sentTo{msg: f.cm.keepAliveMessage, ids: []string{"device"}}
 
@@ -410,5 +404,90 @@ func TestLeaseSendsStayOffTheSharedWorkers(t *testing.T) {
 		// the Space is closed, or its pull attempt is over
 		f.cm.ctxCancel()
 		assert.NoError(t, ctx.Err(), "the shared stream ended with one Space's manager")
+	})
+	t.Run("the goroutine of a stream ends with the stream, on a connection that stays", func(t *testing.T) {
+		// given: a stream was opened to a device, and is reset while the
+		// device stays connected
+		f := newDeviceFixture(t)
+		noStream(f, "device")
+		sends := make(chan sentTo, 4)
+		f.streams.notify = sends
+		streamOver := make(chan struct{})
+		released := make(chan struct{})
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, p peer.Peer) (<-chan struct{}, error) {
+			f.streams.setOpen(p.Id())
+			// the stream's context is released when its goroutine is done
+			context.AfterFunc(ctx, func() { close(released) })
+			return streamOver, nil
+		}
+		f.cm.leaseAskStep()
+		nextSend(t, sends)
+
+		// when
+		close(streamOver)
+
+		// then: nothing waits for the connection to close
+		select {
+		case <-released:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the stream's goroutine waits for the device to disconnect")
+		}
+	})
+	t.Run("closing the provider ends and joins the openings", func(t *testing.T) {
+		// given: an opening that hangs
+		f := newDeviceFixture(t)
+		noStream(f, "stalled")
+		started := make(chan struct{}, 1)
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, _ peer.Peer) (<-chan struct{}, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		f.cm.leaseAskStep()
+		<-started
+		closed := make(chan struct{})
+
+		// when
+		go func() {
+			defer close(closed)
+			_ = f.cm.p.Close(context.Background())
+		}()
+
+		// then
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the provider's close waits for an opening that never ends")
+		}
+	})
+}
+
+func TestKeepAliveLeavesDevicesToTheLeasePath(t *testing.T) {
+	t.Run("with only a device served, nothing is queued on the shared workers", func(t *testing.T) {
+		// given: no node and no LAN peer; the device of the round is served
+		f := newDeviceFixture(t)
+		f.connect("device")
+		f.cm.fetchDevicePeers()
+
+		// when
+		f.cm.KeepAlive(context.Background())
+
+		// then
+		assert.Zero(t, f.streams.workerSends())
+		assert.Empty(t, f.streams.sentMsgs())
+	})
+	t.Run("next to a LAN peer, the device is left out", func(t *testing.T) {
+		// given
+		f := newDeviceFixture(t)
+		f.connect("device")
+		f.cm.fetchDevicePeers()
+		f.cm.setLocalPeers([]peer.Peer{newTestPeer("lan")})
+		want := [][]string{{"lan"}}
+
+		// when
+		f.cm.KeepAlive(context.Background())
+
+		// then
+		assert.Equal(t, want, f.streams.sent)
 	})
 }
