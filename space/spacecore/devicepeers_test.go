@@ -183,7 +183,8 @@ func TestExchangeOverIroh(t *testing.T) {
 
 type noDevices struct{}
 
-func (noDevices) ConnectedDevices() []peer.Peer { return nil }
+func (noDevices) ConnectedDevices() []peer.Peer             { return nil }
+func (noDevices) ConnectedDevice(string) (peer.Peer, bool) { return nil, false }
 
 // dialingPeerService records LAN addresses and serves direct dials.
 type dialingPeerService struct {

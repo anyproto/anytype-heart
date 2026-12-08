@@ -134,6 +134,11 @@ type clientPeerManager struct {
 	// last moved (see advanceDeviceRoundLocked)
 	deviceRound   uint64
 	deviceRoundAt time.Time
+	// leaseAsked: the last ask round asked the devices for this space's
+	// head updates (no node was served), so one withdrawal is due when a
+	// node is served again. leaseAskWake makes the ask loop plan at once.
+	leaseAsked   bool
+	leaseAskWake chan struct{}
 	// nodeLookupRunning keeps one node lookup in flight at a time: a fetch that
 	// finds it set runs only the local pass. nodeLookupDone receives a signal
 	// after each lookup, so the manage loop re-arms its cadence from the verdict.
@@ -176,6 +181,7 @@ func (n *clientPeerManager) Init(a *app.App) (err error) {
 	n.ctx, n.ctxCancel = context.WithCancel(context.Background())
 	n.rebuildResponsiblePeers = make(chan struct{}, 1)
 	n.nodeLookupDone = make(chan struct{}, 1)
+	n.leaseAskWake = make(chan struct{}, 1)
 	n.watchingPeers = make(map[string]struct{})
 	n.availableResponsiblePeers = make(chan struct{})
 	n.nodeStatus = app.MustComponent[NodeStatus](a)
@@ -216,6 +222,13 @@ func (n *clientPeerManager) Run(ctx context.Context) (err error) {
 	}
 	go n.peerToPeerStatus.RegisterSpace(n.spaceId)
 	go n.manageResponsiblePeers()
+	if n.p != nil && n.p.devices != nil {
+		go func() {
+			ticker := time.NewTicker(DeviceLeaseRefresh)
+			defer ticker.Stop()
+			n.leaseAskLoop(ticker.C)
+		}()
+	}
 	return
 }
 
@@ -251,7 +264,7 @@ func (n *clientPeerManager) BroadcastMessage(ctx context.Context, msg drpc.Messa
 	err = n.broadcast(ctx, msg)
 	// own devices that asked for this space's head updates and are not among
 	// the responsible peers (this device has its node, they do not)
-	n.pushToSubscribedDevices(logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...), msg)
+	n.pushToLeaseholders(ctx, msg)
 	return err
 }
 
@@ -606,16 +619,11 @@ func (n *clientPeerManager) getLocalPeer(peerId string) (peer.Peer, error) {
 
 func (n *clientPeerManager) setNodePeer(p peer.Peer) {
 	n.Lock()
-	// the node is back while devices were serving the space: they may hold
-	// our subscription
-	var unsubscribe []peer.Peer
-	if p != nil && !p.IsClosed() && !n.nodeServedLocked() {
-		unsubscribe = n.liveDevicesLocked()
-	}
 	n.nodePeer = p
 	n.publishLocked()
 	n.Unlock()
-	n.unsubscribeFromDevices(unsubscribe)
+	// the node is back, or gone: the ask to the devices follows it
+	n.wakeLeaseAsk()
 }
 
 // serveLocalPeer serves p in place of the entry with its id, or in addition.
@@ -722,6 +730,8 @@ func (n *clientPeerManager) watchPeer(p peer.Peer) {
 	n.Unlock()
 	if n.ctx.Err() == nil {
 		n.signalFetch()
+		// the node may be the one that closed
+		n.wakeLeaseAsk()
 	}
 }
 
@@ -737,7 +747,8 @@ func (n *clientPeerManager) getNodeIds() []string {
 }
 
 // KeepAlive renews the space subscription with the responsible peers only:
-// pushed to a subscribed device, it would subscribe this device to it.
+// pushed to a device that asked for head updates, it would ask that device
+// for its own.
 func (n *clientPeerManager) KeepAlive(ctx context.Context) {
 	_ = n.broadcast(ctx, n.keepAliveMessage)
 }

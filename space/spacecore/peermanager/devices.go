@@ -5,9 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
-	"go.uber.org/zap"
 	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
@@ -27,11 +25,8 @@ import (
 //     device of the round;
 //   - a device WITH a node would never tell a sibling without one, which
 //     would then learn of a change only from its own next diff. So a
-//     broadcast is also sent to the devices that subscribed to the space: a
-//     device without a node already sends SpaceSubscription to the device it
-//     serves (the stream opener, and KeepAlive after every diff), and the
-//     receiver already tags that stream. When its node comes back it
-//     unsubscribes.
+//     broadcast is also sent to the devices that asked for the space's head
+//     updates (leases.go).
 
 // deviceSlot is how long one device stays the device of the round: the
 // head-sync period (SyncPeriod in the space config).
@@ -66,6 +61,9 @@ func (p *provider) DeviceConnected(device peer.Peer) {
 	for m := range p.managers {
 		if _, ok := served[m.spaceId]; ok {
 			m.signalFetch()
+			// and it is asked for head updates at once, not at the next
+			// refresh
+			m.wakeLeaseAsk()
 		}
 	}
 }
@@ -156,112 +154,6 @@ func (n *clientPeerManager) advanceDeviceRoundLocked(now time.Time) {
 		n.deviceRound++
 		n.deviceRoundAt = now
 	}
-}
-
-// pushToSubscribedDevices sends a head update to the devices that subscribed
-// to the space and are not served already.
-func (n *clientPeerManager) pushToSubscribedDevices(ctx context.Context, msg drpc.Message) {
-	if n.p == nil || n.p.devices == nil {
-		return
-	}
-	streams := n.streamPool.Streams(n.spaceId)
-	if len(streams) == 0 {
-		return
-	}
-	n.Lock()
-	served := make(map[string]struct{}, len(n.responsiblePeers)+1)
-	for _, p := range n.responsiblePeers {
-		served[p.Id()] = struct{}{}
-	}
-	if d := n.deviceOfRoundLocked(time.Now()); d != nil {
-		served[d.Id()] = struct{}{}
-	}
-	n.Unlock()
-	var ids []string
-	for _, stream := range streams {
-		id, err := peer.CtxPeerId(stream.Context())
-		if err != nil {
-			continue
-		}
-		if _, skip := served[id]; skip {
-			continue
-		}
-		if _, ok := n.p.devices.ConnectedDevice(id); !ok {
-			// a LAN peer's subscription: it is served as it always was
-			continue
-		}
-		served[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	if len(ids) == 0 {
-		return
-	}
-	n.sendToEach(ctx, msg, ids, "push to subscribed devices")
-}
-
-// sendToEach sends msg on the existing stream of every peer. The stream
-// pool's SendById stops at the first peer it could write to, so it is called
-// once per peer.
-func (n *clientPeerManager) sendToEach(ctx context.Context, msg drpc.Message, peerIds []string, what string) {
-	for _, id := range peerIds {
-		if err := n.streamPool.SendById(ctx, msg, id); err != nil {
-			log.Debug(what, zap.String("spaceId", n.spaceId), zap.String("peerId", id), zap.Error(err))
-		}
-	}
-}
-
-// unsubscribeFromDevices tells the devices that this space has its node back:
-// they stop pushing head updates the node delivers anyway. Best effort: a
-// lost message only costs duplicate head updates until the stream closes.
-func (n *clientPeerManager) unsubscribeFromDevices(devices []peer.Peer) {
-	if len(devices) == 0 || n.unsubscribeMessage == nil {
-		return
-	}
-	ids := make([]string, 0, len(devices))
-	for _, p := range devices {
-		if !p.IsClosed() {
-			ids = append(ids, p.Id())
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	n.sendToEach(n.ctx, n.unsubscribeMessage, ids, "unsubscribe from devices")
-}
-
-// SpacesWithoutNode keeps the spaces whose manager serves no node connection
-// right now. A space without a manager here is kept: nothing says it has one.
-func (p *provider) SpacesWithoutNode(spaceIds []string) []string {
-	served := map[string]struct{}{}
-	p.mu.Lock()
-	managers := make([]*clientPeerManager, 0, len(p.managers))
-	for m := range p.managers {
-		managers = append(managers, m)
-	}
-	p.mu.Unlock()
-	for _, m := range managers {
-		m.Lock()
-		if m.nodeServedLocked() {
-			served[m.spaceId] = struct{}{}
-		}
-		m.Unlock()
-	}
-	out := make([]string, 0, len(spaceIds))
-	for _, id := range spaceIds {
-		if _, ok := served[id]; !ok {
-			out = append(out, id)
-		}
-	}
-	return out
-}
-
-func newSubscriptionMessage(spaceId string, action spacesyncproto.SpaceSubscriptionAction) (drpc.Message, error) {
-	sub := &spacesyncproto.SpaceSubscription{SpaceIds: []string{spaceId}, Action: action}
-	payload, err := sub.MarshalVT()
-	if err != nil {
-		return nil, err
-	}
-	return &spacesyncproto.ObjectSyncMessage{Payload: payload}, nil
 }
 
 // countedPeer is a device connection handed to head sync: it counts the diff

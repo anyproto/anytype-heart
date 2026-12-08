@@ -3,6 +3,7 @@ package spacecore
 import (
 	"context"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
@@ -24,6 +25,7 @@ import (
 // deviceLayer is the part of accountp2p.Service this package needs.
 type deviceLayer interface {
 	ConnectedDevices() []peer.Peer
+	ConnectedDevice(peerId string) (peer.Peer, bool)
 }
 
 // deviceProbeRetryMax bounds the backoff of the first probe of a connection.
@@ -167,21 +169,6 @@ func (s *service) probeConnectedDevices() {
 	}
 }
 
-// nodeStates is the part of the peer manager provider that knows which spaces
-// have a node connection served right now.
-type nodeStates interface {
-	SpacesWithoutNode(spaceIds []string) []string
-}
-
-// spacesWithoutNode keeps the spaces that have no node connection served.
-func (s *service) spacesWithoutNode(spaceIds []string) []string {
-	states, ok := s.poolManager.(nodeStates)
-	if !ok {
-		return spaceIds
-	}
-	return states.SpacesWithoutNode(spaceIds)
-}
-
 // openedOf keeps the space ids that are open on this device.
 func (s *service) openedOf(spaceIds []string) []string {
 	if len(spaceIds) == 0 {
@@ -191,6 +178,69 @@ func (s *service) openedOf(spaceIds []string) []string {
 	out := make([]string, 0, min(len(spaceIds), len(opened)))
 	for _, id := range opened {
 		if slices.Contains(spaceIds, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// isOwnDeviceOverIroh reports whether a stream message came from an own
+// device over iroh. The context of an incoming stream names the transport;
+// a stream this device opened is told by the connector's live set, which
+// holds iroh connections only, one per device.
+func (s *service) isOwnDeviceOverIroh(peerCtx context.Context, peerId string) bool {
+	if s.devices == nil {
+		return false
+	}
+	if isIrohCaller(peerCtx) {
+		return true
+	}
+	_, connected := s.devices.ConnectedDevice(peerId)
+	return connected
+}
+
+// heldSpacesTTL is how long the list of spaces on disk is reused for the
+// asks of own devices: every space of every asking device sends one per
+// refresh, and each would list the storage directory.
+const heldSpacesTTL = 10 * time.Second
+
+// heldSpaces caches the ids of the spaces on disk.
+type heldSpaces struct {
+	mu  sync.Mutex
+	ids map[string]struct{}
+	at  time.Time
+}
+
+// invalidate makes the next read list the storage again: a space was just
+// stored.
+func (h *heldSpaces) invalidate() {
+	h.mu.Lock()
+	h.ids = nil
+	h.mu.Unlock()
+}
+
+// heldOf keeps the space ids this device holds: on disk, open or not.
+func (s *service) heldOf(spaceIds []string) []string {
+	if len(spaceIds) == 0 {
+		return nil
+	}
+	s.held.mu.Lock()
+	defer s.held.mu.Unlock()
+	if s.held.ids == nil || time.Since(s.held.at) > heldSpacesTTL {
+		all, err := s.spaceStorageProvider.AllSpaceIds()
+		if err != nil {
+			log.Debug("list held spaces", zap.Error(err))
+			return nil
+		}
+		s.held.ids = make(map[string]struct{}, len(all))
+		for _, id := range all {
+			s.held.ids[id] = struct{}{}
+		}
+		s.held.at = time.Now()
+	}
+	out := make([]string, 0, len(spaceIds))
+	for _, id := range spaceIds {
+		if _, ok := s.held.ids[id]; ok {
 			out = append(out, id)
 		}
 	}

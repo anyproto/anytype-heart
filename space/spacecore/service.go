@@ -118,6 +118,8 @@ type service struct {
 	// headSyncStats counts head sync with own devices over iroh; nil-safe
 	headSyncStats *accountp2p.HeadSyncStats
 	poolManager   PoolManager
+	// held caches the spaces on disk for the asks of own devices (heldOf)
+	held          heldSpaces
 	discoveryKeys *discoveryKeySource
 	// peerDiscoveryObserver is the recovery status tracker, when registered
 	peerDiscoveryObserver PeerDiscoveryObserver
@@ -428,6 +430,7 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 	if err != nil {
 		return
 	}
+	s.held.invalidate()
 	// the space is on disk now: candidacy for it ends until the exchange
 	// confirms it, and AllSpaceIds grew, so known LAN peers get a re-exchange
 	// (coalesced; never inline, we are inside the cache load)

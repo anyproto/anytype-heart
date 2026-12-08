@@ -63,6 +63,8 @@ type provider struct {
 	// devices is the own-device layer over iroh; nil when not registered
 	devices       deviceSource
 	headSyncStats *accountp2p.HeadSyncStats
+	// leases holds the asks of own devices for head updates (leases.go)
+	leases *deviceLeases
 
 	mu       sync.Mutex
 	managers map[*clientPeerManager]struct{}
@@ -118,6 +120,7 @@ func (p *provider) Init(a *app.App) (err error) {
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
 	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
 		p.devices = devices
+		p.leases = newDeviceLeases(DeviceLeaseExpiry)
 		p.headSyncStats, _ = a.Component(accountp2p.HeadSyncStatsCName).(*accountp2p.HeadSyncStats)
 		p.peerStore.AddDeviceObserver(p.onDevicePeerUpdated)
 		devices.AddObserver(p)
@@ -194,6 +197,11 @@ func (p *provider) onDevicePeerUpdated(_ string, before, after []string, _ bool)
 	for m := range p.managers {
 		if slices.Contains(joined, m.spaceId) || slices.Contains(left, m.spaceId) {
 			m.signalFetch()
+			if slices.Contains(joined, m.spaceId) {
+				// a device that holds the space is asked for its head
+				// updates now
+				m.wakeLeaseAsk()
+			}
 		}
 	}
 }

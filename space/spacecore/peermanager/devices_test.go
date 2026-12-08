@@ -36,14 +36,8 @@ func (f *fakeDevices) ConnectedDevice(peerId string) (peer.Peer, bool) {
 	return p, true
 }
 
-type subscribedStream struct {
-	drpc.Stream
-	ctx context.Context
-}
-
-func (s subscribedStream) Context() context.Context { return s.ctx }
-
-type sentById struct {
+// sentTo is one Send: the message and the peers its getter resolved to.
+type sentTo struct {
 	msg drpc.Message
 	ids []string
 }
@@ -52,23 +46,15 @@ type sentById struct {
 // once, as the pool's worker would.
 type fakeStreamPool struct {
 	streampool.StreamPool
-	mu          sync.Mutex
-	subscribers []string
-	sent        [][]string
-	byId        []sentById
+	mu   sync.Mutex
+	sent [][]string
+	msgs []sentTo
+	// notify, when set, receives every Send: a test waits on it for what a
+	// background loop sends
+	notify chan sentTo
 }
 
-func (f *fakeStreamPool) Streams(...string) []drpc.Stream {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	streams := make([]drpc.Stream, 0, len(f.subscribers))
-	for _, id := range f.subscribers {
-		streams = append(streams, subscribedStream{ctx: peer.CtxWithPeerId(context.Background(), id)})
-	}
-	return streams
-}
-
-func (f *fakeStreamPool) Send(ctx context.Context, _ drpc.Message, target streampool.PeerGetter) error {
+func (f *fakeStreamPool) Send(ctx context.Context, msg drpc.Message, target streampool.PeerGetter) error {
 	peers, err := target(ctx)
 	if err != nil {
 		return err
@@ -79,15 +65,26 @@ func (f *fakeStreamPool) Send(ctx context.Context, _ drpc.Message, target stream
 	}
 	f.mu.Lock()
 	f.sent = append(f.sent, ids)
+	f.msgs = append(f.msgs, sentTo{msg: msg, ids: ids})
+	notify := f.notify
 	f.mu.Unlock()
+	if notify != nil {
+		notify <- sentTo{msg: msg, ids: ids}
+	}
 	return nil
 }
 
-func (f *fakeStreamPool) SendById(_ context.Context, msg drpc.Message, peerIds ...string) error {
+// reset forgets what was sent so far.
+func (f *fakeStreamPool) reset() {
 	f.mu.Lock()
-	f.byId = append(f.byId, sentById{msg: msg, ids: peerIds})
+	f.sent, f.msgs = nil, nil
 	f.mu.Unlock()
-	return nil
+}
+
+func (f *fakeStreamPool) sentMsgs() []sentTo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]sentTo(nil), f.msgs...)
 }
 
 type deviceFixture struct {
@@ -110,9 +107,16 @@ func newDeviceFixture(t *testing.T) *deviceFixture {
 	}
 	f.cm.p.devices = f.devices
 	f.cm.p.headSyncStats = f.stats
+	f.cm.p.peerStore = f.store
+	f.cm.p.leases = newDeviceLeases(DeviceLeaseExpiry)
+	f.cm.p.leases.now = func() time.Time { return f.clock }
+	f.cm.p.managers = map[*clientPeerManager]struct{}{f.cm: {}}
+	f.cm.leaseAskWake = make(chan struct{}, 1)
 	f.cm.streamPool = f.streams
 	f.cm.timeNow = func() time.Time { return f.clock }
 	var err error
+	f.cm.keepAliveMessage, err = newSubscriptionMessage(deviceSpace, spacesyncproto.SpaceSubscriptionAction_Subscribe)
+	require.NoError(t, err)
 	f.cm.unsubscribeMessage, err = newSubscriptionMessage(deviceSpace, spacesyncproto.SpaceSubscriptionAction_Unsubscribe)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -346,59 +350,21 @@ func TestHeadUpdatesToDevices(t *testing.T) {
 
 		// then
 		assert.Equal(t, want, f.streams.sent)
-		assert.Empty(t, f.streams.byId, "the served device gets one copy")
 	})
-	t.Run("with a node, a broadcast is pushed to the devices that subscribed", func(t *testing.T) {
-		// given: a LAN peer and two devices subscribed; one device did not
+	t.Run("the keep-alive goes to the responsible peers only", func(t *testing.T) {
+		// given: a device asked for this space's head updates
 		f := newDeviceFixture(t)
-		f.connect("subscribed")
-		f.connect("other-subscribed")
-		f.connect("silent")
+		f.connect("asked")
 		f.cm.fetchDevicePeers()
 		f.cm.setNodePeer(newTestPeer("node"))
-		f.streams.byId = nil
-		f.streams.subscribers = []string{"lan", "subscribed", "other-subscribed", "subscribed"}
-		// one call per device: SendById stops at the first peer it wrote to
-		want := []sentById{{msg: headUpdate, ids: []string{"subscribed"}}, {msg: headUpdate, ids: []string{"other-subscribed"}}}
-
-		// when
-		require.NoError(t, f.cm.BroadcastMessage(context.Background(), headUpdate))
-
-		// then
-		assert.Equal(t, [][]string{{"node"}}, f.streams.sent)
-		assert.Equal(t, want, f.streams.byId)
-	})
-	t.Run("the keep-alive is not pushed to subscribers", func(t *testing.T) {
-		// given
-		f := newDeviceFixture(t)
-		f.connect("subscribed")
-		f.cm.fetchDevicePeers()
-		f.cm.setNodePeer(newTestPeer("node"))
-		f.streams.byId = nil
-		f.streams.subscribers = []string{"subscribed"}
+		f.cm.p.RecordDeviceAsk("asked", []string{deviceSpace})
+		f.streams.reset()
 
 		// when
 		f.cm.KeepAlive(context.Background())
 
-		// then
+		// then: pushed to the device, it would ask the device for its own
 		assert.Equal(t, [][]string{{"node"}}, f.streams.sent)
-		assert.Empty(t, f.streams.byId)
-	})
-	t.Run("every device is unsubscribed when the node comes back", func(t *testing.T) {
-		// given
-		f := newDeviceFixture(t)
-		f.connect("device")
-		f.connect("other")
-		f.cm.fetchDevicePeers()
-		want := []sentById{{msg: f.cm.unsubscribeMessage, ids: []string{"device"}}, {msg: f.cm.unsubscribeMessage, ids: []string{"other"}}}
-
-		// when: the node arrives, then a later lookup confirms it
-		node := newTestPeer("node")
-		f.cm.setNodePeer(node)
-		f.cm.setNodePeer(node)
-
-		// then
-		assert.Equal(t, want, f.streams.byId)
 	})
 }
 
@@ -501,21 +467,4 @@ func TestHeadSyncIsCounted(t *testing.T) {
 		// then
 		assert.Equal(t, want, stats.ProvideStat())
 	})
-}
-
-func TestSpacesWithoutNode(t *testing.T) {
-	// given: one space with a node served, one whose node is gone, one this
-	// provider has no manager for
-	withNode := newDeviceFixture(t)
-	withNode.cm.spaceId = "with-node"
-	withNode.cm.setNodePeer(newTestPeer("node"))
-	withoutNode := newFixtureManager(t, "without-node")
-	p := &provider{managers: map[*clientPeerManager]struct{}{withNode.cm: {}, withoutNode.cm: {}}}
-	want := []string{"without-node", "unknown"}
-
-	// when
-	got := p.SpacesWithoutNode([]string{"with-node", "without-node", "unknown"})
-
-	// then
-	assert.Equal(t, want, got)
 }

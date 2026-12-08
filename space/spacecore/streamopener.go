@@ -15,6 +15,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/space/spacecore/peermanager"
 )
 
 var (
@@ -43,11 +44,13 @@ func (s *streamOpener) Name() (name string) {
 func (s *streamOpener) OpenStream(ctx context.Context, p peer.Peer) (stream drpc.Stream, tags []string, queueSize int, err error) {
 	spaceIds := s.spaceCore.getOpenedSpaceIds()
 	if accountp2p.IsIroh(p) {
-		// An own device over iroh serves a space only while that space has
-		// no node. Subscribing the others too would make the device push
-		// updates the node delivers anyway, with nothing to end it: the node
-		// never "comes back" for a space that never lost it.
-		spaceIds = s.spaceCore.spacesWithoutNode(spaceIds)
+		// A stream to an own device over iroh opens with no subscription.
+		// What such a device pushes is decided by leases: each space's peer
+		// manager asks for its head updates while it has no node, on a
+		// cadence, and an ask that is not renewed expires (peermanager
+		// leases.go). A subscription sent here would be one more ask that
+		// nothing renews or withdraws.
+		spaceIds = nil
 	}
 	conn, err := p.AcquireDrpcConn(ctx)
 	if err != nil {
@@ -76,8 +79,16 @@ func (s *streamOpener) OpenStream(ctx context.Context, p peer.Peer) (stream drpc
 	return objectStream, nil, 300, nil
 }
 
-// maxSubscriptionSpaces bounds the spaces one subscription message names.
+// maxSubscriptionSpaces bounds the spaces one subscription message of a LAN
+// peer or a node names.
 const maxSubscriptionSpaces = 4096
+
+// deviceLeaseRegistry is the part of the peer manager provider that keeps
+// the asks of own devices for head updates.
+type deviceLeaseRegistry interface {
+	RecordDeviceAsk(peerId string, spaceIds []string)
+	WithdrawDeviceAsk(peerId string, spaceIds []string)
+}
 
 func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg drpc.Message) (err error) {
 	syncMsg, ok := msg.(*objectmessages.HeadUpdate)
@@ -90,6 +101,10 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 		if err = msg.UnmarshalVT(syncMsg.Bytes); err != nil {
 			return
 		}
+		if s.spaceCore.isOwnDeviceOverIroh(peerCtx, peerId) {
+			s.handleDeviceLease(peerId, msg)
+			return nil
+		}
 		if len(msg.SpaceIds) > maxSubscriptionSpaces {
 			return fmt.Errorf("subscription names %d spaces, at most %d are accepted", len(msg.SpaceIds), maxSubscriptionSpaces)
 		}
@@ -101,15 +116,38 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 			// without bound. The subscription is renewed after every head
 			// sync round, so a space opened later is picked up then.
 			return s.streamPool.AddTagsCtx(peerCtx, s.spaceCore.openedOf(msg.SpaceIds)...)
-		} else {
-			return s.streamPool.RemoveTagsCtx(peerCtx, s.spaceCore.openedOf(msg.SpaceIds)...)
 		}
+		// every tag asked for goes, also of a space that is closed here by
+		// now: it would be live again when the space reopens
+		return s.streamPool.RemoveTagsCtx(peerCtx, msg.SpaceIds...)
 	}
 	sp, err := s.spaceCore.Pick(peerCtx, syncMsg.SpaceId())
 	if err != nil {
 		return
 	}
 	return sp.HandleMessage(peerCtx, syncMsg)
+}
+
+// handleDeviceLease takes a subscription message of an own device over
+// iroh: Subscribe is an ask for the head updates of the spaces, which this
+// device honours until it expires, and Unsubscribe withdraws it. The stream
+// gets no tags. The ids are remote input: only well-formed ones count, at
+// most a fixed number per message, and an ask is recorded only for spaces
+// this device holds.
+func (s *streamOpener) handleDeviceLease(peerId string, msg *spacesyncproto.SpaceSubscription) {
+	registry, ok := s.spaceCore.poolManager.(deviceLeaseRegistry)
+	if !ok {
+		return
+	}
+	spaceIds := peermanager.ValidLeaseSpaceIds(msg.SpaceIds)
+	if len(spaceIds) == 0 {
+		return
+	}
+	if msg.Action != spacesyncproto.SpaceSubscriptionAction_Subscribe {
+		registry.WithdrawDeviceAsk(peerId, spaceIds)
+		return
+	}
+	registry.RecordDeviceAsk(peerId, s.spaceCore.heldOf(spaceIds))
 }
 
 func (s *streamOpener) NewReadMessage() drpc.Message {
