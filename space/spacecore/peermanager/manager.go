@@ -266,7 +266,7 @@ func (n *clientPeerManager) BroadcastMessage(ctx context.Context, msg drpc.Messa
 	err = n.broadcast(ctx, msg)
 	// own devices that asked for this space's head updates and are not among
 	// the responsible peers (this device has its node, they do not)
-	n.pushToLeaseholders(ctx, msg)
+	n.pushToLeaseholders(msg)
 	return err
 }
 

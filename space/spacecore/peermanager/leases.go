@@ -2,13 +2,18 @@ package peermanager
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
 
-	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/secureservice"
+	"github.com/anyproto/any-sync/net/streampool"
+	"github.com/anyproto/any-sync/net/streampool/streamhandler"
 	"go.uber.org/zap"
 	"storj.io/drpc"
 )
@@ -269,24 +274,123 @@ func (n *clientPeerManager) leaseTargets() []peer.Peer {
 }
 
 // sendToLeaseTargets sends a control message to every lease target, each on
-// its own: the stream pool opens the stream to a device that has none yet.
-// Nothing is dialed: the targets are live connections.
+// its own. Nothing is dialed: the targets are live connections.
 func (n *clientPeerManager) sendToLeaseTargets(msg drpc.Message, what string) {
 	if msg == nil {
 		return
 	}
 	for _, target := range n.leaseTargets() {
-		n.sendToDevice(n.ctx, msg, target, what)
+		n.sendToDevice(msg, target, what)
 	}
 }
 
-// sendToDevice sends msg to one device over its live connection.
-func (n *clientPeerManager) sendToDevice(ctx context.Context, msg drpc.Message, device peer.Peer, what string) {
-	err := n.streamPool.Send(ctx, msg, func(context.Context) ([]peer.Peer, error) {
-		return []peer.Peer{device}, nil
-	})
-	if err != nil {
+// sendToDevice sends msg to one device over the stream that is open to it.
+//
+// It never goes through the stream pool's Send: that runs on the few workers
+// every Space shares for its nodes and LAN peers, and opens the stream on
+// one of them with no deadline, so one device that does not answer the
+// stream's handshake would hold a worker for good. Without a stream the
+// message is handed to the provider, which opens one in the background
+// (openDeviceStream) and sends it then.
+func (n *clientPeerManager) sendToDevice(msg drpc.Message, device peer.Peer, what string) {
+	err := n.streamPool.SendById(n.p.streamCtx(), msg, device.Id())
+	if err == nil {
+		return
+	}
+	if !errors.Is(err, net.ErrUnableToConnect) {
 		log.Debug(what, zap.String("spaceId", n.spaceId), zap.String("peerId", device.Id()), zap.Error(err))
+		return
+	}
+	n.p.openDeviceStream(n.streamPool, device, msg)
+}
+
+// leaseStreamOpenTimeout bounds the opening of a stream to a device.
+var leaseStreamOpenTimeout = 10 * time.Second
+
+// streamCtx is the context streams to devices are opened and written with:
+// the provider's. A sync stream is shared by every Space, so it must not end
+// with the manager of the Space that happened to open it (a Space that is
+// closed, a pull attempt that is over).
+func (p *provider) streamCtx() context.Context {
+	if p.ctx != nil {
+		return p.ctx
+	}
+	return context.Background()
+}
+
+// openDeviceStream opens the sync stream to a device in the background and
+// then sends msg on it. One opening runs per device at a time: a message
+// that arrives meanwhile is dropped, as it would be with no stream at all
+// (an ask is sent again at the next refresh, a head update is covered by the
+// next diff). The opening has a deadline, and ends with the connection.
+func (p *provider) openDeviceStream(pool streampool.StreamPool, device peer.Peer, msg drpc.Message) {
+	id := device.Id()
+	p.mu.Lock()
+	if _, opening := p.openingStreams[id]; opening || p.openStream == nil {
+		p.mu.Unlock()
+		return
+	}
+	if p.openingStreams == nil {
+		p.openingStreams = map[string]struct{}{}
+	}
+	p.openingStreams[id] = struct{}{}
+	p.mu.Unlock()
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			delete(p.openingStreams, id)
+			p.mu.Unlock()
+		}()
+		// the stream lives as long as this context: the provider's, not
+		// the deadline's
+		ctx, cancel := context.WithCancel(p.streamCtx())
+		opened := make(chan error, 1)
+		go func() { opened <- p.openStream(ctx, pool, device) }()
+		timer := time.NewTimer(leaseStreamOpenTimeout)
+		defer timer.Stop()
+		select {
+		case err := <-opened:
+			if err != nil {
+				cancel()
+				log.Debug("open stream to a device", zap.String("peerId", id), zap.Error(err))
+				return
+			}
+		case <-timer.C:
+			cancel()
+			log.Debug("open stream to a device: no answer", zap.String("peerId", id))
+			return
+		case <-device.CloseChan():
+			cancel()
+			return
+		}
+		go func() {
+			<-device.CloseChan()
+			cancel()
+		}()
+		if err := pool.SendById(ctx, msg, id); err != nil {
+			log.Debug("send on a new stream to a device", zap.String("peerId", id), zap.Error(err))
+		}
+	}()
+}
+
+// openStreamWith opens the sync stream to a peer with the app's stream
+// handler and gives it to the pool, as the pool does for its own sends.
+func openStreamWith(handler streamhandler.StreamHandler) func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) error {
+	return func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) error {
+		ctx = peer.CtxWithPeerId(ctx, p.Id())
+		protoVersion, err := peer.CtxProtoVersion(p.Context())
+		if err != nil {
+			protoVersion = secureservice.ProtoVersion
+		}
+		ctx = peer.CtxWithProtoVersion(ctx, protoVersion)
+		stream, tags, queueSize, err := handler.OpenStream(ctx, p)
+		if err != nil {
+			return fmt.Errorf("open stream: %w", err)
+		}
+		if err = pool.AddStream(stream, queueSize, tags...); err != nil {
+			return fmt.Errorf("add stream: %w", err)
+		}
+		return nil
 	}
 }
 
@@ -325,16 +429,9 @@ func (n *clientPeerManager) leaseSubscribers() []peer.Peer {
 
 // pushToLeaseholders sends a head update to the own devices that asked for
 // this space's updates, each on its own.
-func (n *clientPeerManager) pushToLeaseholders(ctx context.Context, msg drpc.Message) {
-	subscribers := n.leaseSubscribers()
-	if len(subscribers) == 0 {
-		return
-	}
-	// the caller's ctx must not be used: it can be cancelled, and the stream
-	// may be opened with it
-	ctx = logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...)
-	for _, device := range subscribers {
-		n.sendToDevice(ctx, msg, device, "push to a device that asked")
+func (n *clientPeerManager) pushToLeaseholders(msg drpc.Message) {
+	for _, device := range n.leaseSubscribers() {
+		n.sendToDevice(msg, device, "push to a device that asked")
 	}
 }
 

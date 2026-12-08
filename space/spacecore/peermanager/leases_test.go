@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -267,6 +269,7 @@ func TestLeaseAskLoop(t *testing.T) {
 		f.connect("on-lan")
 		f.store.UpdateLocalPeer("on-lan", []string{deviceSpace})
 		other := newTestPeer("other-space")
+		f.streams.setOpen("other-space")
 		f.devices.live["other-space"] = other
 		f.store.UpdateDevicePeer("other-space", []string{"otherSpaceId"})
 		want := []sentTo{{msg: f.cm.keepAliveMessage, ids: []string{"device"}}}
@@ -289,5 +292,123 @@ func TestLeaseAskLoop(t *testing.T) {
 
 		// then
 		assert.Empty(t, f.streams.sentMsgs())
+	})
+}
+
+// Lease messages go to devices over iroh, which may be slow or stalled. They
+// must not use the workers every Space shares for its nodes and LAN peers,
+// and a stream they open is every Space's, not one manager's.
+func TestLeaseSendsStayOffTheSharedWorkers(t *testing.T) {
+	headUpdate := &spacesyncproto.ObjectSyncMessage{SpaceId: deviceSpace}
+	// noStream connects a device that has no sync stream open yet.
+	noStream := func(f *deviceFixture, id string) *testPeer {
+		p := f.connect(id)
+		f.streams.mu.Lock()
+		delete(f.streams.open, id)
+		f.streams.mu.Unlock()
+		return p
+	}
+
+	t.Run("asks and pushes are written to the open stream, never queued on the shared workers", func(t *testing.T) {
+		// given
+		f := newDeviceFixture(t)
+		f.connect("device")
+		f.cm.fetchDevicePeers()
+		f.cm.setNodePeer(newTestPeer("node"))
+		f.cm.p.RecordDeviceAsk("device", []string{deviceSpace})
+
+		// when: a push, a withdrawal, and an ask
+		f.cm.pushToLeaseholders(headUpdate)
+		f.cm.leaseAsked = true
+		f.cm.leaseAskStep()
+		f.cm.setNodePeer(nil)
+		f.cm.leaseAskStep()
+
+		// then
+		assert.Len(t, f.streams.sentMsgs(), 3)
+		assert.Zero(t, f.streams.workerSends())
+	})
+	t.Run("a device that does not answer the stream's handshake holds no worker and gets one opening", func(t *testing.T) {
+		// given: the opening of the stream to the device never returns
+		f := newDeviceFixture(t)
+		noStream(f, "stalled")
+		started := make(chan struct{}, 8)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, _ peer.Peer) error {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return ctx.Err()
+		}
+		done := make(chan struct{})
+
+		// when: many asks go out while it hangs
+		go func() {
+			defer close(done)
+			for i := 0; i < 10; i++ {
+				f.cm.leaseAskStep()
+			}
+		}()
+
+		// then: the asks return at once, one opening runs, no worker is used
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("an ask waits for the stream to open")
+		}
+		<-started
+		assert.Empty(t, started, "a second opening was started for the same device")
+		assert.Zero(t, f.streams.workerSends())
+	})
+	t.Run("an opening that gets no answer is given up at its deadline", func(t *testing.T) {
+		// given
+		timeout := leaseStreamOpenTimeout
+		leaseStreamOpenTimeout = 10 * time.Millisecond
+		t.Cleanup(func() { leaseStreamOpenTimeout = timeout })
+		f := newDeviceFixture(t)
+		noStream(f, "stalled")
+		cancelled := make(chan struct{})
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, _ peer.Peer) error {
+			<-ctx.Done()
+			close(cancelled)
+			return ctx.Err()
+		}
+
+		// when
+		f.cm.leaseAskStep()
+
+		// then
+		select {
+		case <-cancelled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the opening was never given up")
+		}
+	})
+	t.Run("the message is sent once the stream is open, and the stream outlives the manager that opened it", func(t *testing.T) {
+		// given
+		f := newDeviceFixture(t)
+		noStream(f, "device")
+		sends := make(chan sentTo, 4)
+		f.streams.notify = sends
+		streamCtx := make(chan context.Context, 1)
+		f.cm.p.openStream = func(ctx context.Context, _ streampool.StreamPool, p peer.Peer) error {
+			f.streams.setOpen(p.Id())
+			streamCtx <- ctx
+			return nil
+		}
+		want := sentTo{msg: f.cm.keepAliveMessage, ids: []string{"device"}}
+
+		// when
+		f.cm.leaseAskStep()
+
+		// then
+		assert.Equal(t, want, nextSend(t, sends))
+		ctx := <-streamCtx
+		// the Space is closed, or its pull attempt is over
+		f.cm.ctxCancel()
+		assert.NoError(t, ctx.Err(), "the shared stream ended with one Space's manager")
 	})
 }

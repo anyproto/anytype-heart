@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/stretchr/testify/assert"
@@ -52,6 +53,58 @@ type fakeStreamPool struct {
 	// notify, when set, receives every Send: a test waits on it for what a
 	// background loop sends
 	notify chan sentTo
+	// open holds the peers a stream is open to: SendById reaches no other
+	open map[string]bool
+	// viaWorkers counts the sends that went through Send, which runs on the
+	// workers every Space shares
+	viaWorkers int
+	added      int
+}
+
+// SendById writes on the stream that is open to the peer, as the pool does:
+// without one it reports that, and opens nothing.
+func (f *fakeStreamPool) SendById(_ context.Context, msg drpc.Message, peerIds ...string) error {
+	f.mu.Lock()
+	var ids []string
+	for _, id := range peerIds {
+		if f.open[id] {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		f.mu.Unlock()
+		return net.ErrUnableToConnect
+	}
+	f.sent = append(f.sent, ids)
+	f.msgs = append(f.msgs, sentTo{msg: msg, ids: ids})
+	notify := f.notify
+	f.mu.Unlock()
+	if notify != nil {
+		notify <- sentTo{msg: msg, ids: ids}
+	}
+	return nil
+}
+
+func (f *fakeStreamPool) AddStream(drpc.Stream, int, ...string) error {
+	f.mu.Lock()
+	f.added++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeStreamPool) setOpen(id string) {
+	f.mu.Lock()
+	if f.open == nil {
+		f.open = map[string]bool{}
+	}
+	f.open[id] = true
+	f.mu.Unlock()
+}
+
+func (f *fakeStreamPool) workerSends() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.viaWorkers
 }
 
 func (f *fakeStreamPool) Send(ctx context.Context, msg drpc.Message, target streampool.PeerGetter) error {
@@ -64,6 +117,7 @@ func (f *fakeStreamPool) Send(ctx context.Context, msg drpc.Message, target stre
 		ids = append(ids, p.Id())
 	}
 	f.mu.Lock()
+	f.viaWorkers++
 	f.sent = append(f.sent, ids)
 	f.msgs = append(f.msgs, sentTo{msg: msg, ids: ids})
 	notify := f.notify
@@ -134,6 +188,8 @@ func (f *deviceFixture) connect(id string) *testPeer {
 	f.devices.live[id] = p
 	f.devices.mu.Unlock()
 	f.store.UpdateDevicePeer(id, []string{deviceSpace})
+	// the sync stream to it is open, unless a test says otherwise
+	f.streams.setOpen(id)
 	return p
 }
 

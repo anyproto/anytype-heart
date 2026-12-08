@@ -26,7 +26,10 @@ import (
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
+	"github.com/anyproto/any-sync/net/streampool"
+	"github.com/anyproto/any-sync/net/streampool/streamhandler"
 	"github.com/samber/lo"
 	"go.uber.org/atomic"
 
@@ -65,6 +68,13 @@ type provider struct {
 	headSyncStats *accountp2p.HeadSyncStats
 	// leases holds the asks of own devices for head updates (leases.go)
 	leases *deviceLeases
+	// ctx is the provider's lifetime: streams to devices are opened with
+	// it (leases.go). openStream opens one; openingStreams holds the
+	// devices a stream is being opened to.
+	ctx            context.Context
+	ctxCancel      context.CancelFunc
+	openStream     func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) error
+	openingStreams map[string]struct{}
 	// deviceRounds is where each space's rotation over the devices stands,
 	// kept across its managers (devices.go)
 	deviceRounds map[string]uint64
@@ -124,6 +134,10 @@ func (p *provider) Init(a *app.App) (err error) {
 	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
 		p.devices = devices
 		p.leases = newDeviceLeases(DeviceLeaseExpiry)
+		p.ctx, p.ctxCancel = context.WithCancel(context.Background())
+		if handler, ok := a.Component(streamhandler.CName).(streamhandler.StreamHandler); ok {
+			p.openStream = openStreamWith(handler)
+		}
 		p.headSyncStats, _ = a.Component(accountp2p.HeadSyncStatsCName).(*accountp2p.HeadSyncStats)
 		p.peerStore.AddDeviceObserver(p.onDevicePeerUpdated)
 		devices.AddObserver(p)
@@ -147,6 +161,16 @@ func (p *provider) Init(a *app.App) (err error) {
 
 func (p *provider) Name() (name string) {
 	return CName
+}
+
+func (p *provider) Run(context.Context) error { return nil }
+
+// Close ends the streams the provider opened to devices.
+func (p *provider) Close(context.Context) error {
+	if p.ctxCancel != nil {
+		p.ctxCancel()
+	}
+	return nil
 }
 
 // onConnectivityChange kicks every space's responsible-peers rebuild so a
