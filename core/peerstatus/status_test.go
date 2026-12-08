@@ -122,9 +122,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -149,9 +150,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -209,9 +211,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -240,9 +243,10 @@ func TestP2pStatus_SendPeerUpdate(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -331,9 +335,10 @@ func TestP2pStatus_SendToNewSession(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -349,9 +354,10 @@ func TestP2pStatus_SendToNewSession(t *testing.T) {
 				{
 					Value: &pb.EventMessageValueOfP2PStatusUpdate{
 						P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-							SpaceId:        "spaceId",
-							Status:         pb.EventP2PStatus_Connected,
-							DevicesCounter: 1,
+							SpaceId:               "spaceId",
+							Status:                pb.EventP2PStatus_Connected,
+							DevicesCounter:        1,
+							LocalDiscoveryPeerIds: []string{"peerId"},
 						},
 					},
 				},
@@ -442,6 +448,10 @@ func newFixture(t *testing.T, spaceId string, initialStatus pb.EventP2PStatusSta
 	status := New()
 
 	err := status.Init(a)
+	var initialPeers []string
+	if deviceCount > 0 {
+		initialPeers = []string{"peerId"}
+	}
 	sender.EXPECT().Broadcast(&pb.Event{
 		Messages: []*pb.EventMessage{
 			{
@@ -459,9 +469,10 @@ func newFixture(t *testing.T, spaceId string, initialStatus pb.EventP2PStatusSta
 			{
 				Value: &pb.EventMessageValueOfP2PStatusUpdate{
 					P2PStatusUpdate: &pb.EventP2PStatusUpdate{
-						SpaceId:        spaceId,
-						Status:         initialStatus,
-						DevicesCounter: int64(deviceCount),
+						SpaceId:               spaceId,
+						Status:                initialStatus,
+						DevicesCounter:        int64(deviceCount),
+						LocalDiscoveryPeerIds: initialPeers,
 					},
 				},
 			},
