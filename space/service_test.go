@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	goiroh "github.com/tmc/go-iroh/iroh"
+	"github.com/tmc/go-iroh/netaddr"
 	"go.uber.org/mock/gomock"
 
 	"github.com/cheggaaa/mb/v3"
@@ -1206,6 +1209,61 @@ func TestGetTechSpaceEndsWithTheService(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the worker still waits for the tech space")
 	}
+}
+
+// irohStreamReset returns what a go-iroh stream reports once the other side
+// reset it, as a sibling that refuses a sub-connection does: go-iroh's own
+// error type, not quic-go's.
+func irohStreamReset(t *testing.T) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	const alpn = "anytype-heart-test/stream-reset"
+	loopback := netip.MustParseAddrPort("127.0.0.1:0")
+	server, err := goiroh.Bind(ctx, goiroh.WithALPNs(alpn), goiroh.WithBindAddr(loopback))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+	client, err := goiroh.Bind(ctx, goiroh.WithBindAddr(loopback))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Shutdown(context.Background()) })
+	type accepted struct {
+		conn *goiroh.Conn
+		err  error
+	}
+	acceptedCh := make(chan accepted, 1)
+	go func() {
+		conn, err := server.Accept(ctx)
+		acceptedCh <- accepted{conn: conn, err: err}
+	}()
+	conn, err := client.Connect(ctx, netaddr.NewEndpointAddr(server.ID()).WithIP(server.LocalAddr()), alpn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+	stream, err := conn.OpenStreamSync(ctx)
+	require.NoError(t, err)
+	// the other side sees the stream once something was written on it
+	_, err = stream.Write([]byte("handshake"))
+	require.NoError(t, err)
+	remote := <-acceptedCh
+	require.NoError(t, remote.err)
+	t.Cleanup(func() { _ = remote.conn.CloseWithError(0, "") })
+	remoteStream, err := remote.conn.AcceptStream(ctx)
+	require.NoError(t, err)
+
+	// the other side resets the stream
+	remoteStream.CancelWrite(1)
+	_, err = stream.Read(make([]byte, 1))
+	require.Error(t, err)
+	return err
+}
+
+func TestIsTransientPullErrorOnAResetIrohStream(t *testing.T) {
+	// given
+	reset := irohStreamReset(t)
+
+	// when / then: the pull is tried again, also when the reset is wrapped
+	assert.True(t, isTransientPullError(reset), "%T: %v", reset, reset)
+	assert.True(t, isTransientPullError(fmt.Errorf("pull: %w", reset)))
+	assert.True(t, isTransientPullError(errors.Join(errors.New("handshake"), reset)))
 }
 
 func TestIsTransientPullError(t *testing.T) {
