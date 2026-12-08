@@ -124,10 +124,20 @@ Nothing needs an any-sync change.
 
 The seed step sits in `space/service.go` `initAccount` (338-376), before `loadTechSpace` (345), and runs when `repoWasMissing` (`core/application/account_select.go:139-188`), when there is no Tech Space storage, or when the `_client` document says `seed: pending`. It replaces the 15-second deadline and `createTechSpaceForOldAccounts` (359-374) for those cases, together with the `techspace.Run` change (`space/techspace/techspace.go:160-175`). It pulls with stock `spacePullWithPeer` from the devices of 2.3. The `AclRecords` change in `SpacePull` (`rpchandler.go:152-186`), publish-after-ready and `PeerKind.GlobalPeer` also belong to Phase B.
 
-## 5. Open questions
+## 5. Decisions
 
-1. **Not-backed-up files: is the node the last step?** Recommended: yes (section 3). The alternative follows the decision literally and accepts the two regressions named there.
-2. **When does a device join head sync?** Designed: whenever no live node peer is served, also while a node lookup is still running. That lookup is unbounded offline (`manager.go:460-469`). The alternative, only after a failed lookup, keeps devices out for 20 to 70 seconds after the network drops. Recommended: as designed. The cost is one extra diff with a device in the first seconds of a start.
-3. **On-demand connections.** Recommended: none in Phase A. If accounts with more than 5 devices online matter, add one call, `ConnectOne(ctx, skip)`, used only by not-backed-up file reads.
-4. **Opt-out in its own file** instead of `config.json`. Recommended: yes (2.7).
-5. **`P2PStatus` reports `Connected` over iroh alone**, with `devicesCounter` as the sum. Recommended: yes. Clients that read the counter as "LAN devices" need the two new lists.
+Settled after the first review of this note.
+
+1. **Files that aren't backed up** read from a LAN peer, then devices, then the node last (2.5).
+2. **A device joins head sync whenever no live node peer is served**, also while a node lookup is still running (2.4).
+3. **No on-demand connections in PR A.**
+4. **The opt-out is its own file**, `<repo>/globalp2p.off` (2.7).
+5. **`P2PStatus` reports `Connected` over iroh alone.** `devicesCounter` is LAN plus iroh devices; the new fields are `localDiscoveryPeerIds = 4` and `irohPeerIds = 5` (2.9).
+6. **The `SpacePull` `AclRecords` change and `PeerKind.GlobalPeer` stay in PR B.**
+7. **Two devices that both lack a node head-sync in both directions for now.** There is no dedup. Instead Heart counts the cost, so dedup can be decided on numbers. For head sync with iroh devices, per Space and peer:
+   - diff rounds, split into initiated by this device and received;
+   - rounds that found no difference;
+   - bytes the diff RPCs sent and received;
+   - trees synced after the diff.
+
+   The counters are a debug-stat provider (`net.accountp2p.headsync`) and a summary log line at most every 10 minutes. No telemetry events.
