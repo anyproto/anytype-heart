@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -421,4 +422,39 @@ func TestTreeSyncer_ReportsSyncedTrees(t *testing.T) {
 	// then
 	require.NoError(t, err)
 	require.Equal(t, want, pr.trees)
+}
+
+// siblingPeer is a peer that is no node, with a connection a test can close.
+type siblingPeer struct {
+	peer.Peer
+	id     string
+	closed bool
+}
+
+func (p *siblingPeer) Id() string     { return p.id }
+func (p *siblingPeer) IsClosed() bool { return p.closed }
+
+func TestTreeSyncer_ReleasesThePoolsOfPeersThatAreGone(t *testing.T) {
+	// given: a round ran with each of two siblings and with a node
+	fx := newFixture(t, "spaceId")
+	fx.nodeConf.EXPECT().NodeIds("spaceId").Return([]string{"node"}).AnyTimes()
+	fx.syncStatus.EXPECT().RemoveAllExcept(mock.Anything, mock.Anything).Return()
+	fx.syncDetailsUpdater.EXPECT().UpdateSpaceDetails(mock.Anything, mock.Anything, "spaceId").Return().Maybe()
+	gone := &siblingPeer{id: "gone"}
+	stays := &siblingPeer{id: "stays"}
+	node := &siblingPeer{id: "node"}
+	for _, p := range []*siblingPeer{gone, stays, node} {
+		require.NoError(t, fx.SyncAll(context.Background(), p, nil, nil))
+	}
+	want := []string{"node", "stays"}
+
+	// when: one sibling and the node disconnect, and another round runs
+	gone.closed, node.closed = true, true
+	require.NoError(t, fx.SyncAll(context.Background(), stays, nil, nil))
+
+	// then: the sibling's workers are released; a node's id comes back
+	fx.Lock()
+	defer fx.Unlock()
+	assert.ElementsMatch(t, want, lo.Keys(fx.headPools))
+	assert.ElementsMatch(t, want, lo.Keys(fx.requestPools))
 }
