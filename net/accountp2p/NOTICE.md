@@ -1,0 +1,3 @@
+The account record codec, relay HTTP client and codec tests in `internal/account/` derive from `internal/p2p/account/` in any-sync-sdk v0.8.3, commit `f9f93b9a1b50aeba1fcc7b729b54d53a2265bc2b`. The discovery cycle and inbound admission budget derive from `internal/p2p/accountlayer.go`. The home relay parser derives from `internal/p2p/record.go`. The MIT license is in [LICENSE-sdk.md](LICENSE-sdk.md).
+
+Heart uses its pinned Any-Sync and go-iroh versions. The relay cycle retains individual responses, reconciles concurrent publishers and scopes its signed cache and permitted relay destinations to the active network.
