@@ -37,6 +37,9 @@ type networkConfig struct {
 	} `yaml:"p2p"`
 	// globalErr is why the p2p.global block was rejected; the block is then off
 	globalErr error
+	// packaged: the configuration is the one packaged with the app, not a
+	// file
+	packaged bool
 }
 
 // readNetwork selects a single YAML source for both node identities and global P2P.
@@ -61,6 +64,7 @@ func (c *Config) readNetwork() (networkConfig, error) {
 		return n, fmt.Errorf("%w: unknown network mode %d", ErrNetworkFileFailedToRead, c.NetworkMode)
 	}
 	data := nodesConfYmlBytes
+	n.packaged = path == ""
 	if path != "" {
 		var err error
 		data, err = os.ReadFile(path)
@@ -404,6 +408,15 @@ func (c *Config) GlobalP2PConfigError() error {
 	return c.globalP2PErr
 }
 
+// GlobalP2PPackaged reports whether the network, and with it the relay lists
+// of global P2P, is the one packaged with the app rather than read from a
+// file.
+func (c *Config) GlobalP2PPackaged() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.globalP2PPackaged
+}
+
 // GlobalP2POptedOut reports whether this device opted out of global P2P.
 func (c *Config) GlobalP2POptedOut() bool {
 	c.mu.RLock()
@@ -488,6 +501,7 @@ func (c *Config) initGlobalP2P(repoPath string, network networkConfig) error {
 	// a start that opts out, and one that finds a debt of unknown age
 	c.stampWithdrawalDebtLocked()
 	c.globalP2P = network.P2P.Global
+	c.globalP2PPackaged = network.packaged
 	c.globalP2PErr = network.globalErr
 	if network.globalErr != nil {
 		log.Warnf("ignoring the network's p2p.global block, this device opted out: %v", network.globalErr)

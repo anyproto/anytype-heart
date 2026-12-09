@@ -175,3 +175,40 @@ func TestGlobalP2PWithdrawalPendingSince(t *testing.T) {
 		assert.True(t, c.GlobalP2PPublishedOn("set-a"), "the stamps must not change what is owed")
 	})
 }
+
+func TestGlobalP2PPackaged(t *testing.T) {
+	t.Run("the network packaged with the app", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", "")
+		c := New()
+
+		// when
+		require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+
+		// then
+		assert.True(t, c.GlobalP2PPackaged())
+	})
+	t.Run("a network from a file", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", "")
+		c := newCustomNetworkConfig(t, enabledNetwork, pb.RpcAccount_GlobalP2PUseSaved)
+
+		// when
+		require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+
+		// then
+		assert.False(t, c.GlobalP2PPackaged())
+	})
+	t.Run("the default mode with a file named by the environment", func(t *testing.T) {
+		// given
+		t.Setenv("ANY_SYNC_NETWORK", writeNetwork(t, enabledNetwork))
+		c := New()
+		c.DisableNetworkIdCheck = true
+
+		// when
+		require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+
+		// then
+		assert.False(t, c.GlobalP2PPackaged())
+	})
+}

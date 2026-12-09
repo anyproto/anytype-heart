@@ -98,6 +98,8 @@ type Config struct {
 	globalP2PPublishedPath  string
 	// globalP2PErr is why the network's block was rejected (opted-out device)
 	globalP2PErr error
+	// globalP2PPackaged: the network is the one packaged with the app
+	globalP2PPackaged bool
 	// accountCreating mirrors the marker at accountCreationPath
 	accountCreating     bool
 	accountCreationPath string
