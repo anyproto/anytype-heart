@@ -1,6 +1,8 @@
 package application
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/anyproto/any-sync/app"
@@ -25,22 +27,46 @@ func metricsIdentity() []string {
 	return []string{metrics.Service.GetUserId(), metrics.Service.GetDeviceId()}
 }
 
+// startedApp is an app as a successful start leaves it: its wallet is
+// initialised. It returns the identity the app's account has.
+func startedApp(t *testing.T) (*app.App, []string) {
+	t.Helper()
+	accountKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	deviceKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	a := new(app.App)
+	w := walletComp.NewWithRepoPathAndKeys(t.TempDir(), accountKey, deviceKey)
+	require.NoError(t, w.Init(a))
+	a.Register(w)
+	return a, []string{accountKey.GetPublic().Account(), deviceKey.GetPublic().PeerId()}
+}
+
 func TestMetricsIdentity(t *testing.T) {
 	t.Run("a started account becomes the process telemetry identity", func(t *testing.T) {
 		// given
 		keepMetricsIdentity(t)
-		accountKey, _, err := crypto.GenerateRandomEd25519KeyPair()
-		require.NoError(t, err)
-		deviceKey, _, err := crypto.GenerateRandomEd25519KeyPair()
-		require.NoError(t, err)
-		a := new(app.App)
-		w := walletComp.NewWithRepoPathAndKeys(t.TempDir(), accountKey, deviceKey)
-		require.NoError(t, w.Init(a)) // the app has started: its wallet is initialised
-		a.Register(w)
-		want := []string{accountKey.GetPublic().Account(), deviceKey.GetPublic().PeerId()}
+		metrics.Service.ClearIdentity()
+		a, want := startedApp(t)
 
 		// when
-		setMetricsIdentity(a)
+		New().publishMetricsIdentity(context.Background(), a)
+
+		// then
+		assert.Equal(t, want, metricsIdentity())
+	})
+
+	t.Run("a start cancelled before it publishes leaves the identity alone", func(t *testing.T) {
+		// given
+		keepMetricsIdentity(t)
+		metrics.Service.ClearIdentity()
+		a, _ := startedApp(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		want := []string{"", ""}
+
+		// when
+		New().publishMetricsIdentity(ctx, a)
 
 		// then
 		assert.Equal(t, want, metricsIdentity())
@@ -63,5 +89,31 @@ func TestMetricsIdentity(t *testing.T) {
 		// then
 		require.NoError(t, err)
 		assert.Equal(t, want, metricsIdentity())
+	})
+
+	t.Run("a stop that cancels an in-flight start clears the identity before it returns", func(t *testing.T) {
+		// given: a select holding s.lock inside app.Start, its account
+		// already published as the identity
+		keepMetricsIdentity(t)
+		fx := newStartFixture(t)
+		selected := make(chan error, 1)
+		go func() {
+			_, err := fx.AccountSelect(context.Background(), fx.selectRequest())
+			selected <- err
+		}()
+		<-fx.entered
+		metrics.Service.SetIdentity("starting account", "starting device")
+		want := []string{"", ""}
+
+		// when: the stop returns while the start still holds s.lock
+		err := fx.stop(t)
+		got := metricsIdentity()
+
+		// then
+		require.NoError(t, err, "cancelling a pending start is a successful stop")
+		assert.Equal(t, want, got)
+		errInit := errors.New("init gave up")
+		fx.release <- errInit // the start unwinds
+		require.ErrorIs(t, <-selected, errInit)
 	})
 }

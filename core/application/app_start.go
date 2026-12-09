@@ -101,16 +101,23 @@ func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
 // cancelStart cancels the in-flight start, if there is one, and takes it, so
 // a second caller finds nothing. It reports whether there was one: that is
 // how AccountStop tells "I stopped a pending start" from "nothing to stop".
+//
+// It also clears the telemetry identity the start may have published: the
+// stop can return before that start unwinds to closeApp. The cancel and the
+// clear happen under startMu, where a start publishes its identity only while
+// its context is alive (publishMetricsIdentity), so a start either published
+// before the clear or sees the cancel and publishes nothing.
 func (s *Service) cancelStart() bool {
 	s.startMu.Lock()
+	defer s.startMu.Unlock()
 	run := s.starting
 	s.starting = nil
-	s.startMu.Unlock()
 	if run == nil {
 		return false
 	}
 	log.Info("cancelling the account start in flight: stop requested")
 	run.cancel()
+	clearMetricsIdentity()
 	return true
 }
 
@@ -139,8 +146,20 @@ func (s *Service) startNewApp(ctx context.Context, mode pb.EventAccountRecoveryM
 		}
 		return nil, err
 	}
-	setMetricsIdentity(a)
+	s.publishMetricsIdentity(ctx, a)
 	return a, nil
+}
+
+// publishMetricsIdentity makes the started account the process telemetry
+// identity, unless its start was cancelled meanwhile. The check and the set
+// share startMu with cancelStart, which cancels and clears under it.
+func (s *Service) publishMetricsIdentity(ctx context.Context, a *app.App) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	setMetricsIdentity(a)
 }
 
 // setMetricsIdentity makes the account of the started app a the process
