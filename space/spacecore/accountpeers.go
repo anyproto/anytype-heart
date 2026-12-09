@@ -1,6 +1,7 @@
 package spacecore
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -90,9 +91,6 @@ type accountPeers struct {
 	// (under mu): the recorder hears when that very connection closes
 	lanConn    map[string]peer.Peer
 	lanConnGen uint64
-	// exchangeConn is the connection the outbound exchange in progress with
-	// each LAN peer runs on (under mu); kept only while somebody counts
-	exchangeConn map[string]peer.Peer
 }
 
 func newAccountPeers() *accountPeers {
@@ -105,7 +103,6 @@ func newAccountPeers() *accountPeers {
 		deviceAsked:  map[string][]string{},
 		deviceProbes: map[string]*deviceProbeState{},
 		lanConn:      map[string]peer.Peer{},
-		exchangeConn: map[string]peer.Peer{},
 	}
 }
 
@@ -116,6 +113,12 @@ func newAccountPeers() *accountPeers {
 // space. UpdateLocalPeer replaces the list, so the full set is computed here
 // every time.
 func (s *service) publishLocalPeer(peerId string, shared []string, proof bool, direction exchangeDirection) {
+	s.publishLocalPeerVia(peerId, shared, proof, direction, nil)
+}
+
+// publishLocalPeerVia is publishLocalPeer for an outbound exchange that ran
+// on conn (exchangeConnOf), nil when nobody counts.
+func (s *service) publishLocalPeerVia(peerId string, shared []string, proof bool, direction exchangeDirection, conn peer.Peer) {
 	tech := s.techSpaceExchangeInfo()
 	s.accountPeers.mu.Lock()
 	switch direction {
@@ -148,9 +151,9 @@ func (s *service) publishLocalPeer(peerId string, shared []string, proof bool, d
 	if gainedProof {
 		s.recorder().LANProof(peerId, true)
 	}
-	if proven && direction == directionOutbound {
+	if proven && direction == directionOutbound && conn != nil {
 		// an outbound exchange with an own device ran on its connection
-		s.trackProvedLANConn(peerId)
+		s.trackProvedLANConn(peerId, conn)
 	}
 	if !proven {
 		s.peerStore.UpdateLocalPeer(peerId, confirmed)
@@ -214,7 +217,6 @@ func (s *service) forgetLocalPeer(peerId string) {
 	delete(s.accountPeers.proven, peerId)
 	delete(s.accountPeers.outbound, peerId)
 	delete(s.accountPeers.inbound, peerId)
-	delete(s.accountPeers.exchangeConn, peerId)
 	s.accountPeers.mu.Unlock()
 	if wasProven {
 		s.recorder().LANProof(peerId, false)
@@ -229,30 +231,50 @@ func (s *service) recorder() p2pobs.Recorder {
 	return s.rec
 }
 
-// noteExchangeConn remembers the connection an outbound exchange with a LAN
-// peer runs on. When the exchange proves the account, that connection is
-// the one the recorder is told about: nothing has to be looked up for it.
-// Nothing is kept while nobody counts.
-func (s *service) noteExchangeConn(peerId string, p peer.Peer) {
-	if s.accountPeers == nil || !p2pobs.Recording(s.rec) {
-		return
+// exchangeConnKey is the context key of an outbound exchange's connection.
+type exchangeConnKey struct{}
+
+// exchangeConn is the connection one outbound exchange with a LAN peer ran
+// on. Each exchange holds its own, in its context: the exchange that proves
+// the account names its own connection, whatever another exchange with the
+// same peer runs on meanwhile, and one that fails leaves nothing behind.
+type exchangeConn struct{ conn peer.Peer }
+
+// withExchangeConn returns the context an outbound exchange runs in, and
+// what holds its connection once lanPeer noted it. Nothing is held while
+// nobody counts.
+func (s *service) withExchangeConn(ctx context.Context) (context.Context, *exchangeConn) {
+	if !p2pobs.Recording(s.rec) {
+		return ctx, nil
 	}
-	s.accountPeers.mu.Lock()
-	s.accountPeers.exchangeConn[peerId] = p
-	s.accountPeers.mu.Unlock()
+	held := &exchangeConn{}
+	return context.WithValue(ctx, exchangeConnKey{}, held), held
+}
+
+// noteExchangeConn notes the connection the exchange of ctx runs on.
+func noteExchangeConn(ctx context.Context, p peer.Peer) {
+	if held, ok := ctx.Value(exchangeConnKey{}).(*exchangeConn); ok {
+		held.conn = p
+	}
+}
+
+// exchangeConnOf is the connection held, nil without one.
+func exchangeConnOf(held *exchangeConn) peer.Peer {
+	if held == nil {
+		return nil
+	}
+	return held.conn
 }
 
 // trackProvedLANConn tells the recorder which LAN connection an own device
 // is on, and later that this very connection closed: the handover to iroh is
-// timed from there. The connection is the one the outbound exchange that
-// just ended ran on. An inbound exchange brings none, and changes nothing.
-func (s *service) trackProvedLANConn(peerId string) {
+// timed from there. p is the connection the outbound exchange that just
+// ended ran on. An inbound exchange brings none, and changes nothing.
+func (s *service) trackProvedLANConn(peerId string, p peer.Peer) {
 	if !p2pobs.Recording(s.rec) {
 		return
 	}
 	s.accountPeers.mu.Lock()
-	p := s.accountPeers.exchangeConn[peerId]
-	delete(s.accountPeers.exchangeConn, peerId)
 	if p == nil || p.IsClosed() || accountp2p.IsIroh(p) || s.accountPeers.lanConn[peerId] == p {
 		s.accountPeers.mu.Unlock()
 		return

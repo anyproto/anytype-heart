@@ -80,6 +80,7 @@ func (s *service) PeerDiscovered(ctx context.Context, discovered localdiscovery.
 	// two to three minutes, so a cable peer is exchanged with at that pace,
 	// which also teaches a restarted peer, or one whose route to us
 	// expired, our address on the cable again
+	ctx, held := s.withExchangeConn(ctx)
 	shared, proof, err := s.exchangeFn(ctx, discovered.PeerId, &own)
 	if err != nil {
 		if !slices.Contains(s.peerStore.AllLocalPeers(), discovered.PeerId) {
@@ -89,7 +90,7 @@ func (s *service) PeerDiscovered(ctx context.Context, discovered localdiscovery.
 		}
 		return
 	}
-	s.publishLocalPeer(discovered.PeerId, shared, proof, directionOutbound)
+	s.publishLocalPeerVia(discovered.PeerId, shared, proof, directionOutbound, exchangeConnOf(held))
 }
 
 // setLANActive tells the address book whether the peer is present on the LAN.
@@ -113,7 +114,7 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 	}
 	if !accountp2p.IsIroh(pooled) {
 		// the exchange runs on this connection
-		s.noteExchangeConn(peerId, pooled)
+		noteExchangeConn(ctx, pooled)
 		return pooled, nil
 	}
 	// no global-dial flag: only the LAN list is tried
@@ -139,7 +140,7 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 	if displaced && s.firstToDisplace(peerId, pooled) {
 		s.recorder().LANTakeover()
 	}
-	s.noteExchangeConn(peerId, lan)
+	noteExchangeConn(ctx, lan)
 	return lan, nil
 }
 

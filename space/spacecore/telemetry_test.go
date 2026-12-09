@@ -93,10 +93,18 @@ func (p *pooledConn) IsClosed() bool {
 }
 
 // exchanges stands for the outbound exchanges of a test: the connection each
-// one ran on, which is what the service is told before it publishes.
-type exchanges struct{ s *service }
+// one ran on, which is what the service is told when it publishes.
+type exchanges struct {
+	s     *service
+	conns map[string]peer.Peer
+}
 
-func (e *exchanges) put(conn peer.Peer) { e.s.noteExchangeConn(conn.Id(), conn) }
+func (e *exchanges) put(conn peer.Peer) { e.conns[conn.Id()] = conn }
+
+// publish ends an outbound exchange with peerId, on the connection put last.
+func (e *exchanges) publish(peerId string, shared []string, proof bool) {
+	e.s.publishLocalPeerVia(peerId, shared, proof, directionOutbound, e.conns[peerId])
+}
 
 // lanStatsService is a service with no pool at all: what it reports about a
 // LAN connection it has from the exchange, and it looks nothing up.
@@ -105,7 +113,7 @@ func lanStatsService(t *testing.T) (*service, *recordedLAN, *exchanges, string) 
 	s, _, _ := newAccountPeersService(t, nil, nil)
 	rec := newRecordedLAN()
 	s.rec = rec
-	return s, rec, &exchanges{s}, s.techSpaceExchangeInfo().id
+	return s, rec, &exchanges{s: s, conns: map[string]peer.Peer{}}, s.techSpaceExchangeInfo().id
 }
 
 func TestLANProofAndConnectionAreReported(t *testing.T) {
@@ -120,9 +128,9 @@ func TestLANProofAndConnectionAreReported(t *testing.T) {
 
 		// when: it proves the account, is exchanged with again, and its
 		// connection closes
-		s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+		pooled.publish("dev", []string{tech}, true)
 		pooled.put(conn)
-		s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+		pooled.publish("dev", []string{tech}, true)
 		s.publishLocalPeer("dev", nil, true, directionInbound)
 		require.NoError(t, conn.Close())
 		rec.await(t, "conn:dev:1:false")
@@ -132,16 +140,16 @@ func TestLANProofAndConnectionAreReported(t *testing.T) {
 	})
 	t.Run("a new connection of the device is a new one, and the old one's close names the old", func(t *testing.T) {
 		// given
-		s, rec, pooled, tech := lanStatsService(t)
+		_, rec, pooled, tech := lanStatsService(t)
 		first := newPooledConn("dev", lanAddr)
 		pooled.put(first)
-		s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+		pooled.publish("dev", []string{tech}, true)
 		want := []string{"proof:dev:true", "conn:dev:1:true", "conn:dev:2:true", "conn:dev:1:false"}
 
 		// when: the device reconnects, is exchanged with, and the old
 		// connection closes after that
 		pooled.put(newPooledConn("dev", lanAddr))
-		s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+		pooled.publish("dev", []string{tech}, true)
 		require.NoError(t, first.Close())
 		rec.await(t, "conn:dev:1:false")
 
@@ -151,25 +159,25 @@ func TestLANProofAndConnectionAreReported(t *testing.T) {
 	t.Run("a peer that proved nothing is not reported", func(t *testing.T) {
 		// given: a LAN peer of another account, and one whose exchange is
 		// the plaintext one
-		s, rec, pooled, tech := lanStatsService(t)
+		_, rec, pooled, tech := lanStatsService(t)
 		pooled.put(newPooledConn("foreign", lanAddr))
 		pooled.put(newPooledConn("old", lanAddr))
 
 		// when
-		s.publishLocalPeer("foreign", []string{"shared-space"}, true, directionOutbound)
-		s.publishLocalPeer("old", []string{tech}, false, directionOutbound)
+		pooled.publish("foreign", []string{"shared-space"}, true)
+		pooled.publish("old", []string{tech}, false)
 
 		// then
 		assert.Empty(t, rec.got())
 	})
 	t.Run("a device whose pooled connection runs over iroh has no LAN connection", func(t *testing.T) {
 		// given
-		s, rec, pooled, tech := lanStatsService(t)
+		_, rec, pooled, tech := lanStatsService(t)
 		pooled.put(newPooledConn("dev", irohAddr))
 		want := []string{"proof:dev:true"}
 
 		// when
-		s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+		pooled.publish("dev", []string{tech}, true)
 
 		// then
 		assert.Equal(t, want, rec.got())
@@ -291,13 +299,14 @@ func TestLANStatisticsCostNothingWhileNobodyCounts(t *testing.T) {
 			tech := s.techSpaceExchangeInfo().id
 
 			// when: an exchange proves the account
-			s.noteExchangeConn("dev", newPooledConn("dev", "yamux://192.168.1.63:4006"))
-			s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+			ctx, held := s.withExchangeConn(context.Background())
+			noteExchangeConn(ctx, newPooledConn("dev", "yamux://192.168.1.63:4006"))
+			s.publishLocalPeerVia("dev", []string{tech}, true, directionOutbound, exchangeConnOf(held))
 
 			// then: no connection is kept, and none is watched
+			assert.Nil(t, held)
 			s.accountPeers.mu.Lock()
 			defer s.accountPeers.mu.Unlock()
-			assert.Empty(t, s.accountPeers.exchangeConn)
 			assert.Empty(t, s.accountPeers.lanConn)
 		})
 	}
@@ -321,11 +330,12 @@ func TestExchangeConnectionIsTheOneTheLANPeerCallReturned(t *testing.T) {
 			s := &service{peerService: ps, poolManager: fakePools{unary: unary}, rec: newRecordedLAN(), accountPeers: newAccountPeers()}
 
 			// when
-			conn, err := s.lanPeer(context.Background(), "mac")
+			ctx, held := s.withExchangeConn(context.Background())
+			conn, err := s.lanPeer(ctx, "mac")
 
 			// then: what the exchange runs on is what a proof will report
 			require.NoError(t, err)
-			assert.Same(t, conn, s.accountPeers.exchangeConn["mac"])
+			assert.Same(t, conn, exchangeConnOf(held))
 		})
 	}
 }
