@@ -15,9 +15,7 @@ import (
 var (
 	Service          = NewService()
 	clientMetricsLog = logging.Logger("service-metrics")
-	sendInterval     = 30.0 * time.Second
 	maxTimeout       = 30 * time.Second
-	bufferSize       = 500
 	eventsLimit      = 1000 // throttle
 )
 
@@ -29,13 +27,6 @@ const (
 
 const inHouseEndpoint = "https://telemetry.anytype.io/2/httpapi"
 
-type SamplableEvent interface {
-	anymetry.Event
-
-	Key() string
-	Aggregate(other SamplableEvent) SamplableEvent
-}
-
 type MetricsService interface {
 	InitWithKeys(inHouseKey string)
 	SetAppVersion(path string)
@@ -44,7 +35,6 @@ type MetricsService interface {
 	SetPlatform(p string)
 	SetUserId(id string)
 	Send(ev anymetry.Event)
-	SendSampled(ev SamplableEvent)
 	SetEnabled(isEnabled bool)
 	IsEnabled() bool
 
@@ -64,23 +54,6 @@ type service struct {
 	clients        [1]*client
 	alreadyRunning bool
 	isEnabled      bool
-}
-
-func (s *service) SendSampled(ev SamplableEvent) {
-	s.lock.RLock()
-	if !s.isEnabled {
-		s.lock.RUnlock()
-		return
-	}
-	if ev == nil {
-		s.lock.RUnlock()
-		return
-	}
-	backend := s.getBackend(ev.GetBackend())
-	envelope := s.envelopeLocked()
-	s.lock.RUnlock()
-
-	backend.sendSampled(ev, envelope)
 }
 
 func (s *service) SetEnabled(isEnabled bool) {
@@ -116,10 +89,8 @@ func NewService() MetricsService {
 		startOnce: &sync.Once{},
 		clients: [1]*client{
 			inhouse: {
-				aggregatableMap:  make(map[aggregationKey]SamplableEvent),
-				aggregatableChan: make(chan sampledEvent, bufferSize),
-				ctx:              ctx,
-				cancel:           cancel,
+				ctx:    ctx,
+				cancel: cancel,
 			},
 		},
 	}
@@ -208,7 +179,6 @@ func (s *service) Run() {
 	for _, c := range s.clients {
 		c.ctx, c.cancel = context.WithCancel(context.Background())
 		c.setBatcher(mb.New[anymetry.EnvelopedEvent](eventsLimit))
-		go c.startAggregating()
 		go c.startSendingBatchMessages()
 	}
 }

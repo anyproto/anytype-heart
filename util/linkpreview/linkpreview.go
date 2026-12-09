@@ -413,7 +413,6 @@ func buildValidator(cspRules []string, originUrl string) (validate func(string) 
 }
 
 func sendMetricsEvent(code int) {
-	metrics.Service.SendSampled(&metrics.LinkPreviewStatusEvent{StatusCode: code})
 	statusClass := getStatusClass(code)
 	metrics.LinkPreviewStatusCounter.WithLabelValues(fmt.Sprintf("%d", code), statusClass).Inc()
 }

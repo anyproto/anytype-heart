@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cheggaaa/mb/v3"
 	"github.com/google/uuid"
@@ -33,8 +34,29 @@ var (
 	}
 )
 
+// timestamped is the timestamp part of the test events.
+type timestamped struct {
+	time int64
+}
+
+func (b *timestamped) SetTimestamp() {
+	b.time = time.Now().UnixMilli()
+}
+
+func (b *timestamped) GetTimestamp() int64 {
+	return b.time
+}
+
+// eventObject is a test event's JSON: its type and empty properties.
+func eventObject(arena *fastjson.Arena, eventType string) *fastjson.Value {
+	event := arena.NewObject()
+	event.Set("event_type", arena.NewString(eventType))
+	event.Set("event_properties", arena.NewObject())
+	return event
+}
+
 type namedEvent struct {
-	baseInfo
+	timestamped
 	name string
 }
 
@@ -43,8 +65,7 @@ func (e *namedEvent) GetBackend() anymetry.MetricsBackend {
 }
 
 func (e *namedEvent) MarshalFastJson(arena *fastjson.Arena) anymetry.JsonEvent {
-	event, _ := setupProperties(arena, e.name)
-	return event
+	return eventObject(arena, e.name)
 }
 
 // sentEvent is one event as the telemetry endpoint received it.
@@ -130,7 +151,7 @@ type fixture struct {
 
 // newFixture builds an enabled metrics service whose client posts to a fake
 // endpoint answering the given statuses. No worker goroutines run: the test
-// drives aggregation and sending rounds itself.
+// drives sending rounds itself.
 func newFixture(t *testing.T, statuses ...int) *fixture {
 	server := newTelemetryServer(t, statuses...)
 	s := NewService().(*service)
@@ -161,21 +182,6 @@ func (fx *fixture) flush() error {
 	return fx.client.sendNextBatch(batcher, batcher.GetAll())
 }
 
-// recordSampled hands every waiting sampled event to the aggregator, as the
-// aggregation loop does, then records the aggregates into the batch, as its
-// ticker does.
-func (fx *fixture) recordSampled() {
-	for {
-		select {
-		case ev := <-fx.client.aggregatableChan:
-			fx.client.aggregate(ev)
-		default:
-			fx.client.recordAggregatedData()
-			return
-		}
-	}
-}
-
 func TestService_EnvelopeFrozenAtEnqueue(t *testing.T) {
 	t.Run("event queued before an identity switch keeps its envelope across a failed send and a retry", func(t *testing.T) {
 		// given
@@ -199,30 +205,6 @@ func TestService_EnvelopeFrozenAtEnqueue(t *testing.T) {
 		require.Error(t, errFailed)
 		require.NoError(t, errRetry)
 		assert.Equal(t, want, fx.server.received())
-	})
-
-	t.Run("sampled events captured under different envelopes are never merged", func(t *testing.T) {
-		// given
-		fx := newFixture(t)
-		fx.switchTo(envelopeA)
-		fx.SendSampled(&ChangeEvent{ChangeName: "blockCreate", SbType: "Page", Count: 1})
-		fx.SendSampled(&ChangeEvent{ChangeName: "blockCreate", SbType: "Page", Count: 1})
-		fx.switchTo(envelopeB)
-		fx.SendSampled(&ChangeEvent{ChangeName: "blockCreate", SbType: "Page", Count: 1})
-		want := []sentEvent{
-			{EventType: "ChangeEvent", Properties: `{"changeName":"blockCreate","sbType":"Page","count":2}`, Envelope: envelopeA},
-			{EventType: "ChangeEvent", Properties: `{"changeName":"blockCreate","sbType":"Page","count":1}`, Envelope: envelopeB},
-		}
-
-		// when
-		fx.recordSampled()
-		err := fx.flush()
-
-		// then
-		require.NoError(t, err)
-		batches := fx.server.received()
-		require.Len(t, batches, 1)
-		assert.ElementsMatch(t, want, batches[0])
 	})
 }
 

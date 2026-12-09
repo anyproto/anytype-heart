@@ -19,16 +19,15 @@ import (
 )
 
 type testEvent struct {
-	baseInfo
+	timestamped
 }
 
-func (t testEvent) GetBackend() anymetry.MetricsBackend {
+func (t *testEvent) GetBackend() anymetry.MetricsBackend {
 	return inhouse
 }
 
-func (t testEvent) MarshalFastJson(arena *fastjson.Arena) anymetry.JsonEvent {
-	event, _ := setupProperties(arena, "TestEvent")
-	return event
+func (t *testEvent) MarshalFastJson(arena *fastjson.Arena) anymetry.JsonEvent {
+	return eventObject(arena, "TestEvent")
 }
 
 func TestClient_SendEvents(t *testing.T) {
@@ -47,12 +46,10 @@ func TestClient_SendEvents(t *testing.T) {
 		})
 
 	c := &client{
-		aggregatableMap:  make(map[aggregationKey]SamplableEvent),
-		aggregatableChan: make(chan sampledEvent, bufferSize),
-		ctx:              ctx,
-		cancel:           cancel,
-		batcher:          mb.New[anymetry.EnvelopedEvent](0),
-		telemetry:        telemetry,
+		ctx:       ctx,
+		cancel:    cancel,
+		batcher:   mb.New[anymetry.EnvelopedEvent](0),
+		telemetry: telemetry,
 	}
 
 	sendingQueueLimitMin = 2
