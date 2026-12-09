@@ -162,6 +162,9 @@ type Service struct {
 	// with it
 	adopting *session
 
+	// sessionMu orders the session reports (reportSessionStarted); taken
+	// before mu
+	sessionMu       sync.Mutex
 	mu              sync.Mutex
 	closed          bool
 	opened          bool
@@ -169,7 +172,7 @@ type Service struct {
 	backgroundSince time.Time
 	reopen          bool
 	// intended: global P2P is on and the endpoint is meant to be open, as
-	// the lifecycle goroutine last told the recorder
+	// the recorder was last told (reportSessionStarted, reportSessionEnded)
 	intended  bool
 	observers []DeviceObserver
 	// accountReady: the account is usable on this device (see AccountReady)
@@ -279,6 +282,9 @@ func (s *Service) Close(context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
+	// The session ends before its dials are cancelled: a dial that is
+	// pending at the stop counts as pending, not as a dial that ended it.
+	s.reportSessionEnded(p2pobs.SessionEndStopped)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -481,7 +487,7 @@ func (s *Service) lifecycle() {
 			active, activeTold = d.active, true
 			s.rec.AccountActive(active)
 		}
-		if s.isIntended() && (!want || reopen) {
+		if !want || reopen {
 			// Before the teardown: closing the session cancels the dial in
 			// flight, and the session is to be classified as it was when it
 			// ended, with that dial pending.
@@ -489,8 +495,7 @@ func (s *Service) lifecycle() {
 			if d.optedOut {
 				reason = p2pobs.SessionEndDisabled
 			}
-			s.setIntended(false)
-			s.rec.SessionEnded(reason)
+			s.reportSessionEnded(reason)
 		}
 		if s.session != nil && (!want || reopen) {
 			s.closeSession()
@@ -504,13 +509,12 @@ func (s *Service) lifecycle() {
 			withdrawRetry = time.After(withdrawDelay)
 			withdrawDelay = min(2*withdrawDelay, withdrawRetryMax)
 		}
-		if want && !s.isIntended() {
+		if want {
 			// Only here, after the session of before was closed: a long
 			// suspension leaves sockets behind that look live, and a session
 			// that started on the foreground report would find its devices
 			// "already connected".
-			s.setIntended(true)
-			s.rec.SessionStarted(s.lastConnGen())
+			s.reportSessionStarted()
 		}
 		retry = nil
 		if s.session == nil && want {
@@ -529,10 +533,8 @@ func (s *Service) lifecycle() {
 		}
 		select {
 		case <-s.ctx.Done():
-			if s.isIntended() {
-				s.setIntended(false)
-				s.rec.SessionEnded(p2pobs.SessionEndStopped)
-			}
+			// Close has reported the end already; this is a no-op then
+			s.reportSessionEnded(p2pobs.SessionEndStopped)
 			if s.session != nil {
 				s.closeSession()
 			}
@@ -544,16 +546,36 @@ func (s *Service) lifecycle() {
 	}
 }
 
-func (s *Service) isIntended() bool {
+// reportSessionStarted tells the recorder that the session the lifecycle
+// intends starts, unless it was told so already or the service closes. The
+// session reports are made one at a time (sessionMu), so a start can never
+// come after the end that Close reports.
+func (s *Service) reportSessionStarted() {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.intended
+	start := !s.intended && !s.closed
+	if start {
+		s.intended = true
+	}
+	s.mu.Unlock()
+	if start {
+		s.rec.SessionStarted(s.lastConnGen())
+	}
 }
 
-func (s *Service) setIntended(intended bool) {
+// reportSessionEnded tells the recorder that the intended session ended,
+// once.
+func (s *Service) reportSessionEnded(reason p2pobs.SessionEnd) {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
 	s.mu.Lock()
-	s.intended = intended
+	ended := s.intended
+	s.intended = false
 	s.mu.Unlock()
+	if ended {
+		s.rec.SessionEnded(reason)
+	}
 }
 
 // lastConnGen is the generation of the newest connection that entered the

@@ -174,12 +174,14 @@ func (s *Service) connectivityChanged(online bool) {
 	// The hook runs after the pool was flushed: no connection made before it
 	// is live. On desktop that is where the session after a sleep starts; a
 	// session that is open hears nothing new.
+	s.sessionMu.Lock()
 	s.mu.Lock()
 	intended, flushedThrough := s.intended, s.connGen
 	s.mu.Unlock()
 	if intended {
 		s.rec.SessionStarted(flushedThrough)
 	}
+	s.sessionMu.Unlock()
 	if !online {
 		return
 	}

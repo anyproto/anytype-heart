@@ -3,8 +3,12 @@ package accountp2p
 import (
 	"context"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,4 +48,42 @@ func TestFailedLookupKeepsTheLastCountOfDevices(t *testing.T) {
 
 	// then: nothing was read, so the count of the last read stays
 	assert.Equal(t, []string{"tickets:1"}, only(rec.got(), "tickets"))
+}
+
+func TestStopEndsTheSessionBeforeItCancelsTheDial(t *testing.T) {
+	// given: an open session, and a dial that waits for its device
+	fx, rec := recordingFixture(t, "a-self")
+	fx.markOpen()
+	fx.reportSessionStarted()
+	fx.know("z-device")
+	var dialing sync.Once
+	started := make(chan struct{})
+	var endedFirst bool
+	fx.dialer.dial = func(ctx context.Context, _ string) (peer.Peer, error) {
+		dialing.Do(func() { close(started) })
+		<-ctx.Done()
+		// what the recorder heard when the dial was cancelled
+		endedFirst = slices.Contains(rec.got(), "session-ended:stopped")
+		return nil, ctx.Err()
+	}
+	id, ticket, _ := fx.nextDial(time.Now())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fx.dial(fx.ctx, id, ticket)
+	}()
+	<-started
+
+	// when: the account stops
+	require.NoError(t, fx.Close(context.Background()))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dial did not end")
+	}
+
+	// then: the session ended with the dial pending, and the dial was
+	// cancelled after that
+	assert.True(t, endedFirst, "the dial was cancelled before the session ended")
+	assert.Equal(t, []string{"session-ended:stopped", "dial:canceled:timed=false"}, only(rec.got(), "session-ended", "dial:"))
 }
