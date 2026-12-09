@@ -1,0 +1,226 @@
+package accountp2p
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/anyproto/any-sync/accountservice"
+	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/transport"
+	"github.com/anyproto/any-sync/net/transport/iroh"
+	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/tmc/go-iroh/endpointticket"
+	"github.com/tmc/go-iroh/netaddr"
+
+	"github.com/anyproto/anytype-heart/core/anytype/config"
+)
+
+var (
+	errDifferentAccount  = errors.New("iroh handshake did not prove the selected account")
+	errUnconfiguredRelay = errors.New("iroh ticket has no configured relay")
+	log                  = logger.NewNamed("net.accountp2p")
+)
+
+// maxTicketSize bounds a ticket before it is decoded: tickets come from the
+// account record and its cache.
+const maxTicketSize = 2048
+
+// closeTimeout bounds the shutdown of one endpoint.
+const closeTimeout = 5 * time.Second
+
+type globalConfig interface {
+	GlobalP2PConfig() config.GlobalP2P
+	GlobalP2POptedOut() bool
+	SetGlobalP2POptOut(optOut bool) error
+	GlobalP2PPublishedOn(scope string) bool
+	SetGlobalP2PPublishedOn(scope string, published bool) error
+	GlobalP2PConfigError() error
+	GetNodeConf() nodeconf.Configuration
+	GetRepoPath() string
+}
+
+// Transport is the iroh transport any-sync's peer service uses: it is
+// registered under transport.IrohCName. It admits only this account's own
+// devices, in both directions, and dials only relay-only tickets whose relays
+// the active network lists.
+//
+// The stock iroh transport underneath cannot run again once closed (its run
+// context is made in Init and cancelled in Close), while the endpoint has to
+// close and reopen at runtime: the preference toggle, and the app going to the
+// background on mobile. So every open builds a new stock instance. The peer
+// service sets the accepter once, at its Init; it is handed to each instance.
+type Transport struct {
+	a       *app.App
+	cfg     config.GlobalP2P
+	account crypto.PubKey
+
+	// newInner is a seam for tests
+	newInner func() iroh.Iroh
+
+	// filters of the service; set before the first open
+	allowIncoming  func(peerId string) bool
+	allowHandshake func(peerId string, sameAccount bool) bool
+
+	mu       sync.RWMutex
+	accepter transport.Accepter
+	inner    iroh.Iroh
+}
+
+func newTransport() *Transport {
+	return &Transport{newInner: iroh.New}
+}
+
+func (t *Transport) Name() string { return transport.IrohCName }
+
+func (t *Transport) Init(a *app.App) error {
+	t.a = a
+	t.cfg = app.MustComponent[globalConfig](a).GlobalP2PConfig()
+	t.account = app.MustComponent[accountservice.Service](a).Account().SignKey.GetPublic()
+	return nil
+}
+
+func (t *Transport) SetAccepter(a transport.Accepter) {
+	t.mu.Lock()
+	t.accepter = a
+	t.mu.Unlock()
+}
+
+func (t *Transport) current() iroh.Iroh {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.inner
+}
+
+// open binds a new endpoint. ctx bounds the bind only.
+func (t *Transport) open(ctx context.Context) error {
+	t.mu.RLock()
+	accepter, opened := t.accepter, t.inner != nil
+	t.mu.RUnlock()
+	if opened {
+		return nil
+	}
+	if accepter == nil {
+		return errors.New("iroh transport has no accepter")
+	}
+	inner := t.newInner()
+	inner.SetAccepter(accepter)
+	inner.SetIncomingFilter(func(peerId string) bool {
+		return t.current() == inner && t.allowIncoming(peerId)
+	})
+	inner.SetHandshakeFilter(func(peerId string, identity crypto.PubKey) bool {
+		same := identity != nil && t.account.Equals(identity)
+		return t.allowHandshake(peerId, same) && t.current() == inner
+	})
+	if err := inner.Init(t.a); err != nil {
+		return fmt.Errorf("init iroh endpoint: %w", err)
+	}
+	if err := inner.Run(ctx); err != nil {
+		// a failed Run may have left goroutines of the instance behind
+		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		_ = inner.Close(closeCtx)
+		cancel()
+		return fmt.Errorf("bind iroh endpoint: %w", err)
+	}
+	t.mu.Lock()
+	t.inner = inner
+	t.mu.Unlock()
+	return nil
+}
+
+// close shuts the current endpoint down, with every connection on it.
+func (t *Transport) close() {
+	t.mu.Lock()
+	inner := t.inner
+	t.inner = nil
+	t.mu.Unlock()
+	if inner == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	if err := inner.Close(ctx); err != nil {
+		log.Debug("close iroh endpoint: " + err.Error())
+	}
+}
+
+// ticket is the endpoint's own ticket, empty while closed or before the home
+// relay session is up.
+func (t *Transport) ticket() string {
+	if inner := t.current(); inner != nil {
+		return inner.Ticket()
+	}
+	return ""
+}
+
+// ticketUpdates is the current endpoint's update channel, nil while closed.
+func (t *Transport) ticketUpdates() <-chan struct{} {
+	if inner := t.current(); inner != nil {
+		return inner.TicketUpdates()
+	}
+	return nil
+}
+
+func (t *Transport) relayConnected() bool {
+	inner := t.current()
+	return inner != nil && inner.RelayConnected()
+}
+
+// validateTicket accepts only what the account record can legitimately lead
+// to: a small relay-only ticket whose relays the active network lists. It is
+// checked at dial time, so it also covers tickets from the cache.
+func (t *Transport) validateTicket(ticket string) error {
+	if len(ticket) > maxTicketSize {
+		return errUnconfiguredRelay
+	}
+	addr, err := endpointticket.Decode(ticket)
+	if err != nil || addr.IsEmpty() {
+		return errUnconfiguredRelay
+	}
+	// relay-only: an IP address or a custom transport address has no place
+	// in a ticket built from the account record
+	for _, transportAddr := range addr.Addrs() {
+		relay, ok := transportAddr.(netaddr.RelayAddr)
+		if !ok || !t.cfg.AllowsRelay(relay.URL.String()) {
+			return errUnconfiguredRelay
+		}
+	}
+	return nil
+}
+
+// Dial connects to an own device.
+//
+// Known limit of the stock transport (seen with any-sync v0.13.9 and go-iroh
+// v0.3.0, and again with any-sync v0.13.11, go-iroh v0.5.1 and v0.6.1 and
+// quic-go 0.66):
+// once the remote device has reopened its endpoint, a dial from an endpoint
+// that connected to the old one fails with "0-RTT rejected", every time,
+// until this endpoint is reopened too: the resumed session belongs to the old
+// endpoint and the stock Dial gives the connection up instead of continuing
+// without early data. The device that reopened has an empty session cache and
+// dials out fine, so the pair still connects, from that side. The connector
+// counts the failed direction as an ordinary failure and backs off.
+func (t *Transport) Dial(ctx context.Context, ticket string) (transport.MultiConn, error) {
+	inner := t.current()
+	if inner == nil {
+		return nil, iroh.ErrNotRunning
+	}
+	if err := t.validateTicket(ticket); err != nil {
+		return nil, err
+	}
+	mc, err := inner.Dial(ctx, ticket)
+	if err != nil {
+		return nil, fmt.Errorf("iroh dial: %w", err)
+	}
+	identity, err := peer.CtxPubKey(mc.Context())
+	if err != nil || identity == nil || !t.account.Equals(identity) || t.current() != inner {
+		_ = mc.Close()
+		return nil, errDifferentAccount
+	}
+	return mc, nil
+}

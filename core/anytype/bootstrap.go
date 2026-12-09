@@ -118,6 +118,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/syncstatus/syncsubscriptions"
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/metrics"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/net/peerobservermux"
 	"github.com/anyproto/anytype-heart/net/transportpenalty"
 	"github.com/anyproto/anytype-heart/pkg/lib/core"
@@ -286,6 +287,7 @@ func Bootstrap(a *app.App, components ...app.Component) {
 		a.Register(quicdemotion.New())
 	}
 
+	addrBook, deviceTransport, devicePeers := accountp2p.New()
 	a.
 		Register(peerservice.New()).
 		Register(yamux.New()).
@@ -302,6 +304,13 @@ func Bootstrap(a *app.App, components ...app.Component) {
 		Register(spacecore.New()).
 		Register(idresolver.New(200*time.Millisecond, 2*time.Second)).
 		Register(device.New()).
+		// own devices over iroh: the address book, the transport the peer
+		// service picks up under any-sync's iroh name, and the service. Inert
+		// when the network offers no global P2P or the device opted out.
+		Register(addrBook).
+		Register(deviceTransport).
+		Register(devicePeers).
+		Register(accountp2p.NewHeadSyncStats()).
 		Register(transportpenalty.New()).
 		Register(localdiscovery.New()).
 		Register(peermanager.New()).

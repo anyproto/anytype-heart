@@ -154,27 +154,37 @@ func (a *accountObject) Init(ctx *smartblock.InitContext) error {
 		return fmt.Errorf("get collection: %w", err)
 	}
 	a.ctx, a.cancel = context.WithCancel(context.Background())
-	_, err = coll.FindId(ctx.Ctx, accountDocumentId)
+	doc, err := coll.FindId(ctx.Ctx, accountDocumentId)
 	if err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
 		return fmt.Errorf("find id: %w", err)
 	}
-	if errors.Is(err, anystore.ErrDocNotFound) {
+	docMissing := errors.Is(err, anystore.ErrDocNotFound)
+	// This device creates the account: AccountCreate, or the start that
+	// finishes an AccountCreate which was interrupted (the creation marker
+	// is still in the repository). Both push the first change of the account
+	// Object. The resumed one must: its marker is cleared once this returns,
+	// and a root without a change is not an account Object for any later
+	// start. It also covers a document an earlier resume left with its id
+	// only.
+	creating := a.cfg.IsNewAccount() || a.cfg.AccountCreationInProgress(a.keys.SignKey.GetPublic().Account())
+	switch {
+	case creating && (docMissing || len(doc.Value().GetStringBytes(analyticsKey)) == 0):
 		var builder *storestate.Builder
-		if a.cfg.IsNewAccount() {
-			builder, err = a.genInitialDoc()
-			if err != nil {
-				return fmt.Errorf("generate initial doc: %w", err)
-			}
-			_, err = a.storeSource.PushStoreChange(ctx.Ctx, source.PushStoreChangeParams{
-				Changes: builder.ChangeSet,
-				State:   a.state,
-				Time:    time.Now(),
-			})
-		} else {
-			docToInsert := fmt.Sprintf(`{"%s":"%s"}`, idKey, accountDocumentId)
-			err = coll.Insert(ctx.Ctx, anyenc.MustParseJson(docToInsert))
-		}
+		builder, err = a.genInitialDoc()
 		if err != nil {
+			return fmt.Errorf("generate initial doc: %w", err)
+		}
+		_, err = a.storeSource.PushStoreChange(ctx.Ctx, source.PushStoreChangeParams{
+			Changes: builder.ChangeSet,
+			State:   a.state,
+			Time:    time.Now(),
+		})
+		if err != nil {
+			return fmt.Errorf("push initial account change: %w", err)
+		}
+	case docMissing:
+		docToInsert := fmt.Sprintf(`{"%s":"%s"}`, idKey, accountDocumentId)
+		if err = coll.Insert(ctx.Ctx, anyenc.MustParseJson(docToInsert)); err != nil {
 			return fmt.Errorf("insert account document: %w", err)
 		}
 	}

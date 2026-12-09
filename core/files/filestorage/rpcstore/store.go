@@ -54,6 +54,39 @@ func IsWaitWhenAvailable(ctx context.Context) bool {
 	return ok && wait
 }
 
+// BackupState is what the caller of a block read knows about the file the
+// block belongs to: whether the file node holds it. It decides when this
+// account's own devices over iroh are asked (see getLocalThenNode).
+type BackupState int
+
+const (
+	// BackupUnknown: the caller does not know the file object, or its status
+	// says nothing. Read as backed up, which is the order before devices.
+	BackupUnknown BackupState = iota
+	// BackedUp: the file node has the file.
+	BackedUp
+	// NotBackedUp: the uploading account has not got the file to the node
+	// (queued, uploading, over the storage limit).
+	NotBackedUp
+)
+
+const ctxBackupState = ctxKey("backupState")
+
+// ContextWithBackupState carries the file's backup state to the block reads
+// made under ctx.
+func ContextWithBackupState(ctx context.Context, state BackupState) context.Context {
+	if state == BackupUnknown {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxBackupState, state)
+}
+
+// BackupStateFromContext reads what ContextWithBackupState put on ctx.
+func BackupStateFromContext(ctx context.Context) BackupState {
+	state, _ := ctx.Value(ctxBackupState).(BackupState)
+	return state
+}
+
 type RpcStore interface {
 	fileblockstore.BlockStore
 
@@ -146,6 +179,10 @@ type store struct {
 	// shuffleLocalPeers randomises the candidate order (pool.GetOneOf
 	// parity); tests replace it with a no-op
 	shuffleLocalPeers func(ids []string)
+
+	// devices is the own-device layer over iroh; nil when global P2P is not
+	// part of the app
+	devices deviceSource
 }
 
 func newStore(pool pool.Pool, peerStore peerstore.PeerStore) *store {
@@ -214,6 +251,14 @@ func (s *store) filterBannedPeers(peerIds []string) []string {
 			continue
 		}
 		result = append(result, id)
+	}
+	// An entry that has been quiet for a whole max period starts over at the
+	// next strike anyway (strikeLocalPeer): it carries nothing any more, and
+	// device ids come and go over a long session.
+	for id, ban := range s.bannedLocalMap {
+		if now.After(ban.until.Add(localPeerBanMax)) {
+			delete(s.bannedLocalMap, id)
+		}
 	}
 	return result
 }
@@ -305,6 +350,19 @@ func (s *store) Get(ctx context.Context, k cid.Cid) (blocks.Block, error) {
 	return blocks.NewBlockWithCid(data, k)
 }
 
+// getLocalThenNode is the read order of one block. The LAN step and the node
+// step are what they were before own devices existed; the devices over iroh
+// come in at two places only:
+//
+//   - a file that is backed up, or whose state is unknown: one LAN peer, then
+//     the node, and the devices only when the node cannot be reached. A "not
+//     found" from the node is final;
+//   - a file that is not backed up: one LAN peer, then the devices, then the
+//     node. The node stays last because the state can lag behind an upload
+//     that finished, and because a read may wait there for an upload another
+//     account is still running (IsWaitWhenAvailable).
+//
+// Without a connected device both orders are exactly LAN, then node.
 func (s *store) getLocalThenNode(ctx context.Context, spaceId string, k cid.Cid) ([]byte, error) {
 	data, err := s.getFromLocalPeers(ctx, spaceId, k)
 	if err == nil {
@@ -315,7 +373,26 @@ func (s *store) getLocalThenNode(ctx context.Context, spaceId string, k cid.Cid)
 	if !errors.Is(err, errNoLocalPeers) {
 		log.Debug("local peer block get failed, trying node", zap.String("cid", k.String()), zap.Error(err))
 	}
-	return s.getFromNodePeer(ctx, spaceId, k)
+	notBackedUp := BackupStateFromContext(ctx) == NotBackedUp
+	if notBackedUp {
+		if data, err = s.getFromDevices(ctx, spaceId, k); err == nil {
+			return data, nil
+		}
+		if !errors.Is(err, errNoDevices) {
+			log.Debug("device block get failed, trying node", zap.String("cid", k.String()), zap.Error(err))
+		}
+	}
+	data, nodeErr := s.getFromNodePeer(ctx, spaceId, k)
+	if nodeErr == nil || notBackedUp || ctx.Err() != nil || !isNodeUnreachable(nodeErr) {
+		return data, nodeErr
+	}
+	if data, err = s.getFromDevices(ctx, spaceId, k); err == nil {
+		return data, nil
+	}
+	if !errors.Is(err, errNoDevices) {
+		log.Debug("device block get failed after the node was unreachable", zap.String("cid", k.String()), zap.Error(err))
+	}
+	return nil, nodeErr
 }
 
 // getFromLocalPeers fetches a block from a local (LAN) peer. Only connecting
@@ -397,6 +474,15 @@ func (s *store) connectOneLocalPeer(ctx context.Context, id string) (peer.Peer, 
 			s.strikeLocalPeer(id, "dial", err)
 		}
 		return nil, nil, fmt.Errorf("dial local peer: %w", err)
+	}
+	if isOverIroh(p) {
+		// The peer store still lists the device as a LAN peer, and the
+		// connection the pool holds for it runs over iroh: its LAN connection
+		// is gone and it came back as an own device. It is no LAN peer for
+		// this read: the LAN step trusts what it gets and comes before the
+		// node, and a device over iroh is asked after the node and has its
+		// blocks checked (getFromDevices). No strike: the device is fine.
+		return nil, nil, fmt.Errorf("dial local peer: %w", errLocalPeerOverIroh)
 	}
 	conn, err := p.AcquireDrpcConn(connectCtx)
 	if err != nil {
@@ -572,7 +658,7 @@ func watchFetchProgress(ctx context.Context, conn drpc.Conn, cancel context.Canc
 func (s *store) getFromNodePeer(ctx context.Context, spaceId string, k cid.Cid) ([]byte, error) {
 	p, err := s.getNodePeer(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("get node peer: %w", err)
+		return nil, fmt.Errorf("get node peer: %w", nodeUnreachableError{err})
 	}
 	return s.getBlock(ctx, p, spaceId, k, IsWaitWhenAvailable(ctx))
 }

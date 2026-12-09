@@ -21,15 +21,20 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
+	"github.com/anyproto/any-sync/net/streampool"
+	"github.com/anyproto/any-sync/net/streampool/streamhandler"
 	"github.com/samber/lo"
 	"go.uber.org/atomic"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -59,6 +64,27 @@ type provider struct {
 	pool         pool.Pool
 	peerStore    peerstore.PeerStore
 	connectivity networkConnectivity
+	// devices is the own-device layer over iroh; nil when not registered
+	devices       deviceSource
+	headSyncStats *accountp2p.HeadSyncStats
+	// leases holds the asks of own devices for head updates (leases.go)
+	leases *deviceLeases
+	// ctx is the provider's lifetime: streams to devices are opened with
+	// it (leases.go). openStream opens one; openingStreams holds the
+	// devices a stream is being opened to.
+	ctx            context.Context
+	ctxCancel      context.CancelFunc
+	openStream     func(ctx context.Context, pool streampool.StreamPool, p peer.Peer) (streamDone <-chan struct{}, err error)
+	openingStreams map[string]struct{}
+	// streamWg holds the goroutines of the streams opened to devices
+	streamWg sync.WaitGroup
+	// leaseStreamOpenTimeout and deviceCallTimeout replace the defaults in
+	// tests; zero means the default
+	leaseStreamOpenTimeout time.Duration
+	deviceCallTimeout      time.Duration
+	// deviceRounds is where each space's rotation over the devices stands,
+	// kept across its managers (devices.go)
+	deviceRounds map[string]uint64
 
 	mu       sync.Mutex
 	managers map[*clientPeerManager]struct{}
@@ -112,6 +138,17 @@ func (p *provider) Init(a *app.App) (err error) {
 	p.pool = poolService
 	p.managers = make(map[*clientPeerManager]struct{})
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
+	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
+		p.devices = devices
+		p.leases = newDeviceLeases(DeviceLeaseExpiry)
+		p.ctx, p.ctxCancel = context.WithCancel(context.Background())
+		if handler, ok := a.Component(streamhandler.CName).(streamhandler.StreamHandler); ok {
+			p.openStream = openStreamWith(handler)
+		}
+		p.headSyncStats, _ = a.Component(accountp2p.HeadSyncStatsCName).(*accountp2p.HeadSyncStats)
+		p.peerStore.AddDeviceObserver(p.onDevicePeerUpdated)
+		devices.AddObserver(p)
+	}
 	// optional: absent in some test apps
 	if c := a.Component(DeviceNetworkStateCName); c != nil {
 		if nc, ok := c.(networkConnectivity); ok {
@@ -131,6 +168,18 @@ func (p *provider) Init(a *app.App) (err error) {
 
 func (p *provider) Name() (name string) {
 	return CName
+}
+
+func (p *provider) Run(context.Context) error { return nil }
+
+// Close ends the streams the provider opened to devices, and waits for the
+// goroutines that opened them.
+func (p *provider) Close(context.Context) error {
+	if p.ctxCancel != nil {
+		p.ctxCancel()
+	}
+	p.streamWg.Wait()
+	return nil
 }
 
 // onConnectivityChange kicks every space's responsible-peers rebuild so a
@@ -171,6 +220,28 @@ func (p *provider) onLocalPeerUpdated(_ string, before, after []string, removed 
 	}
 }
 
+// onDevicePeerUpdated signals a fetch to the managers of the spaces an own
+// device joined or left: its connection is served, or dropped, now instead of
+// at the next cadence tick.
+func (p *provider) onDevicePeerUpdated(_ string, before, after []string, _ bool) {
+	left, joined := lo.Difference(before, after)
+	if len(left)+len(joined) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for m := range p.managers {
+		if slices.Contains(joined, m.spaceId) || slices.Contains(left, m.spaceId) {
+			m.signalFetch()
+			if slices.Contains(joined, m.spaceId) {
+				// a device that holds the space is asked for its head
+				// updates now
+				m.wakeLeaseAsk()
+			}
+		}
+	}
+}
+
 func (p *provider) isOffline() bool {
 	if p.connectivity == nil {
 		return false
@@ -199,6 +270,8 @@ func (p *provider) NewPeerManager(ctx context.Context, spaceId string) (peermana
 		p:         p,
 		spaceId:   spaceId,
 		peerStore: p.peerStore,
+		// a pull of the space gets a manager of its own every time
+		deviceRound: p.deviceRoundOf(spaceId),
 	}
 	return pm, nil
 }

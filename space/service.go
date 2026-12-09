@@ -30,9 +30,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	gonet "net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/anyproto/any-sync/accountservice"
@@ -40,10 +43,15 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	anynet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/hashicorp/yamux"
 	"github.com/ipfs/go-cid"
+	"github.com/quic-go/quic-go"
 	"github.com/samber/lo"
+	goiroh "github.com/tmc/go-iroh/iroh"
 	"go.uber.org/zap"
+	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/core/domain"
@@ -73,8 +81,7 @@ const CName = "client.space"
 var log = logger.NewNamed(CName)
 
 var (
-	waitSpaceDelay        = 500 * time.Millisecond
-	loadTechSpaceDeadline = 15 * time.Second
+	waitSpaceDelay = 500 * time.Millisecond
 	// Tunables for client-driven lazy multi-space loading. Vars (not consts) so
 	// tests and benchmarks can override them.
 	preloadRemainingSpacesTimeout = 10 * time.Second
@@ -135,8 +142,11 @@ type AclJoiner interface {
 }
 
 type service struct {
-	techSpace           *clientspace.TechSpace
-	techSpaceReady      chan struct{}
+	techSpace      *clientspace.TechSpace
+	techSpaceReady chan struct{}
+	// startingTechSpace is the Tech Space of a start that waits for its
+	// account Object (StartingTechSpace)
+	startingTechSpace   atomic.Pointer[clientspace.TechSpace]
 	factory             spacefactory.SpaceFactory
 	spaceCore           spacecore.SpaceCoreService
 	aclJoiner           AclJoiner
@@ -174,7 +184,8 @@ type service struct {
 	repKey                 uint64
 	spaceLoaderListener    aclobjectmanager.SpaceLoaderListener
 	watcher                *spaceWatcher
-	recovery               recoveryObserver // optional; nil when the tracker is not registered
+	recovery               recoveryObserver     // optional; nil when the tracker is not registered
+	devices                accountReadyObserver // optional; the own-device layer over iroh
 
 	mu        sync.Mutex
 	ctx       context.Context // use ctx for the long operations within the lifecycle of the service, excluding Run
@@ -210,6 +221,16 @@ type openedObjectsProvider interface {
 // tracker lives above this package, so it is looked up by name. A drift test
 // keeps the two equal.
 const recoveryCName = "core.recovery"
+
+// accountReadyObserver is the part of the own-device layer (net/accountp2p)
+// this package needs: a device publishes itself to its siblings only once its
+// account is ready.
+type accountReadyObserver interface {
+	AccountReady()
+}
+
+// deviceLayerCName mirrors accountp2p.CName.
+const deviceLayerCName = "net.accountp2p"
 
 // recoveryObserver is the part of the recovery status tracker this package
 // feeds: which space is the account's (before the pull starts) and when the
@@ -280,6 +301,7 @@ func (s *service) Init(a *app.App) (err error) {
 	if c := a.Component(recoveryCName); c != nil {
 		s.recovery, _ = c.(recoveryObserver)
 	}
+	s.devices, _ = a.Component(deviceLayerCName).(accountReadyObserver)
 	if s.recovery != nil {
 		s.recovery.OnTechSpaceId(s.techSpaceId)
 	}
@@ -314,11 +336,174 @@ func (s *service) Run(ctx context.Context) (err error) {
 	return s.initAccount(ctx)
 }
 
+// accountCreationReason says why a start asks to create the account Object.
+type accountCreationReason int
+
+const (
+	// newAccountCreation: AccountCreate, or an AccountCreate this device did
+	// not finish.
+	newAccountCreation accountCreationReason = iota
+	// legacyTechSpaceCreation: an account from before the Tech Space, whose
+	// Tech Space this start is about to create.
+	legacyTechSpaceCreation
+)
+
+// mayCreateAccountObject is the one place that decides whether a start may
+// create the account Object or has to wait for the existing one.
+//
+// The account Object is never created for an account that exists. An empty
+// derived root is harmless, but what is written on top of it is a parallel
+// branch that can win over the real Object once the two meet. So an existing
+// account waits for its Object, from a node, a LAN peer or an own device,
+// for as long as it takes. No timeout, no answer of a device or a LAN peer
+// and no unreachable node ever leads to a creation.
+//
+// It may be created:
+//   - by AccountCreate;
+//   - by the device whose AccountCreate was interrupted before the Object
+//     existed: the marker in its repository says so, and no other device of
+//     the account has that marker;
+//   - with the Tech Space of an account from before the Tech Space, when a
+//     node responsible for the Tech Space answered that it does not exist,
+//     the personal space is on this device already, and this device has no
+//     Tech Space. Such an account cannot start offline or while its nodes
+//     are slow; that is the price of never guessing.
+//
+// An account that has a Tech Space and no account Object anywhere (last
+// opened before the account Object existed, September 2024) is not created
+// one: a node answers "the tree is missing" for a failed read of its storage
+// too, so no answer says that the Object exists nowhere. Its start waits
+// until it is cancelled.
+func (s *service) mayCreateAccountObject(ctx context.Context, reason accountCreationReason) (bool, error) {
+	if s.newAccount || s.config.AccountCreationInProgress(s.accountId()) {
+		return true, nil
+	}
+	switch reason {
+	case legacyTechSpaceCreation:
+		if !s.spaceCore.NodeAnsweredSpaceMissing(s.techSpaceId) {
+			return false, nil
+		}
+		techExists, err := s.spaceCore.StorageExistsLocally(ctx, s.techSpaceId)
+		if err != nil {
+			return false, fmt.Errorf("check tech space: %w", err)
+		}
+		if techExists {
+			return false, nil
+		}
+		// on disk, not through a Get that would pull it from whoever has it
+		personalExists, err := s.spaceCore.StorageExistsLocally(ctx, s.personalSpaceId)
+		if err != nil {
+			return false, fmt.Errorf("check personal space: %w", err)
+		}
+		return personalExists, nil
+	}
+	return false, nil
+}
+
+func (s *service) accountId() string {
+	return s.accountService.Account().SignKey.GetPublic().Account()
+}
+
+// techSpaceRetryMin / techSpaceRetryMax bound the pause between loads of the
+// Tech Space while only peers that are no nodes say they do not have it.
+var (
+	techSpaceRetryMin = 2 * time.Second
+	techSpaceRetryMax = 30 * time.Second
+)
+
+// loadExistingTechSpace loads the Tech Space of an existing account, and
+// waits for it for as long as it takes: until it is loaded or ctx is done.
+//
+//   - "The space is missing" ends the wait only when it leads to the legacy
+//     creation, which needs a node's answer: a device or a LAN peer that
+//     lacks the Tech Space says nothing about the account.
+//   - A pull that broke off (a closed stream, a reset, a timeout, no
+//     connection) is retried: the peer that dropped can be back a moment
+//     later, and failing the start would also remove the repository of a
+//     device that is being restored.
+//
+// Any other error fails the start.
+func (s *service) loadExistingTechSpace(ctx context.Context) error {
+	delay := techSpaceRetryMin
+	for {
+		err := s.loadTechSpace(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("wait for tech space: %w", errors.Join(context.Cause(ctx), err))
+		}
+		switch {
+		case errors.Is(err, spacesyncproto.ErrSpaceMissing):
+			create, decideErr := s.mayCreateAccountObject(ctx, legacyTechSpaceCreation)
+			if decideErr != nil {
+				return decideErr
+			}
+			if create {
+				return s.createTechSpaceForOldAccounts(ctx)
+			}
+			log.Info("tech space not found on the peers asked, retrying", zap.Duration("in", delay))
+		case isTransientPullError(err):
+			log.Info("tech space pull broke off, retrying", zap.Duration("in", delay), zap.Error(err))
+		default:
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("wait for tech space: %w", context.Cause(ctx))
+		case <-timer.C:
+		}
+		delay = min(2*delay, techSpaceRetryMax)
+	}
+}
+
+// isTransientPullError says whether a pull failed because the connection
+// did, as opposed to an answer of the peer or a local failure.
+func isTransientPullError(err error) bool {
+	for _, transient := range []error{
+		io.EOF,
+		io.ErrUnexpectedEOF,
+		gonet.ErrClosed,
+		context.DeadlineExceeded,
+		anynet.ErrUnableToConnect,
+		yamux.ErrConnectionReset,
+		yamux.ErrStreamClosed,
+		yamux.ErrSessionShutdown,
+		yamux.ErrConnectionWriteTimeout,
+		syscall.ECONNRESET,
+		syscall.ECONNREFUSED,
+		syscall.ECONNABORTED,
+		syscall.EPIPE,
+	} {
+		if errors.Is(err, transient) {
+			return true
+		}
+	}
+	if drpc.ClosedError.Has(err) {
+		return true
+	}
+	// a QUIC stream reset while the stream was set up, connection alive:
+	// quic-go's on a node or LAN connection, go-iroh's own on a device's
+	var quicReset *quic.StreamError
+	if errors.As(err, &quicReset) {
+		return true
+	}
+	if _, ok := goiroh.AsStreamError(err); ok {
+		return true
+	}
+	var netErr gonet.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// createTechSpaceForOldAccounts creates the Tech Space of an account from
+// before the Tech Space. The caller has asked mayCreateAccountObject.
 func (s *service) createTechSpaceForOldAccounts(ctx context.Context) (err error) {
-	// check if we have a personal space
+	// the personal space is on this device (mayCreateAccountObject): this
+	// loads it, it pulls nothing
 	_, err = s.spaceCore.Get(ctx, s.personalSpaceId)
 	if err != nil {
-		// then we don't have a personal space, so we have nothing, sorry, there is no point in creating tech space
 		return fmt.Errorf("init tech space: %w", err)
 	}
 	// this is an old account
@@ -341,40 +526,18 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 		return fmt.Errorf("init marketplace space: %w", err)
 	}
 	s.spaceLoaderListener.OnSpaceLoad(addr.AnytypeMarketplaceWorkspace)
-	timeoutCtx, cancel := context.WithTimeout(ctx, loadTechSpaceDeadline)
-	err = s.loadTechSpace(timeoutCtx)
-	cancel()
-	// this crazy logic is needed if the person is restoring the old account locally with no connection and no tech space
-	// nolint:nestif
-	if errors.Is(err, context.DeadlineExceeded) {
-		var personalExists bool
-		// checking if personal space exists locally
-		personalExists, err = s.spaceCore.StorageExistsLocally(ctx, s.personalSpaceId)
-		if err != nil {
-			return fmt.Errorf("check personal space: %w", err)
-		}
-		// ok no space locally, then we have to get a reply from server to know if we have a tech space
-		if !personalExists {
-			// trying again to load space with normal ctx
-			err = s.loadTechSpace(ctx)
-		} else {
-			// personal exists, then we have to create tech space
-			err = s.createTechSpaceForOldAccounts(ctx)
-			if err != nil {
-				return fmt.Errorf("create tech space for old accounts: %w", err)
-			}
-		}
-	}
-	if err != nil && !errors.Is(err, spacesyncproto.ErrSpaceMissing) {
+	resume, err := s.mayCreateAccountObject(ctx, newAccountCreation)
+	if err != nil {
 		return fmt.Errorf("init tech space: %w", err)
 	}
-	// nolint:nestif
-	if errors.Is(err, spacesyncproto.ErrSpaceMissing) {
-		// no tech space on nodes, this is our only chance
-		err = s.createTechSpaceForOldAccounts(ctx)
-		if err != nil {
-			return fmt.Errorf("create tech space for old accounts: %w", err)
+	if resume {
+		// an AccountCreate on this device stopped before the account Object
+		// existed: finish it here, where it began
+		if err = s.createAccountTechSpace(ctx); err != nil {
+			return fmt.Errorf("resume account creation: %w", err)
 		}
+	} else if err = s.loadExistingTechSpace(ctx); err != nil {
+		return fmt.Errorf("init tech space: %w", err)
 	}
 	s.lazyMode = s.computeLazyMode(ctx, s.techSpace)
 	err = s.watcher.Run()
@@ -401,12 +564,28 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 	return nil
 }
 
+// createAccountTechSpace creates the Tech Space and the account Object of a
+// new account. The marker is written before anything exists and removed once
+// the account Object does: a start that finds it finishes the creation.
+func (s *service) createAccountTechSpace(ctx context.Context) error {
+	if err := s.config.SetAccountCreationInProgress(s.accountId(), true); err != nil {
+		return fmt.Errorf("mark account creation: %w", err)
+	}
+	if err := s.createTechSpace(ctx); err != nil {
+		return err
+	}
+	if err := s.config.SetAccountCreationInProgress(s.accountId(), false); err != nil {
+		return fmt.Errorf("clear account creation mark: %w", err)
+	}
+	return nil
+}
+
 func (s *service) createAccount(ctx context.Context) (err error) {
 	err = s.initMarketplaceSpace(ctx)
 	if err != nil {
 		return fmt.Errorf("init marketplace space: %w", err)
 	}
-	err = s.createTechSpace(ctx)
+	err = s.createAccountTechSpace(ctx)
 	if err != nil {
 		return fmt.Errorf("init tech space: %w", err)
 	}
@@ -1026,8 +1205,21 @@ func (s *service) getTechSpace(ctx context.Context) (*clientspace.TechSpace, err
 	select {
 	case <-s.techSpaceReady:
 		return s.techSpace, nil
+	default:
+	}
+	var closed <-chan struct{}
+	if s.ctx != nil {
+		closed = s.ctx.Done()
+	}
+	select {
+	case <-s.techSpaceReady:
+		return s.techSpace, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-closed:
+		// a start that was cancelled never opens techSpaceReady: a sync
+		// worker that asks without a deadline must not wait for it forever
+		return nil, ErrSpaceIsClosing
 	}
 }
 

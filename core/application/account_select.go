@@ -78,6 +78,11 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		// objectCache := app.MustComponent[objectcache.Cache](s.app)
 		// objectCache.CloseBlocks()
 
+		// the running account takes a new global P2P preference at runtime
+		if err := s.applyGlobalP2PPreference(req.GlobalP2P); err != nil {
+			return nil, err
+		}
+
 		acc := &model.Account{Id: req.Id}
 		var err error
 		acc.Info, err = app.MustComponent[account.Service](s.app).GetInfo(ctx)
@@ -96,7 +101,7 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 	metrics.Service.SetWorkingDir(rootPath, req.Id)
 
 	return s.start(ctx, req.Id, rootPath, req.DisableLocalNetworkSync, req.JsonApiListenAddr,
-		req.PreferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, req.FulltextPrimaryLanguage, req.JoinStreamURL, req.EnableMembershipV2, req.PreferredSpaceId)
+		req.PreferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, req.FulltextPrimaryLanguage, req.JoinStreamURL, req.EnableMembershipV2, req.PreferredSpaceId, req.GlobalP2P)
 }
 
 func (s *Service) start(
@@ -112,6 +117,7 @@ func (s *Service) start(
 	joinStreamUrl string,
 	enableMembershipV2 bool,
 	preferredSpaceId string,
+	globalP2P pb.RpcAccountGlobalP2PPreference,
 ) (acc *model.Account, err error) {
 	ctx, task := trace2.NewTask(ctx, "application.start")
 	defer task.End()
@@ -166,6 +172,7 @@ func (s *Service) start(
 		cfg.EnableMembershipV2 = true
 	}
 	cfg.PreferredSpaceId = preferredSpaceId
+	cfg.RequestedGlobalP2P = globalP2P
 	if networkMode > 0 {
 		cfg.NetworkMode = networkMode
 		cfg.NetworkCustomConfigFilePath = networkConfigFilePath

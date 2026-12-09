@@ -138,6 +138,10 @@ func newNetworkStateFixture(t *testing.T) *networkStateFixture {
 // default the monitor and the recovery worker are not started at all
 // (manualDrive): tests call sample/drain explicitly.
 func newNetworkStateFixtureOpts(t *testing.T, opts fixtureOpts) *networkStateFixture {
+	// a fixture is the first app of its process: no network type is carried
+	// over from the tests before it
+	carried := lastReportedNetworkType.Swap(0)
+	t.Cleanup(func() { lastReportedNetworkType.Store(carried) })
 	ctrl := gomock.NewController(t)
 	fx := &networkStateFixture{
 		t:             t,
@@ -1877,7 +1881,10 @@ func TestNetworkState_IsOffline(t *testing.T) {
 
 func TestNetworkState_GetNetworkState(t *testing.T) {
 	t.Run("get default network state", func(t *testing.T) {
-		// given
+		// given: a process in which the client reported nothing yet
+		before := lastReportedNetworkType.Load()
+		lastReportedNetworkType.Store(0)
+		t.Cleanup(func() { lastReportedNetworkType.Store(before) })
 		state := New()
 
 		// when

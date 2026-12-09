@@ -168,13 +168,30 @@ func (s *service) setDownloadState(enabled bool, wifiOnly bool, sizeLimitMb int6
 	oldLimit := s.sizeLimitMb
 	s.sizeLimitMb = sizeLimitMb
 
-	sizeLimitBytes := sizeLimitMb * 1024 * 1024
+	var networkState model.DeviceNetworkType
+	if s.networkState != nil {
+		networkState = s.networkState.GetNetworkState()
+	}
+	s.applyDownloadStateLocked(s.allowedOnLocked(networkState), oldLimit != sizeLimitMb)
+}
 
-	if enabled {
+// allowedOnLocked says whether the downloader runs on the given network:
+// the setting is on, and the network is Wi-Fi when the setting asks for it.
+func (s *service) allowedOnLocked(networkState model.DeviceNetworkType) bool {
+	return s.isEnabled && (!s.wifiOnly || networkState == model.DeviceNetworkType_WIFI)
+}
+
+// applyDownloadStateLocked starts or stops the downloader. The settings
+// (isEnabled, wifiOnly) are not touched: a downloader stopped because the
+// device left Wi-Fi starts again when it is back.
+func (s *service) applyDownloadStateLocked(run, limitChanged bool) {
+	sizeLimitBytes := s.sizeLimitMb * 1024 * 1024
+
+	if run {
 		if s.downloader == nil {
 			s.downloader = s.newDownloader(sizeLimitBytes)
 			s.downloader.start()
-		} else if oldLimit != sizeLimitMb {
+		} else if limitChanged {
 			// Size limit changed: restart downloader to update subscription filters
 			s.downloader.stop()
 			s.downloader = s.newDownloader(sizeLimitBytes)
@@ -251,22 +268,15 @@ func (s *service) CancelFileCaching(fileId domain.FileId) {
 
 func (s *service) networkStateChanged(networkState model.DeviceNetworkType) {
 	s.lock.Lock()
-	isEnabled := s.isEnabled
-	wifiOnly := s.wifiOnly
-	sizeLimitMb := s.sizeLimitMb
-	s.lock.Unlock()
-
-	if isEnabled {
-		if wifiOnly {
-			if networkState == model.DeviceNetworkType_WIFI {
-				s.setDownloadState(true, wifiOnly, sizeLimitMb)
-			} else {
-				s.setDownloadState(false, wifiOnly, sizeLimitMb)
-			}
-		} else {
-			s.setDownloadState(true, wifiOnly, sizeLimitMb)
-		}
+	defer s.lock.Unlock()
+	// The hooks of two reports that overlap can run in either order. What
+	// decides is the network the device is on now, not the one this call
+	// was made for: an older Wi-Fi report must not start the downloads
+	// after a newer one said cellular.
+	if s.networkState != nil {
+		networkState = s.networkState.GetNetworkState()
 	}
+	s.applyDownloadStateLocked(s.allowedOnLocked(networkState), false)
 }
 
 func (s *service) DownloadToLocalStore(ctx context.Context, spaceId string, fileCid domain.FileId, blocksLimit int) error {

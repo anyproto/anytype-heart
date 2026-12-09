@@ -15,8 +15,10 @@ import (
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/clientspaceproto"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/transport"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 )
 
@@ -69,6 +71,9 @@ func (s *service) PeerDiscovered(ctx context.Context, discovered localdiscovery.
 	}
 	s.installLocalAddrs(discovered.PeerId)
 	s.localAddrsMu.Unlock()
+	// the LAN list is dialed from here on, also for an own device that has
+	// an iroh ticket
+	s.setLANActive(discovered.PeerId, true)
 	s.rememberOwn(own)
 	// every discovery exchanges, as on develop. A cable answers again every
 	// two to three minutes, so a cable peer is exchanged with at that pace,
@@ -76,9 +81,52 @@ func (s *service) PeerDiscovered(ctx context.Context, discovered localdiscovery.
 	// expired, our address on the cable again
 	shared, proof, err := s.exchangeFn(ctx, discovered.PeerId, &own)
 	if err != nil {
+		if !slices.Contains(s.peerStore.AllLocalPeers(), discovered.PeerId) {
+			// never reached over the LAN: the list must not pin an own
+			// device to it and keep its ticket from being dialed
+			s.setLANActive(discovered.PeerId, false)
+		}
 		return
 	}
 	s.publishLocalPeer(discovered.PeerId, shared, proof, directionOutbound)
+}
+
+// setLANActive tells the address book whether the peer is present on the LAN.
+func (s *service) setLANActive(peerId string, active bool) {
+	if s.addrBook != nil {
+		s.addrBook.SetLANActive(peerId, active)
+	}
+}
+
+// lanPeer returns a connection to a LAN peer for an exchange. An own device
+// may still be connected over iroh when it shows up on the LAN, and the pool
+// would hand that connection out: the exchange would then succeed without
+// proving anything about the LAN. So the LAN is dialed directly, and only a
+// connection that came up replaces the iroh one (the pool keeps one per
+// peer and closes the old one). A LAN that discovers but cannot connect never
+// costs a working iroh connection.
+func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error) {
+	pooled, err := s.poolManager.UnaryPeerPool().Get(ctx, peerId)
+	if err != nil {
+		return nil, fmt.Errorf("get peer: %w", err)
+	}
+	if !accountp2p.IsIroh(pooled) {
+		return pooled, nil
+	}
+	// no global-dial flag: only the LAN list is tried
+	lan, err := s.peerService.Dial(ctx, peerId)
+	if err != nil {
+		return nil, fmt.Errorf("dial lan peer: %w", err)
+	}
+	if err = s.poolManager.UnaryPeerPool().AddPeer(ctx, lan); err != nil {
+		_ = lan.Close()
+		// The dial reported the connection. The pool never had it, so
+		// nothing else reports its close, and it would be counted as open
+		// for good.
+		s.peerEvents.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: peerId})
+		return nil, fmt.Errorf("pool lan peer: %w", err)
+	}
+	return lan, nil
 }
 
 // exchangeOutbound is the outbound handshake with one LAN peer: the v2 token
@@ -89,9 +137,9 @@ func (s *service) PeerDiscovered(ctx context.Context, discovered localdiscovery.
 // two cannot drift. proof is true for a v2 result: its tokens are keyed
 // proofs, while v1 is a plaintext list that proves nothing.
 func (s *service) exchangeOutbound(ctx context.Context, peerId string, own *localdiscovery.OwnAddresses) (shared []string, proof bool, err error) {
-	unaryPeer, err := s.poolManager.UnaryPeerPool().Get(ctx, peerId)
+	unaryPeer, err := s.lanPeer(ctx, peerId)
 	if err != nil {
-		return nil, false, fmt.Errorf("get peer: %w", err)
+		return nil, false, err
 	}
 	allIds, err := s.exchangeRequestIds()
 	if err != nil {
@@ -143,6 +191,10 @@ func (s *service) spaceExchangeV2(ctx context.Context, unaryPeer peer.Peer, peer
 	if err != nil {
 		return nil, fmt.Errorf("space exchange v2: %w", err)
 	}
+	// a reply cannot prove more spaces than were asked about
+	if len(resp.SpaceTokens) > len(tokens) {
+		return nil, fmt.Errorf("space exchange v2: %d proofs for %d tokens", len(resp.SpaceTokens), len(tokens))
+	}
 	return matchProofs(allIds, keys, resp.SpaceTokens, nonce, selfPeerId, peerId), nil
 }
 
@@ -162,7 +214,8 @@ func (s *service) spaceExchangeV1(ctx context.Context, unaryPeer peer.Peer, allI
 	if err != nil {
 		return nil, fmt.Errorf("space exchange: %w", err)
 	}
-	return resp.SpaceIds, nil
+	// validate space ids: the list is the peer's
+	return validSpaceIds(resp.SpaceIds), nil
 }
 
 // localServerOf describes this device's listening endpoint to a LAN peer
@@ -208,6 +261,11 @@ func (s *service) setLocalPeerAddrs(peerId string, hostPorts []string) {
 	s.peerIPs[peerId] = ips
 	s.ownMu.Unlock()
 	// addSchema pins the transport for local peers (yamux); see its comment
+	if s.addrBook != nil {
+		// the book decides between this list and an own device's ticket
+		s.addrBook.SetLAN(peerId, s.addSchema(hostPorts))
+		return
+	}
 	s.peerService.SetPeerAddrs(peerId, s.addSchema(hostPorts))
 }
 

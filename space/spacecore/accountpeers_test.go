@@ -38,6 +38,15 @@ func newAccountPeersService(t *testing.T, known []string, onDisk []string) (*ser
 	s.peerStore = peerstore.New()
 	s.accountPeers = newAccountPeers()
 	s.knownSpaces = views
+	// Whatever the service starts in the background (the probes of a
+	// device) ends with the test and is waited for: registered first, this
+	// runs after the test's own cleanups have released what they hold.
+	ctx, cancel := context.WithCancel(context.Background())
+	s.componentCtx = ctx
+	t.Cleanup(func() {
+		cancel()
+		s.accountPeers.probeWg.Wait()
+	})
 	s.peerStore.AddObserver(func(peerId string, _, after []string, removed bool) {
 		if removed {
 			s.forgetLocalPeer(peerId)

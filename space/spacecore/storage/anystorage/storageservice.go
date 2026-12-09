@@ -188,7 +188,18 @@ func (s *storageService) Run(ctx context.Context) (err error) {
 	return nil
 }
 
+// checkSpaceId validates a space id before it is used as a directory name.
+func checkSpaceId(id string) error {
+	if !spacedomain.ValidSpaceId(id) {
+		return fmt.Errorf("space storage: %w", spacedomain.ErrInvalidSpaceId)
+	}
+	return nil
+}
+
 func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB, err error) {
+	if err = checkSpaceId(id); err != nil {
+		return nil, err
+	}
 	dbPath := path.Join(s.rootPath, id, "store.db")
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -259,6 +270,9 @@ func provenUnusable(ctx context.Context, err error, dbPath string) (reason strin
 }
 
 func (s *storageService) createDb(ctx context.Context, id string) (db anystore.DB, err error) {
+	if err = checkSpaceId(id); err != nil {
+		return nil, err
+	}
 	dirPath := path.Join(s.rootPath, id)
 	err = os.MkdirAll(dirPath, 0755)
 	if err != nil {
@@ -401,6 +415,9 @@ func (s *storageService) Name() (name string) {
 }
 
 func (s *storageService) WaitSpaceStorage(ctx context.Context, id string) (spacestorage.SpaceStorage, error) {
+	if err := checkSpaceId(id); err != nil {
+		return nil, err
+	}
 	unlock, err := s.lockSpace(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("lock space: %w", err)
@@ -465,7 +482,7 @@ func (s *storageService) handleStorageBuildError(id string, db anystore.DB, err 
 }
 
 func (s *storageService) SpaceExists(id string) bool {
-	if id == "" {
+	if !spacedomain.ValidSpaceId(id) {
 		return false
 	}
 	dbPath := path.Join(s.rootPath, id)
@@ -475,7 +492,33 @@ func (s *storageService) SpaceExists(id string) bool {
 	return true
 }
 
+// ErrUnexpectedSpaceId: a storage was about to be created for another space
+// than the one that was asked for.
+var ErrUnexpectedSpaceId = errors.New("space payload is for another space")
+
+type ctxExpectedSpaceIdKey struct{}
+
+// CtxWithExpectedSpaceId names the space a load is for. A storage created
+// under ctx must be that space's. A pull validates the header, the ACL and
+// the settings of the answer against each other, and never against the id
+// that was asked for: without this, a peer asked for one space could have
+// another one installed, the Tech Space included.
+func CtxWithExpectedSpaceId(ctx context.Context, spaceId string) context.Context {
+	return context.WithValue(ctx, ctxExpectedSpaceIdKey{}, spaceId)
+}
+
 func (s *storageService) CreateSpaceStorage(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) (spacestorage.SpaceStorage, error) {
+	if payload.SpaceHeaderWithId == nil {
+		return nil, fmt.Errorf("create space storage: %w", spacestorage.ErrIncorrectSpaceHeader)
+	}
+	if err := checkSpaceId(payload.SpaceHeaderWithId.Id); err != nil {
+		return nil, err
+	}
+	// before anything is created or locked; whenever a load named its space,
+	// also with an empty id
+	if want, ok := ctx.Value(ctxExpectedSpaceIdKey{}).(string); ok && payload.SpaceHeaderWithId.Id != want {
+		return nil, fmt.Errorf("create space storage: asked for %s, got %s: %w", want, payload.SpaceHeaderWithId.Id, ErrUnexpectedSpaceId)
+	}
 	if err := validateSpaceType(payload.SpaceHeaderWithId); err != nil {
 		return nil, err
 	}
@@ -509,6 +552,9 @@ func (s *storageService) CreateSpaceStorage(ctx context.Context, payload spacest
 }
 
 func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
+	if err := checkSpaceId(spaceId); err != nil {
+		return err
+	}
 	unlock, err := s.lockSpace(ctx, spaceId)
 	if err != nil {
 		return fmt.Errorf("lock space: %w", err)
@@ -571,6 +617,9 @@ func validateSpaceType(headerWithId *spacesyncproto.RawSpaceHeaderWithId) error 
 
 // backupCorruptedSpace renames the corrupted space folder to {spaceId}_backup_{timestamp}
 func (s *storageService) backupCorruptedSpace(spaceId string) (string, error) {
+	if err := checkSpaceId(spaceId); err != nil {
+		return "", err
+	}
 	srcPath := filepath.Join(s.rootPath, spaceId)
 	timestamp := time.Now().Unix()
 	backupPath := filepath.Join(s.rootPath, fmt.Sprintf("%s%s%d", spaceId, backupSuffix, timestamp))

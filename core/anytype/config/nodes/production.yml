@@ -208,3 +208,13 @@ nodes:
       - quic://prod-any-sync-nsnode2.anyclub.org:5430
     types:
       - namingNode
+# Account-device P2P relays from any@8c3c47ac.
+p2p:
+  global:
+    enabled: true
+    relayUrls:
+      - https://relay-fr-1.anytype.io
+      - https://relay-de-1.anytype.io
+    pkarrRelayUrls:
+      - https://pkarr-fr-1.anytype.io
+      - https://pkarr-de-1.anytype.io

@@ -57,6 +57,7 @@ service ClientCommands {
     rpc AccountRevertDeletion (anytype.Rpc.Account.RevertDeletion.Request) returns (anytype.Rpc.Account.RevertDeletion.Response);
     rpc AccountSelect (anytype.Rpc.Account.Select.Request) returns (anytype.Rpc.Account.Select.Response);
     rpc AccountEnableLocalNetworkSync (anytype.Rpc.Account.EnableLocalNetworkSync.Request) returns (anytype.Rpc.Account.EnableLocalNetworkSync.Response);
+    rpc AccountGlobalP2PSet (anytype.Rpc.Account.GlobalP2PSet.Request) returns (anytype.Rpc.Account.GlobalP2PSet.Response);
     rpc AccountChangeJsonApiAddr (anytype.Rpc.Account.ChangeJsonApiAddr.Request) returns (anytype.Rpc.Account.ChangeJsonApiAddr.Response);
 
     rpc AccountStop (anytype.Rpc.Account.Stop.Request) returns (anytype.Rpc.Account.Stop.Response);

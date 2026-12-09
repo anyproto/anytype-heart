@@ -18,6 +18,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/files/fileobject/fileblocks"
 	"github.com/anyproto/anytype-heart/core/files/fileobject/filemodels"
 	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
+	"github.com/anyproto/anytype-heart/core/syncstatus/filesyncstatus"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
@@ -237,11 +238,16 @@ func (ind *indexer) indexFile(ctx context.Context, id domain.FullID, fileId doma
 	err = space.Do(id.ObjectID, func(sb smartblock.SmartBlock) error {
 		st := sb.NewState()
 		st.SetChangeType(domain.ChangeTypeIndexing)
-		infos, err := ind.fileService.GetFileVariants(ctx, fileId, st.GetFileInfo().EncryptionKeys)
+		// with the object's backup status, as every read that knows the
+		// object: a file that is not backed up is read from an own device
+		variantsCtx := files.ContextWithBackupStatus(ctx, filesyncstatus.Status(st.Details().GetInt64(bundle.RelationKeyFileBackupStatus)))
+		infos, err := ind.fileService.GetFileVariants(variantsCtx, fileId, st.GetFileInfo().EncryptionKeys)
 		if err != nil {
 			log.With("spaceId", id.SpaceID, "id", id.ObjectID).Errorf("indexFile: get file variants: %v", err)
 		} else {
-			err = ind.injectMetadataToState(ctx, st, infos, fileId, id)
+			// the metadata (audio tags, image EXIF) is read from the file's
+			// blocks too, with the same status
+			err = ind.injectMetadataToState(variantsCtx, st, infos, fileId, id)
 			if err != nil {
 				return fmt.Errorf("inject metadata to state: %w", err)
 			}

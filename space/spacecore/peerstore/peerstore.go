@@ -35,12 +35,25 @@ type PeerStore interface {
 	UpdateLocalPeer(peerId string, spaceIds []string)
 	RemoveLocalPeer(peerId string)
 	AddObserver(observer Observer)
+
+	// Device peers are this account's own devices connected over iroh. They
+	// are a list of their own: a LAN peer always takes part in sync, a
+	// device peer only while no node connection is up. The spaces are routing
+	// hints (whom to ask), never a permission.
+	DevicePeerIds(spaceId string) []string
+	AllDevicePeers() []string
+	UpdateDevicePeer(peerId string, spaceIds []string)
+	RemoveDevicePeer(peerId string)
+	// AddDeviceObserver registers an observer of the device list; it is
+	// called as Observer is, without the store's lock held.
+	AddDeviceObserver(observer Observer)
 }
 
 func New() PeerStore {
 	return &peerStore{
 		localPeerIdsBySpace:  map[string][]string{},
 		spacesByLocalPeerIds: map[string][]string{},
+		spacesByDevicePeer:   map[string][]string{},
 		Mutex:                sync.Mutex{},
 	}
 }
@@ -54,6 +67,9 @@ type peerStore struct {
 	localPeerIdsBySpace  map[string][]string
 	spacesByLocalPeerIds map[string][]string
 	observers            []Observer
+	// spacesByDevicePeer holds the sorted space list of each device peer
+	spacesByDevicePeer map[string][]string
+	deviceObservers    []Observer
 	sync.Mutex
 }
 
@@ -188,4 +204,68 @@ func (p *peerStore) ResponsibleNodeIds(spaceId string) (ids []string) {
 
 func (p *peerStore) ResponsibleFilePeers() (ids []string) {
 	return p.nodeConf.FilePeers()
+}
+
+func (p *peerStore) AddDeviceObserver(observer Observer) {
+	p.Lock()
+	defer p.Unlock()
+	p.deviceObservers = append(p.deviceObservers, observer)
+}
+
+func (p *peerStore) UpdateDevicePeer(peerId string, spaceIds []string) {
+	spaceIds = slices.Clone(spaceIds)
+	slices.Sort(spaceIds)
+	p.Lock()
+	before, known := p.spacesByDevicePeer[peerId]
+	if known && slices.Equal(before, spaceIds) {
+		p.Unlock()
+		return
+	}
+	p.spacesByDevicePeer[peerId] = spaceIds
+	observers := p.deviceObservers
+	p.Unlock()
+	for _, ob := range observers {
+		ob(peerId, before, spaceIds, false)
+	}
+}
+
+func (p *peerStore) RemoveDevicePeer(peerId string) {
+	p.Lock()
+	before, known := p.spacesByDevicePeer[peerId]
+	if !known {
+		p.Unlock()
+		return
+	}
+	delete(p.spacesByDevicePeer, peerId)
+	observers := p.deviceObservers
+	p.Unlock()
+	for _, ob := range observers {
+		ob(peerId, before, nil, true)
+	}
+}
+
+// DevicePeerIds lists the device peers hinted for the space, sorted. An
+// account has a handful of devices, so the scan is cheaper than an index.
+func (p *peerStore) DevicePeerIds(spaceId string) []string {
+	p.Lock()
+	defer p.Unlock()
+	var ids []string
+	for peerId, spaceIds := range p.spacesByDevicePeer {
+		if _, found := slices.BinarySearch(spaceIds, spaceId); found {
+			ids = append(ids, peerId)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (p *peerStore) AllDevicePeers() []string {
+	p.Lock()
+	defer p.Unlock()
+	ids := make([]string, 0, len(p.spacesByDevicePeer))
+	for peerId := range p.spacesByDevicePeer {
+		ids = append(ids, peerId)
+	}
+	slices.Sort(ids)
+	return ids
 }

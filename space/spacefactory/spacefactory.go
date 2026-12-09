@@ -32,7 +32,11 @@ import (
 
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
+	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/core/block/object/objectcache"
 	"github.com/anyproto/anytype-heart/space/clientspace"
@@ -49,6 +53,8 @@ import (
 	"github.com/anyproto/anytype-heart/space/spaceinfo"
 	"github.com/anyproto/anytype-heart/space/techspace"
 )
+
+var log = logger.NewNamed("client.space.factory")
 
 type SpaceFactory interface {
 	app.Component
@@ -159,14 +165,81 @@ func (s *spaceFactory) CreateAndSetTechSpace(ctx context.Context) (*clientspace.
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
 
+	// the caller decided that this start may create the account Object (see
+	// space.service.mayCreateAccountObject)
+	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, techspace.AccountObjectStart{Create: true}); err != nil {
+		return nil, err
+	}
+	s.setTechSpace(ts)
+	return ts, nil
+}
+
+// runTechSpace runs a tech space that is not registered anywhere yet. When
+// the run fails or is cancelled, the tech space is closed and dropped: a
+// failed start leaves none behind, and the next attempt builds a new one.
+func (s *spaceFactory) runTechSpace(ctx context.Context, ts techspace.TechSpace, techCoreSpace commonspace.Space, cache objectcache.Cache, start techspace.AccountObjectStart) error {
+	if err := ts.Run(ctx, techCoreSpace, cache, start); err != nil {
+		s.dropTechSpace(ts, cache)
+		return fmt.Errorf("run tech space: %w", err)
+	}
+	return nil
+}
+
+// dropTechSpace closes what a tech space that never ran to the end holds:
+// the inner tech space and the object cache built for it, whose collector
+// would otherwise run for the rest of the session. The common space is not
+// closed: it belongs to the space core, and the next attempt uses it again.
+func (s *spaceFactory) dropTechSpace(ts techspace.TechSpace, cache objectcache.Cache) {
+	if err := ts.Close(context.Background()); err != nil {
+		log.Error("close tech space after a failed run", zap.Error(err))
+	}
+	if cache != nil {
+		if err := cache.Close(context.Background()); err != nil {
+			log.Error("close object cache after a failed run", zap.Error(err))
+		}
+	}
+}
+
+// accountObjectPeerSource is the part of the space core that lists the peers
+// to ask for the account Object.
+type accountObjectPeerSource interface {
+	AccountObjectPeers(spaceId string) []string
+	AccountObjectPeer(ctx context.Context, peerId string) (peer.Peer, error)
+}
+
+// startingTechSpaces is the part of the space service that lets tree sync
+// reach the Tech Space of a start that still waits for its account Object.
+type startingTechSpaces interface {
+	SetStartingTechSpace(ts *clientspace.TechSpace)
+}
+
+// spaceServiceCName mirrors space.CName: the space service imports this
+// package.
+const spaceServiceCName = "client.space"
+
+// announceStarting tells the space service which Tech Space is being
+// started, or that none is (nil).
+func (s *spaceFactory) announceStarting(ts *clientspace.TechSpace) {
+	if starting, ok := s.app.Component(spaceServiceCName).(startingTechSpaces); ok {
+		starting.SetStartingTechSpace(ts)
+	}
+}
+
+// waitForAccountObject is how the start of an existing account treats the
+// account Object: it waits and asks every peer, and never creates it.
+func (s *spaceFactory) waitForAccountObject(spaceId string) techspace.AccountObjectStart {
+	start := techspace.AccountObjectStart{}
+	if source, ok := s.spaceCore.(accountObjectPeerSource); ok {
+		start.Peers = func() []string { return source.AccountObjectPeers(spaceId) }
+		start.Peer = source.AccountObjectPeer
+	}
+	return start
+}
+
+func (s *spaceFactory) setTechSpace(ts *clientspace.TechSpace) {
 	s.techSpace = ts
 	s.app = s.app.ChildApp()
 	s.app.Register(s.techSpace)
-	err = ts.Run(techCoreSpace, ts.Cache, true)
-	if err != nil {
-		return nil, fmt.Errorf("run tech space: %w", err)
-	}
-	return ts, nil
 }
 
 func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.TechSpace, error) {
@@ -194,17 +267,24 @@ func (s *spaceFactory) LoadAndSetTechSpace(ctx context.Context) (*clientspace.Te
 	if err != nil {
 		return nil, fmt.Errorf("build tech space: %w", err)
 	}
-	s.techSpace = ts
-	s.app = s.app.ChildApp()
-	s.app.Register(s.techSpace)
-	err = ts.Run(techCoreSpace, ts.Cache, false)
-	if err != nil {
-		return nil, fmt.Errorf("run tech space: %w", err)
+	// an existing account: wait for its account Object, never create it.
+	// While it waits, tree sync has to reach this tech space to apply the
+	// Object's changes. It is announced by the run itself, once it holds
+	// its space and its cache; the space service drops the announcement
+	// when the account is ready
+	start := s.waitForAccountObject(id)
+	start.OnWaiting = func() { s.announceStarting(ts) }
+	if err = s.runTechSpace(ctx, techSpace, techCoreSpace, ts.Cache, start); err != nil {
+		s.announceStarting(nil)
+		return nil, err
 	}
 	err = s.indexer.ReindexSpace(ts)
 	if err != nil {
+		s.announceStarting(nil)
+		s.dropTechSpace(techSpace, ts.Cache)
 		return nil, fmt.Errorf("reindex tech space: %w", err)
 	}
+	s.setTechSpace(ts)
 	return ts, nil
 }
 

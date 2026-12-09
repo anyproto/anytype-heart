@@ -27,6 +27,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/wallet/mock_wallet"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/tests/testutil"
 )
 
@@ -45,6 +46,26 @@ type serviceFixture struct {
 	*service
 	subscribeCh chan subscription.SubscribeRequest
 	config      *config.Config
+	network     *reportedNetwork
+}
+
+// reportedNetwork is what the network state component reports: Wi-Fi until
+// a test says otherwise, which is also its value before the first report.
+type reportedNetwork struct {
+	mu    sync.Mutex
+	state model.DeviceNetworkType
+}
+
+func (n *reportedNetwork) get() model.DeviceNetworkType {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.state
+}
+
+func (n *reportedNetwork) set(state model.DeviceNetworkType) {
+	n.mu.Lock()
+	n.state = state
+	n.mu.Unlock()
 }
 
 func newServiceFixture(t *testing.T) *serviceFixture {
@@ -53,6 +74,8 @@ func newServiceFixture(t *testing.T) *serviceFixture {
 	objectGetter := mock_cache.NewMockObjectGetterComponent(t)
 	networkState := mock_device.NewMockNetworkState(t)
 	networkState.EXPECT().RegisterHook(mock.Anything).Return().Maybe()
+	network := &reportedNetwork{}
+	networkState.EXPECT().GetNetworkState().RunAndReturn(network.get).Maybe()
 
 	cfg := config.New(config.DisableFileConfig(true))
 	cfg.PeferYamuxTransport = true
@@ -93,6 +116,7 @@ func newServiceFixture(t *testing.T) *serviceFixture {
 		service:     s.(*service),
 		subscribeCh: subscribeCh,
 		config:      cfg,
+		network:     network,
 	}
 }
 
@@ -301,4 +325,29 @@ func TestSubscriptionReloadOnLimitChange(t *testing.T) {
 		_, ok = findSizeFilter(req.Filters)
 		assert.False(t, ok, "expected no SizeInBytes filter after switching to unlimited")
 	})
+}
+
+func TestStaleNetworkReportDoesNotStartWifiOnlyDownloads(t *testing.T) {
+	// given: Wi-Fi-only downloads; the device is on cellular
+	fx := newServiceFixture(t)
+	fx.network.set(model.DeviceNetworkType_CELLULAR)
+	fx.setDownloadState(true, true, 10)
+	running := func() bool {
+		fx.lock.Lock()
+		defer fx.lock.Unlock()
+		return fx.downloader != nil
+	}
+	require.False(t, running())
+
+	// when: the hook of an older Wi-Fi report runs after the cellular one
+	fx.networkStateChanged(model.DeviceNetworkType_WIFI)
+
+	// then: the network the device is on decides
+	assert.False(t, running(), "downloads were started on cellular")
+
+	// and a real change to Wi-Fi starts them
+	fx.network.set(model.DeviceNetworkType_WIFI)
+	fx.networkStateChanged(model.DeviceNetworkType_WIFI)
+	assert.True(t, running())
+	fx.setDownloadState(false, true, 10)
 }

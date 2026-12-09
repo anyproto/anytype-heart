@@ -59,9 +59,15 @@ func matchProofs(spaceIds []string, keys map[string][]byte, proofs [][]byte, non
 	return shared
 }
 
+// tokenSet indexes the tokens of a request or a reply. A token of another
+// width than the protocol's matches nothing and is not copied: the number of
+// tokens is bounded by the caller, their width here.
 func tokenSet(tokens [][]byte) map[string]struct{} {
 	set := make(map[string]struct{}, len(tokens))
 	for _, token := range tokens {
+		if len(token) != clientspaceproto.TokenSizeV2 {
+			continue
+		}
 		set[string(token)] = struct{}{}
 	}
 	return set

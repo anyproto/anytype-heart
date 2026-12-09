@@ -27,6 +27,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/server"
@@ -38,10 +40,12 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/object/treesyncer"
 	"github.com/anyproto/anytype-heart/core/syncstatus/objectsyncstatus"
 	"github.com/anyproto/anytype-heart/core/wallet"
+	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/keyvalueobserver"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 	"github.com/anyproto/anytype-heart/space/spacecore/storage"
+	"github.com/anyproto/anytype-heart/space/spacecore/storage/anystorage"
 	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
@@ -89,6 +93,10 @@ type SpaceCoreService interface {
 	AllowLoad(id string)
 	IsLoadForbidden(id string) bool
 	StorageExistsLocally(ctx context.Context, spaceId string) (exists bool, err error)
+	// NodeAnsweredSpaceMissing reports whether the last answer of a node
+	// responsible for the space, to a pull of it, was that the space does not
+	// exist. An answer of a LAN peer or an own device never counts.
+	NodeAnsweredSpaceMissing(spaceId string) bool
 	app.ComponentRunnable
 }
 
@@ -104,12 +112,29 @@ type service struct {
 	streamPool           streampool.StreamPool
 	peerStore            peerstore.PeerStore
 	peerService          peerservice.PeerService
-	poolManager          PoolManager
-	discoveryKeys        *discoveryKeySource
+	// addrBook installs LAN addresses next to own-device tickets; nil in
+	// tests that do not register it, where the peer service is written
+	// directly, as before the book
+	addrBook *accountp2p.AddrBook
+	// devices is the own-device layer over iroh; nil when not registered
+	devices deviceLayer
+	// headSyncStats counts head sync with own devices over iroh; nil-safe
+	headSyncStats *accountp2p.HeadSyncStats
+	poolManager   PoolManager
+	// held caches the spaces on disk for the asks of own devices (heldOf)
+	held heldSpaces
+	// peerEvents reports the connections this package opens outside the
+	// pool to the peer observer; a no-op without one
+	peerEvents peerobserver.Notifier
+	// probeDeviceExchange and beforeDevicePublish are seams for tests
+	probeDeviceExchange func(ctx context.Context, p peer.Peer, ids []string) ([]string, error)
+	beforeDevicePublish func()
+	discoveryKeys       *discoveryKeySource
 	// peerDiscoveryObserver is the recovery status tracker, when registered
 	peerDiscoveryObserver PeerDiscoveryObserver
 	// pullObserver is the same tracker, fed with SpacePull progress
 	pullObserver commonspace.PullObserver
+	pullTracker  *pullTracker
 
 	// GO-7492: the derived tech space in every outbound exchange request, and
 	// a re-exchange with known LAN peers once our own space list changes
@@ -168,6 +193,7 @@ func (s *service) Init(a *app.App) (err error) {
 	s.wallet = a.MustComponent(wallet.CName).(wallet.Wallet)
 	s.coordinator = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	s.poolManager = a.MustComponent(peermanager.CName).(PoolManager)
+	s.peerEvents = peerobserver.FromApp(a)
 	s.spaceStorageProvider = a.MustComponent(spacestorage.CName).(storage.ClientStorage)
 	s.discoveryKeys = newDiscoveryKeySource(s.spaceStorageProvider, s.accountKeys)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
@@ -175,15 +201,24 @@ func (s *service) Init(a *app.App) (err error) {
 	localDiscovery := a.MustComponent(localdiscovery.CName).(localdiscovery.LocalDiscovery)
 	localDiscovery.SetNotifier(s)
 	s.peerDiscoveryObserver = lookupPeerDiscoveryObserver(a)
-	s.pullObserver = lookupPullObserver(a)
+	s.pullTracker = newPullTracker(lookupPullObserver(a), s.nodeConf.NodeIds, func() string { return s.techSpaceExchangeInfo().id })
+	s.pullObserver = s.pullTracker
 	s.exchangeFn = s.exchangeOutbound
 	s.reexchange = newReexchanger(reexchangeWindow, s.exchangeWithKnownPeers)
 	s.accountPeers = newAccountPeers()
 	s.knownSpaces = lookupKnownSpaces(a)
+	s.addrBook, _ = a.Component(accountp2p.AddrBookCName).(*accountp2p.AddrBook)
+	s.headSyncStats, _ = a.Component(accountp2p.HeadSyncStatsCName).(*accountp2p.HeadSyncStats)
+	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
+		s.devices = devices
+		devices.AddObserver(s)
+	}
 	s.peerStore.AddObserver(func(peerId string, _, _ []string, removed bool) {
 		if removed {
 			s.forgetLocalPeer(peerId)
 			s.forgetPeerIPs(peerId)
+			// the LAN entry is gone: an own device's ticket takes over
+			s.setLANActive(peerId, false)
 		}
 	})
 	s.spaceCache = ocache.New(
@@ -206,6 +241,9 @@ func (s *service) Name() (name string) {
 }
 
 func (s *service) Run(ctx context.Context) (err error) {
+	if s.devices != nil {
+		s.runDeviceReprobe()
+	}
 	return
 }
 
@@ -304,6 +342,10 @@ func (s *service) Create(ctx context.Context, spaceType spacedomain.SpaceType, r
 }
 
 func (s *service) Get(ctx context.Context, id string) (space *AnySpace, err error) {
+	// validate space ids before the cache, which loads, and may pull, by id
+	if !spacedomain.ValidSpaceId(id) {
+		return nil, fmt.Errorf("get space: %w", spacedomain.ErrInvalidSpaceId)
+	}
 	v, err := s.spaceCache.Get(ctx, id)
 	if err != nil {
 		return
@@ -312,6 +354,9 @@ func (s *service) Get(ctx context.Context, id string) (space *AnySpace, err erro
 }
 
 func (s *service) Pick(ctx context.Context, id string) (space *AnySpace, err error) {
+	if !spacedomain.ValidSpaceId(id) {
+		return nil, fmt.Errorf("pick space: %w", spacedomain.ErrInvalidSpaceId)
+	}
 	v, err := s.spaceCache.Pick(ctx, id)
 	if err != nil {
 		return
@@ -400,11 +445,13 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 		}
 		deps.AccountService = &customAccountService{acc}
 	}
-	cc, err := s.commonSpace.NewSpace(ctx, id, deps)
+	// a pull under this ctx may only store the space that was asked for
+	cc, err := s.commonSpace.NewSpace(anystorage.CtxWithExpectedSpaceId(ctx, id), id, deps)
 
 	if err != nil {
 		return
 	}
+	s.held.invalidate()
 	// the space is on disk now: candidacy for it ends until the exchange
 	// confirms it, and AllSpaceIds grew, so known LAN peers get a re-exchange
 	// (coalesced; never inline, we are inside the cache load)

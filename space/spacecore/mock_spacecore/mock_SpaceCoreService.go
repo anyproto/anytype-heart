@@ -667,6 +667,52 @@ func (_c *MockSpaceCoreService_Name_Call) RunAndReturn(run func() string) *MockS
 	return _c
 }
 
+// NodeAnsweredSpaceMissing provides a mock function with given fields: spaceId
+func (_m *MockSpaceCoreService) NodeAnsweredSpaceMissing(spaceId string) bool {
+	ret := _m.Called(spaceId)
+
+	if len(ret) == 0 {
+		panic("no return value specified for NodeAnsweredSpaceMissing")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(string) bool); ok {
+		r0 = rf(spaceId)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockSpaceCoreService_NodeAnsweredSpaceMissing_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NodeAnsweredSpaceMissing'
+type MockSpaceCoreService_NodeAnsweredSpaceMissing_Call struct {
+	*mock.Call
+}
+
+// NodeAnsweredSpaceMissing is a helper method to define mock.On call
+//   - spaceId string
+func (_e *MockSpaceCoreService_Expecter) NodeAnsweredSpaceMissing(spaceId interface{}) *MockSpaceCoreService_NodeAnsweredSpaceMissing_Call {
+	return &MockSpaceCoreService_NodeAnsweredSpaceMissing_Call{Call: _e.mock.On("NodeAnsweredSpaceMissing", spaceId)}
+}
+
+func (_c *MockSpaceCoreService_NodeAnsweredSpaceMissing_Call) Run(run func(spaceId string)) *MockSpaceCoreService_NodeAnsweredSpaceMissing_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockSpaceCoreService_NodeAnsweredSpaceMissing_Call) Return(_a0 bool) *MockSpaceCoreService_NodeAnsweredSpaceMissing_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockSpaceCoreService_NodeAnsweredSpaceMissing_Call) RunAndReturn(run func(string) bool) *MockSpaceCoreService_NodeAnsweredSpaceMissing_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Pick provides a mock function with given fields: ctx, id
 func (_m *MockSpaceCoreService) Pick(ctx context.Context, id string) (*spacecore.AnySpace, error) {
 	ret := _m.Called(ctx, id)

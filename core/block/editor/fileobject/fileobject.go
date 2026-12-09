@@ -7,6 +7,8 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/files"
 	"github.com/anyproto/anytype-heart/core/files/fileobject/filemodels"
+	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
+	"github.com/anyproto/anytype-heart/core/syncstatus/filesyncstatus"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 )
@@ -43,7 +45,22 @@ func (f *fileObject) GetFile() (files.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get file infos from details: %w", err)
 	}
-	return files.NewFile(f.fileService, f.GetFullFileId(), infos)
+	return files.NewFile(f.fileService, f.GetFullFileId(), infos, files.WithBackupState(f.backupState()))
+}
+
+// backupState reads the file object's backup status for the block reads of
+// its file. The status is a synced detail: it starts as Queued when the file
+// object is created, only devices of the account that created the file upload
+// it and write the later values, and every other device receives them with
+// the object's tree. So it can lag behind an upload that just finished.
+func (f *fileObject) backupState() rpcstore.BackupState {
+	return BackupStateOf(filesyncstatus.Status(f.Details().GetInt64(bundle.RelationKeyFileBackupStatus)))
+}
+
+// BackupStateOf maps a file backup status to what it means for reading the
+// file's blocks (files.BackupStateOf).
+func BackupStateOf(status filesyncstatus.Status) rpcstore.BackupState {
+	return files.BackupStateOf(status)
 }
 
 func (f *fileObject) GetImage() (files.Image, error) {
@@ -51,5 +68,5 @@ func (f *fileObject) GetImage() (files.Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get file infos from details: %w", err)
 	}
-	return files.NewImage(f.fileService, f.GetFullFileId(), infos), nil
+	return files.NewImage(f.fileService, f.GetFullFileId(), infos, files.WithBackupState(f.backupState())), nil
 }

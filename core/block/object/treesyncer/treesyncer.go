@@ -92,14 +92,16 @@ type HeadSyncObserver interface {
 
 type treeSyncer struct {
 	sync.Mutex
-	mainCtx            context.Context
-	cancel             context.CancelFunc
-	requests           int
-	spaceId            string
-	timeout            time.Duration
-	spaceSettingsId    string
-	requestPools       map[string]*executor
-	headPools          map[string]*executor
+	mainCtx         context.Context
+	cancel          context.CancelFunc
+	requests        int
+	spaceId         string
+	timeout         time.Duration
+	spaceSettingsId string
+	requestPools    map[string]*executor
+	headPools       map[string]*executor
+	// poolPeers is the connection each peer's pools were last used with
+	poolPeers          map[string]peer.Peer
 	treeManager        treemanager.TreeManager
 	isRunning          bool
 	isSyncing          bool
@@ -122,6 +124,7 @@ func NewTreeSyncer(spaceId string) treesyncer.TreeSyncer {
 		timeout:      time.Second * 30,
 		requestPools: map[string]*executor{},
 		headPools:    map[string]*executor{},
+		poolPeers:    map[string]peer.Peer{},
 	}
 }
 
@@ -207,6 +210,12 @@ func (t *treeSyncer) ShouldSync(peerId string) bool {
 	return t.isSyncing
 }
 
+// syncedTreesObserver is implemented by a peer that counts what a head-sync
+// round with it led to.
+type syncedTreesObserver interface {
+	ObserveTreesSynced(trees int)
+}
+
 func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) (err error) {
 	// Resolve priority order before taking the lock: the first GetPriorityIds call
 	// per space may run a store query (lazy subscription start), and blocking I/O
@@ -218,6 +227,11 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 		headIds = prioritizeFront(existing, t.priority.GetPriorityIds(t.spaceId))
 	}
 	peerId := p.Id()
+	if counted, ok := p.(syncedTreesObserver); ok {
+		// an own device over iroh: head sync with it is counted (see
+		// accountp2p.HeadSyncStats)
+		counted.ObserveTreesSynced(len(existing) + len(missing))
+	}
 	isResponsible := slices.Contains(t.nodeConf.NodeIds(t.spaceId), peerId)
 	if t.headSync != nil {
 		// before the lock: the observer is fast and lock-free, and a status
@@ -226,6 +240,10 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 	}
 	t.Lock()
 	defer t.Unlock()
+	t.releaseClosedPeersLocked(peerId)
+	if !isResponsible {
+		t.poolPeers[peerId] = p
+	}
 	t.sendSyncEvents(lo.Filter(existing, func(id string, index int) bool {
 		return id != t.spaceSettingsId
 	}), missing, isResponsible)
@@ -265,6 +283,29 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 	}
 	t.syncedTreeRemover.RemoveAllExcept(peerId, existing)
 	return nil
+}
+
+// releaseClosedPeersLocked closes the pools of the peers whose connection is
+// gone, except the peer of the round that is running. Every peer a round ran
+// with gets eleven workers, and they used to stay until the space closed: a
+// device that syncs with its siblings over iroh meets a new peer id for each
+// of them, in every open space. Nodes keep their pools: their id comes back
+// with the next connection.
+func (t *treeSyncer) releaseClosedPeersLocked(current string) {
+	for peerId, p := range t.poolPeers {
+		if peerId == current || !p.IsClosed() {
+			continue
+		}
+		if pool, ok := t.headPools[peerId]; ok {
+			pool.close()
+			delete(t.headPools, peerId)
+		}
+		if pool, ok := t.requestPools[peerId]; ok {
+			pool.close()
+			delete(t.requestPools, peerId)
+		}
+		delete(t.poolPeers, peerId)
+	}
 }
 
 func (t *treeSyncer) sendSyncEvents(existing, missing []string, nodePeer bool) {

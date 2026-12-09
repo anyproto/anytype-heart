@@ -260,6 +260,19 @@ func (mw *Middleware) AccountEnableLocalNetworkSync(_ context.Context, req *pb.R
 	}
 }
 
+func (mw *Middleware) AccountGlobalP2PSet(_ context.Context, req *pb.RpcAccountGlobalP2PSetRequest) *pb.RpcAccountGlobalP2PSetResponse {
+	err := mw.applicationService.SetGlobalP2P(req.Enabled)
+	code := mapErrorCode(err,
+		errToCode(application.ErrApplicationIsNotRunning, pb.RpcAccountGlobalP2PSetResponseError_ACCOUNT_IS_NOT_RUNNING),
+	)
+	return &pb.RpcAccountGlobalP2PSetResponse{
+		Error: &pb.RpcAccountGlobalP2PSetResponseError{
+			Code:        code,
+			Description: getErrorDescription(err),
+		},
+	}
+}
+
 func (mw *Middleware) AccountChangeJsonApiAddr(ctx context.Context, req *pb.RpcAccountChangeJsonApiAddrRequest) *pb.RpcAccountChangeJsonApiAddrResponse {
 	status, err := mw.applicationService.AccountChangeJsonApiAddr(ctx, req.ListenAddr)
 	code := mapErrorCode(err,

@@ -4,15 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/clientspaceproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/space/spacedomain"
 )
 
 type rpcHandler struct {
@@ -46,14 +51,19 @@ func (r *rpcHandler) SpaceExchange(ctx context.Context, request *clientspaceprot
 	if err != nil {
 		return
 	}
-	if request.LocalServer != nil {
+	// LAN addresses are taken from a LAN connection only: over iroh they
+	// would make an arbitrary host a dial target and take the device off
+	// its ticket
+	if request.LocalServer != nil && !isIrohCaller(ctx) {
 		peerId, err := peer.CtxPeerId(ctx)
 		if err != nil {
 			return nil, err
 		}
-		r.s.recordLocalPeer(ctx, peerId, request.LocalServer, request.SpaceIds, false)
+		// validate space ids: the list is the peer's, and goes to the peer
+		// store
+		r.s.recordLocalPeer(ctx, peerId, request.LocalServer, validSpaceIds(request.SpaceIds), false)
 	}
-	log.Debug("returning list with ids", zap.Strings("spaceIds", allIds))
+	log.Debug("returning list with ids", zap.Int("spaceIds", len(allIds)))
 	resp = &clientspaceproto.SpaceExchangeResponse{SpaceIds: allIds}
 	return
 }
@@ -112,8 +122,10 @@ func (s *service) recordLocalPeer(ctx context.Context, peerId string, localServe
 	}
 	installed := s.installLocalAddrs(peerId)
 	s.localAddrsMu.Unlock()
+	s.setLANActive(peerId, true)
 	s.publishLocalPeer(peerId, spaceIds, proof, directionInbound)
-	log.Info("updated local peer", zap.Strings("ips", installed), zap.String("peerId", peerId), zap.Strings("spaceIds", spaceIds))
+	// counts, not lists: both come from the peer
+	log.Info("updated local peer", zap.Int("ips", len(installed)), zap.String("peerId", peerId), zap.Int("spaceIds", len(spaceIds)))
 }
 
 // SpaceExchangeV2 is the inbound side of the token handshake: compute this
@@ -142,8 +154,14 @@ func (r *rpcHandler) SpaceExchangeV2(ctx context.Context, request *clientspacepr
 	shared, respTokens := respondTokens(allIds, keys, request.SpaceTokens, request.Nonce, callerPeerId, selfPeerId)
 	// a request without LocalServer is a plain probe: answer the proofs but
 	// record nothing
-	if request.LocalServer != nil {
+	overIroh := isIrohCaller(ctx)
+	if request.LocalServer != nil && !overIroh {
 		r.s.recordLocalPeer(ctx, callerPeerId, request.LocalServer, shared, true)
+	}
+	if overIroh {
+		// an own device asked: what it asked about may have changed, and
+		// then so did what it holds
+		r.s.deviceAsked(callerPeerId, shared)
 	}
 	log.Debug("space exchange v2 received", zap.String("peerId", callerPeerId), zap.Int("shared", len(shared)))
 	return &clientspaceproto.SpaceExchangeV2Response{SpaceTokens: respTokens}, nil
@@ -154,6 +172,9 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 	// from disk: Get would load the space and, if absent, pull it on the
 	// caller's behalf — which recurses back to a caller whose own load of
 	// that space is what is waiting on us.
+	if !spacedomain.ValidSpaceId(request.Id) {
+		return nil, spacesyncproto.ErrUnexpected
+	}
 	if !r.s.spaceStorageProvider.SpaceExists(request.Id) {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
@@ -186,6 +207,10 @@ func (r *rpcHandler) SpacePull(ctx context.Context, request *spacesyncproto.Spac
 }
 
 func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePushRequest) (resp *spacesyncproto.SpacePushResponse, err error) {
+	// both are optional on the wire, and nothing recovers a panic here
+	if req.GetPayload() == nil || req.Payload.SpaceHeader == nil || !spacedomain.ValidSpaceId(req.Payload.SpaceHeader.GetId()) {
+		return nil, spacesyncproto.ErrUnexpected
+	}
 	description := commonspace.SpaceDescription{
 		SpaceHeader:          req.Payload.SpaceHeader,
 		AclId:                req.Payload.AclPayloadId,
@@ -203,11 +228,33 @@ func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePus
 }
 
 func (r *rpcHandler) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncRequest) (*spacesyncproto.HeadSyncResponse, error) {
+	// validate space ids before anything is looked up or loaded
+	if !spacedomain.ValidSpaceId(req.SpaceId) {
+		return nil, spacesyncproto.ErrUnexpected
+	}
 	sp, err := r.s.Get(ctx, req.SpaceId)
 	if err != nil {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
-	return sp.HandleRangeRequest(ctx, req)
+	resp, err := sp.HandleRangeRequest(ctx, req)
+	if err == nil && isIrohCaller(ctx) {
+		if peerId, idErr := peer.CtxPeerId(ctx); idErr == nil {
+			r.s.headSyncStats.Received(req.SpaceId, peerId, isRoundStart(req), int64(req.SizeVT()), int64(resp.SizeVT()))
+		}
+	}
+	return resp, err
+}
+
+// isIrohCaller reports whether the request came over an iroh connection,
+// which only this account's own devices have.
+func isIrohCaller(ctx context.Context) bool {
+	return strings.HasPrefix(peer.CtxPeerAddr(ctx), accountp2p.IrohPrefix)
+}
+
+// isRoundStart recognizes the request every diff round opens with: the hash
+// of the whole key range (headsync's DiffTypeCheck).
+func isRoundStart(req *spacesyncproto.HeadSyncRequest) bool {
+	return len(req.Ranges) == 1 && req.Ranges[0].From == 0 && req.Ranges[0].To == math.MaxUint64 && req.Ranges[0].Limit == 0 && !req.Ranges[0].Elements
 }
 
 func (r *rpcHandler) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream) error {

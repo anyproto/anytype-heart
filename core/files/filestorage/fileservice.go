@@ -118,7 +118,7 @@ func (f *fileStorage) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("flatstore: %w", err)
 	}
-	f.handler.store = localStore
+	f.handler.store.Store(localStore)
 	f.localStore = localStore // Store reference for batch creation
 
 	f.localDAGService = fileservice.NewFileHandler(localStore).DAGService()

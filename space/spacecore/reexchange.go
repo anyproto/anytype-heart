@@ -104,6 +104,7 @@ func (r *reexchanger) close() {
 // A failed exchange changes nothing — this is not a blacklist; the peer
 // manager drops unreachable peers on its own dial failures.
 func (s *service) exchangeWithKnownPeers() {
+	defer s.probeConnectedDevices()
 	peers := slices.Clone(s.peerStore.AllLocalPeers())
 	if len(peers) == 0 {
 		return

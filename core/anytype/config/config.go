@@ -25,9 +25,7 @@ import (
 	"github.com/anyproto/any-sync/net/transport/yamux"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/kelseyhightower/envconfig"
-	"gopkg.in/yaml.v3"
 
-	"github.com/anyproto/anytype-heart/core/anytype/config/loadenv"
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/pb"
@@ -87,7 +85,23 @@ type Config struct {
 	FS                FSConfig
 	DisableFileConfig bool `ignored:"true"` // set in order to skip reading/writing config from/to file
 
-	nodeConf nodeconf.Configuration
+	RequestedGlobalP2P pb.RpcAccountGlobalP2PPreference `ignored:"true"`
+	loopbackTestRelays bool
+	globalP2P          GlobalP2P
+	// globalP2POptOut mirrors the opt-out file at globalP2POptOutPath
+	globalP2POptOut     bool
+	globalP2POptOutPath string
+	// globalP2PPublished mirrors the file at globalP2PPublishedPath;
+	// globalP2PPublishedDirty: what is there is not in the current format
+	globalP2PPublished      globalP2PPublished
+	globalP2PPublishedDirty bool
+	globalP2PPublishedPath  string
+	// globalP2PErr is why the network's block was rejected (opted-out device)
+	globalP2PErr error
+	// accountCreating mirrors the marker at accountCreationPath
+	accountCreating     bool
+	accountCreationPath string
+	nodeConf            nodeconf.Configuration
 }
 
 func (c *Config) IsLocalOnlyMode() bool {
@@ -465,43 +479,36 @@ func (c *Config) initFromFileAndEnv(repoPath string) error {
 
 	}
 
+	mode, path := c.NetworkMode, c.NetworkCustomConfigFilePath
 	err := envconfig.Process("ANYTYPE", c)
+	if mode != pb.RpcAccount_DefaultConfig {
+		c.NetworkMode, c.NetworkCustomConfigFilePath = mode, path
+	}
 	if err != nil {
 		log.Errorf("failed to read config from env: %v", err)
 	}
 
-	c.nodeConf, err = c.GetNodeConfWithError()
+	network, err := c.readNetwork()
 	if err != nil {
 		return err
+	}
+	if err = c.initGlobalP2P(repoPath, network); err != nil {
+		return err
+	}
+	c.initAccountCreation(repoPath)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nodeConf = network.Configuration
+	if c.persisted.NetworkId == "" {
+		c.persisted.NetworkId = network.NetworkId
 	}
 	return nil
 }
 
-// deriveNetworkIdFromYAML attempts to derive the network ID from the network YAML configuration.
-// This is used for recovery when the config.json is corrupted.
+// deriveNetworkIdFromYAML recovers the selected network's identity when config.json is corrupt.
 func (c *Config) deriveNetworkIdFromYAML() (string, error) {
-	var confBytes []byte
-	networkConfigPath := loadenv.Get("ANY_SYNC_NETWORK")
-
-	if networkConfigPath == "" && c.NetworkMode == pb.RpcAccount_CustomConfig {
-		networkConfigPath = c.NetworkCustomConfigFilePath
-	}
-
-	if networkConfigPath != "" {
-		var err error
-		confBytes, err = os.ReadFile(networkConfigPath)
-		if err != nil {
-			return "", err
-		}
-	} else {
-		confBytes = nodesConfYmlBytes
-	}
-
-	var conf nodeconf.Configuration
-	if err := yaml.Unmarshal(confBytes, &conf); err != nil {
-		return "", err
-	}
-	return conf.NetworkId, nil
+	network, err := c.readNetwork()
+	return network.NetworkId, err
 }
 
 func (c *Config) Name() (name string) {
@@ -604,54 +611,8 @@ func (c *Config) GetDebugServer() debugserver.Config {
 }
 
 func (c *Config) GetNodeConfWithError() (conf nodeconf.Configuration, err error) {
-	// todo: remvoe set via os env
-	networkConfigPath := loadenv.Get("ANY_SYNC_NETWORK")
-	confBytes := nodesConfYmlBytes
-
-	if networkConfigPath != "" {
-		if c.NetworkMode != pb.RpcAccount_CustomConfig && c.NetworkCustomConfigFilePath != "" {
-			return nodeconf.Configuration{}, fmt.Errorf("network config path is set in both env ANY_SYNC_NETWORK(%s) and in RPC request(%s)", networkConfigPath, c.NetworkCustomConfigFilePath)
-		}
-		log.Warnf("Network config set via os env ANY_SYNC_NETWORK is deprecated")
-	} else if c.NetworkMode == pb.RpcAccount_CustomConfig {
-		if c.NetworkCustomConfigFilePath == "" {
-			return nodeconf.Configuration{}, errors.Join(ErrNetworkFileFailedToRead, fmt.Errorf("CustomConfig network mode is set but NetworkCustomConfigFilePath is empty"))
-		}
-		networkConfigPath = c.NetworkCustomConfigFilePath
-	}
-
-	// save the reference to no override the original pointer to the slice
-	if networkConfigPath != "" {
-		var err error
-		if confBytes, err = os.ReadFile(networkConfigPath); err != nil {
-			if os.IsNotExist(err) {
-				return nodeconf.Configuration{}, errors.Join(ErrNetworkFileNotFound, err)
-			}
-			return nodeconf.Configuration{}, errors.Join(ErrNetworkFileFailedToRead, err)
-		}
-	}
-
-	switch c.NetworkMode {
-	case pb.RpcAccount_CustomConfig, pb.RpcAccount_DefaultConfig:
-		if err := yaml.Unmarshal(confBytes, &conf); err != nil {
-			return nodeconf.Configuration{}, errors.Join(ErrNetworkFileFailedToRead, err)
-		}
-		networkId := c.NetworkId()
-		if !c.DisableNetworkIdCheck && networkId != "" && networkId != conf.NetworkId {
-			log.Warnf("Network id mismatch: %s != %s", networkId, conf.NetworkId)
-			return nodeconf.Configuration{}, errors.Join(ErrNetworkIdMismatch, fmt.Errorf("network id mismatch: %s != %s", networkId, conf.NetworkId))
-		}
-	case pb.RpcAccount_LocalOnly:
-		confBytes = []byte{}
-	}
-
-	if conf.NetworkId != "" && c.NetworkId() == "" {
-		log.Infof("Network id is not set in config; set to %s", conf.NetworkId)
-		c.mu.Lock()
-		c.persisted.NetworkId = conf.NetworkId
-		c.mu.Unlock()
-	}
-	return
+	network, err := c.readNetwork()
+	return network.Configuration, err
 }
 
 func (c *Config) GetNodeConf() (conf nodeconf.Configuration) {

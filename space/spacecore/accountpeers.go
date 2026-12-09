@@ -3,8 +3,11 @@ package spacecore
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
@@ -56,13 +59,41 @@ type accountPeers struct {
 	proven   map[string]struct{}
 	outbound map[string][]string
 	inbound  map[string][]string
+	// devices holds what each own device connected over iroh confirmed to
+	// hold (see devicepeers.go)
+	devices map[string][]string
+	// deviceConn is the connection each device's hints belong to, and
+	// devicesMu makes "is this still the device's connection" and the write
+	// to the peer store one step: an old connection's disconnect must not
+	// drop the hints of the one that replaced it, and a probe that finishes
+	// late must not put a closed connection's hints back.
+	deviceConn map[string]peer.Peer
+	devicesMu  sync.Mutex
+	// deviceAsked is what each device last asked about and we hold. A
+	// change says the device's own space list changed, and it is probed.
+	deviceAsked map[string][]string
+	// deviceProbes holds the probe running for each device (devicesMu);
+	// probeWg its goroutines
+	deviceProbes map[string]*deviceProbeState
+	probeWg      sync.WaitGroup
+	// probeRetryMin / probeRetryMax replace the bounds of a failed probe's
+	// backoff in tests; zero means the default
+	probeRetryMin, probeRetryMax time.Duration
+	// pendingGen counts the refreshes of the spaces this device lacks. What
+	// is published for a device includes that list, read outside devicesMu:
+	// it is published only if no refresh ran since it was read.
+	pendingGen atomic.Uint64
 }
 
 func newAccountPeers() *accountPeers {
 	return &accountPeers{
-		proven:   map[string]struct{}{},
-		outbound: map[string][]string{},
-		inbound:  map[string][]string{},
+		proven:       map[string]struct{}{},
+		outbound:     map[string][]string{},
+		inbound:      map[string][]string{},
+		devices:      map[string][]string{},
+		deviceConn:   map[string]peer.Peer{},
+		deviceAsked:  map[string][]string{},
+		deviceProbes: map[string]*deviceProbeState{},
 	}
 }
 
@@ -121,6 +152,10 @@ func (s *service) provenListLocked(confirmed []string, techId string, pending []
 // refreshProvenPeers republishes every proven peer's list. loading names a
 // space about to be pulled that the space service may not list yet.
 func (s *service) refreshProvenPeers(loading ...string) {
+	// before anything is read: a device publication that read the spaces
+	// this device lacks earlier reads them again, also when no device is
+	// published yet
+	gen := s.accountPeers.pendingGen.Add(1)
 	tech := s.techSpaceExchangeInfo()
 	s.accountPeers.mu.Lock()
 	type entry struct {
@@ -131,14 +166,21 @@ func (s *service) refreshProvenPeers(loading ...string) {
 	for peerId := range s.accountPeers.proven {
 		entries = append(entries, entry{peerId, union(s.accountPeers.outbound[peerId], s.accountPeers.inbound[peerId])})
 	}
+	devices := make([]entry, 0, len(s.accountPeers.devices))
+	for peerId, confirmed := range s.accountPeers.devices {
+		devices = append(devices, entry{peerId, confirmed})
+	}
 	s.accountPeers.mu.Unlock()
-	if len(entries) == 0 {
+	if len(entries) == 0 && len(devices) == 0 {
 		return
 	}
 	pending := s.pendingSpaceIds(loading...)
 	for _, e := range entries {
 		// the store notifies only on a real change
 		s.peerStore.UpdateLocalPeer(e.peerId, s.provenListLocked(e.confirmed, tech.id, pending))
+	}
+	for _, e := range devices {
+		s.republishDevicePeer(e.peerId, pending, gen)
 	}
 }
 

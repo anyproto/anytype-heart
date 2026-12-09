@@ -865,6 +865,7 @@ message Rpc {
                 // if true - will run membership v2 polling loop, v2 methods will be available
                 // if false - will run membership v1 polling loop, v2 methods will return error
                 bool enableMembershipV2 = 11; // optional, default is false
+                GlobalP2PPreference globalP2P = 12; // optional initial value of the per-device global P2P preference; applied without a restart
             }
             /**
             * Middleware-to-front-end response for an account creation request, that can contain a NULL error and created account or a non-NULL error and an empty account
@@ -1091,6 +1092,7 @@ message Rpc {
                 // if false - will run membership v1 polling loop, v2 methods will return error
                 bool enableMembershipV2 = 10; // optional, default is false
                 string preferredSpaceId = 11; // optional. If set and resolvable, only this space + tech space load eagerly at start; the rest are deferred until AccountPreloadRemainingSpaces, a 10s timer, or this space fails. Empty = today's eager behavior.
+                GlobalP2PPreference globalP2P = 12; // optional; GlobalP2PUseSaved keeps the stored preference
             }
 
             /**
@@ -1304,6 +1306,29 @@ message Rpc {
 
         }
 
+        // GlobalP2PSet turns discovery and sync with this account's other devices over the global
+        // network on or off for this device. Applied at once, without a restart, and persisted.
+        message GlobalP2PSet {
+            message Request {
+                bool enabled = 1;
+            }
+            message Response {
+                Error error = 2;
+
+                message Error {
+                    Code code = 1;
+                    string description = 2;
+
+                    enum Code {
+                        NULL = 0;
+                        UNKNOWN_ERROR = 1;
+                        BAD_INPUT = 2;
+                        ACCOUNT_IS_NOT_RUNNING = 4;
+                    }
+                }
+            }
+        }
+
         message ChangeJsonApiAddr {
             message Request {
                 string listenAddr = 1; // make sure to use 127.0.0.1:x to not listen on all interfaces; recommended value is 127.0.0.1:31009
@@ -1356,6 +1381,13 @@ message Rpc {
                 }
             }
 
+        }
+
+        // Per-device preference for discovery and sync with this account's other devices.
+        enum GlobalP2PPreference {
+            GlobalP2PUseSaved = 0;
+            GlobalP2PEnabled = 1;
+            GlobalP2PDisabled = 2;
         }
 
         enum NetworkMode {

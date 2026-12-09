@@ -50,7 +50,13 @@ func (s *Service) AccountCreate(ctx context.Context, req *pb.RpcAccountCreateReq
 		}
 	}()
 
-	if err = core.WalletInitRepo(s.rootPath, s.derivedKeys.Identity); err != nil {
+	// The creation marker is in the repository from its first moment: the
+	// account Object is created by this device only, and a repository
+	// without the marker is an existing account that waits for its Object.
+	err = core.WalletInitNewAccountRepo(s.rootPath, s.derivedKeys.Identity, func(repoDir string) error {
+		return config.WriteAccountCreationMarker(repoDir, accountID)
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -75,6 +81,7 @@ func (s *Service) AccountCreate(ctx context.Context, req *pb.RpcAccountCreateReq
 	if req.JsonApiListenAddr != "" {
 		cfg.JsonApiListenAddr = req.JsonApiListenAddr
 	}
+	cfg.RequestedGlobalP2P = req.GlobalP2P
 	comps := []app.Component{
 		cfg,
 		anytype.BootstrapWallet(s.rootPath, *s.derivedKeys, s.fulltextPrimaryLanguage),

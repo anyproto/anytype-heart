@@ -35,11 +35,14 @@ type Service interface {
 type service struct {
 	pool      pool.Pool
 	peerStore peerstore.PeerStore
+	// devices is the own-device layer over iroh, when it is part of the app
+	devices deviceSource
 }
 
 func (s *service) Init(a *app.App) (err error) {
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
+	s.devices, _ = a.Component(deviceLayerCName).(deviceSource)
 	return
 }
 
@@ -48,5 +51,7 @@ func (s *service) Name() (name string) {
 }
 
 func (s *service) NewStore() RpcStore {
-	return newStore(s.pool, s.peerStore)
+	st := newStore(s.pool, s.peerStore)
+	st.devices = s.devices
+	return st
 }
