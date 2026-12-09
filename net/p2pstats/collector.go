@@ -207,7 +207,8 @@ func (c *Collector) rotateLocked(now time.Time) {
 		next.Counters.Adoption = old.Counters.Adoption
 	}
 	next.Counters.DevicesKnown = old.Counters.DevicesKnown
-	next.Counters.WithdrawalSince = old.Counters.WithdrawalSince
+	next.Counters.WithdrawalPending = old.Counters.WithdrawalPending
+	next.Counters.WithdrawalPendingSets = old.Counters.WithdrawalPendingSets
 	c.closed = append(c.closed, old)
 	c.setWindowLocked(next)
 	c.gen++
@@ -551,13 +552,18 @@ func (c *Collector) Adoption(state p2pobs.Adoption) {
 	c.end()
 }
 
-func (c *Collector) WithdrawalPending(since time.Time) {
+// maxWithdrawalPendingSets bounds the relay sets a withdrawal is counted as
+// owed on; a device publishes on the few its networks list.
+const maxWithdrawalPendingSets = 1 << 16
+
+func (c *Collector) WithdrawalPending(owed bool, relaySets int) {
 	if _, ok := c.begin(); !ok {
 		return
 	}
-	c.win.Counters.WithdrawalSince = 0
-	if !since.IsZero() && since.Unix() > 0 {
-		c.win.Counters.WithdrawalSince = since.Unix()
+	c.win.Counters.WithdrawalPending = owed
+	c.win.Counters.WithdrawalPendingSets = 0
+	if owed && relaySets > 0 {
+		c.win.Counters.WithdrawalPendingSets = uint32(min(relaySets, maxWithdrawalPendingSets))
 	}
 	c.end()
 }

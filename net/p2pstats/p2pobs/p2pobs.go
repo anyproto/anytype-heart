@@ -346,9 +346,9 @@ type Recorder interface {
 	SessionStarted(deadThrough uint64)
 	SessionEnded(reason SessionEnd)
 	Adoption(state Adoption)
-	// WithdrawalPending says since when a withdrawal is owed; the zero time
-	// when none is.
-	WithdrawalPending(since time.Time)
+	// WithdrawalPending says whether this device owes the withdrawal of its
+	// entry from the account record, and on how many named relay sets.
+	WithdrawalPending(owed bool, relaySets int)
 	EndpointOpenAttempt()
 	EndpointOpenFailed(stage EndpointStage)
 	EndpointOpened()
@@ -433,7 +433,7 @@ func (Nop) AccountActive(bool)                                       {}
 func (Nop) SessionStarted(uint64)                                    {}
 func (Nop) SessionEnded(SessionEnd)                                  {}
 func (Nop) Adoption(Adoption)                                        {}
-func (Nop) WithdrawalPending(time.Time)                              {}
+func (Nop) WithdrawalPending(bool, int)                              {}
 func (Nop) EndpointOpenAttempt()                                     {}
 func (Nop) EndpointOpenFailed(EndpointStage)                         {}
 func (Nop) EndpointOpened()                                          {}

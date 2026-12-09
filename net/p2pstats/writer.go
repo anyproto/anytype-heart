@@ -257,7 +257,7 @@ func (s *Service) Run(ctx context.Context) error {
 	case found:
 		// The window of an earlier day or version is closed here, before a
 		// single callback can reach it: it is sent as that run left it.
-		s.send(stored, now)
+		s.send(stored)
 		if err = s.store.Save(ctx, &win); err != nil {
 			log.Warn("replace the sent p2p stats window", zap.Error(err))
 		}
@@ -280,8 +280,8 @@ func (s *Service) Run(ctx context.Context) error {
 
 // send hands a closed window to the analytics service, with the envelope of
 // this collector's own account.
-func (s *Service) send(w *Window, closedAt time.Time) {
-	ev := newEvent(w, closedAt)
+func (s *Service) send(w *Window) {
+	ev := newEvent(w)
 	s.sender.SendWithEnvelope(ev, anymetry.Envelope{
 		AppVersion:   s.sender.GetAppVersion(),
 		StartVersion: s.sender.GetStartVersion(),
@@ -396,7 +396,7 @@ func (s *Service) check(rotate bool) {
 	s.mu.Unlock()
 
 	for i := range closed {
-		s.send(&closed[i], now)
+		s.send(&closed[i])
 	}
 	if !dirty {
 		return

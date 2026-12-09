@@ -93,12 +93,12 @@ func (r *recorded) SessionEnded(reason p2pobs.SessionEnd) {
 	r.add("session-ended:%s", [...]string{"background", "disabled", "stopped"}[reason])
 }
 func (r *recorded) Adoption(state p2pobs.Adoption) { r.add("adoption:%s", state) }
-func (r *recorded) WithdrawalPending(since time.Time) {
-	if since.IsZero() {
+func (r *recorded) WithdrawalPending(owed bool, relaySets int) {
+	if !owed {
 		r.add("withdrawal:none")
 		return
 	}
-	r.add("withdrawal:%d", since.Unix())
+	r.add("withdrawal:owed:%d", relaySets)
 }
 func (r *recorded) EndpointOpenAttempt() { r.add("open-attempt") }
 func (r *recorded) EndpointOpenFailed(stage p2pobs.EndpointStage) {
@@ -942,14 +942,14 @@ func TestRelaysAreCountedByTheirPlaceInThePackagedList(t *testing.T) {
 	})
 }
 
-// debtConf is a configuration that knows since when a withdrawal is owed.
+// debtConf is a configuration that knows whether a withdrawal is owed.
 type debtConf struct {
 	*fakeConf
-	since time.Time
+	relaySets int
 }
 
-func (c *debtConf) GlobalP2PWithdrawalPendingSince() (time.Time, bool) {
-	return c.since, !c.since.IsZero()
+func (c *debtConf) GlobalP2PWithdrawalOwed() (int, bool) {
+	return c.relaySets, c.relaySets > 0
 }
 
 func TestFailedWithdrawalReportsTheDebt(t *testing.T) {
@@ -962,8 +962,8 @@ func TestFailedWithdrawalReportsTheDebt(t *testing.T) {
 	fx.layer.client = client
 	require.NoError(t, fx.conf.SetGlobalP2POptOut(true))
 	require.NoError(t, fx.conf.SetGlobalP2PPublishedOn(fx.layer.scope, true))
-	fx.Service.conf = &debtConf{fakeConf: fx.conf, since: time.Unix(1_800_000_000, 0)}
-	want := []string{"withdrawal:1800000000"}
+	fx.Service.conf = &debtConf{fakeConf: fx.conf, relaySets: 1}
+	want := []string{"withdrawal:owed:1"}
 
 	// when
 	settled := fx.withdrawIfOwed()

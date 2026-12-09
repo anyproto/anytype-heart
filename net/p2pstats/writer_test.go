@@ -221,7 +221,7 @@ func feedEverything(r p2pobs.Recorder, n int) {
 		r.AccountActive(true)
 		r.NetworkType(p2pobs.Network(i % int(p2pobs.NumNetworks)))
 		r.Adoption(p2pobs.Adoption(i % int(p2pobs.NumAdoption)))
-		r.WithdrawalPending(day1.Add(-72 * time.Hour))
+		r.WithdrawalPending(true, i+1)
 		r.SessionStarted(0)
 		r.EndpointOpenAttempt()
 		r.EndpointOpenFailed(p2pobs.EndpointStage(i % int(p2pobs.NumEndpointStages)))

@@ -98,10 +98,6 @@ type Config struct {
 	globalP2PPublishedPath  string
 	// globalP2PErr is why the network's block was rejected (opted-out device)
 	globalP2PErr error
-	// markerFileMu orders the writes of the publication marker; it is taken
-	// before mu. markerWrites counts the ones running in the background.
-	markerFileMu sync.Mutex
-	markerWrites sync.WaitGroup
 	// globalP2PPackaged: the network is the one packaged with the app
 	globalP2PPackaged bool
 	// accountCreating mirrors the marker at accountCreationPath

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -218,114 +217,11 @@ const globalP2PPublishedFile = "globalp2p.published"
 //
 // Nothing is ever dropped from RelaySets but by a withdrawal: every set in
 // it is one the device still owes.
-//
-// PendingSince says since when a withdrawal is owed, per relay set in
-// RelaySets, in Unix seconds; EverywhereSince says it for the sets that only
-// Everywhere stands for. A stamp is set when an opt-out creates the debt, at
-// runtime or at a start, and it goes with the debt: when the set is settled,
-// or when the device opts in again. A file written before the stamps existed
-// names debts of unknown age: they count from the first start that sees them.
 type globalP2PPublished struct {
-	Version         int              `json:"version"`
-	RelaySets       []string         `json:"relaySets,omitempty"`
-	Everywhere      bool             `json:"everywhere,omitempty"`
-	Settled         []string         `json:"settled,omitempty"`
-	PendingSince    map[string]int64 `json:"pendingSince,omitempty"`
-	EverywhereSince int64            `json:"everywhereSince,omitempty"`
-}
-
-// globalP2PNow is the clock of the withdrawal stamps; a variable for tests.
-var globalP2PNow = time.Now
-
-// withDebtStamps returns p with the stamps the opt-out state asks for: a
-// device that opted out has one for every set it owes, the ones it had
-// already kept as they are; a device that did not has none.
-func (p globalP2PPublished) withDebtStamps(optedOut bool, now time.Time) (next globalP2PPublished, changed bool) {
-	next = p
-	next.PendingSince = nil
-	next.EverywhereSince = 0
-	if optedOut {
-		for _, scope := range p.RelaySets {
-			since, ok := p.PendingSince[scope]
-			if !ok || since <= 0 {
-				since = now.Unix()
-			}
-			if next.PendingSince == nil {
-				next.PendingSince = make(map[string]int64, len(p.RelaySets))
-			}
-			next.PendingSince[scope] = since
-		}
-		if p.Everywhere {
-			next.EverywhereSince = p.EverywhereSince
-			if next.EverywhereSince <= 0 {
-				next.EverywhereSince = now.Unix()
-			}
-		}
-	}
-	changed = next.EverywhereSince != p.EverywhereSince || len(next.PendingSince) != len(p.PendingSince)
-	for scope, since := range next.PendingSince {
-		if p.PendingSince[scope] != since {
-			changed = true
-		}
-	}
-	return next, changed
-}
-
-// oldestDebt is when the oldest withdrawal still owed became owed.
-func (p globalP2PPublished) oldestDebt() (since time.Time, owed bool) {
-	var oldest int64
-	for _, at := range p.PendingSince {
-		if oldest == 0 || at < oldest {
-			oldest = at
-		}
-	}
-	if p.Everywhere && p.EverywhereSince > 0 && (oldest == 0 || p.EverywhereSince < oldest) {
-		oldest = p.EverywhereSince
-	}
-	if oldest == 0 {
-		return time.Time{}, false
-	}
-	return time.Unix(oldest, 0), true
-}
-
-// GlobalP2PWithdrawalPendingSince reports since when this device owes the
-// oldest withdrawal of its entry from the account record; false when it owes
-// none.
-func (c *Config) GlobalP2PWithdrawalPendingSince() (since time.Time, owed bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if !c.globalP2POptOut {
-		return time.Time{}, false
-	}
-	return c.globalP2PPublished.oldestDebt()
-}
-
-// persistGlobalP2PPublishedLocked writes the publication file and makes next
-// current.
-func (c *Config) persistGlobalP2PPublishedLocked(next globalP2PPublished) error {
-	if c.globalP2PPublishedPath != "" {
-		if err := writePublished(c.globalP2PPublishedPath, next); err != nil {
-			return fmt.Errorf("persist global p2p publication: %w", err)
-		}
-	}
-	c.globalP2PPublished = next
-	c.globalP2PPublishedDirty = false
-	return nil
-}
-
-// stampWithdrawalDebtLocked brings the stamps in line with the opt-out. The
-// debt itself does not depend on them, so a file that cannot be written
-// costs only the age: it is logged, and the stamps are kept in memory.
-func (c *Config) stampWithdrawalDebtLocked() {
-	next, changed := c.globalP2PPublished.withDebtStamps(c.globalP2POptOut, globalP2PNow())
-	if !changed {
-		return
-	}
-	dirty := c.globalP2PPublishedDirty
-	if err := c.persistGlobalP2PPublishedLocked(next); err != nil {
-		log.Warnf("record since when the global p2p withdrawal is owed: %v", err)
-		c.globalP2PPublished, c.globalP2PPublishedDirty = next, dirty
-	}
+	Version    int      `json:"version"`
+	RelaySets  []string `json:"relaySets,omitempty"`
+	Everywhere bool     `json:"everywhere,omitempty"`
+	Settled    []string `json:"settled,omitempty"`
 }
 
 func (p globalP2PPublished) on(scope string) bool {
@@ -343,11 +239,23 @@ func (c *Config) GlobalP2PPublishedOn(scope string) bool {
 	return c.globalP2PPublished.on(scope)
 }
 
+// GlobalP2PWithdrawalOwed reports whether this device owes the withdrawal of
+// its entry from the account record, and on how many named relay sets. A
+// device that counts as published everywhere (a publication file that could
+// not be read) owes one on every relay set it has not settled, named or not.
+func (c *Config) GlobalP2PWithdrawalOwed() (relaySets int, owed bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.globalP2POptOut {
+		return 0, false
+	}
+	p := c.globalP2PPublished
+	return len(p.RelaySets), len(p.RelaySets) > 0 || p.Everywhere
+}
+
 // SetGlobalP2PPublishedOn persists whether this device's entry may be in the
 // account record on the relay set named by scope, then makes it current.
 func (c *Config) SetGlobalP2PPublishedOn(scope string, published bool) error {
-	c.markerFileMu.Lock()
-	defer c.markerFileMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.globalP2PPublished.on(scope) == published && !c.globalP2PPublishedDirty {
@@ -365,10 +273,23 @@ func (c *Config) SetGlobalP2PPublishedOn(scope string, published bool) error {
 	case next.Everywhere:
 		next.Settled = append(next.Settled, scope)
 	}
-	// a set that is settled takes its stamp with it; one that is added while
-	// the device is opted out is owed from now
-	next, _ = next.withDebtStamps(c.globalP2POptOut, globalP2PNow())
-	return c.persistGlobalP2PPublishedLocked(next)
+	if c.globalP2PPublishedPath != "" {
+		var err error
+		if len(next.RelaySets) == 0 && !next.Everywhere {
+			err = removeMarkerFile(c.globalP2PPublishedPath)
+		} else {
+			var data []byte
+			if data, err = json.Marshal(next); err == nil {
+				err = writeMarkerFile(c.globalP2PPublishedPath, data)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("persist global p2p publication: %w", err)
+		}
+	}
+	c.globalP2PPublished = next
+	c.globalP2PPublishedDirty = false
+	return nil
 }
 
 // readGlobalP2PPublished reads the file. Something at the path that is not
@@ -452,50 +373,7 @@ func (c *Config) SetGlobalP2POptOut(optOut bool) error {
 		return fmt.Errorf("persist global p2p preference: %w", err)
 	}
 	c.globalP2POptOut = optOut
-	// The opt-out makes every set the device published on owed from now; the
-	// opt-in clears what was owed. The stamps are current at once and written
-	// in the background: the caller stops P2P next, and that must not wait
-	// for one more durable write. A stamp that is lost with the process
-	// counts from the next start that sees the debt.
-	next, changed := c.globalP2PPublished.withDebtStamps(optOut, globalP2PNow())
-	if changed {
-		c.globalP2PPublished = next
-		c.markerWrites.Add(1)
-		go c.writePublishedMarker()
-	}
 	return nil
-}
-
-// writePublishedMarker writes the publication marker as it is now. Writes of
-// the marker happen one at a time (markerFileMu, taken before mu), so the
-// file never goes back to an older state.
-func (c *Config) writePublishedMarker() {
-	defer c.markerWrites.Done()
-	c.markerFileMu.Lock()
-	defer c.markerFileMu.Unlock()
-	c.mu.RLock()
-	current, path := c.globalP2PPublished, c.globalP2PPublishedPath
-	c.mu.RUnlock()
-	if path == "" {
-		return
-	}
-	if err := writePublished(path, current); err != nil {
-		log.Warnf("record since when the global p2p withdrawal is owed: %v", err)
-	}
-}
-
-// publishedMarkerWrite writes a marker; a variable so tests can hold it.
-var publishedMarkerWrite = writeMarkerFile
-
-func writePublished(path string, p globalP2PPublished) error {
-	if len(p.RelaySets) == 0 && !p.Everywhere {
-		return removeMarkerFile(path)
-	}
-	data, err := json.Marshal(p)
-	if err != nil {
-		return fmt.Errorf("encode global p2p publication: %w", err)
-	}
-	return publishedMarkerWrite(path, data)
 }
 
 func readGlobalP2POptOut(path string) (bool, error) {
@@ -555,8 +433,6 @@ func (c *Config) initGlobalP2P(repoPath string, network networkConfig) error {
 		}
 	}
 	c.globalP2POptOut = optOut
-	// a start that opts out, and one that finds a debt of unknown age
-	c.stampWithdrawalDebtLocked()
 	c.globalP2P = network.P2P.Global
 	c.globalP2PPackaged = network.packaged
 	c.globalP2PErr = network.globalErr

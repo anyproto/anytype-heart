@@ -349,24 +349,21 @@ func (s *Service) adoption() p2pobs.Adoption {
 	return p2pobs.AdoptionOn
 }
 
-// withdrawalDebt is the part of the configuration that knows since when a
+// withdrawalDebt is the part of the configuration that knows whether a
 // withdrawal is owed.
 type withdrawalDebt interface {
-	GlobalP2PWithdrawalPendingSince() (since time.Time, owed bool)
+	GlobalP2PWithdrawalOwed() (relaySets int, owed bool)
 }
 
-// reportWithdrawalDebt tells the recorder since when this device owes the
-// withdrawal of its entry, or that it owes none.
+// reportWithdrawalDebt tells the recorder whether this device owes the
+// withdrawal of its entry, and on how many relay sets.
 func (s *Service) reportWithdrawalDebt() {
 	debt, ok := s.conf.(withdrawalDebt)
 	if !ok {
 		return
 	}
-	since, owed := debt.GlobalP2PWithdrawalPendingSince()
-	if !owed {
-		since = time.Time{}
-	}
-	s.rec.WithdrawalPending(since)
+	relaySets, owed := debt.GlobalP2PWithdrawalOwed()
+	s.rec.WithdrawalPending(owed, relaySets)
 }
 
 // StateChange follows the app state: on mobile the endpoint and the relay

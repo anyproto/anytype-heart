@@ -52,7 +52,7 @@ func maximalWindow(t *testing.T) Window {
 	counters := fill(doc["counters"]).(map[string]any)
 	counters["adoption"] = float64(p2pobs.AdoptionNetworkUnavailable)
 	counters["devicesKnown"] = float64(2)
-	counters["withdrawalSince"] = float64(1)
+	counters["withdrawalPending"] = true
 	for _, key := range []string{"coverageNs", "adoptionNs"} {
 		for i := range counters[key].([]any) {
 			counters[key].([]any)[i] = float64(int64(1000 * time.Hour))
@@ -85,7 +85,7 @@ func TestEveryPropertyIsInTheSchema(t *testing.T) {
 			allowed := schema(relays)
 
 			// when
-			props := wire(t, newEvent(withRelays(w, relays), day1.Add(72*time.Hour)))
+			props := wire(t, newEvent(withRelays(w, relays)))
 
 			// then: exactly the keys the schema lists, each of its type
 			got := make([]string, 0, len(props))
@@ -180,14 +180,14 @@ func TestMaximalEventSize(t *testing.T) {
 	relays := config.PackagedGlobalP2PRelays()
 
 	// when
-	ev := newEvent(withRelays(w, relays), day1.Add(72*time.Hour))
+	ev := newEvent(withRelays(w, relays))
 	arena := &fastjson.Arena{}
 	size := len((*fastjson.Value)(ev.MarshalFastJson(arena)).MarshalTo(nil))
 	t.Logf("maximal event with %d packaged relays: %d properties, %d bytes", relays, len(ev.props), size)
 
 	// then
 	assert.Equal(t, len(schema(relays)), len(ev.props))
-	assert.LessOrEqual(t, len(ev.props), 211+16*relays)
+	assert.LessOrEqual(t, len(ev.props), 212+16*relays)
 	assert.LessOrEqual(t, size, 7500+600*relays)
 }
 
@@ -237,37 +237,32 @@ func TestExposureIsRoundedToMinutesOnTheWire(t *testing.T) {
 	}
 }
 
-func TestWithdrawalPendingBucket(t *testing.T) {
-	closedAt := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+func TestWithdrawalPendingIsAFlagAndACount(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		since time.Time
-		day   string
-		want  string
-		owed  bool
+		name string
+		owed bool
+		sets uint32
+		want map[string]string
 	}{
-		{name: "nothing owed", day: "2026-12-09"},
-		{name: "owed for an hour", since: closedAt.Add(-time.Hour), day: "2026-12-09", want: "0", owed: true},
-		{name: "owed for a day", since: closedAt.Add(-24 * time.Hour), day: "2026-12-09", want: "1-2", owed: true},
-		{name: "owed for almost three days", since: closedAt.Add(-71 * time.Hour), day: "2026-12-09", want: "1-2", owed: true},
-		{name: "owed for three days", since: closedAt.Add(-72 * time.Hour), day: "2026-12-09", want: "3+", owed: true},
-		{
-			name:  "a window that is sent days later is aged at the end of its own day",
-			since: time.Date(2026, 12, 1, 23, 0, 0, 0, time.UTC), day: "2026-12-01", want: "0", owed: true,
-		},
+		{name: "nothing owed", want: map[string]string{}},
+		{name: "owed on two relay sets", owed: true, sets: 2, want: map[string]string{"withdrawal_pending": "true", "withdrawal_pending_sets": "2"}},
+		{name: "owed everywhere, on no named relay set", owed: true, want: map[string]string{"withdrawal_pending": "true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
-			w := newWindow(tc.day, testVersion, testRelays)
-			if !tc.since.IsZero() {
-				w.Counters.WithdrawalSince = tc.since.Unix()
-			}
+			w := newWindow("2026-12-09", testVersion, testRelays)
+			w.Counters.WithdrawalPending, w.Counters.WithdrawalPendingSets = tc.owed, tc.sets
 
 			// when
-			got, owed := withdrawalBucket(&w, closedAt)
+			props := wire(t, newEvent(&w))
 
 			// then
-			assert.Equal(t, tc.owed, owed)
+			got := map[string]string{}
+			for key, v := range props {
+				if strings.HasPrefix(key, "withdrawal_pending") {
+					got[key] = v.String()
+				}
+			}
 			assert.Equal(t, tc.want, got)
 		})
 	}

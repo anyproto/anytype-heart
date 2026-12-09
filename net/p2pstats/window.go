@@ -212,9 +212,10 @@ type Counters struct {
 	// DevicesKnown is the latest count of siblings with a usable ticket,
 	// capped at 2; devicesUnobserved before the record was read
 	DevicesKnown int8 `json:"devicesKnown"`
-	// WithdrawalSince is since when a withdrawal is owed, in Unix seconds;
-	// zero when none is
-	WithdrawalSince int64 `json:"withdrawalSince"`
+	// WithdrawalPending: a withdrawal of the own entry was owed at the last
+	// report; WithdrawalPendingSets is on how many named relay sets
+	WithdrawalPending     bool   `json:"withdrawalPending"`
+	WithdrawalPendingSets uint32 `json:"withdrawalPendingSets"`
 }
 
 // SessionOutcomes is the number of sessions per outcome, over every network.
@@ -311,7 +312,10 @@ func (w *Window) validate() error {
 	if c.DevicesKnown < devicesUnobserved || c.DevicesKnown > 2 {
 		return fmt.Errorf("%w: devices known", errInvalidWindow)
 	}
-	durations := []int64{c.RelayUpNs, c.RelayDownNs, c.UnopenedNs, c.WithdrawalSince}
+	if c.WithdrawalPendingSets > 0 && !c.WithdrawalPending {
+		return fmt.Errorf("%w: withdrawal sets", errInvalidWindow)
+	}
+	durations := []int64{c.RelayUpNs, c.RelayDownNs, c.UnopenedNs}
 	durations = append(durations, c.CoverageNs[:]...)
 	durations = append(durations, c.AdoptionNs[:]...)
 	for _, d := range durations {

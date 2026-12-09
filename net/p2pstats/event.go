@@ -47,11 +47,8 @@ var histSuffixes = [len(histBoundsMs) + 2]string{"_n", "_le500", "_le1000", "_le
 
 var (
 	devicesKnownNames = []string{"unobserved", "0", "1", "2+"}
-	// withdrawalNames are the age buckets of a withdrawal that is owed, in
-	// days
-	withdrawalNames = []string{"0", "1-2", "3+"}
-	stageNames      = [p2pobs.NumEndpointStages]string{"setup", "bind"}
-	deviceErrNames  = [p2pobs.NumDeviceReadErrors]string{"file_dev_not_found", "file_dev_timeout", "cid_mismatch_own_device", "file_dev_other"}
+	stageNames        = [p2pobs.NumEndpointStages]string{"setup", "bind"}
+	deviceErrNames    = [p2pobs.NumDeviceReadErrors]string{"file_dev_not_found", "file_dev_timeout", "cid_mismatch_own_device", "file_dev_other"}
 )
 
 func relaySlotName(slot int) string {
@@ -69,29 +66,9 @@ func minutes(ns int64) uint64 {
 	return uint64(math.Round(time.Duration(ns).Minutes()))
 }
 
-// withdrawalBucket is the age of the owed withdrawal at the end of the
-// window, or when it closed, whichever came first.
-func withdrawalBucket(w *Window, closedAt time.Time) (bucket string, owed bool) {
-	since := w.Counters.WithdrawalSince
-	if since <= 0 {
-		return "", false
-	}
-	at := closedAt
-	if end, err := endOfDay(w.Day); err == nil && end.Before(at) {
-		at = end
-	}
-	switch days := at.Sub(time.Unix(since, 0)) / (24 * time.Hour); {
-	case days < 1:
-		return withdrawalNames[0], true
-	case days < 3:
-		return withdrawalNames[1], true
-	}
-	return withdrawalNames[2], true
-}
-
 // properties lists what a closed window sends. A counter that is zero is
 // left out; so is a state that was never observed.
-func properties(w *Window, closedAt time.Time) []prop {
+func properties(w *Window) []prop {
 	c := &w.Counters
 	out := make([]prop, 0, 96)
 	count := func(key string, n uint64) {
@@ -212,9 +189,10 @@ func properties(w *Window, closedAt time.Time) []prop {
 	for state, ns := range c.AdoptionNs {
 		count("adoption_"+p2pobs.Adoption(state).String()+"_min", minutes(ns))
 	}
-	if bucket, owed := withdrawalBucket(w, closedAt); owed {
-		out = append(out, prop{key: "withdrawal_pending", kind: propEnum, str: bucket})
+	if c.WithdrawalPending {
+		out = append(out, prop{key: "withdrawal_pending", kind: propFlag, flag: true})
 	}
+	count("withdrawal_pending_sets", uint64(c.WithdrawalPendingSets))
 	return out
 }
 
@@ -226,8 +204,8 @@ type event struct {
 	time  int64
 }
 
-func newEvent(w *Window, closedAt time.Time) *event {
-	return &event{props: properties(w, closedAt)}
+func newEvent(w *Window) *event {
+	return &event{props: properties(w)}
 }
 
 // relaySlots lists the slots that are sent: one per relay of the packaged
@@ -285,12 +263,12 @@ func schema(relays int) map[string]propSpec {
 		"collected_version":  {kind: propVersion},
 		"devices_known":      {kind: propEnum, enums: devicesKnownNames},
 		"adoption":           {kind: propEnum, enums: adoptionEnum()},
-		"withdrawal_pending": {kind: propEnum, enums: withdrawalNames},
+		"withdrawal_pending": {kind: propFlag},
 		"file_rescued":       {kind: propFlag},
 	}
 	counts := []string{
 		"s_nolan_iroh", "s_nolan_none", "inbound_live", "lan_takeover", "lan_to_iroh_censored",
-		"withdrawal_lookups", "home_up_min", "home_down_min", "endpoint_unopened_min", "endpoint_opens",
+		"withdrawal_lookups", "withdrawal_pending_sets", "home_up_min", "home_down_min", "endpoint_unopened_min", "endpoint_opens",
 		"adoption_changes", "hsync_bytes",
 	}
 	add := func(format string, names ...string) {
