@@ -119,6 +119,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats"
 	"github.com/anyproto/anytype-heart/net/peerobservermux"
 	"github.com/anyproto/anytype-heart/net/transportpenalty"
 	"github.com/anyproto/anytype-heart/pkg/lib/core"
@@ -255,6 +256,10 @@ func Bootstrap(a *app.App, components ...app.Component) {
 		// Data storages
 		Register(debugstat.New()).
 		Register(anystoreprovider.New()).
+		// the P2P statistics: after the store it keeps its window in, before
+		// every component that reports to it, and always, whether or not the
+		// network offers global P2P
+		Register(p2pstats.New()).
 		Register(ftsearch.TantivyNew()).
 		Register(objectstore.New()).
 		Register(backlinks.New()).
