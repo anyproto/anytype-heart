@@ -22,10 +22,19 @@ import (
 //   - the directory is synced after a rename or a removal, so an acknowledged
 //     change survives a power loss where the filesystem allows it.
 
-// maxMarkerSize bounds what is read from a marker.
-const maxMarkerSize = 4096
+// maxMarkerSize bounds a marker, for the reader and the writer alike: what
+// is written can always be read back. A marker that cannot be read counts as
+// "published everywhere", so one that outgrew its reader would turn a
+// withdrawal on one relay set into one on every set. 64 KiB holds the
+// publication marker of several hundred relay sets.
+const maxMarkerSize = 64 * 1024
+
+var errMarkerTooLarge = errors.New("marker is too large to be read back")
 
 func writeMarkerFile(path string, data []byte) error {
+	if len(data) > maxMarkerSize {
+		return fmt.Errorf("write marker %s: %w", filepath.Base(path), errMarkerTooLarge)
+	}
 	dir := filepath.Dir(path)
 	tmp, err := privatefile.Create(dir, "."+filepath.Base(path)+".")
 	if err != nil {

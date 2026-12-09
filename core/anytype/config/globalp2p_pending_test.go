@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,6 +28,7 @@ type pendingWant struct {
 }
 
 func pendingOf(c *Config) pendingWant {
+	c.markerWrites.Wait()
 	since, owed := c.GlobalP2PWithdrawalPendingSince()
 	return pendingWant{since, owed}
 }
@@ -226,4 +229,104 @@ func TestPackagedGlobalP2PRelays(t *testing.T) {
 
 	// then: one per relay of the packaged list
 	assert.Equal(t, want, got)
+}
+
+func TestOptOutDoesNotWaitForTheMarker(t *testing.T) {
+	// given: a published device whose marker write hangs
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	c := New()
+	require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+	require.NoError(t, c.SetGlobalP2PPublishedOn("set-a", true))
+	writing, release := make(chan struct{}), make(chan struct{})
+	before := publishedMarkerWrite
+	t.Cleanup(func() { publishedMarkerWrite = before })
+	publishedMarkerWrite = func(path string, data []byte) error {
+		close(writing)
+		<-release
+		return before(path, data)
+	}
+
+	// when
+	require.NoError(t, c.SetGlobalP2POptOut(true))
+	<-writing
+
+	// then: the opt-out is in effect, and the debt is known, while the
+	// marker is still being written
+	assert.True(t, c.GlobalP2POptedOut())
+	_, owed := c.GlobalP2PWithdrawalPendingSince()
+	assert.True(t, owed)
+	close(release)
+	c.markerWrites.Wait()
+
+	// and the stamp reaches the file
+	restarted := New()
+	require.NoError(t, restarted.initFromFileAndEnv(c.globalP2POptOutPath[:len(c.globalP2POptOutPath)-len(globalP2POptOutFile)]))
+	_, owed = restarted.GlobalP2PWithdrawalPendingSince()
+	assert.True(t, owed)
+}
+
+func TestPublicationMarkerOfManyRelaySetsStaysReadable(t *testing.T) {
+	// given: a device that published on 28 relay sets, and opts out
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	repo := t.TempDir()
+	c := New()
+	require.NoError(t, c.initFromFileAndEnv(repo))
+	const sets = 28
+	for i := 0; i < sets; i++ {
+		require.NoError(t, c.SetGlobalP2PPublishedOn(fmt.Sprintf("%064d", i), true))
+	}
+	require.NoError(t, c.SetGlobalP2POptOut(true))
+	c.markerWrites.Wait()
+
+	// when
+	restarted := New()
+	require.NoError(t, restarted.initFromFileAndEnv(repo))
+
+	// then: every set is still owed, and no other one
+	for i := 0; i < sets; i++ {
+		assert.True(t, restarted.GlobalP2PPublishedOn(fmt.Sprintf("%064d", i)))
+	}
+	assert.False(t, restarted.GlobalP2PPublishedOn("a-set-it-never-used"), "the marker was not read back: the withdrawal went to every relay set")
+}
+
+func TestMarkerThatCouldNotBeReadBackIsNotWritten(t *testing.T) {
+	// given
+	path := filepath.Join(t.TempDir(), "marker")
+
+	// when
+	err := writeMarkerFile(path, make([]byte, maxMarkerSize+1))
+
+	// then
+	require.ErrorIs(t, err, errMarkerTooLarge)
+	_, statErr := os.Stat(path)
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestCustomNetworkBuiltIntoTheBinaryIsNotThePackagedOne(t *testing.T) {
+	network := []byte("p2p:\n  global:\n    enabled: true\n    relayUrls: [https://r.example]\n    pkarrRelayUrls: [https://a.example, https://b.example]\n")
+	assert.Equal(t, 2, packagedRelayCount(network, false))
+	assert.Equal(t, 0, packagedRelayCount(network, true), "a custom build counts its relays as the production list's")
+}
+
+func TestReaderTakesAMarkerOfManyStampedRelaySets(t *testing.T) {
+	// given: a marker of 28 relay sets with their stamps, as an opt-out leaves it
+	marker := globalP2PPublished{Version: 1, PendingSince: map[string]int64{}}
+	for i := 0; i < 28; i++ {
+		scope := fmt.Sprintf("%064d", i)
+		marker.RelaySets = append(marker.RelaySets, scope)
+		marker.PendingSince[scope] = 1_800_000_000
+	}
+	data, err := json.Marshal(marker)
+	require.NoError(t, err)
+	require.Greater(t, len(data), 4096, "the case is the marker that outgrew the old reader")
+	path := filepath.Join(t.TempDir(), globalP2PPublishedFile)
+	require.NoError(t, writeMarkerFile(path, data))
+
+	// when
+	got, dirty := readGlobalP2PPublished(path)
+
+	// then: read as it is, not as "published everywhere"
+	assert.False(t, dirty)
+	assert.False(t, got.Everywhere)
+	assert.Len(t, got.RelaySets, 28)
 }

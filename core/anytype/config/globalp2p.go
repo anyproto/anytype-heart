@@ -64,7 +64,9 @@ func (c *Config) readNetwork() (networkConfig, error) {
 		return n, fmt.Errorf("%w: unknown network mode %d", ErrNetworkFileFailedToRead, c.NetworkMode)
 	}
 	data := nodesConfYmlBytes
-	n.packaged = path == ""
+	// a custom network that is built into the binary is not the packaged
+	// production one: its relays have no place in the production list
+	n.packaged = path == "" && !packagedNetworkIsCustom
 	if path != "" {
 		var err error
 		data, err = os.ReadFile(path)
@@ -302,16 +304,7 @@ func (c *Config) GlobalP2PWithdrawalPendingSince() (since time.Time, owed bool) 
 // current.
 func (c *Config) persistGlobalP2PPublishedLocked(next globalP2PPublished) error {
 	if c.globalP2PPublishedPath != "" {
-		var err error
-		if len(next.RelaySets) == 0 && !next.Everywhere {
-			err = removeMarkerFile(c.globalP2PPublishedPath)
-		} else {
-			var data []byte
-			if data, err = json.Marshal(next); err == nil {
-				err = writeMarkerFile(c.globalP2PPublishedPath, data)
-			}
-		}
-		if err != nil {
+		if err := writePublished(c.globalP2PPublishedPath, next); err != nil {
 			return fmt.Errorf("persist global p2p publication: %w", err)
 		}
 	}
@@ -353,6 +346,8 @@ func (c *Config) GlobalP2PPublishedOn(scope string) bool {
 // SetGlobalP2PPublishedOn persists whether this device's entry may be in the
 // account record on the relay set named by scope, then makes it current.
 func (c *Config) SetGlobalP2PPublishedOn(scope string, published bool) error {
+	c.markerFileMu.Lock()
+	defer c.markerFileMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.globalP2PPublished.on(scope) == published && !c.globalP2PPublishedDirty {
@@ -421,12 +416,19 @@ func (c *Config) GlobalP2PPackaged() bool {
 // network packaged with the app. The P2P statistics count each of them on
 // its own, so the number follows the packaged file.
 func PackagedGlobalP2PRelays() int {
+	return packagedRelayCount(nodesConfYmlBytes, packagedNetworkIsCustom)
+}
+
+func packagedRelayCount(network []byte, custom bool) int {
+	if custom {
+		return 0
+	}
 	var block struct {
 		P2P struct {
 			Global GlobalP2P `yaml:"global"`
 		} `yaml:"p2p"`
 	}
-	if err := yaml.Unmarshal(nodesConfYmlBytes, &block); err != nil {
+	if err := yaml.Unmarshal(network, &block); err != nil {
 		return 0
 	}
 	return len(block.P2P.Global.PkarrRelayURLs)
@@ -450,10 +452,50 @@ func (c *Config) SetGlobalP2POptOut(optOut bool) error {
 		return fmt.Errorf("persist global p2p preference: %w", err)
 	}
 	c.globalP2POptOut = optOut
-	// the opt-out makes every set the device published on owed from now; the
-	// opt-in clears what was owed
-	c.stampWithdrawalDebtLocked()
+	// The opt-out makes every set the device published on owed from now; the
+	// opt-in clears what was owed. The stamps are current at once and written
+	// in the background: the caller stops P2P next, and that must not wait
+	// for one more durable write. A stamp that is lost with the process
+	// counts from the next start that sees the debt.
+	next, changed := c.globalP2PPublished.withDebtStamps(optOut, globalP2PNow())
+	if changed {
+		c.globalP2PPublished = next
+		c.markerWrites.Add(1)
+		go c.writePublishedMarker()
+	}
 	return nil
+}
+
+// writePublishedMarker writes the publication marker as it is now. Writes of
+// the marker happen one at a time (markerFileMu, taken before mu), so the
+// file never goes back to an older state.
+func (c *Config) writePublishedMarker() {
+	defer c.markerWrites.Done()
+	c.markerFileMu.Lock()
+	defer c.markerFileMu.Unlock()
+	c.mu.RLock()
+	current, path := c.globalP2PPublished, c.globalP2PPublishedPath
+	c.mu.RUnlock()
+	if path == "" {
+		return
+	}
+	if err := writePublished(path, current); err != nil {
+		log.Warnf("record since when the global p2p withdrawal is owed: %v", err)
+	}
+}
+
+// publishedMarkerWrite writes a marker; a variable so tests can hold it.
+var publishedMarkerWrite = writeMarkerFile
+
+func writePublished(path string, p globalP2PPublished) error {
+	if len(p.RelaySets) == 0 && !p.Everywhere {
+		return removeMarkerFile(path)
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("encode global p2p publication: %w", err)
+	}
+	return publishedMarkerWrite(path, data)
 }
 
 func readGlobalP2POptOut(path string) (bool, error) {
