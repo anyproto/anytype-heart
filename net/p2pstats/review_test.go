@@ -161,6 +161,9 @@ func TestWindowIsSentWithTheAccountsOwnEnvelope(t *testing.T) {
 			AppVersion: testAppVersion, StartVersion: "0.50.0", DeviceId: "device-a", Platform: "desktop", UserId: "account-a",
 		}}
 
+		// when: the writer's first check
+		fx.check(true)
+
 		// then
 		assert.Equal(t, want, fx.sender.sentEnvelopes())
 		assert.Len(t, fx.sender.events(), 1)
@@ -409,6 +412,9 @@ func TestWindowIsSentWithTheRelaysItWasCollectedWith(t *testing.T) {
 	old := newWindow("2026-12-06", testVersion, 2)
 	old.Counters.Relays[1].Get[p2pobs.RelayGetOK] = 7
 	fx := newFixture(t, withStored(t, old), func(fx *fixture) { fx.relays = 1 })
+
+	// when
+	fx.check(true)
 
 	// then: the second relay's answers are sent
 	require.Len(t, fx.sender.events(), 1)

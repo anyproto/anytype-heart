@@ -115,9 +115,13 @@ type Service struct {
 	// deleted; Close tries again
 	deleteOwed bool
 
-	// finished is a day that ended unsent while the collector closes: every
-	// check from then on stores it in place of the open window, once
-	// (finishedStored). Both are guarded by mu.
+	// due is the window of an earlier day or version that Run found stored.
+	// The writer sends it, then stores the new window over it, before any
+	// checkpoint; until then the stored document is that window. finished
+	// is a day that ended unsent while the collector closes: every check
+	// from then on stores it in place of the open window, once
+	// (finishedStored). All three are guarded by mu.
+	due            *Window
 	finished       *Window
 	finishedStored bool
 
@@ -257,20 +261,24 @@ func (s *Service) Run(ctx context.Context) error {
 	now := s.now()
 	version := collectedVersion(s.sender.GetAppVersion())
 	win := newWindow(dayOf(now), version, s.relays)
+	var due *Window
 	switch {
 	case found && stored.Day == win.Day && stored.Version == version:
 		win = *stored
 	case found:
 		// The window of an earlier day or version is closed here, before a
-		// single callback can reach it: it is sent as that run left it.
-		s.send(stored)
-		if err = s.store.Save(ctx, &win); err != nil {
-			log.Warn("replace the sent p2p stats window", zap.Error(err))
-		}
+		// single callback can reach it, and sent as that run left it. Run
+		// writes nothing: the writer sends it and stores the new window.
+		due = stored
 	}
 	s.mu.Lock()
 	s.version = version
 	s.setWindowLocked(win)
+	s.due = due
+	if due != nil {
+		s.dirty = true
+		s.requestWrite()
+	}
 	s.last = now
 	// desktop runs from here on; mobile hears from the lifecycle owner
 	s.running = !s.mobile
@@ -376,6 +384,13 @@ func (s *Service) check(rotate bool) {
 		return
 	}
 	s.mu.Lock()
+	if s.due != nil && s.closing {
+		// the stored document is the due window: the next start sends it
+		s.mu.Unlock()
+		return
+	}
+	due := s.due
+	s.due = nil
 	now := s.now()
 	if rotate && !s.closing {
 		s.advanceLocked(now)
@@ -410,6 +425,9 @@ func (s *Service) check(rotate bool) {
 	}
 	s.mu.Unlock()
 
+	if due != nil {
+		s.send(due)
+	}
 	for i := range closed {
 		s.send(&closed[i])
 	}
