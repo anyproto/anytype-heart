@@ -34,6 +34,8 @@ import (
 	"github.com/anyproto/anytype-heart/core/syncstatus/filesyncstatus"
 	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	libcore "github.com/anyproto/anytype-heart/pkg/lib/core"
@@ -271,6 +273,8 @@ func newDevice(t *testing.T, role string) *device {
 	})
 	d.lan = &testLAN{dir: d.dir, role: role}
 	localdiscovery.SetNotifierProvider(d.lan)
+	// the P2P statistics count on every device, and send nothing anywhere
+	p2pstats.CollectForIntegration()
 
 	var cancel context.CancelFunc
 	d.ctx, cancel = context.WithTimeout(context.Background(), scenarioTimeout-10*time.Second)
@@ -396,6 +400,54 @@ func (d *device) devices() *accountp2p.Service {
 
 func (d *device) peerStore() peerstore.PeerStore {
 	return app.MustComponent[peerstore.PeerStore](d.app())
+}
+
+// stats is what this device's P2P statistics have counted in the open
+// window, exact: nothing is rounded before a window is sent.
+func (d *device) stats() p2pstats.Counters {
+	return app.MustComponent[*p2pstats.Service](d.app()).Counters()
+}
+
+// statsClock is the clock of a device's P2P statistics once a test took it
+// over: time passes only when the test says so, so what is measured in time
+// can be compared exactly.
+type statsClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *statsClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *statsClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// controlStatsClock replaces the clock of the device's P2P statistics. It
+// starts at noon of the current UTC day, so the window of the day stays
+// open whatever the test adds.
+func (d *device) controlStatsClock() *statsClock {
+	now := time.Now().UTC()
+	clock := &statsClock{now: time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, time.UTC)}
+	app.MustComponent[*p2pstats.Service](d.app()).UseClock(clock.Now)
+	return clock
+}
+
+// coverageOver lets span pass on the statistics clock and returns what each
+// route gained in it, summed over the opened Spaces.
+func (d *device) coverageOver(clock *statsClock, span time.Duration) (gained [p2pobs.NumCoverage]time.Duration) {
+	before := d.stats().CoverageNs
+	clock.advance(span)
+	after := d.stats().CoverageNs
+	for route := range gained {
+		gained[route] = time.Duration(after[route] - before[route])
+	}
+	return gained
 }
 
 func (d *device) headSync() []accountp2p.HeadSyncStat {
