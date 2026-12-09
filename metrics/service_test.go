@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +85,9 @@ type telemetryServer struct {
 	statuses  []int
 	batches   [][]sentEvent
 	insertIds [][]string
+	// onRequest, when set before the first request, runs for request n
+	// (counted from 0) before it is answered
+	onRequest func(n int)
 }
 
 func newTelemetryServer(t *testing.T, statuses ...int) *telemetryServer {
@@ -115,6 +119,7 @@ func newTelemetryServer(t *testing.T, statuses ...int) *telemetryServer {
 		}
 
 		srv.lock.Lock()
+		n := len(srv.batches)
 		srv.batches = append(srv.batches, batch)
 		srv.insertIds = append(srv.insertIds, insertIds)
 		status := http.StatusOK
@@ -123,6 +128,9 @@ func newTelemetryServer(t *testing.T, statuses ...int) *telemetryServer {
 			srv.statuses = srv.statuses[1:]
 		}
 		srv.lock.Unlock()
+		if srv.onRequest != nil {
+			srv.onRequest(n)
+		}
 		rw.WriteHeader(status)
 	}))
 	t.Cleanup(srv.Close)
@@ -141,6 +149,17 @@ func (s *telemetryServer) receivedInsertIds() [][]string {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	return append([][]string(nil), s.insertIds...)
+}
+
+// setBatcher installs a run with the given queue and no worker, so the test
+// drives the sending rounds itself.
+func (c *client) setBatcher(batcher *mb.MB[anymetry.EnvelopedEvent]) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	close(done)
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.run = &run{ctx: ctx, cancel: cancel, batcher: batcher, done: done}
 }
 
 type fixture struct {
@@ -250,4 +269,54 @@ func TestService_IsEnabled(t *testing.T) {
 
 	// then
 	assert.Equal(t, want, got)
+}
+
+func TestService_RestartAfterFailedStart(t *testing.T) {
+	// given: run 1's worker is in the middle of a POST when its start fails
+	// and a new Run begins
+	fx := newFixture(t, http.StatusServiceUnavailable)
+	fx.switchTo(envelopeA)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fx.server.onRequest = func(n int) {
+		if n == 0 {
+			close(entered)
+			<-release
+		}
+	}
+	fx.Run()
+	run1 := fx.client.currentRun()
+	for i := 0; i < sendingQueueLimitMin; i++ {
+		fx.Send(&namedEvent{name: "run 1"})
+	}
+	waitFor(t, entered, "run 1's worker to post its batch")
+	fx.Close()
+	fx.Run()
+	run2 := fx.client.currentRun()
+	t.Cleanup(func() {
+		fx.Close()
+		<-run2.done
+	})
+	want := []string{"run 2"}
+
+	// when: run 1's POST fails after the restart, and its worker winds down
+	close(release)
+	waitFor(t, run1.done, "run 1's worker to exit")
+	fx.Send(&namedEvent{name: "run 2"})
+
+	// then: run 2's queue is open and holds only its own event
+	var got []string
+	for _, ev := range run2.batcher.GetAll() {
+		got = append(got, ev.Event.(*namedEvent).name)
+	}
+	assert.Equal(t, want, got)
+}
+
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
 }

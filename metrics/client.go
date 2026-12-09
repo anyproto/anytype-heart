@@ -20,32 +20,55 @@ var (
 )
 
 type client struct {
-	batcherLock sync.RWMutex
-	telemetry   anymetry.Service
-	ctx         context.Context
-	cancel      context.CancelFunc
-	batcher     *mb.MB[anymetry.EnvelopedEvent]
+	lock      sync.RWMutex
+	telemetry anymetry.Service
+	run       *run // nil when not running
 }
 
-func (c *client) startSendingBatchMessages() {
-	ctx := c.ctx
+// run is one Run..Close cycle of a client: its queue, and the context that
+// stops its worker. The worker only ever uses its own run, never the client's
+// current one, so a worker still winding down after Close (a failed start,
+// say) can't reach the queue of the next Run.
+type run struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	batcher *mb.MB[anymetry.EnvelopedEvent]
+	done    chan struct{} // closed when the worker has exited
+}
+
+// start begins a run with its own queue and worker.
+func (c *client) start() *run {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &run{
+		ctx:     ctx,
+		cancel:  cancel,
+		batcher: mb.New[anymetry.EnvelopedEvent](eventsLimit),
+		done:    make(chan struct{}),
+	}
+	c.lock.Lock()
+	c.run = r
+	c.lock.Unlock()
+	go c.sendBatches(r)
+	return r
+}
+
+// sendBatches is the worker of run r: it sends r's queue in batches until r
+// is closed.
+func (c *client) sendBatches(r *run) {
+	defer close(r.done)
+	waitCtx := mb.CtxWithTimeLimit(r.ctx, sendingTimeLimit)
 	attempt := 0
 	for {
-		clientBatcher := c.getBatcher()
-		if clientBatcher == nil {
-			return
-		}
-		ctx = mb.CtxWithTimeLimit(ctx, sendingTimeLimit)
-		msgs, err := clientBatcher.NewCond().
+		msgs, err := r.batcher.NewCond().
 			WithMin(sendingQueueLimitMin).
 			WithMax(sendingQueueLimitMax).
-			Wait(ctx)
-
-		if errors.Is(err, mb.ErrClosed) {
+			Wait(waitCtx)
+		if err != nil {
+			// the queue is closed or the run is cancelled
 			return
 		}
 
-		err = c.sendNextBatch(clientBatcher, msgs)
+		err = c.sendNextBatch(r.batcher, msgs)
 		timeout := time.Second * 2
 		if err == nil {
 			attempt = 0
@@ -57,33 +80,41 @@ func (c *client) startSendingBatchMessages() {
 			attempt++
 		}
 		select {
-		case <-c.ctx.Done():
+		case <-r.ctx.Done():
 			return
 		case <-time.After(timeout):
 		}
 	}
 }
 
+// Close ends the current run: its worker stops and its queue is closed.
+// Whatever that worker still does while winding down stays within its run.
 func (c *client) Close() {
-	if c.getBatcher() == nil {
+	c.lock.Lock()
+	r := c.run
+	c.run = nil
+	c.lock.Unlock()
+	if r == nil {
 		return
 	}
-
-	c.cancel()
-
-	c.setBatcher(nil)
+	r.cancel()
+	_ = r.batcher.Close()
 }
 
+// currentRun returns the run in progress, nil when the client isn't running.
+func (c *client) currentRun() *run {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	return c.run
+}
+
+// getBatcher returns the queue of the run in progress, nil when the client
+// isn't running.
 func (c *client) getBatcher() *mb.MB[anymetry.EnvelopedEvent] {
-	defer c.batcherLock.RUnlock()
-	c.batcherLock.RLock()
-	return c.batcher
-}
-
-func (c *client) setBatcher(batcher *mb.MB[anymetry.EnvelopedEvent]) {
-	defer c.batcherLock.Unlock()
-	c.batcherLock.Lock()
-	c.batcher = batcher
+	if r := c.currentRun(); r != nil {
+		return r.batcher
+	}
+	return nil
 }
 
 // sendNextBatch sends one batch. A transient failure puts the batch back into
@@ -91,8 +122,7 @@ func (c *client) setBatcher(batcher *mb.MB[anymetry.EnvelopedEvent]) {
 // A permanent rejection (anymetry.ErrPermanent) drops the batch: sending the
 // same events again cannot succeed.
 func (c *client) sendNextBatch(batcher *mb.MB[anymetry.EnvelopedEvent], msgs []anymetry.EnvelopedEvent) error {
-	clientBatcher := c.getBatcher()
-	if clientBatcher == nil || len(msgs) == 0 {
+	if len(msgs) == 0 {
 		return nil
 	}
 

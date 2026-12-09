@@ -2,11 +2,8 @@
 package metrics
 
 import (
-	"context"
 	"sync"
 	"time"
-
-	"github.com/cheggaaa/mb/v3"
 
 	"github.com/anyproto/anytype-heart/metrics/anymetry"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
@@ -83,15 +80,10 @@ func (s *service) envelopeLocked() anymetry.Envelope {
 }
 
 func NewService() MetricsService {
-	ctx := context.Background()
-	ctx, cancel := context.WithCancel(ctx)
 	return &service{
 		startOnce: &sync.Once{},
 		clients: [1]*client{
-			inhouse: {
-				ctx:    ctx,
-				cancel: cancel,
-			},
+			inhouse: {},
 		},
 	}
 }
@@ -177,9 +169,7 @@ func (s *service) Run() {
 	s.alreadyRunning = true
 
 	for _, c := range s.clients {
-		c.ctx, c.cancel = context.WithCancel(context.Background())
-		c.setBatcher(mb.New[anymetry.EnvelopedEvent](eventsLimit))
-		go c.startSendingBatchMessages()
+		c.start()
 	}
 }
 

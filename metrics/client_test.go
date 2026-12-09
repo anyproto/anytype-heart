@@ -1,7 +1,6 @@
 package metrics
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"sync"
@@ -31,9 +30,6 @@ func (t *testEvent) MarshalFastJson(arena *fastjson.Arena) anymetry.JsonEvent {
 }
 
 func TestClient_SendEvents(t *testing.T) {
-	ctx := context.Background()
-	ctx, cancel := context.WithCancel(ctx)
-	t.Cleanup(cancel)
 	telemetry := &mock_anymetry.MockService{}
 	mutex := sync.Mutex{}
 	var events []anymetry.EnvelopedEvent
@@ -45,27 +41,27 @@ func TestClient_SendEvents(t *testing.T) {
 			mutex.Unlock()
 		})
 
-	c := &client{
-		ctx:       ctx,
-		cancel:    cancel,
-		batcher:   mb.New[anymetry.EnvelopedEvent](0),
-		telemetry: telemetry,
-	}
-
+	queueMin := sendingQueueLimitMin
 	sendingQueueLimitMin = 2
-	go c.startSendingBatchMessages()
+	c := &client{telemetry: telemetry}
+	r := c.start()
+	t.Cleanup(func() {
+		c.Close()
+		<-r.done
+		sendingQueueLimitMin = queueMin
+	})
 
 	c.send(&testEvent{}, envelopeA)
 	time.Sleep(100 * time.Millisecond)
 
-	require.Equal(t, 1, c.batcher.Len())
+	require.Equal(t, 1, r.batcher.Len())
 	telemetry.AssertNotCalled(t, "SendEvents", mock.Anything)
 
 	c.send(&testEvent{}, envelopeA)
 	time.Sleep(100 * time.Millisecond)
 
 	mutex.Lock()
-	require.Equal(t, 0, c.batcher.Len())
+	require.Equal(t, 0, r.batcher.Len())
 	require.Equal(t, 2, len(events))
 	mutex.Unlock()
 
