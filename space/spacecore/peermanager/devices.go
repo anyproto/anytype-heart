@@ -221,6 +221,10 @@ func (c *countedPeer) reportRound(result p2pobs.HeadSyncResult, bytes int64) {
 	}
 }
 
+// recording reports whether somebody counts the rounds: without that, what
+// only the result of a round needs is not kept.
+func (c *countedPeer) recording() bool { return p2pobs.Recording(c.rec) }
+
 // deviceCallTimeoutDefault bounds one unary call to a device made through
 // DoDrpc: a space pull, above all. The caller's context is the whole start
 // of the account when the Tech Space is pulled, and a device that keeps its
@@ -303,10 +307,14 @@ func (c *callConn) NewStream(ctx context.Context, rpc string, enc drpc.Encoding)
 
 func (c *countedPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 	conn, err := c.Peer.AcquireDrpcConn(ctx)
-	c.mu.Lock()
-	first := !c.acquired
-	c.acquired = true
-	c.mu.Unlock()
+	counting := c.recording()
+	first := false
+	if counting {
+		c.mu.Lock()
+		first = !c.acquired
+		c.acquired = true
+		c.mu.Unlock()
+	}
 	if err != nil {
 		if first {
 			// Head sync asks for the sub-connection of its diff before
@@ -316,7 +324,7 @@ func (c *countedPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 		}
 		return nil, err
 	}
-	return &countedConn{Conn: conn}, nil
+	return &countedConn{Conn: conn, counting: counting}, nil
 }
 
 // ReleaseDrpcConn closes the round: head sync acquires one sub-connection
@@ -337,7 +345,7 @@ func (c *countedPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
 		failed = 1
 	}
 	c.stats.Initiated(c.spaceId, c.Id(), counted.rpcs, failed, counted.sent, counted.received)
-	if counted.rpcs > 0 {
+	if counted.counting && counted.rpcs > 0 {
 		c.reportRound(c.roundResult(counted), counted.okBytes)
 	}
 	c.Peer.ReleaseDrpcConn(ctx, counted.Conn)
@@ -373,10 +381,12 @@ func (c *countedPeer) roundResult(conn *countedConn) p2pobs.HeadSyncResult {
 // ObserveTreesSynced is called by the tree syncer with the trees a round
 // handed to tree sync.
 func (c *countedPeer) ObserveTreesSynced(trees int) {
-	c.mu.Lock()
-	c.compared = true
-	c.trees += trees
-	c.mu.Unlock()
+	if c.recording() {
+		c.mu.Lock()
+		c.compared = true
+		c.trees += trees
+		c.mu.Unlock()
+	}
 	c.stats.TreesHandedToSync(c.spaceId, c.Id(), trees)
 }
 
@@ -388,8 +398,10 @@ type countedConn struct {
 	failed   int
 	sent     int64
 	received int64
-	// okBytes is the request and response size of the requests that were
-	// answered, and answered their number
+	// counting: somebody counts the round (countedPeer.recording). okBytes
+	// is the request and response size of the requests that were answered,
+	// and answered their number; both only while counting
+	counting bool
 	okBytes  int64
 	answered int
 }
@@ -408,16 +420,20 @@ func (c *countedConn) Invoke(ctx context.Context, rpc string, enc drpc.Encoding,
 		c.failed++
 	}
 	if m, ok := in.(sizedMessage); ok {
-		c.sent += int64(m.SizeVT())
-		if err == nil {
-			c.okBytes += int64(m.SizeVT())
+		size := int64(m.SizeVT())
+		c.sent += size
+		if c.counting && err == nil {
+			c.okBytes += size
 		}
 	}
 	if m, ok := out.(sizedMessage); ok && err == nil {
-		c.received += int64(m.SizeVT())
-		c.okBytes += int64(m.SizeVT())
+		size := int64(m.SizeVT())
+		c.received += size
+		if c.counting {
+			c.okBytes += size
+		}
 	}
-	if err == nil {
+	if c.counting && err == nil {
 		c.answered++
 	}
 	return err

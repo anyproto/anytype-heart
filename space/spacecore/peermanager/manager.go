@@ -188,9 +188,19 @@ type clientPeerManager struct {
 	routeWatched map[peer.Peer]struct{}
 }
 
+// countsRouteLocked reports whether this manager tells the recorder the
+// route of its Space: it belongs to an opened Space, and somebody counts.
+// Without that it keeps no state for the route.
+func (n *clientPeerManager) countsRouteLocked() bool {
+	return n.covered && n.p != nil && p2pobs.Recording(n.p.rec)
+}
+
 // noteWatchedLocked remembers which connection the watcher of its peer id
-// waits on.
+// waits on, for the route only.
 func (n *clientPeerManager) noteWatchedLocked(p peer.Peer) {
+	if !n.countsRouteLocked() {
+		return
+	}
 	if n.watchedConn == nil {
 		n.watchedConn = map[string]peer.Peer{}
 	}
@@ -265,7 +275,7 @@ func (n *clientPeerManager) watchRouteLocked(p peer.Peer) {
 
 // reportRouteLocked tells the recorder the Space's route when it changed.
 func (n *clientPeerManager) reportRouteLocked() {
-	if !n.covered || n.routeClosed || n.p == nil || !p2pobs.Recording(n.p.rec) {
+	if n.routeClosed || !n.countsRouteLocked() {
 		return
 	}
 	for _, p := range n.localPeers {
