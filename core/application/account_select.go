@@ -44,6 +44,13 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 	if rootPath == "" {
 		rootPath = s.rootPath
 	}
+	if info, err := os.Stat(filepath.Join(rootPath, req.Id)); err != nil || !info.IsDir() {
+		// Cold AccountSelect: the repo folder for this account is not on
+		// disk. For an existing user this means local data was wiped
+		// (reinstall, manual delete, new device). Worth knowing at support
+		// time — fires once per cold select.
+		log.Warnw("AccountSelect: cold start", "accountId", req.Id)
+	}
 	curMigration, err := s.migrationManager.getOrCreateMigration(rootPath, req.Id, req.FulltextPrimaryLanguage)
 	if err != nil {
 		return nil, errors.Join(ErrFailedToStartApplication, err)
@@ -98,7 +105,6 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 	if err := s.switchAccountLease(ctx, rootPath, req.Id); err != nil {
 		return nil, err
 	}
-	metrics.Service.SetWorkingDir(rootPath, req.Id)
 
 	return s.start(ctx, req.Id, rootPath, req.DisableLocalNetworkSync, req.JsonApiListenAddr,
 		req.PreferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, req.FulltextPrimaryLanguage, req.JoinStreamURL, req.EnableMembershipV2, req.PreferredSpaceId, req.GlobalP2P)

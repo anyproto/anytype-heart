@@ -107,28 +107,6 @@ func (b *baseInfo) GetTimestamp() int64 {
 	return b.time
 }
 
-type MethodEvent struct {
-	baseInfo
-	methodName  string
-	middleTime  int64
-	errorCode   int64
-	description string
-}
-
-func (c *MethodEvent) GetBackend() anymetry.MetricsBackend {
-	return inhouse
-}
-
-func (c *MethodEvent) MarshalFastJson(arena *fastjson.Arena) anymetry.JsonEvent {
-	event, properties := setupProperties(arena, "MethodEvent")
-
-	properties.Set("methodName", arena.NewString(c.methodName))
-	properties.Set("middleTime", arena.NewNumberInt(int(c.middleTime)))
-	properties.Set("errorCode", arena.NewNumberInt(int(c.errorCode)))
-	properties.Set("description", arena.NewString(c.description))
-	return event
-}
-
 type ChangeEvent struct {
 	baseInfo
 	ChangeName string
