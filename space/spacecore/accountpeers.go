@@ -1,6 +1,7 @@
 package spacecore
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,8 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 )
 
@@ -83,6 +86,11 @@ type accountPeers struct {
 	// is published for a device includes that list, read outside devicesMu:
 	// it is published only if no refresh ran since it was read.
 	pendingGen atomic.Uint64
+	// lanConn is the LAN connection of each peer that proved the account, as
+	// it was last reported to the recorder, and lanConnGen numbers them
+	// (under mu): the recorder hears when that very connection closes
+	lanConn    map[string]peer.Peer
+	lanConnGen uint64
 }
 
 func newAccountPeers() *accountPeers {
@@ -94,6 +102,7 @@ func newAccountPeers() *accountPeers {
 		deviceConn:   map[string]peer.Peer{},
 		deviceAsked:  map[string][]string{},
 		deviceProbes: map[string]*deviceProbeState{},
+		lanConn:      map[string]peer.Peer{},
 	}
 }
 
@@ -122,15 +131,24 @@ func (s *service) publishLocalPeer(peerId string, shared []string, proof bool, d
 	// the peer reports its own holdings against the list we asked about. The
 	// inbound intersection is bounded by our disk, so on a warm device it
 	// contains the tech space no matter how empty the peer is.
+	gainedProof := false
 	if proof && direction == directionOutbound && tech.id != "" && slices.Contains(shared, tech.id) {
 		if _, known := s.accountPeers.proven[peerId]; !known {
 			log.Info("local peer proved the account", zap.String("peerId", peerId))
+			gainedProof = true
 		}
 		s.accountPeers.proven[peerId] = struct{}{}
 	}
 	_, proven := s.accountPeers.proven[peerId]
 	confirmed := union(s.accountPeers.outbound[peerId], s.accountPeers.inbound[peerId])
 	s.accountPeers.mu.Unlock()
+	if gainedProof {
+		s.recorder().LANProof(peerId, true)
+	}
+	if proven {
+		// every exchange with an own device is a look at its connection
+		s.trackProvedLANConn(peerId)
+	}
 	if !proven {
 		s.peerStore.UpdateLocalPeer(peerId, confirmed)
 		return
@@ -189,10 +207,74 @@ func (s *service) refreshProvenPeers(loading ...string) {
 // directions and the proof. Re-discovery goes through publishLocalPeer again.
 func (s *service) forgetLocalPeer(peerId string) {
 	s.accountPeers.mu.Lock()
-	defer s.accountPeers.mu.Unlock()
+	_, wasProven := s.accountPeers.proven[peerId]
 	delete(s.accountPeers.proven, peerId)
 	delete(s.accountPeers.outbound, peerId)
 	delete(s.accountPeers.inbound, peerId)
+	s.accountPeers.mu.Unlock()
+	if wasProven {
+		s.recorder().LANProof(peerId, false)
+	}
+}
+
+// recorder is the P2P statistics recorder, the no-op without one.
+func (s *service) recorder() p2pobs.Recorder {
+	if s.rec == nil {
+		return p2pobs.Nop{}
+	}
+	return s.rec
+}
+
+// trackProvedLANConn tells the recorder which LAN connection an own device
+// is on, and later that this very connection closed: the handover to iroh is
+// timed from there. It runs after an exchange with the device, on the
+// goroutine of that exchange. It reads the pool for a connection that is
+// there and never waits for a dial.
+func (s *service) trackProvedLANConn(peerId string) {
+	if s.poolManager == nil {
+		return
+	}
+	// a context that is done: the pool answers with a live connection at
+	// once, and does not wait for one that is being dialed
+	probe, cancel := context.WithCancel(context.Background())
+	cancel()
+	p, err := s.poolManager.UnaryPeerPool().Pick(probe, peerId)
+	if err != nil || p == nil || p.IsClosed() || accountp2p.IsIroh(p) {
+		return
+	}
+	s.accountPeers.mu.Lock()
+	if s.accountPeers.lanConn[peerId] == p {
+		s.accountPeers.mu.Unlock()
+		return
+	}
+	s.accountPeers.lanConn[peerId] = p
+	s.accountPeers.lanConnGen++
+	gen := s.accountPeers.lanConnGen
+	s.accountPeers.mu.Unlock()
+	s.recorder().LANConn(peerId, gen, true)
+	done := s.componentDone()
+	go func() {
+		select {
+		case <-p.CloseChan():
+		case <-done:
+			return
+		}
+		s.accountPeers.mu.Lock()
+		if s.accountPeers.lanConn[peerId] == p {
+			delete(s.accountPeers.lanConn, peerId)
+		}
+		s.accountPeers.mu.Unlock()
+		s.recorder().LANConn(peerId, gen, false)
+	}()
+}
+
+// componentDone is closed when the service closes; nil in tests that build
+// the service by hand, where a watcher then lives as long as its connection.
+func (s *service) componentDone() <-chan struct{} {
+	if s.componentCtx == nil {
+		return nil
+	}
+	return s.componentCtx.Done()
 }
 
 // pendingSpaceIds is every space we know of but do not hold on disk: the

@@ -126,6 +126,9 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 		s.peerEvents.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: peerId})
 		return nil, fmt.Errorf("pool lan peer: %w", err)
 	}
+	// the pool held an iroh connection to this device, and the LAN one took
+	// its place
+	s.recorder().LANTakeover()
 	return lan, nil
 }
 

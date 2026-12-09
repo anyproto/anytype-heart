@@ -41,6 +41,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/syncstatus/objectsyncstatus"
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/keyvalueobserver"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
@@ -126,6 +127,9 @@ type service struct {
 	// peerEvents reports the connections this package opens outside the
 	// pool to the peer observer; a no-op without one
 	peerEvents peerobserver.Notifier
+	// rec counts the LAN side of P2P between own devices (net/p2pstats);
+	// nil in tests that build the service by hand (see recorder)
+	rec p2pobs.Recorder
 	// probeDeviceExchange and beforeDevicePublish are seams for tests
 	probeDeviceExchange func(ctx context.Context, p peer.Peer, ids []string) ([]string, error)
 	beforeDevicePublish func()
@@ -194,6 +198,7 @@ func (s *service) Init(a *app.App) (err error) {
 	s.coordinator = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	s.poolManager = a.MustComponent(peermanager.CName).(PoolManager)
 	s.peerEvents = peerobserver.FromApp(a)
+	s.rec = p2pobs.FromApp(a)
 	s.spaceStorageProvider = a.MustComponent(spacestorage.CName).(storage.ClientStorage)
 	s.discoveryKeys = newDiscoveryKeySource(s.spaceStorageProvider, s.accountKeys)
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
