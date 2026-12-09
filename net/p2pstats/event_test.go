@@ -53,6 +53,7 @@ func maximalWindow(t *testing.T) Window {
 	counters["adoption"] = float64(p2pobs.AdoptionNetworkUnavailable)
 	counters["devicesKnown"] = float64(2)
 	counters["withdrawalPending"] = true
+	counters["withdrawalPendingSets"] = float64(maxWithdrawalPendingSets)
 	for _, key := range []string{"coverageNs", "adoptionNs"} {
 		for i := range counters[key].([]any) {
 			counters[key].([]any)[i] = float64(int64(1000 * time.Hour))
@@ -285,6 +286,15 @@ func TestStoredWindowIsTheTypedDocumentOnly(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, &valid, got)
 	})
+	t.Run("as many withdrawal sets as are ever counted", func(t *testing.T) {
+		doc := mutate(func(doc map[string]any) {
+			doc["counters"].(map[string]any)["withdrawalPending"] = true
+			doc["counters"].(map[string]any)["withdrawalPendingSets"] = maxWithdrawalPendingSets
+		})
+		got, err := decodeWindow(doc)
+		require.NoError(t, err)
+		assert.Equal(t, uint32(maxWithdrawalPendingSets), got.Counters.WithdrawalPendingSets)
+	})
 	for name, doc := range map[string][]byte{
 		"a field the document does not have":        mutate(func(doc map[string]any) { doc["peerId"] = "12D3KooW" }),
 		"a counter field it does not have":          mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["lastError"] = "dial tcp 10.0.0.1:443" }),
@@ -300,7 +310,11 @@ func TestStoredWindowIsTheTypedDocumentOnly(t *testing.T) {
 		"another schema":                            mutate(func(doc map[string]any) { doc["schema"] = 2 }),
 		"an adoption state that is none":            mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["adoption"] = 9 }),
 		"a negative duration":                       mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["relayUpNs"] = -1 }),
-		"not a document":                            []byte(`"12D3KooW"`),
+		"more withdrawal sets than are ever counted": mutate(func(doc map[string]any) {
+			doc["counters"].(map[string]any)["withdrawalPending"] = true
+			doc["counters"].(map[string]any)["withdrawalPendingSets"] = maxWithdrawalPendingSets + 1
+		}),
+		"not a document": []byte(`"12D3KooW"`),
 	} {
 		t.Run(name+" is refused", func(t *testing.T) {
 			_, err := decodeWindow(doc)

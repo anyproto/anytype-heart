@@ -314,7 +314,8 @@ func (w *Window) validate() error {
 	if c.DevicesKnown < devicesUnobserved || c.DevicesKnown > 2 {
 		return fmt.Errorf("%w: devices known", errInvalidWindow)
 	}
-	if c.WithdrawalPendingSets > 0 && !c.WithdrawalPending {
+	if (c.WithdrawalPendingSets > 0 && !c.WithdrawalPending) || c.WithdrawalPendingSets > maxWithdrawalPendingSets {
+		// the collector never counts more sets than that
 		return fmt.Errorf("%w: withdrawal sets", errInvalidWindow)
 	}
 	durations := []int64{c.RelayUpNs, c.RelayDownNs, c.UnopenedNs}
