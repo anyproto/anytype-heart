@@ -14,15 +14,21 @@ import (
 	"github.com/valyala/fastjson"
 )
 
-type testEvent struct{}
+type testEvent struct {
+	name string
+}
 
 func (t testEvent) GetBackend() MetricsBackend {
 	return 0
 }
 
 func (t testEvent) MarshalFastJson(arena *fastjson.Arena) JsonEvent {
+	name := t.name
+	if name == "" {
+		name = "TestEvent"
+	}
 	event := arena.NewObject()
-	event.Set("event_type", arena.NewString("TestEvent"))
+	event.Set("event_type", arena.NewString(name))
 	return event
 }
 
@@ -32,27 +38,12 @@ func (t testEvent) GetTimestamp() int64 {
 	return 3
 }
 
-type testAppInfoProvider struct {
-}
-
-func (t testAppInfoProvider) GetAppVersion() string {
-	return "AppVersion"
-}
-
-func (t testAppInfoProvider) GetStartVersion() string {
-	return "StartVersion"
-}
-
-func (t testAppInfoProvider) GetDeviceId() string {
-	return "DeviceId"
-}
-
-func (t testAppInfoProvider) GetPlatform() string {
-	return "Platform"
-}
-
-func (t testAppInfoProvider) GetUserId() string {
-	return "UserId"
+var testEnvelope = Envelope{
+	AppVersion:   "AppVersion",
+	StartVersion: "StartVersion",
+	DeviceId:     "DeviceId",
+	Platform:     "Platform",
+	UserId:       "UserId",
 }
 
 // request is one request the fake endpoint received.
@@ -104,15 +95,43 @@ func (fx *fixture) received() []request {
 }
 
 func TestClient_SendEvents(t *testing.T) {
-	t.Run("wire format", func(t *testing.T) {
+	t.Run("events without insert_id keep the pre-envelope wire format", func(t *testing.T) {
 		// given
 		fx := newFixture(t)
+		events := []EnvelopedEvent{
+			{Event: &testEvent{}, Envelope: testEnvelope},
+			{Event: &testEvent{}, Envelope: testEnvelope},
+		}
+		// the bytes the pre-envelope client produced for the same input
 		want := `{"api_key":"api_key","events":[` +
 			`{"event_type":"TestEvent","app_version":"AppVersion","device_id":"DeviceId","platform":"Platform","start_version":"StartVersion","user_id":"UserId","time":3},` +
 			`{"event_type":"TestEvent","app_version":"AppVersion","device_id":"DeviceId","platform":"Platform","start_version":"StartVersion","user_id":"UserId","time":3}]}`
 
 		// when
-		err := fx.SendEvents([]Event{&testEvent{}, &testEvent{}}, &testAppInfoProvider{})
+		err := fx.SendEvents(events)
+
+		// then
+		require.NoError(t, err)
+		requests := fx.received()
+		require.Len(t, requests, 1)
+		assert.Equal(t, want, requests[0].body)
+	})
+
+	t.Run("each event is serialised with its own envelope and insert_id", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		envelopeA := Envelope{AppVersion: "1.0.0", StartVersion: "1.0.0-start", DeviceId: "deviceA", Platform: "mac", UserId: "userA"}
+		envelopeB := Envelope{AppVersion: "2.0.0", StartVersion: "2.0.0-start", DeviceId: "deviceB", Platform: "windows", UserId: "userB"}
+		events := []EnvelopedEvent{
+			{Event: &testEvent{name: "eventA"}, Envelope: envelopeA, InsertId: "7c1d2f04-3a6b-4e0f-9d1e-2b6f0a8c4e11"},
+			{Event: &testEvent{name: "eventB"}, Envelope: envelopeB, InsertId: "0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f"},
+		}
+		want := `{"api_key":"api_key","events":[` +
+			`{"event_type":"eventA","app_version":"1.0.0","device_id":"deviceA","platform":"mac","start_version":"1.0.0-start","user_id":"userA","time":3,"insert_id":"7c1d2f04-3a6b-4e0f-9d1e-2b6f0a8c4e11"},` +
+			`{"event_type":"eventB","app_version":"2.0.0","device_id":"deviceB","platform":"windows","start_version":"2.0.0-start","user_id":"userB","time":3,"insert_id":"0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f"}]}`
+
+		// when
+		err := fx.SendEvents(events)
 
 		// then
 		require.NoError(t, err)
@@ -132,7 +151,7 @@ func TestClient_SendEvents(t *testing.T) {
 		want := plainRequest{contentType: "application/json", contentEncoding: "", validJSON: true}
 
 		// when
-		err := fx.SendEvents([]Event{&testEvent{}}, &testAppInfoProvider{})
+		err := fx.SendEvents([]EnvelopedEvent{{Event: &testEvent{}, Envelope: testEnvelope}})
 
 		// then
 		require.NoError(t, err)
@@ -173,7 +192,7 @@ func TestClient_SendEventsStatus(t *testing.T) {
 			fx := newFixture(t, tc.status)
 
 			// when
-			err := fx.SendEvents([]Event{&testEvent{}}, &testAppInfoProvider{})
+			err := fx.SendEvents([]EnvelopedEvent{{Event: &testEvent{}, Envelope: testEnvelope}})
 
 			// then
 			got := result{
@@ -227,7 +246,7 @@ func TestClient_SendEventsDrainsResponseBody(t *testing.T) {
 			want := drained{unread: 0, closed: true}
 
 			// when
-			_ = client.SendEvents([]Event{&testEvent{}}, &testAppInfoProvider{})
+			_ = client.SendEvents([]EnvelopedEvent{{Event: &testEvent{}, Envelope: testEnvelope}})
 
 			// then
 			assert.Equal(t, want, drained{unread: body.reader.Len(), closed: body.closed})

@@ -17,7 +17,7 @@ type Service interface {
 	// (errors.Is) means the endpoint refused the batch for good and sending it
 	// again cannot succeed; any other error is transient and the batch can be
 	// retried.
-	SendEvents(amplEvents []Event, info AppInfoProvider) error
+	SendEvents(events []EnvelopedEvent) error
 }
 
 // ErrPermanent marks a batch the endpoint refused with a status that a retry
@@ -75,6 +75,29 @@ type Event interface {
 type MetricsBackend int
 type JsonEvent *fastjson.Value
 
+// Envelope is the identity and version data serialised next to every event.
+// It is captured when the event is queued, so an event keeps the values that
+// were current then, even if the account or the app version changes before
+// its batch is sent or retried.
+type Envelope struct {
+	AppVersion   string
+	StartVersion string
+	DeviceId     string
+	Platform     string
+	UserId       string
+}
+
+// EnvelopedEvent is an event paired with the data frozen when it was queued.
+type EnvelopedEvent struct {
+	Event    Event
+	Envelope Envelope
+	// InsertId is a random UUIDv4 generated when the event is queued and
+	// serialised as the event's insert_id. Retries keep it, so the endpoint can
+	// deduplicate an event that is sent again, even in a different batch. An
+	// empty InsertId is not serialised.
+	InsertId string
+}
+
 // New client with API key. It always sends plain JSON: the endpoint rejects
 // any Content-Encoding other than identity.
 func New(eventEndpoint string, key string) Service {
@@ -86,39 +109,37 @@ func New(eventEndpoint string, key string) Service {
 	}
 }
 
-func (c *Client) SendEvents(amplEvents []Event, info AppInfoProvider) error {
+func (c *Client) SendEvents(events []EnvelopedEvent) error {
 	if c.key == "" {
 		return nil
 	}
-	if len(amplEvents) == 0 {
+	if len(events) == 0 {
 		return nil
 	}
 	arena := c.arenaPool.Get()
-	appVersion := arena.NewString(info.GetAppVersion())
-	deviceId := arena.NewString(info.GetDeviceId())
-	platform := arena.NewString(info.GetPlatform())
-	startVersion := arena.NewString(info.GetStartVersion())
-	userId := arena.NewString(info.GetUserId())
 
 	reqJSON := arena.NewObject()
 	reqJSON.Set("api_key", arena.NewString(c.key))
 
-	events := arena.NewArray()
+	jsonEvents := arena.NewArray()
 	amIndex := 0
-	for _, ev := range amplEvents {
-		tryEvent := ev.MarshalFastJson(arena)
+	for _, ev := range events {
+		tryEvent := ev.Event.MarshalFastJson(arena)
 		if tryEvent == nil {
 			continue
 		}
 		ampEvent := *tryEvent
-		ampEvent.Set("app_version", appVersion)
-		ampEvent.Set("device_id", deviceId)
-		ampEvent.Set("platform", platform)
-		ampEvent.Set("start_version", startVersion)
-		ampEvent.Set("user_id", userId)
-		ampEvent.Set("time", arena.NewNumberInt(int(ev.GetTimestamp())))
+		ampEvent.Set("app_version", arena.NewString(ev.Envelope.AppVersion))
+		ampEvent.Set("device_id", arena.NewString(ev.Envelope.DeviceId))
+		ampEvent.Set("platform", arena.NewString(ev.Envelope.Platform))
+		ampEvent.Set("start_version", arena.NewString(ev.Envelope.StartVersion))
+		ampEvent.Set("user_id", arena.NewString(ev.Envelope.UserId))
+		ampEvent.Set("time", arena.NewNumberInt(int(ev.Event.GetTimestamp())))
+		if ev.InsertId != "" {
+			ampEvent.Set("insert_id", arena.NewString(ev.InsertId))
+		}
 
-		events.SetArrayItem(amIndex, &ampEvent)
+		jsonEvents.SetArrayItem(amIndex, &ampEvent)
 		amIndex++
 	}
 
@@ -126,7 +147,7 @@ func (c *Client) SendEvents(amplEvents []Event, info AppInfoProvider) error {
 		return nil
 	}
 
-	reqJSON.Set("events", events)
+	reqJSON.Set("events", jsonEvents)
 
 	evJSON := reqJSON.MarshalTo(nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

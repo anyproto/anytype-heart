@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cheggaaa/mb/v3"
+	"github.com/google/uuid"
 
 	"github.com/anyproto/anytype-heart/metrics/anymetry"
 )
@@ -18,15 +19,36 @@ var (
 	sendingQueueLimitMax = 100
 )
 
+// sampledEvent is a sampled event on its way to aggregation, with the envelope
+// captured when SendSampled was called.
+type sampledEvent struct {
+	event    SamplableEvent
+	envelope anymetry.Envelope
+}
+
+// aggregationKey identifies one aggregate of sampled events.
+//
+// The envelope is part of the key, so events queued under different envelopes
+// (another account after a switch, another version after an upgrade) are never
+// merged into one aggregate. An aggregate's envelope is therefore the one
+// frozen when its first event arrived, and every event merged into it carries
+// the same envelope. Keying was chosen over flushing on an envelope change: it
+// needs no extra flush path, and events from two envelopes that interleave
+// (for example around a switch) don't force a flush on every change.
+type aggregationKey struct {
+	envelope anymetry.Envelope
+	key      string
+}
+
 type client struct {
 	lock             sync.RWMutex
 	batcherLock      sync.RWMutex
 	telemetry        anymetry.Service
-	aggregatableMap  map[string]SamplableEvent
-	aggregatableChan chan SamplableEvent
+	aggregatableMap  map[aggregationKey]SamplableEvent
+	aggregatableChan chan sampledEvent
 	ctx              context.Context
 	cancel           context.CancelFunc
-	batcher          *mb.MB[anymetry.Event]
+	batcher          *mb.MB[anymetry.EnvelopedEvent]
 }
 
 func (c *client) startAggregating() {
@@ -38,18 +60,7 @@ func (c *client) startAggregating() {
 			case <-ticker.C:
 				c.recordAggregatedData()
 			case ev := <-c.aggregatableChan:
-				c.lock.Lock()
-
-				other, ok := c.aggregatableMap[ev.Key()]
-				var newEv SamplableEvent
-				if !ok {
-					newEv = ev
-				} else {
-					newEv = ev.Aggregate(other)
-				}
-				c.aggregatableMap[ev.Key()] = newEv
-
-				c.lock.Unlock()
+				c.aggregate(ev)
 			case <-ctx.Done():
 				c.recordAggregatedData()
 				// we close here so that we are sure that we don't lose the aggregated data
@@ -66,7 +77,23 @@ func (c *client) startAggregating() {
 	}()
 }
 
-func (c *client) startSendingBatchMessages(info anymetry.AppInfoProvider) {
+// aggregate merges a sampled event into the aggregate for its key and envelope.
+func (c *client) aggregate(ev sampledEvent) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	key := aggregationKey{envelope: ev.envelope, key: ev.event.Key()}
+	other, ok := c.aggregatableMap[key]
+	var newEv SamplableEvent
+	if !ok {
+		newEv = ev.event
+	} else {
+		newEv = ev.event.Aggregate(other)
+	}
+	c.aggregatableMap[key] = newEv
+}
+
+func (c *client) startSendingBatchMessages() {
 	ctx := c.ctx
 	attempt := 0
 	for {
@@ -84,7 +111,7 @@ func (c *client) startSendingBatchMessages(info anymetry.AppInfoProvider) {
 			return
 		}
 
-		err = c.sendNextBatch(info, clientBatcher, msgs)
+		err = c.sendNextBatch(clientBatcher, msgs)
 		timeout := time.Second * 2
 		if err == nil {
 			attempt = 0
@@ -113,32 +140,31 @@ func (c *client) Close() {
 	c.setBatcher(nil)
 }
 
-func (c *client) getBatcher() *mb.MB[anymetry.Event] {
+func (c *client) getBatcher() *mb.MB[anymetry.EnvelopedEvent] {
 	defer c.batcherLock.RUnlock()
 	c.batcherLock.RLock()
 	return c.batcher
 }
 
-func (c *client) setBatcher(batcher *mb.MB[anymetry.Event]) {
+func (c *client) setBatcher(batcher *mb.MB[anymetry.EnvelopedEvent]) {
 	defer c.batcherLock.Unlock()
 	c.batcherLock.Lock()
 	c.batcher = batcher
 }
 
 // sendNextBatch sends one batch. A transient failure puts the batch back into
-// batcher, so the next round retries it. A permanent rejection
-// (anymetry.ErrPermanent) drops the batch: sending the same events again
-// cannot succeed.
-func (c *client) sendNextBatch(info anymetry.AppInfoProvider, batcher *mb.MB[anymetry.Event], msgs []anymetry.Event) error {
+// batcher, so the next round retries it with the envelopes it was queued with.
+// A permanent rejection (anymetry.ErrPermanent) drops the batch: sending the
+// same events again cannot succeed.
+func (c *client) sendNextBatch(batcher *mb.MB[anymetry.EnvelopedEvent], msgs []anymetry.EnvelopedEvent) error {
 	clientBatcher := c.getBatcher()
 	if clientBatcher == nil || len(msgs) == 0 {
 		return nil
 	}
 
-	err := c.telemetry.SendEvents(msgs, info)
+	err := c.telemetry.SendEvents(msgs)
 	if err == nil {
 		clientMetricsLog.
-			With("user-id", info.GetUserId()).
 			With("messages sent", len(msgs)).
 			Debug("events sent to telemetry")
 		return nil
@@ -156,21 +182,24 @@ func (c *client) sendNextBatch(info anymetry.AppInfoProvider, batcher *mb.MB[any
 func (c *client) recordAggregatedData() {
 	c.lock.Lock()
 	toSend := c.aggregatableMap
-	c.aggregatableMap = make(map[string]SamplableEvent)
+	c.aggregatableMap = make(map[aggregationKey]SamplableEvent)
 	c.lock.Unlock()
-	for _, ev := range toSend {
-		c.send(ev)
+	for key, ev := range toSend {
+		c.send(ev, key.envelope)
 	}
 }
 
-func (c *client) sendSampled(ev SamplableEvent) {
+func (c *client) sendSampled(ev SamplableEvent, envelope anymetry.Envelope) {
 	select {
-	case c.aggregatableChan <- ev:
+	case c.aggregatableChan <- sampledEvent{event: ev, envelope: envelope}:
 	default:
 	}
 }
 
-func (c *client) send(e anymetry.Event) {
+// send queues an event with the envelope captured when it entered the pipeline.
+// Every event, direct or a recorded aggregate, enters the batch here, so this
+// is where its insert_id is generated; a requeued batch keeps it.
+func (c *client) send(e anymetry.Event, envelope anymetry.Envelope) {
 	if e == nil {
 		return
 	}
@@ -179,5 +208,9 @@ func (c *client) send(e anymetry.Event) {
 	if clientBatcher == nil {
 		return
 	}
-	_ = clientBatcher.TryAdd(e) //nolint:errcheck
+	_ = clientBatcher.TryAdd(anymetry.EnvelopedEvent{ //nolint:errcheck
+		Event:    e,
+		Envelope: envelope,
+		InsertId: uuid.NewString(),
+	})
 }

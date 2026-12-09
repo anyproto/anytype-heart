@@ -81,9 +81,10 @@ func (s *service) SendSampled(ev SamplableEvent) {
 		return
 	}
 	backend := s.getBackend(ev.GetBackend())
+	envelope := s.envelopeLocked()
 	s.lock.RUnlock()
 
-	backend.sendSampled(ev)
+	backend.sendSampled(ev, envelope)
 }
 
 func (s *service) SetEnabled(isEnabled bool) {
@@ -98,6 +99,20 @@ func (s *service) IsEnabled() bool {
 	return s.isEnabled
 }
 
+// envelopeLocked captures the envelope an event is sent with. It is called
+// when the event enters the pipeline, so a later account switch or version
+// change doesn't rewrite events that are already queued. The caller holds
+// s.lock, which makes the five values one consistent snapshot.
+func (s *service) envelopeLocked() anymetry.Envelope {
+	return anymetry.Envelope{
+		AppVersion:   s.appVersion,
+		StartVersion: s.startVersion,
+		DeviceId:     s.deviceId,
+		Platform:     s.platform,
+		UserId:       s.userId,
+	}
+}
+
 func NewService() MetricsService {
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)
@@ -105,8 +120,8 @@ func NewService() MetricsService {
 		startOnce: &sync.Once{},
 		clients: [1]*client{
 			inhouse: {
-				aggregatableMap:  make(map[string]SamplableEvent),
-				aggregatableChan: make(chan SamplableEvent, bufferSize),
+				aggregatableMap:  make(map[aggregationKey]SamplableEvent),
+				aggregatableChan: make(chan sampledEvent, bufferSize),
 				ctx:              ctx,
 				cancel:           cancel,
 			},
@@ -208,9 +223,9 @@ func (s *service) Run() {
 
 	for _, c := range s.clients {
 		c.ctx, c.cancel = context.WithCancel(context.Background())
-		c.setBatcher(mb.New[anymetry.Event](eventsLimit))
+		c.setBatcher(mb.New[anymetry.EnvelopedEvent](eventsLimit))
 		go c.startAggregating()
-		go c.startSendingBatchMessages(s)
+		go c.startSendingBatchMessages()
 	}
 }
 
@@ -237,9 +252,10 @@ func (s *service) Send(ev anymetry.Event) {
 		return
 	}
 	backend := s.getBackend(ev.GetBackend())
+	envelope := s.envelopeLocked()
 	s.lock.RUnlock()
 
-	backend.send(ev)
+	backend.send(ev, envelope)
 }
 
 func (s *service) getBackend(backend anymetry.MetricsBackend) *client {

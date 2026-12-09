@@ -31,63 +31,40 @@ func (t testEvent) MarshalFastJson(arena *fastjson.Arena) anymetry.JsonEvent {
 	return event
 }
 
-type testAppInfoProvider struct {
-}
-
-func (t testAppInfoProvider) GetAppVersion() string {
-	return "AppVersion"
-}
-
-func (t testAppInfoProvider) GetStartVersion() string {
-	return "StartVersion"
-}
-
-func (t testAppInfoProvider) GetDeviceId() string {
-	return "DeviceId"
-}
-
-func (t testAppInfoProvider) GetPlatform() string {
-	return "Platform"
-}
-
-func (t testAppInfoProvider) GetUserId() string {
-	return "UserId"
-}
-
 func TestClient_SendEvents(t *testing.T) {
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
 	telemetry := &mock_anymetry.MockService{}
-	// telemetry.EXPECT().SendEvents(mock.Anything, mock.Anything).Return(nil)
 	mutex := sync.Mutex{}
-	var events []anymetry.Event
-	telemetry.On("SendEvents", mock.Anything, mock.Anything).
+	var events []anymetry.EnvelopedEvent
+	telemetry.On("SendEvents", mock.Anything).
 		Return(nil).
 		Run(func(args mock.Arguments) {
 			mutex.Lock()
-			events = args.Get(0).([]anymetry.Event)
+			events = args.Get(0).([]anymetry.EnvelopedEvent)
 			mutex.Unlock()
 		})
 
 	c := &client{
-		aggregatableMap:  make(map[string]SamplableEvent),
-		aggregatableChan: make(chan SamplableEvent, bufferSize),
+		aggregatableMap:  make(map[aggregationKey]SamplableEvent),
+		aggregatableChan: make(chan sampledEvent, bufferSize),
 		ctx:              ctx,
 		cancel:           cancel,
-		batcher:          mb.New[anymetry.Event](0),
+		batcher:          mb.New[anymetry.EnvelopedEvent](0),
 		telemetry:        telemetry,
 	}
 
 	sendingQueueLimitMin = 2
-	go c.startSendingBatchMessages(&testAppInfoProvider{})
+	go c.startSendingBatchMessages()
 
-	c.send(&testEvent{})
+	c.send(&testEvent{}, anymetry.Envelope{})
 	time.Sleep(100 * time.Millisecond)
 
 	require.Equal(t, 1, c.batcher.Len())
-	telemetry.AssertNotCalled(t, "SendEvents", mock.Anything, mock.Anything)
+	telemetry.AssertNotCalled(t, "SendEvents", mock.Anything)
 
-	c.send(&testEvent{})
+	c.send(&testEvent{}, anymetry.Envelope{})
 	time.Sleep(100 * time.Millisecond)
 
 	mutex.Lock()
@@ -95,8 +72,8 @@ func TestClient_SendEvents(t *testing.T) {
 	require.Equal(t, 2, len(events))
 	mutex.Unlock()
 
-	require.True(t, events[0].GetTimestamp() > 0)
-	telemetry.AssertCalled(t, "SendEvents", mock.Anything, mock.Anything)
+	require.True(t, events[0].Event.GetTimestamp() > 0)
+	telemetry.AssertCalled(t, "SendEvents", mock.Anything)
 }
 
 func TestClient_SendNextBatchStatus(t *testing.T) {
@@ -115,7 +92,7 @@ func TestClient_SendNextBatchStatus(t *testing.T) {
 			return "retryable"
 		}
 	}
-	event := sentEvent{EventType: "TestEvent", Properties: "{}"}
+	event := sentEvent{EventType: "TestEvent", Properties: "{}", Envelope: envelopeA}
 
 	for _, tc := range []struct {
 		name   string
@@ -156,6 +133,7 @@ func TestClient_SendNextBatchStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
 			fx := newFixture(t, tc.status)
+			fx.switchTo(envelopeA)
 			fx.Send(&namedEvent{name: "TestEvent"})
 
 			// when
