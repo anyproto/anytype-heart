@@ -273,12 +273,30 @@ func (c *Collector) end() {
 
 // advanceLocked brings the clocks up to now: the window of a day that is
 // over is closed first, so nothing that happens after midnight is counted
-// in the day before.
+// in the day before. A session whose deadline has passed is settled before
+// anything later can change it, also when its timer runs late, in the day
+// of its deadline.
 func (c *Collector) advanceLocked(now time.Time) {
 	if !c.closing && !c.dayEnd.IsZero() && !now.Before(c.dayEnd) {
+		if deadline, due := c.sessionDueLocked(now); due && deadline.Before(c.dayEnd) {
+			c.freezeLocked(false)
+		}
 		c.rotateLocked(now)
 	}
 	c.accrueLocked(now)
+	if _, due := c.sessionDueLocked(now); due {
+		c.freezeLocked(false)
+	}
+}
+
+// sessionDueLocked is the deadline of the open session that is not settled
+// yet, and whether now is at or past it.
+func (c *Collector) sessionDueLocked(now time.Time) (deadline time.Time, due bool) {
+	if !c.sess.open || c.sess.settled {
+		return time.Time{}, false
+	}
+	deadline = c.sess.startedAt.Add(sessionDeadline)
+	return deadline, !now.Before(deadline)
 }
 
 // accrueLocked adds the time since the clocks were last read to everything
@@ -556,6 +574,12 @@ func (c *Collector) Adoption(state p2pobs.Adoption) {
 	if state < p2pobs.NumAdoption {
 		if c.adoptionSet && c.adoption != state {
 			c.win.Counters.AdoptionChanges++
+		}
+		if state != p2pobs.AdoptionOn && c.sess.open {
+			// The opt-out ends the session, and a session that the opt-out
+			// ends is not counted (endSessionLocked). The lifecycle reports
+			// that end later; the deadline may pass before it does.
+			c.sess.settled = true
 		}
 		c.adoption, c.adoptionSet = state, true
 		c.win.Counters.Adoption = int8(state)

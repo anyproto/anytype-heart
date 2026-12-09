@@ -178,3 +178,66 @@ func TestMidnight(t *testing.T) {
 		assert.Equal(t, uint32(1), fx.counters().LANToIrohCensored)
 	})
 }
+
+func TestSessionDeadlineIsATime(t *testing.T) {
+	t.Run("a connection after the deadline does not settle the session, also when the timer is late", func(t *testing.T) {
+		// given: an eligible session that never dialed
+		fx := newFixture(t)
+		fx.RecordTickets(1)
+		fx.SessionStarted(0)
+		fx.EndpointOpened()
+		want := map[string]uint32{"none_never_attempted": 1}
+
+		// when: a device connects at 61 s, before the timer has run
+		fx.clock.advance(sessionDeadline + time.Second)
+		fx.DeviceLive("sibling", 1, false)
+		fx.timers.fire(0)
+
+		// then
+		got := fx.counters()
+		assert.Equal(t, want, sessionsOf(got))
+		assert.Zero(t, got.FirstConnMs.Total())
+	})
+	t.Run("a LAN proof after the deadline leaves iroh the only way", func(t *testing.T) {
+		// given: an iroh connection at 5 s
+		fx := newFixture(t)
+		fx.RecordTickets(1)
+		fx.SessionStarted(0)
+		fx.clock.advance(5 * time.Second)
+		fx.DeviceLive("sibling", 1, false)
+
+		// when: a LAN proof at 61 s, before the timer has run
+		fx.clock.advance(sessionDeadline - 5*time.Second + time.Second)
+		fx.LANProof("sibling", true)
+		fx.timers.fire(0)
+
+		// then
+		got := fx.counters()
+		assert.Equal(t, map[string]uint32{"iroh": 1}, sessionsOf(got))
+		assert.Equal(t, uint32(1), got.NoLANIroh)
+	})
+	t.Run("an opt-out before the deadline wins over a disable that the lifecycle reports after it", func(t *testing.T) {
+		// given: an iroh connection at 5 s
+		fx := newFixture(t)
+		fx.Adoption(p2pobs.AdoptionOn)
+		fx.RecordTickets(1)
+		fx.SessionStarted(0)
+		fx.clock.advance(5 * time.Second)
+		fx.DeviceLive("sibling", 1, false)
+
+		// when: the user opts out at 59 s, the deadline passes, and the
+		// lifecycle ends the session at 62 s
+		fx.clock.advance(54 * time.Second)
+		fx.Adoption(p2pobs.AdoptionUserOptOut)
+		fx.clock.advance(time.Second)
+		fx.timers.fire(0)
+		fx.clock.advance(2 * time.Second)
+		fx.SessionEnded(p2pobs.SessionEndDisabled)
+
+		// then: not counted
+		got := fx.counters()
+		assert.Empty(t, sessionsOf(got))
+		assert.Zero(t, got.NoLANIroh)
+		assert.Zero(t, got.FirstConnMs.Total())
+	})
+}
