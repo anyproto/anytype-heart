@@ -49,6 +49,7 @@ type MetricsService interface {
 	Send(ev anymetry.Event)
 	SendSampled(ev SamplableEvent)
 	SetEnabled(isEnabled bool)
+	IsEnabled() bool
 
 	Run()
 	Close()
@@ -89,6 +90,12 @@ func (s *service) SetEnabled(isEnabled bool) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.isEnabled = isEnabled
+}
+
+func (s *service) IsEnabled() bool {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	return s.isEnabled
 }
 
 func NewService() MetricsService {
