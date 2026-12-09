@@ -1,9 +1,11 @@
 package anymetry
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -143,4 +145,92 @@ func TestClient_SendEvents(t *testing.T) {
 		}
 		assert.Equal(t, want, got)
 	})
+}
+
+func TestClient_SendEventsStatus(t *testing.T) {
+	type result struct {
+		failed     bool
+		permanent  bool
+		statusCode int
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   result
+	}{
+		{name: "200 is delivered", status: http.StatusOK, want: result{}},
+		{name: "204 is delivered", status: http.StatusNoContent, want: result{}},
+		{name: "429 is retryable", status: http.StatusTooManyRequests, want: result{failed: true, statusCode: http.StatusTooManyRequests}},
+		{name: "500 is retryable", status: http.StatusInternalServerError, want: result{failed: true, statusCode: http.StatusInternalServerError}},
+		{name: "503 is retryable", status: http.StatusServiceUnavailable, want: result{failed: true, statusCode: http.StatusServiceUnavailable}},
+		{name: "400 is permanent", status: http.StatusBadRequest, want: result{failed: true, permanent: true, statusCode: http.StatusBadRequest}},
+		{name: "401 is permanent", status: http.StatusUnauthorized, want: result{failed: true, permanent: true, statusCode: http.StatusUnauthorized}},
+		{name: "413 is permanent", status: http.StatusRequestEntityTooLarge, want: result{failed: true, permanent: true, statusCode: http.StatusRequestEntityTooLarge}},
+		{name: "415 is permanent", status: http.StatusUnsupportedMediaType, want: result{failed: true, permanent: true, statusCode: http.StatusUnsupportedMediaType}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			fx := newFixture(t, tc.status)
+
+			// when
+			err := fx.SendEvents([]Event{&testEvent{}}, &testAppInfoProvider{})
+
+			// then
+			got := result{
+				failed:    err != nil,
+				permanent: errors.Is(err, ErrPermanent),
+			}
+			var statusErr *StatusError
+			if errors.As(err, &statusErr) {
+				got.statusCode = statusErr.StatusCode
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// trackingBody is a response body that records how much of it was read and
+// whether it was closed.
+type trackingBody struct {
+	reader *strings.Reader
+	closed bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	return b.reader.Read(p)
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestClient_SendEventsDrainsResponseBody(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable, http.StatusBadRequest} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			// given
+			body := &trackingBody{reader: strings.NewReader(strings.Repeat("x", 4<<10))}
+			client := New("http://telemetry.test", "api_key").(*Client)
+			client.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Body: body, Header: http.Header{}, Request: req}, nil
+			})}
+			type drained struct {
+				unread int
+				closed bool
+			}
+			want := drained{unread: 0, closed: true}
+
+			// when
+			_ = client.SendEvents([]Event{&testEvent{}}, &testAppInfoProvider{})
+
+			// then
+			assert.Equal(t, want, drained{unread: body.reader.Len(), closed: body.closed})
+		})
+	}
 }

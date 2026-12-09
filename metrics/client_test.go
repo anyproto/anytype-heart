@@ -2,11 +2,14 @@ package metrics
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cheggaaa/mb/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fastjson"
@@ -94,4 +97,80 @@ func TestClient_SendEvents(t *testing.T) {
 
 	require.True(t, events[0].GetTimestamp() > 0)
 	telemetry.AssertCalled(t, "SendEvents", mock.Anything, mock.Anything)
+}
+
+func TestClient_SendNextBatchStatus(t *testing.T) {
+	type outcome struct {
+		firstSendErr string // "", "retryable" or "permanent"
+		queuedAfter  int    // events left in the batcher after the first send
+		batches      [][]sentEvent
+	}
+	errorKind := func(err error) string {
+		switch {
+		case err == nil:
+			return ""
+		case errors.Is(err, anymetry.ErrPermanent):
+			return "permanent"
+		default:
+			return "retryable"
+		}
+	}
+	event := sentEvent{EventType: "TestEvent", Properties: "{}"}
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   outcome
+	}{
+		{
+			name:   "200 is delivered",
+			status: http.StatusOK,
+			want:   outcome{batches: [][]sentEvent{{event}}},
+		},
+		{
+			name:   "202 is delivered",
+			status: http.StatusAccepted,
+			want:   outcome{batches: [][]sentEvent{{event}}},
+		},
+		{
+			name:   "429 is requeued and retried",
+			status: http.StatusTooManyRequests,
+			want:   outcome{firstSendErr: "retryable", queuedAfter: 1, batches: [][]sentEvent{{event}, {event}}},
+		},
+		{
+			name:   "503 is requeued and retried",
+			status: http.StatusServiceUnavailable,
+			want:   outcome{firstSendErr: "retryable", queuedAfter: 1, batches: [][]sentEvent{{event}, {event}}},
+		},
+		{
+			name:   "400 is dropped and not retried",
+			status: http.StatusBadRequest,
+			want:   outcome{firstSendErr: "permanent", batches: [][]sentEvent{{event}}},
+		},
+		{
+			name:   "413 is dropped and not retried",
+			status: http.StatusRequestEntityTooLarge,
+			want:   outcome{firstSendErr: "permanent", batches: [][]sentEvent{{event}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			fx := newFixture(t, tc.status)
+			fx.Send(&namedEvent{name: "TestEvent"})
+
+			// when
+			firstErr := fx.flush()
+			queuedAfter := fx.client.getBatcher().Len()
+			retryErr := fx.flush()
+
+			// then
+			require.NoError(t, retryErr)
+			got := outcome{
+				firstSendErr: errorKind(firstErr),
+				queuedAfter:  queuedAfter,
+				batches:      fx.server.received(),
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -124,24 +125,32 @@ func (c *client) setBatcher(batcher *mb.MB[anymetry.Event]) {
 	c.batcher = batcher
 }
 
-func (c *client) sendNextBatch(info anymetry.AppInfoProvider, batcher *mb.MB[anymetry.Event], msgs []anymetry.Event) (err error) {
+// sendNextBatch sends one batch. A transient failure puts the batch back into
+// batcher, so the next round retries it. A permanent rejection
+// (anymetry.ErrPermanent) drops the batch: sending the same events again
+// cannot succeed.
+func (c *client) sendNextBatch(info anymetry.AppInfoProvider, batcher *mb.MB[anymetry.Event], msgs []anymetry.Event) error {
 	clientBatcher := c.getBatcher()
 	if clientBatcher == nil || len(msgs) == 0 {
 		return nil
 	}
 
-	err = c.telemetry.SendEvents(msgs, info)
-	if err != nil {
-		if batcher != nil {
-			_ = batcher.TryAdd(msgs...) //nolint:errcheck
-		}
-	} else {
+	err := c.telemetry.SendEvents(msgs, info)
+	if err == nil {
 		clientMetricsLog.
 			With("user-id", info.GetUserId()).
 			With("messages sent", len(msgs)).
 			Debug("events sent to telemetry")
+		return nil
 	}
-	return
+	if errors.Is(err, anymetry.ErrPermanent) {
+		clientMetricsLog.Warnw("telemetry batch dropped", "events", len(msgs), "error", err)
+		return fmt.Errorf("send telemetry batch: %w", err)
+	}
+	if batcher != nil {
+		_ = batcher.TryAdd(msgs...) //nolint:errcheck
+	}
+	return fmt.Errorf("send telemetry batch: %w", err)
 }
 
 func (c *client) recordAggregatedData() {
