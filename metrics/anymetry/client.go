@@ -45,6 +45,12 @@ func (e *StatusError) Is(target error) bool {
 	return target == ErrPermanent && !e.Retryable()
 }
 
+// postTimeout bounds one POST of a batch. The receiving proxy waits up to 10 s
+// for PostHog to accept a batch before it answers, so a shorter deadline
+// would abandon batches the proxy was about to accept, and the retry would
+// send them again.
+const postTimeout = 15 * time.Second
+
 // maxDrainBytes bounds how much of a response body is read before it is
 // closed. Telemetry answers are tiny; a larger body is cut off.
 const maxDrainBytes = 64 << 10
@@ -150,7 +156,7 @@ func (c *Client) SendEvents(events []EnvelopedEvent) error {
 	reqJSON.Set("events", jsonEvents)
 
 	evJSON := reqJSON.MarshalTo(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), postTimeout)
 	defer func() {
 		cancel()
 		// flush arena

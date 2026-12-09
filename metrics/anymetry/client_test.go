@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -252,4 +253,29 @@ func TestClient_SendEventsDrainsResponseBody(t *testing.T) {
 			assert.Equal(t, want, drained{unread: body.reader.Len(), closed: body.closed})
 		})
 	}
+}
+
+func TestClient_SendEventsTimeout(t *testing.T) {
+	// given
+	const proxyWait = 10 * time.Second // the proxy's wait for PostHog
+	var deadline time.Time
+	var hasDeadline bool
+	client := New("http://telemetry.test", "api_key").(*Client)
+	client.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		deadline, hasDeadline = req.Context().Deadline()
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: http.Header{}, Request: req}, nil
+	})}
+	type timeout struct {
+		hasDeadline     bool
+		beyondProxyWait bool
+	}
+	want := timeout{hasDeadline: true, beyondProxyWait: true}
+
+	// when
+	start := time.Now()
+	err := client.SendEvents([]EnvelopedEvent{{Event: &testEvent{}, Envelope: testEnvelope}})
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, want, timeout{hasDeadline: hasDeadline, beyondProxyWait: deadline.Sub(start) > proxyWait})
 }
