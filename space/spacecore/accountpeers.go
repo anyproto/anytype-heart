@@ -1,7 +1,6 @@
 package spacecore
 
 import (
-	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -91,6 +90,9 @@ type accountPeers struct {
 	// (under mu): the recorder hears when that very connection closes
 	lanConn    map[string]peer.Peer
 	lanConnGen uint64
+	// exchangeConn is the connection the outbound exchange in progress with
+	// each LAN peer runs on (under mu); kept only while somebody counts
+	exchangeConn map[string]peer.Peer
 }
 
 func newAccountPeers() *accountPeers {
@@ -103,6 +105,7 @@ func newAccountPeers() *accountPeers {
 		deviceAsked:  map[string][]string{},
 		deviceProbes: map[string]*deviceProbeState{},
 		lanConn:      map[string]peer.Peer{},
+		exchangeConn: map[string]peer.Peer{},
 	}
 }
 
@@ -145,8 +148,8 @@ func (s *service) publishLocalPeer(peerId string, shared []string, proof bool, d
 	if gainedProof {
 		s.recorder().LANProof(peerId, true)
 	}
-	if proven {
-		// every exchange with an own device is a look at its connection
+	if proven && direction == directionOutbound {
+		// an outbound exchange with an own device ran on its connection
 		s.trackProvedLANConn(peerId)
 	}
 	if !proven {
@@ -211,6 +214,7 @@ func (s *service) forgetLocalPeer(peerId string) {
 	delete(s.accountPeers.proven, peerId)
 	delete(s.accountPeers.outbound, peerId)
 	delete(s.accountPeers.inbound, peerId)
+	delete(s.accountPeers.exchangeConn, peerId)
 	s.accountPeers.mu.Unlock()
 	if wasProven {
 		s.recorder().LANProof(peerId, false)
@@ -225,25 +229,31 @@ func (s *service) recorder() p2pobs.Recorder {
 	return s.rec
 }
 
-// trackProvedLANConn tells the recorder which LAN connection an own device
-// is on, and later that this very connection closed: the handover to iroh is
-// timed from there. It runs after an exchange with the device, on the
-// goroutine of that exchange. It reads the pool for a connection that is
-// there and never waits for a dial.
-func (s *service) trackProvedLANConn(peerId string) {
-	if s.poolManager == nil {
-		return
-	}
-	// a context that is done: the pool answers with a live connection at
-	// once, and does not wait for one that is being dialed
-	probe, cancel := context.WithCancel(context.Background())
-	cancel()
-	p, err := s.poolManager.UnaryPeerPool().Pick(probe, peerId)
-	if err != nil || p == nil || p.IsClosed() || accountp2p.IsIroh(p) {
+// noteExchangeConn remembers the connection an outbound exchange with a LAN
+// peer runs on. When the exchange proves the account, that connection is
+// the one the recorder is told about: nothing has to be looked up for it.
+// Nothing is kept while nobody counts.
+func (s *service) noteExchangeConn(peerId string, p peer.Peer) {
+	if s.accountPeers == nil || !p2pobs.Recording(s.rec) {
 		return
 	}
 	s.accountPeers.mu.Lock()
-	if s.accountPeers.lanConn[peerId] == p {
+	s.accountPeers.exchangeConn[peerId] = p
+	s.accountPeers.mu.Unlock()
+}
+
+// trackProvedLANConn tells the recorder which LAN connection an own device
+// is on, and later that this very connection closed: the handover to iroh is
+// timed from there. The connection is the one the outbound exchange that
+// just ended ran on. An inbound exchange brings none, and changes nothing.
+func (s *service) trackProvedLANConn(peerId string) {
+	if !p2pobs.Recording(s.rec) {
+		return
+	}
+	s.accountPeers.mu.Lock()
+	p := s.accountPeers.exchangeConn[peerId]
+	delete(s.accountPeers.exchangeConn, peerId)
+	if p == nil || p.IsClosed() || accountp2p.IsIroh(p) || s.accountPeers.lanConn[peerId] == p {
 		s.accountPeers.mu.Unlock()
 		return
 	}

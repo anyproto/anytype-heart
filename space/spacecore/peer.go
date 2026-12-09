@@ -19,6 +19,7 @@ import (
 	"github.com/anyproto/any-sync/net/transport"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 )
 
@@ -111,6 +112,8 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 		return nil, fmt.Errorf("get peer: %w", err)
 	}
 	if !accountp2p.IsIroh(pooled) {
+		// the exchange runs on this connection
+		s.noteExchangeConn(peerId, pooled)
 		return pooled, nil
 	}
 	// no global-dial flag: only the LAN list is tried
@@ -118,6 +121,10 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 	if err != nil {
 		return nil, fmt.Errorf("dial lan peer: %w", err)
 	}
+	// only for the count, and only while somebody counts: was the iroh
+	// connection still there to be displaced
+	counted := p2pobs.Recording(s.rec)
+	displaced := counted && !pooled.IsClosed()
 	if err = s.poolManager.UnaryPeerPool().AddPeer(ctx, lan); err != nil {
 		_ = lan.Close()
 		// The dial reported the connection. The pool never had it, so
@@ -126,10 +133,29 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 		s.peerEvents.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: peerId})
 		return nil, fmt.Errorf("pool lan peer: %w", err)
 	}
-	// the pool held an iroh connection to this device, and the LAN one took
-	// its place
-	s.recorder().LANTakeover()
+	// The pool held an iroh connection to this device, and the LAN one took
+	// its place. One iroh connection is displaced once: of two exchanges
+	// that both dialed the LAN over it, one took it over.
+	if displaced && s.firstToDisplace(peerId, pooled) {
+		s.recorder().LANTakeover()
+	}
+	s.noteExchangeConn(peerId, lan)
 	return lan, nil
+}
+
+// firstToDisplace reports whether nobody reported this iroh connection as
+// displaced before.
+func (s *service) firstToDisplace(peerId string, displaced peer.Peer) bool {
+	s.displacedMu.Lock()
+	defer s.displacedMu.Unlock()
+	if s.lastDisplaced == nil {
+		s.lastDisplaced = map[string]peer.Peer{}
+	}
+	if s.lastDisplaced[peerId] == displaced {
+		return false
+	}
+	s.lastDisplaced[peerId] = displaced
+	return true
 }
 
 // exchangeOutbound is the outbound handshake with one LAN peer: the v2 token

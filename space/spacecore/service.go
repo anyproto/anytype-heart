@@ -130,6 +130,10 @@ type service struct {
 	// rec counts the LAN side of P2P between own devices (net/p2pstats);
 	// nil in tests that build the service by hand (see recorder)
 	rec p2pobs.Recorder
+	// lastDisplaced is the iroh connection of each device that a LAN
+	// connection was last counted as taking over from (displacedMu)
+	displacedMu   sync.Mutex
+	lastDisplaced map[string]peer.Peer
 	// probeDeviceExchange and beforeDevicePublish are seams for tests
 	probeDeviceExchange func(ctx context.Context, p peer.Peer, ids []string) ([]string, error)
 	beforeDevicePublish func()

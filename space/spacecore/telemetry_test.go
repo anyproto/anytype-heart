@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
-	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/pool/mock_pool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,37 +92,20 @@ func (p *pooledConn) IsClosed() bool {
 	}
 }
 
-// pickPool answers Pick with the connection it holds for the peer.
-type pickPool struct {
-	pool.Pool
-	mu    sync.Mutex
-	conns map[string]peer.Peer
-}
+// exchanges stands for the outbound exchanges of a test: the connection each
+// one ran on, which is what the service is told before it publishes.
+type exchanges struct{ s *service }
 
-func (p *pickPool) put(conn peer.Peer) {
-	p.mu.Lock()
-	p.conns[conn.Id()] = conn
-	p.mu.Unlock()
-}
+func (e *exchanges) put(conn peer.Peer) { e.s.noteExchangeConn(conn.Id(), conn) }
 
-func (p *pickPool) Pick(_ context.Context, id string) (peer.Peer, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	conn, ok := p.conns[id]
-	if !ok {
-		return nil, fmt.Errorf("not pooled")
-	}
-	return conn, nil
-}
-
-func lanStatsService(t *testing.T) (*service, *recordedLAN, *pickPool, string) {
+// lanStatsService is a service with no pool at all: what it reports about a
+// LAN connection it has from the exchange, and it looks nothing up.
+func lanStatsService(t *testing.T) (*service, *recordedLAN, *exchanges, string) {
 	t.Helper()
 	s, _, _ := newAccountPeersService(t, nil, nil)
 	rec := newRecordedLAN()
 	s.rec = rec
-	pooled := &pickPool{conns: map[string]peer.Peer{}}
-	s.poolManager = fakePools{unary: pooled}
-	return s, rec, pooled, s.techSpaceExchangeInfo().id
+	return s, rec, &exchanges{s}, s.techSpaceExchangeInfo().id
 }
 
 func TestLANProofAndConnectionAreReported(t *testing.T) {
@@ -139,6 +121,7 @@ func TestLANProofAndConnectionAreReported(t *testing.T) {
 		// when: it proves the account, is exchanged with again, and its
 		// connection closes
 		s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+		pooled.put(conn)
 		s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
 		s.publishLocalPeer("dev", nil, true, directionInbound)
 		require.NoError(t, conn.Close())
@@ -212,7 +195,9 @@ func TestLANTakeoverIsCounted(t *testing.T) {
 		var addErr error
 		ctrl := gomock.NewController(t)
 		unary := mock_pool.NewMockPool(ctrl)
-		unary.EXPECT().Get(gomock.Any(), "mac").Return(connectedPeer(ctrl, pooledAddr), nil)
+		pooled := connectedPeer(ctrl, pooledAddr)
+		pooled.EXPECT().IsClosed().Return(false).AnyTimes()
+		unary.EXPECT().Get(gomock.Any(), "mac").Return(pooled, nil)
 		lan := connectedPeer(ctrl, lanAddr)
 		if pooledAddr == irohAddr && dialErr == nil {
 			unary.EXPECT().AddPeer(gomock.Any(), lan).Return(addErr)
@@ -255,4 +240,92 @@ func TestLANTakeoverIsCounted(t *testing.T) {
 		require.Error(t, err)
 		assert.Empty(t, rec.got())
 	})
+}
+
+func TestLANTakeoverCountsADisplacedConnectionOnce(t *testing.T) {
+	const lanAddr, irohAddr = "yamux://192.168.1.63:4006", accountp2p.IrohPrefix + "ticket"
+	// takeovers runs the LAN dial over the pooled connection that many times.
+	takeovers := func(t *testing.T, pooled *pooledConn, rec p2pobs.Recorder, times int) {
+		ctrl := gomock.NewController(t)
+		unary := mock_pool.NewMockPool(ctrl)
+		unary.EXPECT().Get(gomock.Any(), "mac").Return(pooled, nil).Times(times)
+		unary.EXPECT().AddPeer(gomock.Any(), gomock.Any()).Return(nil).Times(times)
+		ps := &dialingPeerService{dial: func(context.Context, string) (peer.Peer, error) { return newPooledConn("mac", lanAddr), nil }}
+		s := &service{peerService: ps, poolManager: fakePools{unary: unary}, rec: rec}
+		for i := 0; i < times; i++ {
+			_, err := s.lanPeer(context.Background(), "mac")
+			require.NoError(t, err)
+		}
+	}
+	t.Run("two exchanges that both dialed over one iroh connection: one takeover", func(t *testing.T) {
+		// given
+		rec := newRecordedLAN()
+		want := []string{"takeover"}
+
+		// when
+		takeovers(t, newPooledConn("mac", irohAddr), rec, 2)
+
+		// then
+		assert.Equal(t, want, rec.got())
+	})
+	t.Run("an iroh connection that closed during the LAN dial was not displaced", func(t *testing.T) {
+		// given
+		rec := newRecordedLAN()
+		gone := newPooledConn("mac", irohAddr)
+		require.NoError(t, gone.Close())
+
+		// when
+		takeovers(t, gone, rec, 1)
+
+		// then
+		assert.Empty(t, rec.got())
+	})
+}
+
+func TestLANStatisticsCostNothingWhileNobodyCounts(t *testing.T) {
+	for name, rec := range map[string]p2pobs.Recorder{"no collector": nil, "the no-op": p2pobs.Nop{}, "a collector that is inactive": inactiveRecorder{}} {
+		t.Run(name, func(t *testing.T) {
+			// given
+			s, _, _ := newAccountPeersService(t, nil, nil)
+			s.rec = rec
+			tech := s.techSpaceExchangeInfo().id
+
+			// when: an exchange proves the account
+			s.noteExchangeConn("dev", newPooledConn("dev", "yamux://192.168.1.63:4006"))
+			s.publishLocalPeer("dev", []string{tech}, true, directionOutbound)
+
+			// then: no connection is kept, and none is watched
+			s.accountPeers.mu.Lock()
+			defer s.accountPeers.mu.Unlock()
+			assert.Empty(t, s.accountPeers.exchangeConn)
+			assert.Empty(t, s.accountPeers.lanConn)
+		})
+	}
+}
+
+// inactiveRecorder is a collector that analytics consent keeps from counting.
+type inactiveRecorder struct{ p2pobs.Nop }
+
+func (inactiveRecorder) Recording() bool { return false }
+
+func TestExchangeConnectionIsTheOneTheLANPeerCallReturned(t *testing.T) {
+	const lanAddr, irohAddr = "yamux://192.168.1.63:4006", accountp2p.IrohPrefix + "ticket"
+	for name, pooledAddr := range map[string]string{"the pooled LAN connection": lanAddr, "the LAN connection that replaced iroh": irohAddr} {
+		t.Run(name, func(t *testing.T) {
+			// given
+			ctrl := gomock.NewController(t)
+			unary := mock_pool.NewMockPool(ctrl)
+			unary.EXPECT().Get(gomock.Any(), "mac").Return(newPooledConn("mac", pooledAddr), nil)
+			unary.EXPECT().AddPeer(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			ps := &dialingPeerService{dial: func(context.Context, string) (peer.Peer, error) { return newPooledConn("mac", lanAddr), nil }}
+			s := &service{peerService: ps, poolManager: fakePools{unary: unary}, rec: newRecordedLAN(), accountPeers: newAccountPeers()}
+
+			// when
+			conn, err := s.lanPeer(context.Background(), "mac")
+
+			// then: what the exchange runs on is what a proof will report
+			require.NoError(t, err)
+			assert.Same(t, conn, s.accountPeers.exchangeConn["mac"])
+		})
+	}
 }
