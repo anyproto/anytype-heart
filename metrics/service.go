@@ -81,10 +81,10 @@ func (s *service) SendSampled(ev SamplableEvent) {
 		return
 	}
 	backend := s.getBackend(ev.GetBackend())
-	envelope := s.envelopeLocked()
+	captured := s.captureLocked(backend)
 	s.lock.RUnlock()
 
-	backend.sendSampled(ev, envelope)
+	backend.sendSampled(ev, captured)
 }
 
 func (s *service) SetEnabled(isEnabled bool) {
@@ -99,17 +99,30 @@ func (s *service) IsEnabled() bool {
 	return s.isEnabled
 }
 
-// envelopeLocked captures the envelope an event is sent with. It is called
-// when the event enters the pipeline, so a later account switch or version
-// change doesn't rewrite events that are already queued. The caller holds
-// s.lock, which makes the five values one consistent snapshot.
-func (s *service) envelopeLocked() anymetry.Envelope {
-	return anymetry.Envelope{
-		AppVersion:   s.appVersion,
-		StartVersion: s.startVersion,
-		DeviceId:     s.deviceId,
-		Platform:     s.platform,
-		UserId:       s.userId,
+// captureLocked captures the envelope an event is sent with, and the identity
+// generation of backend. It is called when the event enters the pipeline, so
+// a later account switch or version change doesn't rewrite events that are
+// already queued. The caller holds s.lock; the generation changes only in
+// identityChangedLocked, under the write lock, so the capture is one
+// consistent snapshot.
+func (s *service) captureLocked(backend *client) capture {
+	return capture{
+		envelope: anymetry.Envelope{
+			AppVersion:   s.appVersion,
+			StartVersion: s.startVersion,
+			DeviceId:     s.deviceId,
+			Platform:     s.platform,
+			UserId:       s.userId,
+		},
+		identityGen: backend.pending.generation(),
+	}
+}
+
+// identityChangedLocked lets every client release the events that waited for
+// an identity. The caller holds s.lock for writing.
+func (s *service) identityChangedLocked() {
+	for _, c := range s.clients {
+		c.setIdentity(identity{userId: s.userId, deviceId: s.deviceId})
 	}
 }
 
@@ -124,6 +137,7 @@ func NewService() MetricsService {
 				aggregatableChan: make(chan sampledEvent, bufferSize),
 				ctx:              ctx,
 				cancel:           cancel,
+				pending:          newPendingEvents(),
 			},
 		},
 	}
@@ -153,6 +167,7 @@ func (s *service) SetDeviceId(t string) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.deviceId = t
+	s.identityChangedLocked()
 }
 
 func (s *service) GetDeviceId() string {
@@ -177,6 +192,7 @@ func (s *service) SetUserId(id string) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.userId = id
+	s.identityChangedLocked()
 }
 
 func (s *service) GetUserId() string {
@@ -252,10 +268,10 @@ func (s *service) Send(ev anymetry.Event) {
 		return
 	}
 	backend := s.getBackend(ev.GetBackend())
-	envelope := s.envelopeLocked()
+	captured := s.captureLocked(backend)
 	s.lock.RUnlock()
 
-	backend.send(ev, envelope)
+	backend.send(ev, captured)
 }
 
 func (s *service) getBackend(backend anymetry.MetricsBackend) *client {
