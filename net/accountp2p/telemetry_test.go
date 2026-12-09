@@ -165,6 +165,9 @@ func recordingFixture(t *testing.T, self string) (*fixture, *recorded) {
 
 func TestEveryDialHasOneOutcome(t *testing.T) {
 	const id = "z-device"
+	// go-iroh's error for the refusal of a device, made between real
+	// endpoints: its type is internal to go-iroh
+	refusal := remoteAppClose(t, refusedCloseCode, refusedCloseReason)
 	for _, tc := range []struct {
 		name string
 		self string
@@ -223,9 +226,9 @@ func TestEveryDialHasOneOutcome(t *testing.T) {
 			want: "dial:failed_account:timed=false",
 		},
 		{
-			name: "no key was seen: not counted against the account",
+			name: "no key was seen: not counted against the account, and no refusal",
 			dial: func(*fixture, context.CancelFunc) (peer.Peer, error) { return nil, errDifferentAccount },
-			want: "dial:failed_refused:timed=false",
+			want: "dial:failed_other:timed=false",
 		},
 		{
 			name: "the early data of a resumed session was rejected, in an error that names an address",
@@ -243,7 +246,7 @@ func TestEveryDialHasOneOutcome(t *testing.T) {
 		},
 		{
 			name: "the device answered and refused",
-			dial: func(*fixture, context.CancelFunc) (peer.Peer, error) { return nil, errors.New("refused") },
+			dial: func(*fixture, context.CancelFunc) (peer.Peer, error) { return nil, refusal },
 			want: "dial:failed_refused:timed=false",
 		},
 		{

@@ -2,6 +2,7 @@ package accountp2p
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"net/netip"
@@ -153,6 +154,40 @@ func TestOnlyARefusalOfTheDeviceIsFailedRefused(t *testing.T) {
 			// device still gets the refusal window
 			assert.Equal(t, tc.want.String(), got.String(), "%v", err)
 			assert.True(t, dialWasAnswered(err))
+		})
+	}
+}
+
+func TestFailedRefusedNeedsARefusal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  func(t *testing.T) error
+		want p2pobs.DialOutcome
+	}{
+		"a refusal of the device": {
+			func(t *testing.T) error { return remoteAppClose(t, 2, "refused") }, p2pobs.DialFailedRefused,
+		},
+		"a close of the device right after the handshake": {
+			func(*testing.T) error { return errRefusedAfterHandshake }, p2pobs.DialFailedRefused,
+		},
+		"a close of the device whose reason reads as a 0-RTT rejection": {
+			func(t *testing.T) error { return remoteAppClose(t, 3, "0-RTT rejected") }, p2pobs.DialFailedOther,
+		},
+		"a handshake in which no key was seen": {
+			func(*testing.T) error { return errDifferentAccount }, p2pobs.DialFailedOther,
+		},
+		"an answer that is no close": {
+			func(*testing.T) error { return fmt.Errorf("iroh dial: %w", errors.New("stream reset")) }, p2pobs.DialFailedOther,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// given
+			err := tc.err(t)
+
+			// when
+			got := classifyDialFailure(context.Background(), err)
+
+			// then
+			assert.Equal(t, tc.want.String(), got.String(), "%v", err)
 		})
 	}
 }

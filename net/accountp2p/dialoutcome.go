@@ -30,30 +30,33 @@ func isZeroRTTRejected(err error) bool {
 }
 
 // classifyDialFailure names the failure of a dial that was neither given up
-// for another connection nor superseded. The order is the precedence.
+// for another connection nor superseded. The order is the precedence. A
+// close of the device is read from its code and reason before anything
+// reads an error's text: the reason is the device's own words. Only a
+// refusal of the device, and a close of it right after the handshake, are
+// failed_refused; whatever else the device answered is failed_other.
+// dialWasAnswered, which gives every answer the refusal window, is no part
+// of it.
 func classifyDialFailure(ctx context.Context, err error) p2pobs.DialOutcome {
 	switch {
 	case ctx.Err() != nil:
 		return p2pobs.DialCanceled
 	case errors.Is(err, errAccountKeyMismatch):
 		// only a key that was seen and is another account's: an endpoint
-		// that closed under the dial ends in errDifferentAccount as well
+		// that closed under the dial, or a handshake that showed no key,
+		// ends in errDifferentAccount, and that is failed_other
 		return p2pobs.DialFailedAccount
+	case isRemoteRefusal(err):
+		return p2pobs.DialFailedRefused
+	case isRemoteClose(err):
+		// the device closed the connection for another reason: it was
+		// shutting down, or the handshake failed on its side
+		return p2pobs.DialFailedOther
 	case isZeroRTTRejected(err):
 		return p2pobs.DialFailedZeroRTT
 	case isDialTimeout(err):
 		return p2pobs.DialFailedTimeout
-	case isRemoteRefusal(err):
-		return p2pobs.DialFailedRefused
-	case isRemoteClose(err):
-		// The device closed the connection for another reason: it was
-		// shutting down, or the handshake failed on its side. No outcome
-		// names those. They are answers all the same: dialWasAnswered gives
-		// them the refusal window.
-		return p2pobs.DialFailedOther
-	case dialWasAnswered(err):
-		// a close right after the handshake (errRefusedAfterHandshake), or
-		// an answer that was no close
+	case errors.Is(err, errRefusedAfterHandshake):
 		return p2pobs.DialFailedRefused
 	}
 	return p2pobs.DialFailedOther
