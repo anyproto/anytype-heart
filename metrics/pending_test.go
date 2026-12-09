@@ -61,16 +61,41 @@ func TestPendingIdentity(t *testing.T) {
 		fx.switchTo(envelopeA) // the adoption: the waiting event takes A
 		fx.switchTo(envelopeB)
 		fx.Send(&namedEvent{name: "after switch"})
-		adoptedA := anymetry.Envelope{UserId: "userA", DeviceId: "deviceA"}
+		// a released event that captured no app version gets the one current at
+		// its release; the test changes it between accounts only to tell them apart
+		adoptedA := anymetry.Envelope{AppVersion: envelopeA.AppVersion, UserId: "userA", DeviceId: "deviceA"}
+		recordedAfterSwitch := anymetry.Envelope{AppVersion: envelopeB.AppVersion, UserId: "userA", DeviceId: "deviceA"}
 		want := [][]sentEvent{{
 			{EventType: "before account", Properties: "{}", Envelope: adoptedA},
 			{EventType: "after switch", Properties: "{}", Envelope: envelopeB},
-			// captured before the adoption, recorded after the switch: it still takes A
-			{EventType: "ChangeEvent", Properties: `{"changeName":"blockCreate","sbType":"Page","count":1}`, Envelope: adoptedA},
+			// captured before the adoption, recorded after the switch: it still takes A's identity
+			{EventType: "ChangeEvent", Properties: `{"changeName":"blockCreate","sbType":"Page","count":1}`, Envelope: recordedAfterSwitch},
 		}}
 
 		// when
 		fx.recordSampled()
+		err := fx.flush()
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, fx.server.received())
+	})
+
+	t.Run("a released event fills an empty app_version and keeps a captured one", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.Send(&namedEvent{name: "no app version"})
+		fx.SetAppVersion("0.50.0")
+		fx.Send(&namedEvent{name: "captured app version"})
+		fx.SetAppVersion("0.50.1")
+		want := [][]sentEvent{{
+			{EventType: "no app version", Properties: "{}", Envelope: anymetry.Envelope{AppVersion: "0.50.1", DeviceId: "deviceA", UserId: "userA"}},
+			{EventType: "captured app version", Properties: "{}", Envelope: anymetry.Envelope{AppVersion: "0.50.0", DeviceId: "deviceA", UserId: "userA"}},
+		}}
+
+		// when
+		fx.SetDeviceId("deviceA")
+		fx.SetUserId("userA")
 		err := fx.flush()
 
 		// then

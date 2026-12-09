@@ -205,6 +205,9 @@ func (s *service) SetAppVersion(version string) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.appVersion = version
+	for _, c := range s.clients {
+		c.pending.setAppVersion(version)
+	}
 }
 
 func (s *service) GetAppVersion() string {

@@ -30,14 +30,6 @@ func envelopeIdentity(envelope anymetry.Envelope) identity {
 	return identity{userId: envelope.UserId, deviceId: envelope.DeviceId}
 }
 
-// stamp gives an event the identity it adopts. Everything else it captured,
-// including its insert_id and timestamp, stays as it was.
-func stamp(ev anymetry.EnvelopedEvent, id identity) anymetry.EnvelopedEvent {
-	ev.Envelope.UserId = id.userId
-	ev.Envelope.DeviceId = id.deviceId
-	return ev
-}
-
 // pendingEvents holds events captured while the account identity was unknown
 // (user_id and device_id both empty, as before the first account starts). Such
 // an event adopts the next identity set after it was captured, never an older
@@ -53,18 +45,23 @@ func stamp(ev anymetry.EnvelopedEvent, id identity) anymetry.EnvelopedEvent {
 //     are released stamped with whichever ID is set, or dropped when neither
 //     is: the receiving proxy drops events without identity anyway.
 //
+// A released event also gets the current app version if it captured none: the
+// binary doesn't change within a process. Everything else it captured, its
+// insert_id, timestamp, platform and start version included, stays as it was.
+//
 // At most limit events wait; on overflow the oldest is dropped. Events captured
 // with an identity, even a partial one, never wait here.
 type pendingEvents struct {
-	lock      sync.Mutex
-	now       func() time.Time
-	limit     int
-	timeout   time.Duration
-	identity  identity
-	adoptions []identity // the identity each adoption stamped; its length is the generation
-	waiting   []anymetry.EnvelopedEvent
-	deadline  time.Time
-	dropped   int // waiting events dropped on overflow since the last release
+	lock       sync.Mutex
+	now        func() time.Time
+	limit      int
+	timeout    time.Duration
+	identity   identity
+	appVersion string     // the current app version, for released events that captured none
+	adoptions  []identity // the identity each adoption stamped; its length is the generation
+	waiting    []anymetry.EnvelopedEvent
+	deadline   time.Time
+	dropped    int // waiting events dropped on overflow since the last release
 }
 
 func newPendingEvents() *pendingEvents {
@@ -73,6 +70,13 @@ func newPendingEvents() *pendingEvents {
 		limit:   pendingLimit,
 		timeout: pendingTimeout,
 	}
+}
+
+// setAppVersion records the current app version.
+func (p *pendingEvents) setAppVersion(version string) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.appVersion = version
 }
 
 // generation returns the number of adoptions so far. It is captured with
@@ -104,7 +108,7 @@ func (p *pendingEvents) hold(ev anymetry.EnvelopedEvent, gen uint64) []anymetry.
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	if gen < uint64(len(p.adoptions)) {
-		return []anymetry.EnvelopedEvent{stamp(ev, p.adoptions[gen])}
+		return []anymetry.EnvelopedEvent{p.stampLocked(ev, p.adoptions[gen])}
 	}
 	released := p.expireLocked()
 	if len(p.waiting) == 0 {
@@ -148,9 +152,20 @@ func (p *pendingEvents) releaseLocked(id identity) []anymetry.EnvelopedEvent {
 	}
 	released := p.waiting
 	for i := range released {
-		released[i] = stamp(released[i], id)
+		released[i] = p.stampLocked(released[i], id)
 	}
 	p.waiting = nil
 	p.deadline = time.Time{}
 	return released
+}
+
+// stampLocked gives a released event the identity it adopts, and the current
+// app version if it captured none. A captured app version is never replaced.
+func (p *pendingEvents) stampLocked(ev anymetry.EnvelopedEvent, id identity) anymetry.EnvelopedEvent {
+	ev.Envelope.UserId = id.userId
+	ev.Envelope.DeviceId = id.deviceId
+	if ev.Envelope.AppVersion == "" {
+		ev.Envelope.AppVersion = p.appVersion
+	}
+	return ev
 }
