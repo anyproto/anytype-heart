@@ -16,9 +16,11 @@ type integrationSender struct {
 	sent []anymetry.Event
 }
 
-func (s *integrationSender) IsEnabled() bool       { return true }
-func (s *integrationSender) GetAppVersion() string { return "integration" }
-func (s *integrationSender) Send(ev anymetry.Event) {
+func (s *integrationSender) IsEnabled() bool         { return true }
+func (s *integrationSender) GetAppVersion() string   { return "integration:1/middle:test" }
+func (s *integrationSender) GetStartVersion() string { return "1" }
+func (s *integrationSender) GetPlatform() string     { return "integration" }
+func (s *integrationSender) SendWithEnvelope(ev anymetry.Event, _ anymetry.Envelope) {
 	s.mu.Lock()
 	s.sent = append(s.sent, ev)
 	s.mu.Unlock()
@@ -40,7 +42,8 @@ func (s *Service) Counters() Counters {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active.Load() {
-		s.advanceLocked(s.now())
+		s.accrueLocked(s.now())
+		s.foldHotLocked()
 	}
 	return s.win.Counters
 }
@@ -51,8 +54,10 @@ func (s *Service) UseClock(now func() time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active.Load() {
-		s.advanceLocked(s.now())
+		s.accrueLocked(s.now())
 	}
+	// every interval the test adds counts: there is no heartbeat to miss
+	s.heartbeat = 0
 	s.now = now
 	s.last = now()
 }

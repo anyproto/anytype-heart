@@ -18,7 +18,11 @@ var day1 = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 // testRelays is the number of relays in the packaged list of the fixture.
 const testRelays = 2
 
-const testVersion = "desktop:0.50.0/middle:v0.45.0/any-sync:v0.13.11"
+const testVersion = "desktop:0.50.0/middle:v0.45.0"
+
+// testAppVersion is the app version as the process reports it: with the
+// any-sync part, which is no part of what a window is collected with.
+const testAppVersion = testVersion + "/any-sync:v0.13.11"
 
 type fakeClock struct {
 	mu  sync.Mutex
@@ -78,17 +82,21 @@ func (t *fakeTimers) count() int {
 }
 
 type fakeSender struct {
-	mu      sync.Mutex
-	enabled bool
-	version string
-	sent    []anymetry.Event
+	mu        sync.Mutex
+	enabled   bool
+	version   string
+	sent      []anymetry.Event
+	envelopes []anymetry.Envelope
 }
 
-func (s *fakeSender) IsEnabled() bool       { return s.enabled }
-func (s *fakeSender) GetAppVersion() string { return s.version }
-func (s *fakeSender) Send(ev anymetry.Event) {
+func (s *fakeSender) IsEnabled() bool         { return s.enabled }
+func (s *fakeSender) GetAppVersion() string   { return s.version }
+func (s *fakeSender) GetStartVersion() string { return "0.50.0" }
+func (s *fakeSender) GetPlatform() string     { return "desktop" }
+func (s *fakeSender) SendWithEnvelope(ev anymetry.Event, env anymetry.Envelope) {
 	s.mu.Lock()
 	s.sent = append(s.sent, ev)
+	s.envelopes = append(s.envelopes, env)
 	s.mu.Unlock()
 }
 
@@ -96,6 +104,12 @@ func (s *fakeSender) events() []anymetry.Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]anymetry.Event(nil), s.sent...)
+}
+
+func (s *fakeSender) sentEnvelopes() []anymetry.Envelope {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]anymetry.Envelope(nil), s.envelopes...)
 }
 
 // memStore keeps the stored document as its bytes, as the database does.
@@ -187,7 +201,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 	fx := &fixture{
 		clock:  &fakeClock{now: day1},
 		timers: &fakeTimers{},
-		sender: &fakeSender{enabled: true, version: testVersion},
+		sender: &fakeSender{enabled: true, version: testAppVersion},
 		store:  &memStore{},
 	}
 	fx.Service = &Service{
@@ -208,6 +222,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 func (fx *fixture) counters() Counters {
 	fx.mu.Lock()
 	defer fx.mu.Unlock()
+	fx.foldHotLocked()
 	return fx.win.Counters
 }
 

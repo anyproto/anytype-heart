@@ -24,7 +24,7 @@ import (
 // maximalWindow has every counter set, so its event carries every property.
 func maximalWindow(t *testing.T) Window {
 	t.Helper()
-	w := newWindow("2026-12-09", strings.Repeat("v", 128))
+	w := newWindow("2026-12-09", testVersion, testRelays)
 	// every number of the document becomes a large one: the stored form is
 	// rewritten, which also covers a counter added later
 	data, err := encodeWindow(&w)
@@ -68,6 +68,13 @@ func maximalWindow(t *testing.T) Window {
 	return *filled
 }
 
+// withRelays is the window as one that was collected with that many relays
+// in the packaged list.
+func withRelays(w Window, relays int) *Window {
+	w.Relays = relays
+	return &w
+}
+
 func TestEveryPropertyIsInTheSchema(t *testing.T) {
 	// The packaged list grows: with every number of relays it may have, the
 	// event that carries everything has exactly the keys of the schema.
@@ -78,7 +85,7 @@ func TestEveryPropertyIsInTheSchema(t *testing.T) {
 			allowed := schema(relays)
 
 			// when
-			props := wire(t, newEvent(&w, day1.Add(72*time.Hour), relays))
+			props := wire(t, newEvent(withRelays(w, relays), day1.Add(72*time.Hour)))
 
 			// then: exactly the keys the schema lists, each of its type
 			got := make([]string, 0, len(props))
@@ -173,7 +180,7 @@ func TestMaximalEventSize(t *testing.T) {
 	relays := config.PackagedGlobalP2PRelays()
 
 	// when
-	ev := newEvent(&w, day1.Add(72*time.Hour), relays)
+	ev := newEvent(withRelays(w, relays), day1.Add(72*time.Hour))
 	arena := &fastjson.Arena{}
 	size := len((*fastjson.Value)(ev.MarshalFastJson(arena)).MarshalTo(nil))
 	t.Logf("maximal event with %d packaged relays: %d properties, %d bytes", relays, len(ev.props), size)
@@ -193,6 +200,7 @@ func TestTypicalEventOmitsWhatDidNotHappen(t *testing.T) {
 	fx.DialStarted()
 	fx.DeviceLive("sibling", 1, false)
 	fx.DialSettled(p2pobs.DialOKStable, 700*time.Millisecond)
+	fx.SessionEnded(p2pobs.SessionEndStopped)
 	want := []string{
 		"adoption", "collected_version", "collection_day", "devices_known",
 		"dial_handshake_ms_le1000", "dial_handshake_ms_n", "dial_ok_stable",
@@ -250,7 +258,7 @@ func TestWithdrawalPendingBucket(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
-			w := newWindow(tc.day, testVersion)
+			w := newWindow(tc.day, testVersion, testRelays)
 			if !tc.since.IsZero() {
 				w.Counters.WithdrawalSince = tc.since.Unix()
 			}
@@ -266,7 +274,7 @@ func TestWithdrawalPendingBucket(t *testing.T) {
 }
 
 func TestStoredWindowIsTheTypedDocumentOnly(t *testing.T) {
-	valid := newWindow("2026-12-09", testVersion)
+	valid := newWindow("2026-12-09", testVersion, testRelays)
 	data, err := encodeWindow(&valid)
 	require.NoError(t, err)
 	mutate := func(edit func(doc map[string]any)) []byte {
@@ -287,7 +295,12 @@ func TestStoredWindowIsTheTypedDocumentOnly(t *testing.T) {
 		"a counter field it does not have":   mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["lastError"] = "dial tcp 10.0.0.1:443" }),
 		"text where a number belongs":        mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["inboundLive"] = "12D3KooW" }),
 		"a day that is not a date":           mutate(func(doc map[string]any) { doc["collection_day"] = "https://relay.example" }),
-		"a version that is not a version":    mutate(func(doc map[string]any) { doc["collected_version"] = "https://relay.example/?id=1" }),
+		"a version that is an address":       mutate(func(doc map[string]any) { doc["collected_version"] = "https://relay.example/pkarr" }),
+		"no counters":                        mutate(func(doc map[string]any) { doc["counters"] = nil }),
+		"a counter that is missing":          mutate(func(doc map[string]any) { delete(doc["counters"].(map[string]any), "inboundLive") }),
+		"a family that is too short":         mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["dials"] = []int{1, 2} }),
+		"a family that is too long":          mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["planCalls"] = []int{1, 2, 3, 4} }),
+		"more relays than there is room for": mutate(func(doc map[string]any) { doc["relays"] = 99 }),
 		"another schema":                     mutate(func(doc map[string]any) { doc["schema"] = 2 }),
 		"an adoption state that is none":     mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["adoption"] = 9 }),
 		"a negative duration":                mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["relayUpNs"] = -1 }),
@@ -381,7 +394,7 @@ func TestWindowStoreInTheCommonDatabase(t *testing.T) {
 	t.Run("a window comes back as it was saved, the last one saved", func(t *testing.T) {
 		// given
 		store := open(t)
-		first := newWindow("2026-12-08", testVersion)
+		first := newWindow("2026-12-08", testVersion, testRelays)
 		want := maximalWindow(t)
 
 		// when
@@ -397,7 +410,7 @@ func TestWindowStoreInTheCommonDatabase(t *testing.T) {
 	t.Run("a deleted window is gone", func(t *testing.T) {
 		// given
 		store := open(t)
-		w := newWindow("2026-12-08", testVersion)
+		w := newWindow("2026-12-08", testVersion, testRelays)
 		require.NoError(t, store.Save(ctx, &w))
 
 		// when
@@ -410,48 +423,26 @@ func TestWindowStoreInTheCommonDatabase(t *testing.T) {
 	})
 }
 
-func TestCollectedVersionIsBounded(t *testing.T) {
+func TestCollectedVersion(t *testing.T) {
 	for _, tc := range []struct {
-		name, version, want string
+		name, appVersion, want string
 	}{
-		{"a version as the app builds it", testVersion, testVersion},
-		{"characters a version does not have", "ios:1.2(3)<x>?q=1&r=\"2\"", "ios:1.2_3__x__q_1_r__2_"},
-		{"a version that is too long", strings.Repeat("9", 500), strings.Repeat("9", 128)},
+		{"the app version of the first app of a process", testAppVersion, testVersion},
+		{"the same build after an account restart, with the any-sync part empty", testVersion + "/any-sync:", testVersion},
+		{"a client without a version of its own", "cli/middle:v0.45.0/any-sync:v1", "cli/middle:v0.45.0"},
+		{"an address", "https://relay.example/pkarr", versionUnknown},
+		{"a host and a path", "relay.example/pkarr", versionUnknown},
+		{"characters a version does not have", "ios:1.2(3)/middle:v1", versionUnknown},
+		{"too long", strings.Repeat("9", 500) + "/middle:v1", versionUnknown},
+		{"nothing", "", versionUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// when
-			got := sanitizeVersion(tc.version)
+			got := collectedVersion(tc.appVersion)
 
 			// then
 			assert.Equal(t, tc.want, got)
 			assert.Regexp(t, versionPattern, got)
 		})
 	}
-}
-
-func TestRelaysOnTheWire(t *testing.T) {
-	// given: a packaged list of two relays
-	fx := newFixture(t)
-	fx.RelayGet(0, p2pobs.RelayGetOK, time.Second)
-	fx.RelayPut(1, p2pobs.RelayPutStale)
-	fx.RelayGet(2, p2pobs.RelayGetTimeout, 0)
-	fx.RelayGet(p2pobs.RelayCustom, p2pobs.RelayGetTimeout, 0)
-	want := map[string]string{
-		"relay_0_get_ok": "1", "relay_0_get_ms_n": "1", "relay_0_get_ms_le1000": "1",
-		"relay_1_put_stale":        "1",
-		"relay_custom_get_timeout": "2",
-	}
-
-	// when
-	fx.clock.advance(24 * time.Hour)
-	fx.check(true)
-
-	// then: each relay of the list under its index, the rest as custom
-	got := map[string]string{}
-	for key, value := range wire(t, fx.sender.events()[0]) {
-		if strings.HasPrefix(key, "relay_") {
-			got[key] = value.String()
-		}
-	}
-	assert.Equal(t, want, got)
 }

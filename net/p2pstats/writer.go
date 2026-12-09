@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"go.uber.org/zap"
@@ -39,8 +41,14 @@ const (
 // sender is the part of metrics.Service the collector uses.
 type sender interface {
 	IsEnabled() bool
-	Send(ev anymetry.Event)
+	// SendWithEnvelope takes the envelope of an event from its caller
+	// instead of the identity the process has at that moment. The window of
+	// an account is sent with that account's own identity, whichever account
+	// the process has moved on to.
+	SendWithEnvelope(ev anymetry.Event, env anymetry.Envelope)
 	GetAppVersion() string
+	GetStartVersion() string
+	GetPlatform() string
 }
 
 // windowStore keeps the one stored window.
@@ -90,20 +98,35 @@ func (s kvWindowStore) Delete(ctx context.Context) error {
 // Service is the collector as an app component. It is registered once, for
 // the account, before the components that report to it, whether or not the
 // network offers global P2P; it becomes active in Run, when it is known that
-// analytics are allowed.
+// analytics are allowed. Nothing it does can fail the start of the account:
+// a collector that cannot count stays inactive.
 type Service struct {
 	*Collector
 
-	sender  sender
-	store   windowStore
-	version string
+	sender sender
+	// commonDb opens the account's common database; store is the window in
+	// it, opened in Run
+	commonDb func() anystore.DB
+	store    windowStore
+	// userId and deviceId are the account and the device this collector
+	// counts for: the envelope of what it sends
+	userId, deviceId string
+	// deleteOwed: analytics are off and the stored window could not be
+	// deleted; Close tries again
+	deleteOwed bool
 
-	kickCh chan struct{}
-	stop   chan struct{}
-	done   chan struct{}
+	// checkMu makes a check and the start of Close exclude each other
+	checkMu sync.Mutex
+	kickCh  chan struct{}
+	stop    chan struct{}
+	done    chan struct{}
 	// manual: no writer goroutine; the test runs the checks itself
 	manual bool
 }
+
+// heartbeatInterval is how often the collector reads its clocks while the
+// process runs (Collector.heartbeat).
+const heartbeatInterval = 10 * time.Second
 
 // newSender returns what a collector sends through: the analytics service of
 // the process. The acceptance tests replace it (integration.go).
@@ -118,6 +141,7 @@ func New(packagedRelays int) *Service {
 		sender:    newSender(),
 		kickCh:    make(chan struct{}, 1),
 	}
+	s.Collector.heartbeat = heartbeatInterval
 	s.Collector.kick = s.requestWrite
 	return s
 }
@@ -129,13 +153,19 @@ func afterFunc(d time.Duration, f func()) (stop func()) {
 
 func (s *Service) Name() string { return CName }
 
+// Init only looks its neighbours up. It touches no storage and returns no
+// error.
 func (s *Service) Init(a *app.App) error {
-	if s.store == nil {
-		store, err := newWindowStore(app.MustComponent[anystoreprovider.Provider](a).GetCommonDb())
-		if err != nil {
-			return fmt.Errorf("init p2p stats store: %w", err)
+	if provider, err := app.GetComponent[anystoreprovider.Provider](a); err == nil && s.commonDb == nil {
+		s.commonDb = provider.GetCommonDb
+	}
+	if account, err := app.GetComponent[accountservice.Service](a); err == nil {
+		if keys := account.Account(); keys != nil {
+			s.deviceId = keys.PeerId
+			if keys.SignKey != nil {
+				s.userId = keys.SignKey.GetPublic().Account()
+			}
 		}
-		s.store = store
 	}
 	return nil
 }
@@ -150,31 +180,91 @@ func newWindowStore(db anystore.DB) (windowStore, error) {
 	return kvWindowStore{kv: kv}, nil
 }
 
+// existingWindowStore opens the collection only if it is there: a device
+// without analytics consent creates nothing.
+func existingWindowStore(ctx context.Context, db anystore.DB) (store windowStore, found bool, err error) {
+	coll, err := db.OpenCollection(ctx, collectionName)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("open the p2p stats collection: %w", err)
+	}
+	return kvWindowStore{kv: keyvaluestore.NewFromCollection(coll, keyvaluestore.BytesMarshal, keyvaluestore.BytesUnmarshal)}, true, nil
+}
+
+// deleteStored deletes the window of a device without analytics consent.
+func (s *Service) deleteStored(ctx context.Context) error {
+	store := s.store
+	if store == nil {
+		if s.commonDb == nil {
+			return nil
+		}
+		existing, found, err := existingWindowStore(ctx, s.commonDb())
+		if err != nil || !found {
+			return err
+		}
+		store = existing
+	}
+	return store.Delete(ctx)
+}
+
 // Run decides, once, whether the collector counts. Analytics consent cannot
 // change while the process runs: a device that did not give it keeps nothing,
-// and what an earlier run of this account stored is deleted.
+// and what an earlier run of this account stored is deleted. Run never
+// returns an error: whatever fails, the account starts, and the collector
+// stays inactive.
 func (s *Service) Run(ctx context.Context) error {
 	if !s.sender.IsEnabled() {
-		if err := s.store.Delete(ctx); err != nil {
+		if err := s.deleteStored(ctx); err != nil {
+			// tried again in Close; and a later run that has consent sends
+			// nothing it finds before it could not have deleted it either
+			s.deleteOwed = true
 			log.Warn("delete the p2p stats window of a device without analytics consent", zap.Error(err))
 		}
 		return nil
 	}
-	s.version = sanitizeVersion(s.sender.GetAppVersion())
-	now := s.now()
-	win := newWindow(dayOf(now), s.version)
+	if s.store == nil {
+		if s.commonDb == nil {
+			log.Warn("p2p stats inactive: no common database")
+			return nil
+		}
+		store, err := newWindowStore(s.commonDb())
+		if err != nil {
+			log.Warn("p2p stats inactive", zap.Error(err))
+			return nil
+		}
+		s.store = store
+	}
 	stored, found, err := s.store.Load(ctx)
-	switch {
-	case err != nil:
+	if err != nil && !errors.Is(err, errInvalidWindow) {
+		// The database did not answer. Starting from zero would write over a
+		// window that is stored and fine: nothing is counted in this run.
+		log.Warn("p2p stats inactive: the stored window cannot be read", zap.Error(err))
+		return nil
+	}
+	if err != nil {
 		// a document that is not the typed one is not carried on
 		log.Warn("p2p stats window dropped", zap.Error(err))
-	case found:
-		// also a window of an earlier day or version: the first check
-		// closes and sends it
+		found = false
+	}
+	now := s.now()
+	version := collectedVersion(s.sender.GetAppVersion())
+	win := newWindow(dayOf(now), version, s.relays)
+	switch {
+	case found && stored.Day == win.Day && stored.Version == version:
 		win = *stored
+	case found:
+		// The window of an earlier day or version is closed here, before a
+		// single callback can reach it: it is sent as that run left it.
+		s.send(stored, now)
+		if err = s.store.Save(ctx, &win); err != nil {
+			log.Warn("replace the sent p2p stats window", zap.Error(err))
+		}
 	}
 	s.mu.Lock()
-	s.win = win
+	s.version = version
+	s.setWindowLocked(win)
 	s.last = now
 	// desktop runs from here on; mobile hears from the lifecycle owner
 	s.running = !s.mobile
@@ -185,17 +275,42 @@ func (s *Service) Run(ctx context.Context) error {
 		return nil
 	}
 	go s.writeLoop()
-	// the check at activation
-	s.requestWrite()
 	return nil
 }
 
+// send hands a closed window to the analytics service, with the envelope of
+// this collector's own account.
+func (s *Service) send(w *Window, closedAt time.Time) {
+	ev := newEvent(w, closedAt)
+	s.sender.SendWithEnvelope(ev, anymetry.Envelope{
+		AppVersion:   s.sender.GetAppVersion(),
+		StartVersion: s.sender.GetStartVersion(),
+		DeviceId:     s.deviceId,
+		Platform:     s.sender.GetPlatform(),
+		UserId:       s.userId,
+	})
+}
+
 // Close writes a last checkpoint. It sends nothing: a window is sent only
-// when its day is over.
-func (s *Service) Close(context.Context) error {
+// when its day is over, and never by a collector that is closing.
+func (s *Service) Close(ctx context.Context) error {
+	if s.deleteOwed {
+		if err := s.deleteStored(ctx); err != nil {
+			log.Warn("delete the p2p stats window of a device without analytics consent", zap.Error(err))
+		} else {
+			s.deleteOwed = false
+		}
+	}
 	if !s.active.Load() {
 		return nil
 	}
+	// from here on no check rotates or sends, also one that is asked for
+	// already: a check that runs right now is waited for first
+	s.checkMu.Lock()
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	s.checkMu.Unlock()
 	if s.manual {
 		s.check(false)
 	} else {
@@ -213,17 +328,23 @@ func (s *Service) requestWrite() {
 	}
 }
 
-// writeLoop is the one writer: every checkpoint, every rotation and every
-// delete of a sent window is its own, one after the other.
+// writeLoop is the one writer: every checkpoint and every send of a closed
+// window is its own, one after the other. It also beats the heart of the
+// clocks.
 func (s *Service) writeLoop() {
 	defer close(s.done)
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
+	beat := time.NewTicker(heartbeatInterval)
+	defer beat.Stop()
 	for {
 		select {
 		case <-s.stop:
 			s.check(false)
 			return
+		case <-beat.C:
+			s.Heartbeat()
+			continue
 		case <-s.kickCh:
 		case <-ticker.C:
 		}
@@ -231,80 +352,69 @@ func (s *Service) writeLoop() {
 	}
 }
 
-// checkpoint is a copy of the open window as of one generation.
+// checkpoint is a copy of a window as of one generation.
 type checkpoint struct {
 	win Window
 	gen uint64
 }
 
-// check closes the window when its day is over or the app version changed,
-// and writes a checkpoint of the open one when it changed. The counters are
-// swapped under the lock; the database and the sender are used outside it.
+// check sends the windows that were closed and writes a checkpoint of the
+// open one when it changed. With rotate it also closes a window whose day is
+// over. The counters are swapped under the lock; the database and the sender
+// are used outside it. A collector that is closing rotates and sends
+// nothing.
 func (s *Service) check(rotate bool) {
+	s.checkMu.Lock()
+	defer s.checkMu.Unlock()
 	if !s.active.Load() {
 		// without consent nothing is counted, stored or sent
 		return
 	}
 	s.mu.Lock()
 	now := s.now()
-	var closed *Window
-	if rotate {
-		closed = s.rotateLocked(now)
-	} else {
+	if rotate && !s.closing {
 		s.advanceLocked(now)
+	} else {
+		s.accrueLocked(now)
 	}
-	dirty := s.dirty || closed != nil
+	s.foldHotLocked()
+	s.expireHandoversLocked(now)
+	closed := s.closed
+	s.closed = nil
+	dirty := s.dirty || len(closed) > 0
 	s.dirty = false
 	cp := checkpoint{win: s.win, gen: s.gen}
+	keep := s.closing && len(closed) > 0
+	if keep {
+		// A day ended and its window was not sent before the collector
+		// closes. It is not sent now. The complete day is what is kept: the
+		// next start sends it, and the little that the new day has counted
+		// is given up for it.
+		cp.win = closed[0]
+		closed = nil
+	}
 	s.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
-	defer cancel()
-	if closed != nil {
-		s.sender.Send(newEvent(closed, now, s.relays))
-		// sent, then deleted: the checkpoint below puts the new window in
-		// its place
-		if err := s.store.Delete(ctx); err != nil {
-			log.Warn("delete the sent p2p stats window", zap.Error(err))
-		}
+	for i := range closed {
+		s.send(&closed[i], now)
 	}
 	if !dirty {
 		return
 	}
-	if err := s.writeCheckpoint(ctx, cp); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
+	defer cancel()
+	var err error
+	if keep {
+		err = s.store.Save(ctx, &cp.win)
+	} else {
+		err = s.writeCheckpoint(ctx, cp)
+	}
+	if err != nil {
 		log.Warn("p2p stats checkpoint", zap.Error(err))
 		s.mu.Lock()
 		s.dirty = true
 		s.mu.Unlock()
 	}
-}
-
-// rotateLocked closes the open window when it is due and returns it. Time is
-// split at the end of the window's day: what ran before midnight stays in
-// the window that closes.
-func (s *Service) rotateLocked(now time.Time) (closed *Window) {
-	if s.win.Day == dayOf(now) && s.win.Version == s.version {
-		s.advanceLocked(now)
-		return nil
-	}
-	if end, err := endOfDay(s.win.Day); err == nil && end.Before(now) && end.After(s.last) {
-		s.advanceLocked(end)
-	} else if s.win.Day == dayOf(now) {
-		// closed early, for the version: everything up to now is its own
-		s.advanceLocked(now)
-	}
-	old := s.win
-	s.win = newWindow(dayOf(now), s.version)
-	// what is known and still holds goes on into the next window
-	s.win.Counters.Adoption = old.Counters.Adoption
-	if !s.adoptionSet {
-		s.win.Counters.Adoption = -1
-	}
-	s.win.Counters.DevicesKnown = old.Counters.DevicesKnown
-	s.win.Counters.WithdrawalSince = old.Counters.WithdrawalSince
-	s.gen++
-	s.advanceLocked(now)
-	return &old
 }
 
 // writeCheckpoint stores a checkpoint unless the window it was taken of has

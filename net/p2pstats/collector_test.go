@@ -27,7 +27,6 @@ func TestSessionGetsExactlyOneOutcome(t *testing.T) {
 		got := fx.counters()
 		assert.Equal(t, want, sessionsOf(got))
 		assert.Zero(t, got.FirstConnMs.Total(), "a session that was connected already has no time to connect")
-		assert.Zero(t, fx.timers.count(), "no deadline is needed")
 	})
 	t.Run("the first connection is over iroh, then one over the LAN follows", func(t *testing.T) {
 		// given
@@ -60,6 +59,7 @@ func TestSessionGetsExactlyOneOutcome(t *testing.T) {
 		fx.LANProof("sibling", true)
 		fx.LANConn("sibling", 1, true)
 		fx.DeviceLive("sibling", 1, true)
+		fx.timers.fire(0)
 
 		// then
 		assert.Equal(t, want, sessionsOf(fx.counters()))
@@ -194,6 +194,7 @@ func TestSessionEligibility(t *testing.T) {
 
 		// when
 		fx.DeviceLive("sibling", 1, true)
+		fx.timers.fire(0)
 
 		// then
 		got := fx.counters()
@@ -304,6 +305,7 @@ func TestSessionIsCountedUnderTheNetworkOfItsStart(t *testing.T) {
 	// when: the phone moves to Wi-Fi before the device connects
 	fx.NetworkType(p2pobs.NetworkWifi)
 	fx.DeviceLive("sibling", 1, false)
+	fx.timers.fire(0)
 
 	// then
 	assert.Equal(t, want, fx.counters().Sessions)
@@ -319,6 +321,7 @@ func TestIrohNeededSessions(t *testing.T) {
 
 		// when
 		fx.DeviceLive("sibling", 1, false)
+		fx.timers.fire(0)
 
 		// then
 		got := fx.counters()
@@ -333,6 +336,7 @@ func TestIrohNeededSessions(t *testing.T) {
 
 		// when
 		fx.DeviceLive("sibling", 1, false)
+		fx.timers.fire(0)
 
 		// then
 		got := fx.counters()
@@ -371,6 +375,7 @@ func TestStaleConnectionsAreNotLive(t *testing.T) {
 
 		// when
 		fx.SessionStarted(0)
+		fx.SessionEnded(p2pobs.SessionEndStopped)
 
 		// then
 		assert.Equal(t, want, sessionsOf(fx.counters()))
@@ -489,14 +494,13 @@ func TestClocksRunOnlyWhileTheAccountDoes(t *testing.T) {
 		fx.LANConn("lan-sibling", 1, true)
 		fx.DeviceLive("sibling", 3, false)
 		fx.SessionStarted(0)
-		require.Equal(t, map[string]uint32{"already": 1}, sessionsOf(fx.counters()))
 		want := map[string]uint32{"already": 1, "none_no_endpoint": 1}
 
 		// when: the device sleeps; the pool is flushed after it, before the
 		// closes of the old connections are reported
 		fx.WakeGap(0)
 		fx.SessionStarted(3)
-		fx.timers.fire(0)
+		fx.timers.fire(1)
 
 		// then: the session after the sleep did not find them "already" live
 		assert.Equal(t, want, sessionsOf(fx.counters()))
@@ -512,6 +516,7 @@ func TestClocksRunOnlyWhileTheAccountDoes(t *testing.T) {
 		// when
 		fx.WakeGap(0)
 		fx.DeviceLive("sibling", 1, false)
+		fx.timers.fire(0)
 
 		// then: still the same session
 		assert.Equal(t, want, sessionsOf(fx.counters()))
@@ -521,6 +526,7 @@ func TestClocksRunOnlyWhileTheAccountDoes(t *testing.T) {
 
 func TestLANToIrohHandover(t *testing.T) {
 	proved := func(fx *fixture) {
+		fx.SessionStarted(0)
 		fx.LANProof("sibling", true)
 		fx.LANConn("sibling", 1, true)
 	}
@@ -570,7 +576,6 @@ func TestLANToIrohHandover(t *testing.T) {
 			// given: a handover that is being timed
 			fx := newFixture(t)
 			proved(fx)
-			fx.SessionStarted(0)
 			fx.LANConn("sibling", 1, false)
 
 			// when

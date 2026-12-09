@@ -45,6 +45,15 @@ type session struct {
 	// the cache
 	recordRead bool
 
+	// route is the outcome of the first connection to an own device in the
+	// session (sessAlready, sessLAN, sessIroh), -1 while there is none, and
+	// firstAfter is how long it took. The session is counted with it at its
+	// deadline or its end, not when it connects: until then an opt-out can
+	// still take the session out, and a LAN proof can still say that iroh
+	// was not the only way.
+	route      int
+	firstAfter time.Duration
+
 	// where a session that did not connect stopped
 	endpointOpened bool
 	planned        bool
@@ -68,7 +77,18 @@ type Collector struct {
 	// relays is the number of relays in the packaged list: each has a slot
 	// of its own
 	relays int
-	now    func() time.Time
+	// version is the app version new windows are collected with
+	version string
+	// heartbeat is how often the clocks are read while the process runs
+	// (Heartbeat). Time that passed without one is time the process did not
+	// run, asleep or suspended, and is not counted. Zero: every interval
+	// counts, for tests that move the clock themselves.
+	heartbeat time.Duration
+	// hot holds what the busiest producers count, block reads and head-sync
+	// rounds: plain atomic adds, never the mutex. They are folded into the
+	// window when it is read (foldHotLocked).
+	hot hotCounters
+	now func() time.Time
 	// afterFunc runs f after d and returns what cancels it
 	afterFunc func(d time.Duration, f func()) (stop func())
 	// kick asks the writer for a check; nil in tests that have no writer
@@ -80,6 +100,15 @@ type Collector struct {
 	win   Window
 	gen   uint64
 	dirty bool
+	// dayEnd is the first moment after the window's day: the first callback
+	// at or after it rotates the window. closed holds the windows that were
+	// rotated out and wait for the writer to send them. closing: the
+	// collector closes, and rotates nothing any more. wantCheck: the writer
+	// is asked for a check when the lock is released.
+	dayEnd    time.Time
+	closed    []Window
+	closing   bool
+	wantCheck bool
 
 	// the clocks run while the account does; last is when they were read
 	running bool
@@ -105,8 +134,104 @@ type Collector struct {
 	sess       session
 	sessionSeq uint64
 	// resuming: a sleep ended the session, and the next one starts when the
-	// connections of before the sleep are flushed
-	resuming bool
+	// connections of before the sleep are flushed. Those are the ones that
+	// existed when the sleep was noticed: up to resumeDevices and resumeLAN.
+	// A connection made after that is a new one, also when it was admitted
+	// before the flush was reported.
+	resuming      bool
+	resumeDevices uint64
+	resumeLAN     uint64
+	maxDeviceGen  uint64
+	maxLANGen     uint64
+}
+
+// hotCounters are the counters of the producers on the busiest paths.
+type hotCounters struct {
+	dirty     atomic.Bool
+	fileReads [numFileSlots]atomic.Uint32
+	fileBytes [numByteSources]atomic.Uint64
+	deviceErr [p2pobs.NumDeviceReadErrors]atomic.Uint32
+	headSync  [p2pobs.NumHeadSyncResults]atomic.Uint32
+	headBytes atomic.Uint64
+}
+
+// foldHotLocked moves the hot counters into the open window.
+func (c *Collector) foldHotLocked() {
+	if !c.hot.dirty.Swap(false) {
+		return
+	}
+	cn := &c.win.Counters
+	for i := range c.hot.fileReads {
+		cn.FileReads[i] += c.hot.fileReads[i].Swap(0)
+	}
+	for i := range c.hot.fileBytes {
+		cn.FileBytes[i] += c.hot.fileBytes[i].Swap(0)
+	}
+	for i := range c.hot.deviceErr {
+		cn.DeviceReadErrs[i] += c.hot.deviceErr[i].Swap(0)
+	}
+	for i := range c.hot.headSync {
+		cn.HeadSync[i] += c.hot.headSync[i].Swap(0)
+	}
+	cn.HeadSyncBytes += c.hot.headBytes.Swap(0)
+	c.dirty = true
+}
+
+// Recording reports whether the collector counts. A producer that would
+// have to do work only to report, a watcher or a classification, asks first.
+func (c *Collector) Recording() bool { return c.active.Load() }
+
+// setWindowLocked makes w the open window.
+func (c *Collector) setWindowLocked(w Window) {
+	c.win = w
+	end, err := endOfDay(w.Day)
+	if err != nil {
+		end = time.Time{}
+	}
+	c.dayEnd = end
+}
+
+// rotateLocked closes the open window and opens the one of now. Time is
+// split at the end of the window's day: what ran before midnight stays in
+// the window that closes.
+func (c *Collector) rotateLocked(now time.Time) {
+	if !c.dayEnd.IsZero() && c.dayEnd.Before(now) && c.dayEnd.After(c.last) {
+		c.accrueLocked(c.dayEnd)
+	}
+	c.foldHotLocked()
+	c.expireHandoversLocked(now)
+	old := c.win
+	next := newWindow(dayOf(now), c.version, c.relays)
+	// what is known and still holds goes on into the next window
+	if c.adoptionSet {
+		next.Counters.Adoption = old.Counters.Adoption
+	}
+	next.Counters.DevicesKnown = old.Counters.DevicesKnown
+	next.Counters.WithdrawalSince = old.Counters.WithdrawalSince
+	c.closed = append(c.closed, old)
+	c.setWindowLocked(next)
+	c.gen++
+	c.dirty = true
+	c.wantCheck = true
+}
+
+// Heartbeat reads the clocks. It is called every heartbeat interval while
+// the process runs, so that an interval without one is known as a gap.
+func (c *Collector) Heartbeat() {
+	if _, ok := c.begin(); !ok {
+		return
+	}
+	c.unlock()
+}
+
+// unlock releases the lock without marking the window as changed.
+func (c *Collector) unlock() {
+	check := c.wantCheck
+	c.wantCheck = false
+	c.mu.Unlock()
+	if check {
+		c.requestCheck()
+	}
 }
 
 func newCollector(now func() time.Time, afterFunc func(time.Duration, func()) func(), mobile bool, packagedRelays int) *Collector {
@@ -137,12 +262,22 @@ func (c *Collector) begin() (now time.Time, ok bool) {
 
 func (c *Collector) end() {
 	c.dirty = true
-	c.mu.Unlock()
+	c.unlock()
 }
 
-// advanceLocked adds the time since the clocks were last read to everything
-// that is measured in time.
+// advanceLocked brings the clocks up to now: the window of a day that is
+// over is closed first, so nothing that happens after midnight is counted
+// in the day before.
 func (c *Collector) advanceLocked(now time.Time) {
+	if !c.closing && !c.dayEnd.IsZero() && !now.Before(c.dayEnd) {
+		c.rotateLocked(now)
+	}
+	c.accrueLocked(now)
+}
+
+// accrueLocked adds the time since the clocks were last read to everything
+// that is measured in time.
+func (c *Collector) accrueLocked(now time.Time) {
 	if !c.running {
 		c.last = now
 		return
@@ -152,6 +287,13 @@ func (c *Collector) advanceLocked(now time.Time) {
 		return
 	}
 	c.last = now
+	if c.heartbeat > 0 && dt > 3*c.heartbeat {
+		// no heartbeat for that long: the process did not run. The device
+		// slept, or the app was suspended; whoever notices that reports it
+		// later, or never, and the time is not account time either way.
+		c.censorHandoversLocked()
+		return
+	}
 	cn := &c.win.Counters
 	for route, n := range c.spaceCount {
 		cn.CoverageNs[route] += int64(dt) * n
@@ -220,6 +362,7 @@ func (c *Collector) WakeGap(counted time.Duration) {
 		// sleep are invalidated (SessionStarted)
 		if c.sess.open {
 			c.resuming = true
+			c.resumeDevices, c.resumeLAN = c.maxDeviceGen, c.maxLANGen
 		}
 		c.endSessionLocked(now, p2pobs.SessionEndBackground)
 	}
@@ -232,15 +375,23 @@ func (c *Collector) SessionStarted(deadThrough uint64) {
 		return
 	}
 	if c.sess.open {
-		c.mu.Unlock()
+		c.unlock()
 		return
 	}
-	c.dropDevicesLocked(deadThrough)
 	if c.resuming {
-		// after a sleep the pool was flushed before this was reported: the
-		// LAN connections of before it are gone as well
+		// After a sleep the pool was flushed before this was reported: the
+		// connections that existed when the sleep was noticed are gone, over
+		// iroh and over the LAN. One that was made since is a new one, and
+		// stays, whatever generation the reporter has reached by now.
 		c.resuming = false
-		clear(c.lanConns)
+		c.dropDevicesLocked(c.resumeDevices)
+		for id, gen := range c.lanConns {
+			if gen <= c.resumeLAN {
+				delete(c.lanConns, id)
+			}
+		}
+	} else {
+		c.dropDevicesLocked(deadThrough)
 	}
 	c.sessionSeq++
 	seq := c.sessionSeq
@@ -249,6 +400,7 @@ func (c *Collector) SessionStarted(deadThrough uint64) {
 		seq:            seq,
 		startedAt:      now,
 		network:        c.network,
+		route:          -1,
 		liveAtStart:    len(c.devices)+len(c.lanConns) > 0,
 		recordUsable:   c.usable > 0,
 		lanProof:       len(c.lanProved) > 0,
@@ -256,13 +408,12 @@ func (c *Collector) SessionStarted(deadThrough uint64) {
 		endpointOpened: c.endpointOpen,
 	}
 	if c.sess.liveAtStart {
-		c.settleLocked(sessAlready)
-	} else {
-		c.sess.stop = c.afterFunc(sessionDeadline, func() { c.sessionDeadline(seq) })
+		c.sess.route = sessAlready
 	}
-	c.end()
+	c.sess.stop = c.afterFunc(sessionDeadline, func() { c.sessionDeadline(seq) })
 	// a window is checked at every session start
-	c.requestCheck()
+	c.wantCheck = true
+	c.end()
 }
 
 func (c *Collector) SessionEnded(reason p2pobs.SessionEnd) {
@@ -307,6 +458,13 @@ func (c *Collector) freezeLocked(endedEarly bool) {
 	if s.settled {
 		return
 	}
+	if s.route >= 0 {
+		if s.route != sessAlready {
+			c.win.Counters.FirstConnMs.Observe(s.firstAfter)
+		}
+		c.settleLocked(s.route)
+		return
+	}
 	if !(s.liveAtStart || s.recordUsable || s.lanProof || s.inbound) {
 		if s.recordRead {
 			c.settleLocked(sessObservedEmpty)
@@ -341,7 +499,9 @@ func noneReason(s *session, endedEarly bool) int {
 	case !s.attempted:
 		return sessNoneNeverAttempted
 	}
-	return sessNoneDialFailedOther
+	// dialed, and no dial failed: the dial gave way to a connection that was
+	// expected from the other side or over the LAN, and has not come
+	return sessNonePending
 }
 
 // settleLocked counts the one outcome of the open session.
@@ -371,11 +531,10 @@ func (c *Collector) settleLocked(outcome int) {
 // firstConnectionLocked settles a session with the first connection to an
 // own device that went live in it.
 func (c *Collector) firstConnectionLocked(now time.Time, outcome int) {
-	if !c.sess.open || c.sess.settled {
+	if !c.sess.open || c.sess.settled || c.sess.route >= 0 {
 		return
 	}
-	c.win.Counters.FirstConnMs.Observe(now.Sub(c.sess.startedAt))
-	c.settleLocked(outcome)
+	c.sess.route, c.sess.firstAfter = outcome, now.Sub(c.sess.startedAt)
 }
 
 func (c *Collector) Adoption(state p2pobs.Adoption) {
@@ -513,6 +672,7 @@ func (c *Collector) DeviceLive(peerId string, gen uint64, inbound bool) {
 		return
 	}
 	c.devices[peerId] = gen
+	c.maxDeviceGen = max(c.maxDeviceGen, gen)
 	if inbound {
 		c.win.Counters.InboundLive++
 		if c.sess.open {
@@ -588,6 +748,7 @@ func (c *Collector) LANConn(peerId string, gen uint64, live bool) {
 			return
 		}
 		c.lanConns[peerId] = gen
+		c.maxLANGen = max(c.maxLANGen, gen)
 		if _, waiting := c.lanClosedAt[peerId]; waiting {
 			// the LAN came back before iroh took over
 			delete(c.lanClosedAt, peerId)
@@ -601,7 +762,9 @@ func (c *Collector) LANConn(peerId string, gen uint64, live bool) {
 	}
 	delete(c.lanConns, peerId)
 	c.expireHandoversLocked(now)
-	if _, onIroh := c.devices[peerId]; !onIroh && c.running {
+	// only while global P2P is on: a device that opted out is not on its way
+	// to iroh, and the time it stays off is no handover
+	if _, onIroh := c.devices[peerId]; !onIroh && c.running && c.sess.open {
 		// the handover to iroh is timed from the close of this connection
 		c.lanClosedAt[peerId] = now
 	}
@@ -751,11 +914,9 @@ func (c *Collector) SpaceClosed(spaceId string, manager uint64) {
 // --- file reads
 
 func (c *Collector) FileRead(result p2pobs.FileResult, backup p2pobs.BackupClass, bytes int) {
-	if _, ok := c.begin(); !ok {
+	if !c.active.Load() {
 		return
 	}
-	defer c.end()
-	cn := &c.win.Counters
 	backedUp := backup == p2pobs.BackupBackedUp
 	slot, source := -1, -1
 	switch result {
@@ -782,37 +943,36 @@ func (c *Collector) FileRead(result p2pobs.FileResult, backup p2pobs.BackupClass
 	default:
 		return
 	}
-	cn.FileReads[slot]++
+	// every block read ends here: atomics, and never the collector's lock
+	c.hot.fileReads[slot].Add(1)
 	if source >= 0 && bytes > 0 {
-		cn.FileBytes[source] += uint64(bytes)
+		c.hot.fileBytes[source].Add(uint64(bytes))
 	}
+	c.hot.dirty.Store(true)
 }
 
 func (c *Collector) DeviceReadFailed(e p2pobs.DeviceReadError) {
-	if _, ok := c.begin(); !ok {
+	if !c.active.Load() {
 		return
 	}
 	if e >= p2pobs.NumDeviceReadErrors {
 		e = p2pobs.DeviceReadOther
 	}
-	c.win.Counters.DeviceReadErrs[e]++
-	c.end()
+	c.hot.deviceErr[e].Add(1)
+	c.hot.dirty.Store(true)
 }
 
 // --- head sync
 
 func (c *Collector) HeadSyncRound(result p2pobs.HeadSyncResult, bytes int64) {
-	if _, ok := c.begin(); !ok {
+	if !c.active.Load() || result >= p2pobs.NumHeadSyncResults {
 		return
 	}
-	defer c.end()
-	if result >= p2pobs.NumHeadSyncResults {
-		return
-	}
-	c.win.Counters.HeadSync[result]++
+	c.hot.headSync[result].Add(1)
 	if bytes > 0 {
-		c.win.Counters.HeadSyncBytes += uint64(bytes)
+		c.hot.headBytes.Add(uint64(bytes))
 	}
+	c.hot.dirty.Store(true)
 }
 
 // --- the account record
@@ -871,10 +1031,9 @@ func (c *Collector) RelayGet(relay int, result p2pobs.RelayGetResult, latency ti
 	}
 	r := &c.win.Counters.Relays[c.relaySlot(relay)]
 	r.Get[result]++
-	if result == p2pobs.RelayGetOK || result == p2pobs.RelayGetNotFound {
-		// the latency of an answer; a timeout has none
-		r.GetMs.Observe(latency)
-	}
+	// also of an error and of a timeout: a relay that answers slowly with
+	// errors is slow
+	r.GetMs.Observe(latency)
 }
 
 func (c *Collector) RelayPut(relay int, result p2pobs.RelayPutResult) {

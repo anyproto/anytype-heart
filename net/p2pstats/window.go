@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
@@ -245,7 +247,11 @@ type Window struct {
 	// Day is the UTC date of the window, as 2006-01-02
 	Day string `json:"collection_day"`
 	// Version is the app version the window was collected with
-	Version  string   `json:"collected_version"`
+	Version string `json:"collected_version"`
+	// Relays is how many relays the packaged list had when the window was
+	// collected: that many relay slots are its own, and are sent, whatever
+	// the list of the binary that sends it has become
+	Relays   int      `json:"relays"`
 	Counters Counters `json:"counters"`
 }
 
@@ -262,21 +268,24 @@ func endOfDay(day string) (time.Time, error) {
 	return start.Add(24 * time.Hour), nil
 }
 
-func newWindow(day, version string) Window {
+func newWindow(day, version string, relays int) Window {
 	return Window{
 		Schema:   schemaVersion,
 		Day:      day,
 		Version:  version,
+		Relays:   relays,
 		Counters: Counters{Adoption: -1, DevicesKnown: devicesUnobserved},
 	}
 }
 
-// versionPattern is what an app version may look like. It is the one string
-// of the document that is not a date, and it comes from the build and the
-// client's name.
-var versionPattern = regexp.MustCompile(`^[0-9A-Za-z._+\-/: ]{0,128}$`)
+// versionPattern is what a collected version looks like: the client with
+// its version, then Heart's own, as "desktop:0.50.0/middle:v0.45.0". It is
+// the one string of the document that is neither a date nor an enum, so it
+// is held to that form: an address, a path or a sentence does not pass.
+var versionPattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+\-]{0,47}(:[0-9A-Za-z][0-9A-Za-z._+\-]{0,47})?/middle:[0-9A-Za-z][0-9A-Za-z._+\-]{0,63}$`)
 
-var versionOutside = regexp.MustCompile(`[^0-9A-Za-z._+\-/: ]`)
+// versionUnknown stands for an app version that does not have that form.
+const versionUnknown = "unknown/middle:unknown"
 
 var errInvalidWindow = errors.New("p2p stats window is not valid")
 
@@ -291,6 +300,9 @@ func (w *Window) validate() error {
 	}
 	if !versionPattern.MatchString(w.Version) {
 		return fmt.Errorf("%w: collected version", errInvalidWindow)
+	}
+	if w.Relays < 0 || w.Relays > maxPackagedRelays {
+		return fmt.Errorf("%w: relays", errInvalidWindow)
 	}
 	c := &w.Counters
 	if c.Adoption < -1 || c.Adoption >= int8(p2pobs.NumAdoption) {
@@ -310,14 +322,18 @@ func (w *Window) validate() error {
 	return nil
 }
 
-// sanitizeVersion makes the app version fit the document: what the pattern
-// does not allow is replaced, and the rest is cut to its length.
-func sanitizeVersion(v string) string {
-	v = versionOutside.ReplaceAllString(v, "_")
-	if len(v) > 128 {
-		v = v[:128]
+// collectedVersion is the version a window is collected with: the app
+// version without the any-sync part. That part is filled in for the first
+// app of a process only, so with it the same build would look like two
+// versions after an account restart, and close its window early.
+func collectedVersion(appVersion string) string {
+	if i := strings.Index(appVersion, "/any-sync:"); i >= 0 {
+		appVersion = appVersion[:i]
 	}
-	return v
+	if !versionPattern.MatchString(appVersion) {
+		return versionUnknown
+	}
+	return appVersion
 }
 
 // encodeWindow is the stored form of a window.
@@ -344,6 +360,18 @@ func decodeWindow(data []byte) (*Window, error) {
 	}
 	if err := w.validate(); err != nil {
 		return nil, fmt.Errorf("decode p2p stats window: %w", err)
+	}
+	// Nothing may be missing, short or left over: the decoder fills what a
+	// document lacks with zeros, and a zero is a value here ("invalid", "no
+	// device"). The document is the one this code writes, so it has to read
+	// back as the very bytes it would write.
+	canonical, err := encodeWindow(w)
+	if err != nil {
+		return nil, err
+	}
+	var given, written any
+	if json.Unmarshal(data, &given) != nil || json.Unmarshal(canonical, &written) != nil || !reflect.DeepEqual(given, written) {
+		return nil, fmt.Errorf("decode p2p stats window: %w: not the whole document", errInvalidWindow)
 	}
 	return w, nil
 }

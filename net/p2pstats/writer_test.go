@@ -93,7 +93,7 @@ func TestWindowIsOneUTCDay(t *testing.T) {
 	})
 	t.Run("a window found at the start that is of an earlier day is sent at the first check", func(t *testing.T) {
 		// given: the app last ran three days ago
-		old := newWindow("2026-12-06", testVersion)
+		old := newWindow("2026-12-06", testVersion, testRelays)
 		old.Counters.Dials[p2pobs.DialOKStable] = 5
 		old.Counters.CoverageNs[p2pobs.CoverageNode] = int64(time.Hour)
 		fx := newFixture(t, withStored(t, old))
@@ -109,7 +109,7 @@ func TestWindowIsOneUTCDay(t *testing.T) {
 	})
 	t.Run("a window of the same day goes on after a restart", func(t *testing.T) {
 		// given
-		before := newWindow("2026-12-09", testVersion)
+		before := newWindow("2026-12-09", testVersion, testRelays)
 		before.Counters.Dials[p2pobs.DialOKStable] = 5
 		fx := newFixture(t, withStored(t, before))
 
@@ -125,8 +125,8 @@ func TestWindowIsOneUTCDay(t *testing.T) {
 
 func TestWindowClosesEarlyOnAVersionChange(t *testing.T) {
 	// given: a window of today that an earlier version collected
-	const oldVersion = "desktop:0.49.0/middle:v0.44.0/any-sync:v0.13.11"
-	before := newWindow("2026-12-09", oldVersion)
+	const oldVersion = "desktop:0.49.0/middle:v0.44.0"
+	before := newWindow("2026-12-09", oldVersion, testRelays)
 	before.Counters.Dials[p2pobs.DialOKStable] = 3
 	fx := newFixture(t, withStored(t, before))
 	want := []sentWindow{{Day: "2026-12-09", Version: oldVersion, Dials: "3"}}
@@ -165,7 +165,7 @@ func TestStaleCheckpointDoesNotRestoreARotatedWindow(t *testing.T) {
 
 func TestWithoutConsentNothingIsKept(t *testing.T) {
 	// given: a window an earlier run stored, and a device without consent
-	before := newWindow("2026-12-08", testVersion)
+	before := newWindow("2026-12-08", testVersion, testRelays)
 	before.Counters.Dials[p2pobs.DialOKStable] = 5
 	fx := newFixture(t, withStored(t, before), withoutConsent)
 

@@ -91,7 +91,7 @@ func withdrawalBucket(w *Window, closedAt time.Time) (bucket string, owed bool) 
 
 // properties lists what a closed window sends. A counter that is zero is
 // left out; so is a state that was never observed.
-func properties(w *Window, closedAt time.Time, relays int) []prop {
+func properties(w *Window, closedAt time.Time) []prop {
 	c := &w.Counters
 	out := make([]prop, 0, 96)
 	count := func(key string, n uint64) {
@@ -182,7 +182,7 @@ func properties(w *Window, closedAt time.Time, relays int) []prop {
 	}
 	hist("lookup_first_ms", &c.FirstAnswerMs)
 	count("withdrawal_lookups", uint64(c.WithdrawalLookups))
-	for _, slot := range relaySlots(relays) {
+	for _, slot := range relaySlots(w.Relays) {
 		r := &c.Relays[slot]
 		name := "relay_" + relaySlotName(slot)
 		for res, n := range r.Get {
@@ -226,8 +226,8 @@ type event struct {
 	time  int64
 }
 
-func newEvent(w *Window, closedAt time.Time, relays int) *event {
-	return &event{props: properties(w, closedAt, relays)}
+func newEvent(w *Window, closedAt time.Time) *event {
+	return &event{props: properties(w, closedAt)}
 }
 
 // relaySlots lists the slots that are sent: one per relay of the packaged
