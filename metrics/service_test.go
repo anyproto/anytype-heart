@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/cheggaaa/mb/v3"
 	"github.com/google/uuid"
@@ -123,48 +122,26 @@ func (s *telemetryServer) receivedInsertIds() [][]string {
 	return append([][]string(nil), s.insertIds...)
 }
 
-// fakeClock is the clock of the pending events in tests.
-type fakeClock struct {
-	lock sync.Mutex
-	now  time.Time
-}
-
-func (c *fakeClock) Now() time.Time {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	return c.now
-}
-
-func (c *fakeClock) advance(d time.Duration) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	c.now = c.now.Add(d)
-}
-
 type fixture struct {
 	*service
 	client *client
 	server *telemetryServer
-	clock  *fakeClock
 }
 
 // newFixture builds an enabled metrics service whose client posts to a fake
 // endpoint answering the given statuses. No worker goroutines run: the test
-// drives aggregation, sending rounds and the pending timeout itself.
+// drives aggregation and sending rounds itself.
 func newFixture(t *testing.T, statuses ...int) *fixture {
 	server := newTelemetryServer(t, statuses...)
-	clock := &fakeClock{now: time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)}
 	s := NewService().(*service)
 	s.SetEnabled(true)
 	c := s.clients[inhouse]
 	c.telemetry = anymetry.New(server.URL, "api_key")
 	c.setBatcher(mb.New[anymetry.EnvelopedEvent](0))
-	c.pending.now = clock.Now
 	return &fixture{
 		service: s,
 		client:  c,
 		server:  server,
-		clock:   clock,
 	}
 }
 

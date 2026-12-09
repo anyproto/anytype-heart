@@ -53,19 +53,18 @@ func TestClient_SendEvents(t *testing.T) {
 		cancel:           cancel,
 		batcher:          mb.New[anymetry.EnvelopedEvent](0),
 		telemetry:        telemetry,
-		pending:          newPendingEvents(),
 	}
 
 	sendingQueueLimitMin = 2
 	go c.startSendingBatchMessages()
 
-	c.send(&testEvent{}, capture{envelope: envelopeA})
+	c.send(&testEvent{}, envelopeA)
 	time.Sleep(100 * time.Millisecond)
 
 	require.Equal(t, 1, c.batcher.Len())
 	telemetry.AssertNotCalled(t, "SendEvents", mock.Anything)
 
-	c.send(&testEvent{}, capture{envelope: envelopeA})
+	c.send(&testEvent{}, envelopeA)
 	time.Sleep(100 * time.Millisecond)
 
 	mutex.Lock()

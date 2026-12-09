@@ -19,35 +19,25 @@ var (
 	sendingQueueLimitMax = 100
 )
 
-// capture is what an event freezes when it enters the pipeline: its envelope,
-// and the number of identity adoptions before it (see pendingEvents), which
-// says which identity it adopts if it was captured without one.
-type capture struct {
-	envelope    anymetry.Envelope
-	identityGen uint64
-}
-
-// sampledEvent is a sampled event on its way to aggregation, with what was
+// sampledEvent is a sampled event on its way to aggregation, with the envelope
 // captured when SendSampled was called.
 type sampledEvent struct {
-	event   SamplableEvent
-	capture capture
+	event    SamplableEvent
+	envelope anymetry.Envelope
 }
 
 // aggregationKey identifies one aggregate of sampled events.
 //
-// The capture is part of the key, so events queued under different envelopes
+// The envelope is part of the key, so events queued under different envelopes
 // (another account after a switch, another version after an upgrade) are never
 // merged into one aggregate. An aggregate's envelope is therefore the one
 // frozen when its first event arrived, and every event merged into it carries
 // the same envelope. Keying was chosen over flushing on an envelope change: it
 // needs no extra flush path, and events from two envelopes that interleave
-// (for example around a switch) don't force a flush on every change. An
-// aggregate captured without identity follows the pendingEvents rule when it
-// is recorded.
+// (for example around a switch) don't force a flush on every change.
 type aggregationKey struct {
-	capture capture
-	key     string
+	envelope anymetry.Envelope
+	key      string
 }
 
 type client struct {
@@ -59,7 +49,6 @@ type client struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	batcher          *mb.MB[anymetry.EnvelopedEvent]
-	pending          *pendingEvents
 }
 
 func (c *client) startAggregating() {
@@ -70,7 +59,6 @@ func (c *client) startAggregating() {
 			select {
 			case <-ticker.C:
 				c.recordAggregatedData()
-				c.releaseExpired()
 			case ev := <-c.aggregatableChan:
 				c.aggregate(ev)
 			case <-ctx.Done():
@@ -94,7 +82,7 @@ func (c *client) aggregate(ev sampledEvent) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	key := aggregationKey{capture: ev.capture, key: ev.event.Key()}
+	key := aggregationKey{envelope: ev.envelope, key: ev.event.Key()}
 	other, ok := c.aggregatableMap[key]
 	var newEv SamplableEvent
 	if !ok {
@@ -197,57 +185,32 @@ func (c *client) recordAggregatedData() {
 	c.aggregatableMap = make(map[aggregationKey]SamplableEvent)
 	c.lock.Unlock()
 	for key, ev := range toSend {
-		c.send(ev, key.capture)
+		c.send(ev, key.envelope)
 	}
 }
 
-func (c *client) sendSampled(ev SamplableEvent, captured capture) {
+func (c *client) sendSampled(ev SamplableEvent, envelope anymetry.Envelope) {
 	select {
-	case c.aggregatableChan <- sampledEvent{event: ev, capture: captured}:
+	case c.aggregatableChan <- sampledEvent{event: ev, envelope: envelope}:
 	default:
 	}
 }
 
-// send queues an event with what was captured when it entered the pipeline.
-// Every event, direct or a recorded aggregate, comes through here, so this is
-// where its insert_id is generated; a requeued batch keeps it. An event
-// captured without identity waits in c.pending for the next identity set,
-// even before the batcher runs, instead of entering the batch.
-func (c *client) send(e anymetry.Event, captured capture) {
+// send queues an event with the envelope captured when it entered the pipeline.
+// Every event, direct or a recorded aggregate, enters the batch here, so this
+// is where its insert_id is generated; a requeued batch keeps it.
+func (c *client) send(e anymetry.Event, envelope anymetry.Envelope) {
 	if e == nil {
 		return
 	}
 	e.SetTimestamp()
-	ev := anymetry.EnvelopedEvent{
-		Event:    e,
-		Envelope: captured.envelope,
-		InsertId: uuid.NewString(),
-	}
-	if envelopeIdentity(captured.envelope).empty() {
-		c.enqueue(c.pending.hold(ev, captured.identityGen)...)
-		return
-	}
-	c.enqueue(ev)
-}
-
-// setIdentity tells the pending events about the current identity and
-// queues the ones that adopt it.
-func (c *client) setIdentity(id identity) {
-	c.enqueue(c.pending.setIdentity(id)...)
-}
-
-// releaseExpired queues the pending events whose timeout has passed.
-func (c *client) releaseExpired() {
-	c.enqueue(c.pending.expire()...)
-}
-
-func (c *client) enqueue(events ...anymetry.EnvelopedEvent) {
-	if len(events) == 0 {
-		return
-	}
 	clientBatcher := c.getBatcher()
 	if clientBatcher == nil {
 		return
 	}
-	_ = clientBatcher.TryAdd(events...) //nolint:errcheck
+	_ = clientBatcher.TryAdd(anymetry.EnvelopedEvent{ //nolint:errcheck
+		Event:    e,
+		Envelope: envelope,
+		InsertId: uuid.NewString(),
+	})
 }
