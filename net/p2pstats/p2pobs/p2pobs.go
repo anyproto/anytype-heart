@@ -26,6 +26,20 @@ func FromApp(a *app.App) Recorder {
 	return Nop{}
 }
 
+// Recording reports whether r counts at all. A producer that would have to
+// do work only to report, start a watcher or classify an error, asks first:
+// with no collector, or one that analytics consent keeps inactive, that work
+// is not done.
+func Recording(r Recorder) bool {
+	switch v := r.(type) {
+	case nil, Nop:
+		return false
+	case interface{ Recording() bool }:
+		return v.Recording()
+	}
+	return true
+}
+
 // Network is the network type an opportunity was counted under.
 type Network uint8
 

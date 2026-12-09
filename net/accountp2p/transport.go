@@ -75,6 +75,13 @@ type Transport struct {
 	// filters of the service; set before the first open
 	allowIncoming  func(peerId string) bool
 	allowHandshake func(peerId string, sameAccount bool) bool
+	// retiredIncoming is told of an incoming connection on an endpoint that
+	// is not the current one any more: it is refused without the filter.
+	// admitHandshake is allowHandshake with the check that the endpoint is
+	// still the current one inside it, so that what is counted is the
+	// verdict that is returned. Both are optional.
+	retiredIncoming func()
+	admitHandshake  func(peerId string, sameAccount bool, current func() bool) bool
 
 	mu       sync.RWMutex
 	accepter transport.Accepter
@@ -119,12 +126,22 @@ func (t *Transport) open(ctx context.Context) error {
 	}
 	inner := t.newInner()
 	inner.SetAccepter(accepter)
+	isCurrent := func() bool { return t.current() == inner }
 	inner.SetIncomingFilter(func(peerId string) bool {
-		return t.current() == inner && t.allowIncoming(peerId)
+		if !isCurrent() {
+			if t.retiredIncoming != nil {
+				t.retiredIncoming()
+			}
+			return false
+		}
+		return t.allowIncoming(peerId)
 	})
 	inner.SetHandshakeFilter(func(peerId string, identity crypto.PubKey) bool {
 		same := identity != nil && t.account.Equals(identity)
-		return t.allowHandshake(peerId, same) && t.current() == inner
+		if t.admitHandshake != nil {
+			return t.admitHandshake(peerId, same, isCurrent)
+		}
+		return t.allowHandshake(peerId, same) && isCurrent()
 	})
 	if err := inner.Init(t.a); err != nil {
 		return &openError{stage: p2pobs.EndpointSetup, err: fmt.Errorf("init iroh endpoint: %w", err)}

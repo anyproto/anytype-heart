@@ -41,10 +41,24 @@ func classifyDialFailure(ctx context.Context, err error) p2pobs.DialOutcome {
 		return p2pobs.DialFailedZeroRTT
 	case isDialTimeout(err):
 		return p2pobs.DialFailedTimeout
-	case dialWasAnswered(err):
+	case dialWasAnswered(err), isRemoteRefusal(err):
 		return p2pobs.DialFailedRefused
 	}
 	return p2pobs.DialFailedOther
+}
+
+// remoteRefusalText is how a refusal of the remote device reads when it
+// reaches the dial as the close of its connection: any-sync's iroh transport
+// closes a connection its filters refuse with the reason "refused", and
+// go-iroh reports the close of the remote side as an application error that
+// names the side and the reason. The error type is internal to go-iroh and
+// unwraps to net.ErrClosed, which by itself is a dial that got no answer.
+const remoteRefusalText = "(remote): refused"
+
+// isRemoteRefusal reports whether the remote device closed the connection
+// to refuse it.
+func isRemoteRefusal(err error) bool {
+	return err != nil && strings.Contains(err.Error(), remoteRefusalText)
 }
 
 // isDialTimeout reports whether the dial ran out of time: its own deadline,

@@ -201,6 +201,8 @@ func New() (*AddrBook, *Transport, *Service) {
 	}
 	tr.allowIncoming = s.allowIncoming
 	tr.allowHandshake = s.allowHandshake
+	tr.retiredIncoming = func() { s.rec.IncomingFilter(p2pobs.IncomingClosed) }
+	tr.admitHandshake = s.admitHandshake
 	return book, tr, s
 }
 
@@ -234,6 +236,7 @@ func (s *Service) Init(a *app.App) error {
 	s.layer.ready = s.accountReady.Load
 	packaged, _ := s.conf.(interface{ GlobalP2PPackaged() bool })
 	s.layer.observe(s.rec, packaged != nil && packaged.GlobalP2PPackaged())
+	s.layer.isNode = s.nodeIds
 	// written before the first publication of this device's entry, removed
 	// after its withdrawal: an opt-out finds out from it whether a
 	// withdrawal is owed, whenever and however the device opted out
@@ -481,16 +484,19 @@ func (s *Service) lifecycle() {
 			active, activeTold = d.active, true
 			s.rec.AccountActive(active)
 		}
-		if s.session != nil && (!want || reopen) {
-			s.closeSession()
-		}
 		if s.isIntended() && (!want || reopen) {
+			// Before the teardown: closing the session cancels the dial in
+			// flight, and the session is to be classified as it was when it
+			// ended, with that dial pending.
 			reason := p2pobs.SessionEndBackground
 			if d.optedOut {
 				reason = p2pobs.SessionEndDisabled
 			}
 			s.setIntended(false)
 			s.rec.SessionEnded(reason)
+		}
+		if s.session != nil && (!want || reopen) {
+			s.closeSession()
 		}
 		withdrawRetry = nil
 		if s.withdrawIfOwed() {
@@ -526,12 +532,12 @@ func (s *Service) lifecycle() {
 		}
 		select {
 		case <-s.ctx.Done():
-			if s.session != nil {
-				s.closeSession()
-			}
 			if s.isIntended() {
 				s.setIntended(false)
 				s.rec.SessionEnded(p2pobs.SessionEndStopped)
+			}
+			if s.session != nil {
+				s.closeSession()
 			}
 			return
 		case <-s.kick:
@@ -628,6 +634,9 @@ func (s *Service) withdrawIfOwed() (settled bool) {
 	s.layer.client.Close()
 	if err != nil {
 		log.Info("own account record entry not withdrawn", zap.Error(err))
+		// still owed, and maybe only since this run published: the debt is
+		// reported while the retries go on
+		s.reportWithdrawalDebt()
 		return s.ctx.Err() != nil
 	}
 	// only now: the tombstone is on the relays of this set
@@ -681,8 +690,20 @@ func (s *Service) onDevices(devices []deviceTicket) {
 		return
 	}
 	s.book.setTickets(devices)
-	// every device here has a ticket built from a relay the network lists
-	s.rec.RecordTickets(len(devices))
+	// Every device here has a ticket built from a relay the network lists.
+	// The count is one of siblings: an entry that names a node is never
+	// dialed. And it is reported only once the record was read: an empty
+	// list after a lookup that reached no relay says nothing about the
+	// account.
+	if s.layer.observed.Load() {
+		siblings := 0
+		for _, d := range devices {
+			if !s.isNode(d.peerId) {
+				siblings++
+			}
+		}
+		s.rec.RecordTickets(siblings)
+	}
 	signal(s.wake)
 }
 

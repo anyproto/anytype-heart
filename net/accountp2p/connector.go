@@ -445,7 +445,18 @@ func (s *Service) incomingVerdict(peerId string) p2pobs.IncomingResult {
 // handshake proved this account's signing key. That proof is the whole
 // admission; the spaces a device holds are never checked.
 func (s *Service) allowHandshake(peerId string, sameAccount bool) bool {
+	return s.admitHandshake(peerId, sameAccount, nil)
+}
+
+// admitHandshake is the handshake filter as the transport calls it: current
+// says whether the endpoint the handshake came in on is still the open one.
+// A handshake that passed on an endpoint that closed meanwhile is refused,
+// and that is the verdict that is counted.
+func (s *Service) admitHandshake(peerId string, sameAccount bool, current func() bool) bool {
 	verdict := s.handshakeVerdict(peerId, sameAccount)
+	if verdict == p2pobs.HandshakePass && current != nil && !current() {
+		verdict = p2pobs.HandshakeOther
+	}
 	s.rec.HandshakeFilter(verdict)
 	return verdict == p2pobs.HandshakePass
 }
@@ -748,7 +759,12 @@ func (s *Service) nextDial(now time.Time) (id, ticket string, delay time.Duratio
 // planDial is nextDial with what the planner saw on the way.
 func (s *Service) planDial(now time.Time) (id, ticket string, delay time.Duration, relayUp bool, plan p2pobs.Plan) {
 	candidates := s.book.dialable()
-	plan.Dialable = len(candidates)
+	for _, id := range candidates {
+		// an entry that names a node is never dialed
+		if !s.isNode(id) {
+			plan.Dialable++
+		}
+	}
 	relayUp = s.transport.relayConnected()
 	// A device with a live LAN connection in the pool is not dialed: the
 	// dial would be refused there, or given up here, for as long as that
@@ -896,9 +912,9 @@ func (s *Service) dialOnce(ctx context.Context, id, ticket string) (outcome p2po
 			s.dialGaveWay(id, handoff == gaveWayToLAN)
 			if handoff == gaveWayToLAN {
 				// a LAN connection was in the pool
-				return p2pobs.DialLANWon, 0
+				return s.dialOutcome(ctx, id, ticket, generation, p2pobs.DialLANWon), 0
 			}
-			return p2pobs.DialInboundWon, 0
+			return s.dialOutcome(ctx, id, ticket, generation, p2pobs.DialInboundWon), 0
 		default:
 			// before dialing is cleared, so the tie window has no gap
 			s.addLive(p, true)
@@ -911,6 +927,9 @@ func (s *Service) dialOnce(ctx context.Context, id, ticket string) (outcome p2po
 				s.mu.Lock()
 				delete(s.retry, id)
 				s.mu.Unlock()
+				if outcome = s.dialOutcome(ctx, id, ticket, generation, p2pobs.DialOKStable); outcome != p2pobs.DialOKStable {
+					return outcome, 0
+				}
 				return p2pobs.DialOKStable, handshake
 			case <-ctx.Done():
 				return p2pobs.DialCanceled, 0
@@ -920,15 +939,33 @@ func (s *Service) dialOnce(ctx context.Context, id, ticket string) (outcome p2po
 	s.dialDone(id)
 	if by := s.replacedBy(ctx, id, err); by != notReplaced {
 		s.dialGaveWay(id, by != replacedByIroh)
+		outcome = p2pobs.DialInboundWon
 		switch by {
 		case replacedByPooledLAN:
-			return p2pobs.DialLANWon, 0
+			outcome = p2pobs.DialLANWon
 		case replacedByLANMark:
-			return p2pobs.DialLANDiscovery, 0
+			outcome = p2pobs.DialLANDiscovery
 		}
-		return p2pobs.DialInboundWon, 0
+		return s.dialOutcome(ctx, id, ticket, generation, outcome), 0
 	}
 	return s.dialFailed(ctx, id, ticket, generation, started, err), 0
+}
+
+// dialOutcome applies the precedence that holds for every way a dial ends:
+// a dial its caller ended is canceled, and one whose result says nothing any
+// more is superseded (the service closed, the network changed, the record
+// moved the device to another ticket), whatever became of its connection.
+func (s *Service) dialOutcome(ctx context.Context, id, ticket string, generation uint64, outcome p2pobs.DialOutcome) p2pobs.DialOutcome {
+	if ctx.Err() != nil {
+		return p2pobs.DialCanceled
+	}
+	s.mu.Lock()
+	superseded := s.closed || generation != s.generation
+	s.mu.Unlock()
+	if superseded || s.book.Ticket(id) != ticket {
+		return p2pobs.DialSuperseded
+	}
+	return outcome
 }
 
 // dialGaveWay settles a dial that ended without a connection of its own and
@@ -1108,6 +1145,11 @@ func (s *Service) replacedBy(ctx context.Context, id string, err error) replacem
 	deadline := time.Now().Add(wait)
 	for {
 		if s.book.HasLAN(id) {
+			// marked by discovery; a LAN connection that is in the pool
+			// already is the takeover itself
+			if p := s.pick(id); p != nil && !IsIroh(p) {
+				return replacedByPooledLAN
+			}
 			return replacedByLANMark
 		}
 		if p := s.pick(id); p != nil {

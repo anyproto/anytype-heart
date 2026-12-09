@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	gonet "net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -517,14 +518,18 @@ func TestLiveSetIsReportedWithGenerations(t *testing.T) {
 }
 
 func TestRecordTicketsAreReported(t *testing.T) {
-	// given
+	// given: one of the entries of the record names a node
 	fx, rec := recordingFixture(t, "a-self")
+	fx.nodeIds = func(id string) bool { return id == "node" }
 	want := []string{"tickets:2"}
 
-	// when: before the endpoint is open nothing is installed, and nothing reported
+	// when: before the endpoint is open nothing is installed, and nothing
+	// reported; nor is a list that comes before the record was ever read
 	fx.onDevices([]deviceTicket{{peerId: "b", ticket: "ticket-b"}})
 	fx.markOpen()
-	fx.onDevices([]deviceTicket{{peerId: "b", ticket: "ticket-b"}, {peerId: "c", ticket: "ticket-c"}})
+	fx.onDevices(nil)
+	fx.layer.observed.Store(true)
+	fx.onDevices([]deviceTicket{{peerId: "b", ticket: "ticket-b"}, {peerId: "c", ticket: "ticket-c"}, {peerId: "node", ticket: "ticket-node"}})
 
 	// then
 	assert.Equal(t, want, only(rec.got(), "tickets"))
@@ -582,7 +587,7 @@ func TestSessionsFollowTheLifecycle(t *testing.T) {
 		fx, rec := recordingFixture(t, "m-self")
 		want := []string{
 			"active:true", "session-started:0", "open-attempt", "opened",
-			"closed:0", "tickets-reset", "session-ended:disabled",
+			"session-ended:disabled", "closed:0", "tickets-reset",
 			"session-started:0", "open-attempt", "opened",
 		}
 
@@ -590,7 +595,7 @@ func TestSessionsFollowTheLifecycle(t *testing.T) {
 		require.NoError(t, fx.Run(context.Background()))
 		rec.await(t, "opened")
 		require.NoError(t, fx.SetEnabled(false))
-		rec.await(t, "session-ended:disabled")
+		rec.await(t, "tickets-reset")
 		require.NoError(t, fx.SetEnabled(true))
 		rec.awaitNth(t, "opened", 2)
 
@@ -600,7 +605,7 @@ func TestSessionsFollowTheLifecycle(t *testing.T) {
 		// and the stop ends the session after its endpoint
 		rec.reset()
 		require.NoError(t, fx.Close(context.Background()))
-		assert.Equal(t, []string{"closed:0", "tickets-reset", "session-ended:stopped"}, sessionLines(rec))
+		assert.Equal(t, []string{"session-ended:stopped", "closed:0", "tickets-reset"}, sessionLines(rec))
 	})
 	t.Run("an endpoint that does not bind: the session starts, the opens fail", func(t *testing.T) {
 		// given
@@ -633,13 +638,13 @@ func TestSessionsFollowTheLifecycle(t *testing.T) {
 		fx.addLive(irohPeer("sibling"), false)
 		rec.reset()
 		want := []string{
-			"active:false", "closed:1", "tickets-reset", "session-ended:background",
+			"active:false", "session-ended:background", "closed:1", "tickets-reset",
 			"active:true", "session-started:1", "open-attempt", "opened",
 		}
 
 		// when
 		fx.StateChange(int(domain.CompStateAppWentBackground))
-		rec.await(t, "session-ended:background")
+		rec.await(t, "tickets-reset")
 		fx.StateChange(int(domain.CompStateAppWentForeground))
 		rec.await(t, "opened")
 
@@ -660,7 +665,7 @@ func TestSessionsFollowTheLifecycle(t *testing.T) {
 		fx.addLive(irohPeer("sibling"), false)
 		rec.reset()
 		want := []string{
-			"closed:1", "tickets-reset", "session-ended:background",
+			"session-ended:background", "closed:1", "tickets-reset",
 			"session-started:1", "open-attempt", "opened",
 		}
 
@@ -936,4 +941,280 @@ func TestRelaysAreCountedByTheirPlaceInThePackagedList(t *testing.T) {
 		// then: one cycle asks twice after a stale write
 		assert.Equal(t, []string{"put:0:stale", "put:0:stale"}, only(rec.got(), "put"))
 	})
+}
+
+// debtConf is a configuration that knows since when a withdrawal is owed.
+type debtConf struct {
+	*fakeConf
+	since time.Time
+}
+
+func (c *debtConf) GlobalP2PWithdrawalPendingSince() (time.Time, bool) {
+	return c.since, !c.since.IsZero()
+}
+
+func TestFailedWithdrawalReportsTheDebt(t *testing.T) {
+	// given: an opted-out device that owes a withdrawal, and relays that are down
+	fx, rec := recordingFixture(t, "a-self")
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close()
+	client, err := account.NewClient([]string{down.URL})
+	require.NoError(t, err)
+	fx.layer.client = client
+	require.NoError(t, fx.conf.SetGlobalP2POptOut(true))
+	require.NoError(t, fx.conf.SetGlobalP2PPublishedOn(fx.layer.scope, true))
+	fx.Service.conf = &debtConf{fakeConf: fx.conf, since: time.Unix(1_800_000_000, 0)}
+	want := []string{"withdrawal:1800000000"}
+
+	// when
+	settled := fx.withdrawIfOwed()
+
+	// then: the debt that stays is reported
+	assert.False(t, settled)
+	assert.Equal(t, want, only(rec.got(), "withdrawal:"))
+}
+
+func TestDialOutcomePrecedenceOnEveryPath(t *testing.T) {
+	const id = "z-device"
+	for _, tc := range []struct {
+		name string
+		dial func(fx *fixture, cancel context.CancelFunc) (peer.Peer, error)
+		want string
+	}{
+		{
+			name: "connected, and the record moved the device to another ticket in the refusal window",
+			dial: func(fx *fixture, _ context.CancelFunc) (peer.Peer, error) {
+				fx.beforePoolAdd = func(peer.Peer) { fx.book.setTickets([]deviceTicket{{peerId: id, ticket: "another"}}) }
+				return irohPeer(id), nil
+			},
+			want: "dial:superseded:timed=false",
+		},
+		{
+			name: "connected, and the network changed in the refusal window",
+			dial: func(fx *fixture, _ context.CancelFunc) (peer.Peer, error) {
+				fx.beforePoolAdd = func(peer.Peer) { fx.connectivityChanged(true) }
+				return irohPeer(id), nil
+			},
+			want: "dial:superseded:timed=false",
+		},
+		{
+			name: "the caller ended a dial whose device is marked as on the LAN",
+			dial: func(fx *fixture, cancel context.CancelFunc) (peer.Peer, error) {
+				fx.book.SetLANActive(id, true)
+				cancel()
+				return nil, context.Canceled
+			},
+			want: "dial:canceled:timed=false",
+		},
+		{
+			name: "gave way to a pooled LAN connection while the network changed",
+			dial: func(fx *fixture, _ context.CancelFunc) (peer.Peer, error) {
+				fx.pool.put(lanPeer(id))
+				fx.connectivityChanged(true)
+				return irohPeer(id), nil
+			},
+			want: "dial:superseded:timed=false",
+		},
+		{
+			name: "refused, the device is marked as on the LAN and its LAN connection is pooled: the LAN won",
+			dial: func(fx *fixture, _ context.CancelFunc) (peer.Peer, error) {
+				fx.book.SetLANActive(id, true)
+				fx.pool.put(lanPeer(id))
+				return nil, errors.New("refused")
+			},
+			want: "dial:lan_won:timed=false",
+		},
+		{
+			name: "the remote device closed the connection to refuse it",
+			dial: func(*fixture, context.CancelFunc) (peer.Peer, error) {
+				return nil, fmt.Errorf("iroh dial: %w", remoteClose{})
+			},
+			want: "dial:failed_refused:timed=false",
+		},
+		{
+			name: "this device closed the connection itself",
+			dial: func(*fixture, context.CancelFunc) (peer.Peer, error) {
+				return nil, fmt.Errorf("iroh dial: Application error 0x1 (local): refused: %w", gonet.ErrClosed)
+			},
+			want: "dial:failed_other:timed=false",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			shortRefusedWindow(t)
+			fx, rec := recordingFixture(t, "a-self")
+			fx.markOpen()
+			fx.know(id)
+			ctx, cancel := context.WithCancel(fx.ctx)
+			defer cancel()
+			fx.dialer.dial = func(context.Context, string) (peer.Peer, error) { return tc.dial(fx, cancel) }
+			want := []string{"dial-started", tc.want}
+			_, ticket, _ := fx.nextDial(time.Now())
+
+			// when
+			fx.dial(ctx, id, ticket)
+
+			// then
+			assert.Equal(t, want, only(rec.got(), "dial"))
+		})
+	}
+}
+
+// remoteClose reads and unwraps as go-iroh's error for a connection the
+// remote side closed with any-sync's refusal.
+type remoteClose struct{}
+
+func (remoteClose) Error() string { return "Application error 0x1 (remote): refused" }
+func (remoteClose) Unwrap() error { return gonet.ErrClosed }
+
+func TestFilterCountersMatchWhatTheTransportReturns(t *testing.T) {
+	// filters returns the filters the transport gave its endpoint, with an
+	// account key the handshake filter takes as this account's.
+	filters := func(t *testing.T, fx *fixture) (incoming func(string) bool, handshake func(string, crypto.PubKey) bool, account crypto.PubKey) {
+		_, account, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		fx.transport.account = account
+		fx.markOpen()
+		fx.know("sibling")
+		fx.endpoints.filterMu.Lock()
+		defer fx.endpoints.filterMu.Unlock()
+		return fx.endpoints.incoming, fx.endpoints.handshake, account
+	}
+	t.Run("an incoming connection on an endpoint that was retired", func(t *testing.T) {
+		// given
+		fx, rec := recordingFixture(t, "m-self")
+		incoming, _, _ := filters(t, fx)
+		fx.transport.close()
+		want := []string{"incoming:closed"}
+
+		// when
+		allowed := incoming("sibling")
+
+		// then: refused, and counted as that
+		assert.False(t, allowed)
+		assert.Equal(t, want, only(rec.got(), "incoming", "handshake"))
+	})
+	t.Run("a handshake that passed on an endpoint that closed meanwhile", func(t *testing.T) {
+		// given
+		fx, rec := recordingFixture(t, "m-self")
+		_, handshake, account := filters(t, fx)
+		fx.transport.close()
+		want := []string{"handshake:other"}
+
+		// when
+		allowed := handshake("sibling", account)
+
+		// then: what is counted is what the transport is told
+		assert.False(t, allowed)
+		assert.Equal(t, want, only(rec.got(), "incoming", "handshake"))
+	})
+	t.Run("a handshake on the open endpoint passes, counted once", func(t *testing.T) {
+		// given
+		fx, rec := recordingFixture(t, "m-self")
+		incoming, handshake, account := filters(t, fx)
+		want := []string{"incoming:pass", "handshake:pass"}
+
+		// when
+		allowed := incoming("sibling") && handshake("sibling", account)
+
+		// then
+		assert.True(t, allowed)
+		assert.Equal(t, want, only(rec.got(), "incoming", "handshake"))
+	})
+}
+
+// cancelAfterAnswers ends the lookup's context once every relay answered,
+// as the app going to the background does while a slow relay is outstanding.
+type cancelAfterAnswers struct {
+	relayClient
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterAnswers) ResolveAll(ctx context.Context, key account.PublicKey, early func(*account.SignedPacket)) []account.RelayResult {
+	results := c.relayClient.ResolveAll(ctx, key, early)
+	c.cancel()
+	return results
+}
+
+func TestLookupAccuracy(t *testing.T) {
+	ctx := context.Background()
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+
+	t.Run("a canceled lookup keeps the first answer it got", func(t *testing.T) {
+		// given: a sibling is published, and the lookup is cut after the answer
+		relay := httptest.NewServer(dnsserver.New())
+		defer relay.Close()
+		sibling, _ := lookupDevice(t, identity, true, relay.URL)
+		sibling.online(t)
+		require.NoError(t, sibling.cycle(ctx))
+		d, rec := lookupDevice(t, identity, true, relay.URL)
+		cut, cancel := context.WithCancel(ctx)
+		d.client = &cancelAfterAnswers{relayClient: d.client, cancel: cancel}
+		want := []string{"lookup:canceled:cache=none:answered=true"}
+
+		// when
+		require.Error(t, d.cycle(cut))
+
+		// then
+		assert.Equal(t, want, only(rec.got(), "lookup"))
+	})
+	t.Run("a record that names only a node has no sibling", func(t *testing.T) {
+		// given
+		relay := httptest.NewServer(dnsserver.New())
+		defer relay.Close()
+		node, _ := lookupDevice(t, identity, true, relay.URL)
+		node.online(t)
+		require.NoError(t, node.cycle(ctx))
+		d, rec := lookupDevice(t, identity, true, relay.URL)
+		d.isNode = func(id string) bool { return id == node.id }
+		want := []string{"lookup:fresh_empty:cache=none:answered=false"}
+
+		// when
+		require.NoError(t, d.cycle(ctx))
+
+		// then
+		assert.Equal(t, want, only(rec.got(), "lookup"))
+	})
+	t.Run("a lookup that reached no relay leaves the record unobserved", func(t *testing.T) {
+		// given
+		down := httptest.NewServer(http.NotFoundHandler())
+		down.Close()
+		d, _ := lookupDevice(t, identity, true, down.URL)
+
+		// when
+		require.Error(t, d.cycle(ctx))
+
+		// then: the empty list it exposed is not a count of devices
+		assert.Positive(t, d.exposed)
+		assert.False(t, d.observed.Load())
+	})
+	t.Run("a relay that answered, also with nothing, makes it observed", func(t *testing.T) {
+		// given
+		relay := httptest.NewServer(dnsserver.New())
+		defer relay.Close()
+		d, _ := lookupDevice(t, identity, true, relay.URL)
+
+		// when
+		require.NoError(t, d.cycle(ctx))
+
+		// then
+		assert.True(t, d.observed.Load())
+	})
+}
+
+func TestPlannerDoesNotCountANodeAsDialable(t *testing.T) {
+	// given: the record names a sibling and a node
+	fx, rec := recordingFixture(t, "a-self")
+	fx.markOpen()
+	fx.know("b", "node")
+	fx.nodeIds = func(id string) bool { return id == "node" }
+	fx.endpoints.relayUp.Store(false)
+	want := p2pobs.Plan{NoHomeRelay: true, Dialable: 1}
+
+	// when
+	fx.nextDial(time.Now())
+
+	// then
+	assert.Equal(t, want, rec.lastPlan(t))
 }

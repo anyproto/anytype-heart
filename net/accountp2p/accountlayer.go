@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/net/transport/iroh"
@@ -89,6 +90,14 @@ type accountLayer struct {
 	beforeOwnEntry func() error
 	// rec counts the lookups and what each relay answered
 	rec p2pobs.Recorder
+	// isNode reports whether a peer id is one of the network's nodes. A
+	// record entry that names one is never dialed, and is no sibling to
+	// count.
+	isNode func(peerId string) bool
+	// observed: the record was read at least once, from the cache or from a
+	// relay. Until then the list this layer exposes is empty because nothing
+	// is known, not because the account has no other device.
+	observed atomic.Bool
 
 	// cycle and cache are owned by the account worker.
 	last                *account.SignedPacket
@@ -181,6 +190,7 @@ func (a *accountLayer) run(ctx context.Context, wake <-chan struct{}) {
 	}
 	if a.last != nil {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
+			a.observed.Store(true)
 			a.expose(rec, a.now())
 		}
 	}
@@ -246,8 +256,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
 			earlyDevices = append(earlyDevices, rec.Devices...)
+			a.observed.Store(true)
 			cache = p2pobs.CacheEmpty
-			if len(a.usable(rec.Devices, now)) > 0 {
+			if a.siblings(rec.Devices, now) > 0 {
 				cache = p2pobs.CacheUsable
 			}
 		}
@@ -259,7 +270,8 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		if err != nil {
 			return
 		}
-		qualifies := len(a.usable(rec.Devices, now)) > 0
+		qualifies := a.siblings(rec.Devices, now) > 0
+		a.observed.Store(true)
 		exposeMu.Lock()
 		defer exposeMu.Unlock()
 		earlyMu.Lock()
@@ -275,7 +287,12 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		a.expose(merged, now)
 	})
 	if err := ctx.Err(); err != nil {
-		a.reportLookup(p2pobs.LookupCanceled, cache, 0, false)
+		// canceled, and what it measured before that is kept: a fresh answer
+		// with a sibling came when it came
+		earlyMu.Lock()
+		canceledFirst, canceledAnswered := firstAnswer, answered
+		earlyMu.Unlock()
+		a.reportLookup(p2pobs.LookupCanceled, cache, canceledFirst, canceledAnswered)
 		// The lookup was cut short (the app went to the background, the
 		// endpoint closed). What it learned about a later record version is
 		// kept all the same: without it the next cycle could publish this
@@ -327,10 +344,13 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			collect(result.Packet, rec)
 			records[i] = rec
 			withRecords++
-			found = found || len(a.usable(rec.Devices, now)) > 0
+			found = found || a.siblings(rec.Devices, now) > 0
 		}
 		reachable++
 		writable[i] = true
+	}
+	if reachable > 0 {
+		a.observed.Store(true)
 	}
 	earlyMu.Lock()
 	lookupFirst, lookupAnswered := firstAnswer, answered
@@ -558,6 +578,17 @@ func (a *accountLayer) usable(recorded []account.Device, now time.Time) []device
 		}
 	}
 	return devices
+}
+
+// siblings counts the devices among recorded that are siblings to connect
+// to: usable, and not one of the network's nodes.
+func (a *accountLayer) siblings(recorded []account.Device, now time.Time) (n int) {
+	for _, d := range a.usable(recorded, now) {
+		if a.isNode == nil || !a.isNode(d.peerId) {
+			n++
+		}
+	}
+	return n
 }
 
 // reportLookup counts one fan-out. One that is made to withdraw the own
