@@ -16,7 +16,8 @@ import (
 )
 
 type testEvent struct {
-	name string
+	name      string
+	timestamp int64 // 3 when zero
 }
 
 func (t testEvent) GetBackend() MetricsBackend {
@@ -36,7 +37,10 @@ func (t testEvent) MarshalFastJson(arena *fastjson.Arena) JsonEvent {
 func (t testEvent) SetTimestamp() {}
 
 func (t testEvent) GetTimestamp() int64 {
-	return 3
+	if t.timestamp == 0 {
+		return 3
+	}
+	return t.timestamp
 }
 
 var testEnvelope = Envelope{
@@ -139,6 +143,24 @@ func TestClient_SendEvents(t *testing.T) {
 		requests := fx.received()
 		require.Len(t, requests, 1)
 		assert.Equal(t, want, requests[0].body)
+	})
+
+	t.Run("a timestamp above 2^31 milliseconds is serialised in full", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		const timestamp = int64(1796774400000) // 2026-12-09T00:00:00Z, far above 2^31
+		want := "1796774400000"
+
+		// when
+		err := fx.SendEvents([]EnvelopedEvent{{Event: &testEvent{timestamp: timestamp}, Envelope: testEnvelope}})
+
+		// then
+		require.NoError(t, err)
+		requests := fx.received()
+		require.Len(t, requests, 1)
+		parsed, err := fastjson.Parse(requests[0].body)
+		require.NoError(t, err)
+		assert.Equal(t, want, parsed.GetArray("events")[0].Get("time").String())
 	})
 
 	t.Run("request is plain JSON without Content-Encoding", func(t *testing.T) {

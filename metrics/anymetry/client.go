@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/valyala/fastjson"
@@ -140,7 +141,9 @@ func (c *Client) SendEvents(events []EnvelopedEvent) error {
 		ampEvent.Set("platform", arena.NewString(ev.Envelope.Platform))
 		ampEvent.Set("start_version", arena.NewString(ev.Envelope.StartVersion))
 		ampEvent.Set("user_id", arena.NewString(ev.Envelope.UserId))
-		ampEvent.Set("time", arena.NewNumberInt(int(ev.Event.GetTimestamp())))
+		// Unix milliseconds need 64 bits: NewNumberInt would narrow them to
+		// a 32-bit int on 32-bit targets (armeabi-v7a) and send 1970 dates.
+		ampEvent.Set("time", arena.NewNumberString(strconv.FormatInt(ev.Event.GetTimestamp(), 10)))
 		if ev.InsertId != "" {
 			ampEvent.Set("insert_id", arena.NewString(ev.InsertId))
 		}
