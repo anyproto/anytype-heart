@@ -19,13 +19,22 @@ import (
 	"github.com/tmc/go-iroh/netaddr"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 var (
-	errDifferentAccount  = errors.New("iroh handshake did not prove the selected account")
-	errUnconfiguredRelay = errors.New("iroh ticket has no configured relay")
-	log                  = logger.NewNamed("net.accountp2p")
+	errDifferentAccount = errors.New("iroh handshake did not prove the selected account")
+	// errAccountKeyMismatch is errDifferentAccount for the one case in which
+	// the other account's key was seen. Its text is the same.
+	errAccountKeyMismatch = keyMismatchError{}
+	errUnconfiguredRelay  = errors.New("iroh ticket has no configured relay")
+	log                   = logger.NewNamed("net.accountp2p")
 )
+
+type keyMismatchError struct{}
+
+func (keyMismatchError) Error() string { return errDifferentAccount.Error() }
+func (keyMismatchError) Unwrap() error { return errDifferentAccount }
 
 // maxTicketSize bounds a ticket before it is decoded: tickets come from the
 // account record and its cache.
@@ -106,7 +115,7 @@ func (t *Transport) open(ctx context.Context) error {
 		return nil
 	}
 	if accepter == nil {
-		return errors.New("iroh transport has no accepter")
+		return &openError{stage: p2pobs.EndpointSetup, err: errors.New("iroh transport has no accepter")}
 	}
 	inner := t.newInner()
 	inner.SetAccepter(accepter)
@@ -118,20 +127,30 @@ func (t *Transport) open(ctx context.Context) error {
 		return t.allowHandshake(peerId, same) && t.current() == inner
 	})
 	if err := inner.Init(t.a); err != nil {
-		return fmt.Errorf("init iroh endpoint: %w", err)
+		return &openError{stage: p2pobs.EndpointSetup, err: fmt.Errorf("init iroh endpoint: %w", err)}
 	}
 	if err := inner.Run(ctx); err != nil {
 		// a failed Run may have left goroutines of the instance behind
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		_ = inner.Close(closeCtx)
 		cancel()
-		return fmt.Errorf("bind iroh endpoint: %w", err)
+		return &openError{stage: p2pobs.EndpointBind, err: fmt.Errorf("bind iroh endpoint: %w", err)}
 	}
 	t.mu.Lock()
 	t.inner = inner
 	t.mu.Unlock()
 	return nil
 }
+
+// openError is a failed open with the stage it failed in: before the bind,
+// or in it. Its text is the cause's.
+type openError struct {
+	stage p2pobs.EndpointStage
+	err   error
+}
+
+func (e *openError) Error() string { return e.err.Error() }
+func (e *openError) Unwrap() error { return e.err }
 
 // close shuts the current endpoint down, with every connection on it.
 func (t *Transport) close() {
@@ -220,6 +239,10 @@ func (t *Transport) Dial(ctx context.Context, ticket string) (transport.MultiCon
 	identity, err := peer.CtxPubKey(mc.Context())
 	if err != nil || identity == nil || !t.account.Equals(identity) || t.current() != inner {
 		_ = mc.Close()
+		if err == nil && identity != nil && !t.account.Equals(identity) {
+			// the handshake showed a key, and it is another account's
+			return nil, errAccountKeyMismatch
+		}
 		return nil, errDifferentAccount
 	}
 	return mc, nil

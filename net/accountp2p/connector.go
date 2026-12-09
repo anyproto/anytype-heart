@@ -16,6 +16,8 @@ import (
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	goiroh "github.com/tmc/go-iroh/iroh"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 const (
@@ -92,6 +94,8 @@ type connectorState struct {
 	generation uint64
 	// live holds the iroh connection to each device, dialed or accepted
 	live map[string]peer.Peer
+	// connGen numbers the connections as they enter the live set
+	connGen uint64
 	// outbound holds, for each live connection this device dialed, when it
 	// connected
 	outbound map[string]time.Time
@@ -167,6 +171,15 @@ func (s *Service) Wake() {
 // connectivityChanged: a failed dial belongs to the old network. The dial
 // budget stays, the backoff goes.
 func (s *Service) connectivityChanged(online bool) {
+	// The hook runs after the pool was flushed: no connection made before it
+	// is live. On desktop that is where the session after a sleep starts; a
+	// session that is open hears nothing new.
+	s.mu.Lock()
+	intended, flushedThrough := s.intended, s.connGen
+	s.mu.Unlock()
+	if intended {
+		s.rec.SessionStarted(flushedThrough)
+	}
 	if !online {
 		return
 	}
@@ -206,6 +219,7 @@ func (s *Service) sampleRelay(now time.Time) (up bool) {
 	s.mu.Lock()
 	recovered := s.noteRelayLocked(up, now)
 	s.mu.Unlock()
+	s.rec.HomeRelay(up)
 	if recovered {
 		signal(s.wake)
 	}
@@ -376,51 +390,75 @@ func (s *Service) hasLANConnection(peerId string) bool {
 // small budget, and the handshake filter then admits it only if it proves
 // this account.
 func (s *Service) allowIncoming(peerId string) bool {
+	verdict := s.incomingVerdict(peerId)
+	s.rec.IncomingFilter(verdict)
+	return verdict == p2pobs.IncomingPass
+}
+
+// incomingVerdict is the incoming filter: one verdict per call.
+func (s *Service) incomingVerdict(peerId string) p2pobs.IncomingResult {
 	// until its account is ready this device only dials out: it is no entry
 	// in the record, and a sibling with an old ticket must not find it either
 	if !s.accountReady.Load() {
-		return false
+		return p2pobs.IncomingNotReady
 	}
 	// A node is no device of the account. A connection accepted under a
 	// node's id would be handed out by the pool to whoever asks for that
 	// node, and what a file node answers is not verified.
 	if s.isNode(peerId) {
-		return false
+		return p2pobs.IncomingNodeID
 	}
 	// one connection per device: while a live LAN connection is pooled, the
 	// device has no business on iroh
 	if s.hasLANConnection(peerId) {
-		return false
+		return p2pobs.IncomingLANPooled
 	}
 	now := time.Now()
 	// a failed identity check bars the id, whoever the record says it is
 	if s.admission.isDenied(now, peerId) {
-		return false
+		return p2pobs.IncomingDenied
 	}
 	s.mu.Lock()
-	ok := !s.closed && s.opened && s.hasRoomLocked(now, peerId)
+	open := !s.closed && s.opened
+	room := open && s.hasRoomLocked(now, peerId)
 	_, live := s.live[peerId]
 	s.mu.Unlock()
-	if !ok {
-		return false
+	if !open {
+		return p2pobs.IncomingClosed
+	}
+	if !room {
+		return p2pobs.IncomingCapacity
 	}
 	if live || s.knownSibling(now, peerId) {
 		// no budget is spent on a known device, but its handshake is
 		// watched: one that never reports a verdict bars the id for a while
 		s.admission.expect(now, peerId)
-		return true
+		return p2pobs.IncomingPass
 	}
-	return s.admission.allow(now, peerId)
+	if !s.admission.allow(now, peerId) {
+		return p2pobs.IncomingBudget
+	}
+	return p2pobs.IncomingPass
 }
 
 // allowHandshake is the iroh handshake filter: sameAccount says whether the
 // handshake proved this account's signing key. That proof is the whole
 // admission; the spaces a device holds are never checked.
 func (s *Service) allowHandshake(peerId string, sameAccount bool) bool {
+	verdict := s.handshakeVerdict(peerId, sameAccount)
+	s.rec.HandshakeFilter(verdict)
+	return verdict == p2pobs.HandshakePass
+}
+
+// handshakeVerdict is the handshake filter: one verdict per call.
+func (s *Service) handshakeVerdict(peerId string, sameAccount bool) p2pobs.HandshakeResult {
 	now := time.Now()
 	s.admission.settle(now, peerId, sameAccount)
-	if !sameAccount || s.isNode(peerId) {
-		return false
+	if !sameAccount {
+		return p2pobs.HandshakeOtherAccount
+	}
+	if s.isNode(peerId) {
+		return p2pobs.HandshakeNodeID
 	}
 	// The proof is recorded before anything can refuse the connection: no
 	// room, the tie-break, a LAN connection. The device proved the account
@@ -430,20 +468,31 @@ func (s *Service) allowHandshake(peerId string, sameAccount bool) bool {
 	s.siblings[peerId] = now
 	s.mu.Unlock()
 	if !s.accountReady.Load() {
-		return false
+		return p2pobs.HandshakeNotReady
 	}
 	// a LAN connection may have come up while the handshake ran: adding this
 	// one would close it
 	if s.hasLANConnection(peerId) {
-		return false
+		return p2pobs.HandshakeLANRecheck
 	}
 	// after the tie-break loser's own handoff, never during it
 	s.handoffMu.Lock()
 	defer s.handoffMu.Unlock()
 	s.mu.Lock()
-	if s.closed || !s.opened || s.wonTieLocked(now, peerId) || !s.hasRoomLocked(now, peerId) {
+	refused, verdict := true, p2pobs.HandshakePass
+	switch {
+	case s.closed || !s.opened:
+		verdict = p2pobs.HandshakeOther
+	case s.wonTieLocked(now, peerId):
+		verdict = p2pobs.HandshakeTieBreak
+	case !s.hasRoomLocked(now, peerId):
+		verdict = p2pobs.HandshakeCapacity
+	default:
+		refused = false
+	}
+	if refused {
 		s.mu.Unlock()
-		return false
+		return verdict
 	}
 	s.pending[peerId] = now.Add(pendingInbound)
 	// its old failures say nothing any more: it is here
@@ -455,7 +504,7 @@ func (s *Service) allowHandshake(peerId string, sameAccount bool) bool {
 		// itself after the last lookup. Without its ticket only it can dial.
 		s.kickResolve(now)
 	}
-	return true
+	return p2pobs.HandshakePass
 }
 
 // kickResolve asks for a record lookup now, at most once per
@@ -519,6 +568,8 @@ func (s *Service) addLive(p peer.Peer, outbound bool) {
 		outbound = true
 	}
 	s.live[id] = p
+	s.connGen++
+	gen := s.connGen
 	if outbound {
 		// its backoff stays until the connection outlives refusedWindow:
 		// a device that keeps closing right after the handshake must not
@@ -536,11 +587,12 @@ func (s *Service) addLive(p peer.Peer, outbound bool) {
 	s.wg.Add(1)
 	s.mu.Unlock()
 	log.Info("own device connected", zap.String("peerId", id), zap.Bool("outbound", outbound))
+	s.rec.DeviceLive(id, gen, !outbound)
 	if s.beforeDeviceNotify != nil {
 		s.beforeDeviceNotify(p)
 	}
 	s.deliverDeviceEvents()
-	go s.watchLive(p)
+	go s.watchLive(p, gen)
 }
 
 // deliverDeviceEvents hands the queued notifications to the observers, in
@@ -578,7 +630,7 @@ func (s *Service) deliverDeviceEvents() {
 // may hold the device's next connection by then (a reconnect replaces the old
 // one, and the event for it can come before the replacement): it is adopted
 // here, so a replaced connection never leaves the device unlisted.
-func (s *Service) watchLive(p peer.Peer) {
+func (s *Service) watchLive(p peer.Peer, gen uint64) {
 	defer s.wg.Done()
 	id := p.Id()
 	select {
@@ -586,6 +638,9 @@ func (s *Service) watchLive(p peer.Peer) {
 	case <-s.ctx.Done():
 		return
 	}
+	// the generation tells the recorder which connection this was: the
+	// device's next one may be live already
+	s.rec.DeviceGone(id, gen)
 	s.mu.Lock()
 	gone := s.live[id] == p
 	if gone {
@@ -684,8 +739,17 @@ func (s *Service) sweep() {
 // Without a home relay nothing is dialed: the failure would be this device's
 // own. The ticket is the one the plan was made for.
 func (s *Service) nextDial(now time.Time) (id, ticket string, delay time.Duration) {
+	id, ticket, delay, relayUp, plan := s.planDial(now)
+	s.rec.HomeRelay(relayUp)
+	s.rec.Planned(plan)
+	return id, ticket, delay
+}
+
+// planDial is nextDial with what the planner saw on the way.
+func (s *Service) planDial(now time.Time) (id, ticket string, delay time.Duration, relayUp bool, plan p2pobs.Plan) {
 	candidates := s.book.dialable()
-	relayUp := s.transport.relayConnected()
+	plan.Dialable = len(candidates)
+	relayUp = s.transport.relayConnected()
 	// A device with a live LAN connection in the pool is not dialed: the
 	// dial would be refused there, or given up here, for as long as that
 	// connection lives, and a loop of such dials would use up the budget of
@@ -703,11 +767,24 @@ func (s *Service) nextDial(now time.Time) (id, ticket string, delay time.Duratio
 	delay = idleCheck
 	if !relayUp {
 		// no update announces the relay coming back either: look again soon
-		return "", "", ownSideRetry
+		plan.NoHomeRelay = true
+		return "", "", ownSideRetry, relayUp, plan
 	}
 	s.attempts = slices.DeleteFunc(s.attempts, func(t time.Time) bool { return now.Sub(t) >= time.Minute })
+	// notLive counts the candidates a rule that stops the whole plan
+	// passes over
+	notLive := func() (n int) {
+		for _, id := range candidates {
+			if p, ok := s.live[id]; !ok || p.IsClosed() {
+				n++
+			}
+		}
+		return n
+	}
 	if s.countLocked(now) >= maxConnections {
-		return "", "", delay
+		plan.Considered = len(candidates)
+		plan.Capacity = notLive()
+		return "", "", delay, relayUp, plan
 	}
 	outbound := 0
 	for id := range s.outbound {
@@ -716,26 +793,33 @@ func (s *Service) nextDial(now time.Time) (id, ticket string, delay time.Duratio
 		}
 	}
 	if outbound >= maxOutbound {
-		return "", "", delay
+		plan.Considered = len(candidates)
+		plan.Capacity = notLive()
+		return "", "", delay, relayUp, plan
 	}
 	if len(s.attempts) >= dialsPerMinute {
-		return "", "", max(min(delay, s.attempts[0].Add(time.Minute).Sub(now)), time.Millisecond)
+		plan.RateLimited = true
+		return "", "", max(min(delay, s.attempts[0].Add(time.Minute).Sub(now)), time.Millisecond), relayUp, plan
 	}
 	for _, id := range candidates {
+		plan.Considered++
 		if p, ok := s.live[id]; ok && !p.IsClosed() {
 			continue
 		}
 		if until, ok := s.pending[id]; ok && now.Before(until) {
+			plan.Pending++
 			delay = min(delay, until.Sub(now))
 			continue
 		}
 		if r := s.retry[id]; r.next.After(now) {
+			plan.Backoff++
 			delay = min(delay, r.next.Sub(now))
 			continue
 		}
 		if onLAN[id] {
 			// its close wakes the loop (ObservePeerEvent); this is the
 			// fallback
+			plan.LANPooled++
 			delay = min(delay, lanHandoverRetry)
 			continue
 		}
@@ -745,9 +829,9 @@ func (s *Service) nextDial(now time.Time) (id, ticket string, delay time.Duratio
 		}
 		s.attempts = append(s.attempts, now)
 		s.dialing = id
-		return id, ticket, 0
+		return id, ticket, 0, relayUp, plan
 	}
-	return "", "", max(delay, time.Millisecond)
+	return "", "", max(delay, time.Millisecond), relayUp, plan
 }
 
 // isNode reports whether the peer id is one of the network's nodes. A record
@@ -765,6 +849,15 @@ func (s *Service) isNode(peerId string) bool {
 // The connection then goes to the pool as an incoming-style peer, so no pool
 // load is ever in flight for a device and every Pick answers at once.
 func (s *Service) dial(ctx context.Context, id, ticket string) {
+	s.rec.DialStarted()
+	outcome, handshake := s.dialOnce(ctx, id, ticket)
+	// one outcome per attempt, whichever way the dial went
+	s.rec.DialSettled(outcome, handshake)
+}
+
+// dialOnce runs one dial to its end and says how it ended; handshake is how
+// long it took to connect.
+func (s *Service) dialOnce(ctx context.Context, id, ticket string) (outcome p2pobs.DialOutcome, handshake time.Duration) {
 	s.mu.Lock()
 	generation := s.generation
 	s.mu.Unlock()
@@ -782,25 +875,30 @@ func (s *Service) dial(ctx context.Context, id, ticket string) {
 		// came first would leave the peer counted as open for ever. Every
 		// dial that started ends in a failure or in this.
 		protoVersion, _ := peer.CtxProtoVersion(p.Context())
-		s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, ProtoVersion: protoVersion, Dur: time.Since(started)})
+		handshake = time.Since(started)
+		s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindConnected, PeerId: id, Scheme: transport.Iroh, ProtoVersion: protoVersion, Dur: handshake})
 	}
 
 	loser := s.self > id
 	if err == nil {
-		outcome, addErr := s.handOff(ctx, id, p, loser)
-		if outcome != handedOff {
+		handoff, addErr := s.handOff(ctx, id, p, loser)
+		if handoff != handedOff {
 			// the pool never had it, so nothing else reports its close
 			s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: id, Scheme: transport.Iroh})
 		}
 		switch {
 		case addErr != nil:
 			err = addErr
-		case outcome != handedOff:
+		case handoff != handedOff:
 			// the other side's connection is the one that stays, or the
 			// device moved to the LAN: not a failure, and not an attempt
 			s.dialDone(id)
-			s.dialGaveWay(id, outcome == gaveWayToLAN)
-			return
+			s.dialGaveWay(id, handoff == gaveWayToLAN)
+			if handoff == gaveWayToLAN {
+				// a LAN connection was in the pool
+				return p2pobs.DialLANWon, 0
+			}
+			return p2pobs.DialInboundWon, 0
 		default:
 			// before dialing is cleared, so the tie window has no gap
 			s.addLive(p, true)
@@ -813,18 +911,24 @@ func (s *Service) dial(ctx context.Context, id, ticket string) {
 				s.mu.Lock()
 				delete(s.retry, id)
 				s.mu.Unlock()
-				return
+				return p2pobs.DialOKStable, handshake
 			case <-ctx.Done():
-				return
+				return p2pobs.DialCanceled, 0
 			}
 		}
 	}
 	s.dialDone(id)
-	if replaced, byLAN := s.replacedLocally(ctx, id, err); replaced {
-		s.dialGaveWay(id, byLAN)
-		return
+	if by := s.replacedBy(ctx, id, err); by != notReplaced {
+		s.dialGaveWay(id, by != replacedByIroh)
+		switch by {
+		case replacedByPooledLAN:
+			return p2pobs.DialLANWon, 0
+		case replacedByLANMark:
+			return p2pobs.DialLANDiscovery, 0
+		}
+		return p2pobs.DialInboundWon, 0
 	}
-	s.dialFailed(ctx, id, ticket, generation, started, err)
+	return s.dialFailed(ctx, id, ticket, generation, started, err), 0
 }
 
 // dialGaveWay settles a dial that ended without a connection of its own and
@@ -970,6 +1074,27 @@ var errNotIroh = errors.New("own device dial returned a connection that is not o
 // later. The pool also closes the old connection before it holds the new
 // one, so a single look can fall into the gap between the two.
 func (s *Service) replacedLocally(ctx context.Context, id string, err error) (replaced, byLAN bool) {
+	by := s.replacedBy(ctx, id, err)
+	return by != notReplaced, by == replacedByLANMark || by == replacedByPooledLAN
+}
+
+// replacement is what took the place of a dial that ended without a
+// connection of its own.
+type replacement int
+
+const (
+	notReplaced replacement = iota
+	// replacedByLANMark: discovery marked the device as on the LAN; no LAN
+	// connection was seen
+	replacedByLANMark
+	// replacedByPooledLAN: a LAN connection to the device is in the pool
+	replacedByPooledLAN
+	// replacedByIroh: another iroh connection to the device is in the pool
+	replacedByIroh
+)
+
+// replacedBy is replacedLocally, telling the replacements apart.
+func (s *Service) replacedBy(ctx context.Context, id string, err error) replacement {
 	// Every answer of the device gets the window (dialWasAnswered): a close
 	// after the handshake, and a refusal before it (a close of the device
 	// with an application error), which is what a device answers that
@@ -983,21 +1108,21 @@ func (s *Service) replacedLocally(ctx context.Context, id string, err error) (re
 	deadline := time.Now().Add(wait)
 	for {
 		if s.book.HasLAN(id) {
-			return true, true
+			return replacedByLANMark
 		}
 		if p := s.pick(id); p != nil {
 			if !IsIroh(p) {
-				return true, true
+				return replacedByPooledLAN
 			}
 			s.addLive(p, false)
-			return true, false
+			return replacedByIroh
 		}
 		if !time.Now().Before(deadline) {
-			return false, false
+			return notReplaced
 		}
 		select {
 		case <-ctx.Done():
-			return false, false
+			return notReplaced
 		case <-time.After(pickTimeout):
 		}
 	}
@@ -1064,16 +1189,22 @@ func (s *Service) waitIroh(ctx context.Context, id string, wait time.Duration) p
 // this device's own: the endpoint closed or never bound, the home relay is
 // away, the network changed under the dial. And a dial to a ticket the record
 // has replaced meanwhile says nothing about the new one.
-func (s *Service) dialFailed(ctx context.Context, id, ticket string, generation uint64, started time.Time, err error) {
+func (s *Service) dialFailed(ctx context.Context, id, ticket string, generation uint64, started time.Time, err error) p2pobs.DialOutcome {
 	ownSide := ctx.Err() != nil ||
 		errors.Is(err, iroh.ErrNotRunning) ||
 		errors.Is(err, peerservice.ErrAddrsNotFound) ||
 		!s.transport.relayConnected()
+	// a dial that its caller ended is canceled whatever else holds; one
+	// whose result says nothing any more is superseded
+	notCounted := p2pobs.DialSuperseded
+	if ctx.Err() != nil {
+		notCounted = p2pobs.DialCanceled
+	}
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return
+		return notCounted
 	}
 	// the home relay was away at some point of the dial, even if it is back
 	if !s.relayDownAt.Before(started) {
@@ -1085,12 +1216,13 @@ func (s *Service) dialFailed(ctx context.Context, id, ticket string, generation 
 	current := s.book.Ticket(id)
 	if generation != s.generation {
 		// the backoff was cleared for the new network; leave it clear
-		return
+		return notCounted
 	}
 	if current != ticket {
 		// the record moved the device to another ticket while this dial ran
-		return
+		return notCounted
 	}
+	outcome := classifyDialFailure(ctx, err)
 	// One failure that is counted here although the device is fine: after a
 	// sibling reopened its endpoint (the toggle, a mobile app back in the
 	// foreground, a restart), a dial from this device, which holds a session
@@ -1105,7 +1237,7 @@ func (s *Service) dialFailed(ctx context.Context, id, ticket string, generation 
 		r.next = now.Add(ownSideRetry)
 		s.retry[id] = r
 		log.Debug("own device dial not possible", zap.String("peerId", id), zap.Error(err))
-		return
+		return outcome
 	}
 	if r.delay == 0 {
 		r.delay = backoffMin
@@ -1115,4 +1247,5 @@ func (s *Service) dialFailed(ctx context.Context, id, ticket string, generation 
 	r.next = now.Add(r.delay)
 	s.retry[id] = r
 	log.Debug("own device dial failed", zap.String("peerId", id), zap.Duration("backoff", r.delay), zap.Error(err))
+	return outcome
 }

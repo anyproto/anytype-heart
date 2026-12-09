@@ -23,6 +23,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/util/privatefile"
 )
 
@@ -86,6 +87,8 @@ type accountLayer struct {
 	// beforeOwnEntry runs before this device's entry is published: the
 	// service records that the device may be in the record from now on
 	beforeOwnEntry func() error
+	// rec counts the lookups and what each relay answered
+	rec p2pobs.Recorder
 
 	// cycle and cache are owned by the account worker.
 	last                *account.SignedPacket
@@ -108,7 +111,7 @@ func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, 
 	if err != nil {
 		return nil, fmt.Errorf("account record client: %w", err)
 	}
-	a := &accountLayer{keys: keys, client: client, cfg: cfg, self: self, ticket: ticket, onChange: onChange, now: time.Now, ready: func() bool { return true }}
+	a := &accountLayer{keys: keys, client: client, cfg: cfg, self: self, ticket: ticket, onChange: onChange, now: time.Now, ready: func() bool { return true }, rec: p2pobs.Nop{}}
 	lists := [][]string{slices.Clone(cfg.RelayURLs), slices.Clone(cfg.PkarrRelayURLs)}
 	for _, l := range lists {
 		slices.Sort(l)
@@ -123,6 +126,39 @@ func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, 
 		a.cachePath = filepath.Join(repo, "account-devices-"+a.scope+".json")
 	}
 	return a, nil
+}
+
+// relayIndexer reports what the relays answer under the index the collector
+// counts them by: a relay's place in the packaged list when the network is
+// the packaged one, and one shared index for the relays of any other
+// network, whose list nobody else knows.
+type relayIndexer struct {
+	rec      p2pobs.Recorder
+	packaged bool
+}
+
+func (r relayIndexer) index(relay int) int {
+	if !r.packaged {
+		return p2pobs.RelayCustom
+	}
+	return relay
+}
+
+func (r relayIndexer) RelayGet(relay int, result p2pobs.RelayGetResult, latency time.Duration) {
+	r.rec.RelayGet(r.index(relay), result, latency)
+}
+
+func (r relayIndexer) RelayPut(relay int, result p2pobs.RelayPutResult) {
+	r.rec.RelayPut(r.index(relay), result)
+}
+
+// observe makes the layer report to rec. packaged says whether the network,
+// and so the relay list, is the one packaged with the app.
+func (a *accountLayer) observe(rec p2pobs.Recorder, packaged bool) {
+	a.rec = rec
+	if client, ok := a.client.(interface{ SetObserver(account.RequestObserver) }); ok {
+		client.SetObserver(relayIndexer{rec: rec, packaged: packaged})
+	}
 }
 
 // homeRelay extracts only the transport's home relay from its current ticket.
@@ -201,20 +237,35 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		// earlyFuture is the newest packet of a later record version a relay
 		// answered with
 		earlyFuture *account.SignedPacket
+		// what the lookup is counted with: what the cache held, and how long
+		// the first fresh record with a usable sibling took
+		cache       = p2pobs.CacheNone
+		firstAnswer time.Duration
+		answered    bool
 	)
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
 			earlyDevices = append(earlyDevices, rec.Devices...)
+			cache = p2pobs.CacheEmpty
+			if len(a.usable(rec.Devices, now)) > 0 {
+				cache = p2pobs.CacheUsable
+			}
 		}
 	}
+	// read on the monotonic clock, whatever a.now is
+	lookupStarted := time.Now()
 	results := a.client.ResolveAll(ctx, a.keys.Public(), func(packet *account.SignedPacket) {
 		rec, err := account.Open(a.keys, packet)
 		if err != nil {
 			return
 		}
+		qualifies := len(a.usable(rec.Devices, now)) > 0
 		exposeMu.Lock()
 		defer exposeMu.Unlock()
 		earlyMu.Lock()
+		if qualifies && !answered {
+			answered, firstAnswer = true, time.Since(lookupStarted)
+		}
 		earlyDevices = append(earlyDevices, rec.Devices...)
 		if rec.Version > account.RecordVersion && (earlyFuture == nil || packet.MoreRecentThan(earlyFuture)) {
 			earlyFuture = packet
@@ -224,6 +275,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		a.expose(merged, now)
 	})
 	if err := ctx.Err(); err != nil {
+		a.reportLookup(p2pobs.LookupCanceled, cache, 0, false)
 		// The lookup was cut short (the app went to the background, the
 		// endpoint closed). What it learned about a later record version is
 		// kept all the same: without it the next cycle could publish this
@@ -246,6 +298,8 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	var latest account.Timestamp
 	var failures []error
 	var reachable, withRecords int
+	// found: a validated answer of a relay named a usable sibling
+	found := false
 
 	collect := func(packet *account.SignedPacket, rec account.Record) {
 		latest = max(latest, packet.Timestamp())
@@ -273,9 +327,22 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			collect(result.Packet, rec)
 			records[i] = rec
 			withRecords++
+			found = found || len(a.usable(rec.Devices, now)) > 0
 		}
 		reachable++
 		writable[i] = true
+	}
+	earlyMu.Lock()
+	lookupFirst, lookupAnswered := firstAnswer, answered
+	earlyMu.Unlock()
+	switch {
+	case found:
+		a.reportLookup(p2pobs.LookupFreshFound, cache, lookupFirst, lookupAnswered)
+	case reachable > 0:
+		// answers that passed validation, a 404 among them, and no sibling
+		a.reportLookup(p2pobs.LookupFreshEmpty, cache, 0, false)
+	default:
+		a.reportLookup(p2pobs.LookupFailed, cache, 0, false)
 	}
 	a.mu.Lock()
 	if reachable > 0 {
@@ -469,8 +536,18 @@ func preferOnTie(relay, over string) bool {
 // first, and that order is the connector's dial order. No lock is held
 // across the callback.
 func (a *accountLayer) expose(rec account.Record, now time.Time) {
+	devices := a.usable(rec.Devices, now)
+	a.mu.Lock()
+	a.known = len(devices)
+	a.mu.Unlock()
+	a.onChange(devices)
+}
+
+// usable lists the siblings among devices that can be dialed: each has an
+// entry that is still fresh and names a relay the network lists.
+func (a *accountLayer) usable(recorded []account.Device, now time.Time) []deviceTicket {
 	var devices []deviceTicket
-	for _, d := range a.merge(rec.Devices, now).Devices {
+	for _, d := range a.merge(recorded, now).Devices {
 		if d.PeerId == a.self || !a.cfg.AllowsRelay(d.Relay) {
 			continue
 		}
@@ -480,10 +557,17 @@ func (a *accountLayer) expose(rec account.Record, now time.Time) {
 			devices = append(devices, deviceTicket{peerId: d.PeerId, ticket: ticket})
 		}
 	}
-	a.mu.Lock()
-	a.known = len(devices)
-	a.mu.Unlock()
-	a.onChange(devices)
+	return devices
+}
+
+// reportLookup counts one fan-out. One that is made to withdraw the own
+// entry is no lookup for siblings and is counted apart.
+func (a *accountLayer) reportLookup(outcome p2pobs.LookupOutcome, cache p2pobs.CacheEvidence, firstAnswer time.Duration, answered bool) {
+	if a.withdraw {
+		a.rec.WithdrawalLookup()
+		return
+	}
+	a.rec.Lookup(outcome, cache, firstAnswer, answered)
 }
 
 // withdrawOnce publishes the record once without this device's entry, so the

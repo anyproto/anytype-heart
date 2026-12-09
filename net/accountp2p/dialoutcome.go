@@ -1,6 +1,13 @@
 package accountp2p
 
-import "strings"
+import (
+	"context"
+	"errors"
+	gonet "net"
+	"strings"
+
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
+)
 
 // zeroRTTRejectedText is the text of the error a dial ends with when the
 // remote endpoint turns down the early data of a resumed session: a sibling
@@ -18,4 +25,34 @@ const zeroRTTRejectedText = "0-RTT rejected"
 // endpoint rejected the early data of a resumed session.
 func isZeroRTTRejected(err error) bool {
 	return err != nil && strings.Contains(err.Error(), zeroRTTRejectedText)
+}
+
+// classifyDialFailure names the failure of a dial that was neither given up
+// for another connection nor superseded. The order is the precedence.
+func classifyDialFailure(ctx context.Context, err error) p2pobs.DialOutcome {
+	switch {
+	case ctx.Err() != nil:
+		return p2pobs.DialCanceled
+	case errors.Is(err, errAccountKeyMismatch):
+		// only a key that was seen and is another account's: an endpoint
+		// that closed under the dial ends in errDifferentAccount as well
+		return p2pobs.DialFailedAccount
+	case isZeroRTTRejected(err):
+		return p2pobs.DialFailedZeroRTT
+	case isDialTimeout(err):
+		return p2pobs.DialFailedTimeout
+	case dialWasAnswered(err):
+		return p2pobs.DialFailedRefused
+	}
+	return p2pobs.DialFailedOther
+}
+
+// isDialTimeout reports whether the dial ran out of time: its own deadline,
+// or a timeout of the transport.
+func isDialTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr gonet.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
