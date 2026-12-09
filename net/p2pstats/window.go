@@ -282,8 +282,10 @@ func newWindow(day, version string, relays int) Window {
 // versionPattern is what a collected version looks like: the client with
 // its version, then Heart's own, as "desktop:0.50.0/middle:v0.45.0". It is
 // the one string of the document that is neither a date nor an enum, so it
-// is held to that form: an address, a path or a sentence does not pass.
-var versionPattern = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+\-]{0,47}(:[0-9A-Za-z][0-9A-Za-z._+\-]{0,47})?/middle:[0-9A-Za-z][0-9A-Za-z._+\-]{0,63}$`)
+// is held to that form: an address, a path or a sentence does not pass. The
+// client's name is a word: it starts with a letter and has no dot, so an
+// address with its port, as "192.0.2.1:4006", is no client with a version.
+var versionPattern = regexp.MustCompile(`^[A-Za-z][0-9A-Za-z_+\-]{0,47}(:[0-9A-Za-z][0-9A-Za-z._+\-]{0,47})?/middle:[0-9A-Za-z][0-9A-Za-z._+\-]{0,63}$`)
 
 // versionUnknown stands for an app version that does not have that form.
 const versionUnknown = "unknown/middle:unknown"
