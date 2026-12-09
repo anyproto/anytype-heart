@@ -453,37 +453,52 @@ func TestBlockReadsAndHeadSyncNeverTakeTheCollectorsLock(t *testing.T) {
 
 func TestCloseNeverSendsAlsoWithACheckAskedFor(t *testing.T) {
 	// given: a running writer, a window whose day is over, and a check that
-	// is asked for when Close begins
-	for i := 0; i < 20; i++ {
-		clock := &fakeClock{now: day1}
-		sender := &fakeSender{enabled: true, version: testAppVersion}
-		store := &memStore{}
-		s := &Service{
-			Collector: newCollector(clock.Now, (&fakeTimers{}).afterFunc, false, testRelays),
-			sender:    sender,
-			store:     store,
-			kickCh:    make(chan struct{}, 1),
-		}
-		s.Collector.kick = s.requestWrite
-		require.NoError(t, s.Run(context.Background()))
-		s.DialSettled(p2pobs.DialOKStable, time.Second)
-		s.checkMu.Lock()
-		clock.advance(48 * time.Hour)
-		s.requestWrite()
-		closed := make(chan struct{})
-
-		// when
-		go func() {
-			defer close(closed)
-			_ = s.Close(context.Background())
-		}()
-		s.checkMu.Unlock()
-		<-closed
-
-		// then: the window is kept for the next start, not sent
-		require.Empty(t, sender.events(), "a window was sent during Close")
-		require.Equal(t, "2026-12-09", store.stored(t).Day)
+	// was asked for and waits for the one that runs (the test holds checkMu)
+	clock := &fakeClock{now: day1}
+	sender := &fakeSender{enabled: true, version: testAppVersion}
+	store := &memStore{}
+	s := &Service{
+		Collector: newCollector(clock.Now, (&fakeTimers{}).afterFunc, false, testRelays),
+		sender:    sender,
+		store:     store,
+		kickCh:    make(chan struct{}, 1),
 	}
+	s.Collector.kick = s.requestWrite
+	require.NoError(t, s.Run(context.Background()))
+	s.DialSettled(p2pobs.DialOKStable, time.Second)
+	s.checkMu.Lock()
+	unlocked := false
+	t.Cleanup(func() {
+		if !unlocked {
+			s.checkMu.Unlock()
+		}
+	})
+	clock.advance(48 * time.Hour)
+	s.requestWrite()
+	require.Eventually(t, func() bool { return len(s.kickCh) == 0 }, 5*time.Second, time.Millisecond, "the writer did not take the check")
+	closed := make(chan struct{})
+
+	// when: Close begins while that check waits
+	go func() {
+		defer close(closed)
+		_ = s.Close(context.Background())
+	}()
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.closing
+	}, 5*time.Second, time.Millisecond, "Close waits for the running check before it stops the checks that wait")
+	unlocked = true
+	s.checkMu.Unlock()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return")
+	}
+
+	// then: the window is kept for the next start, not sent
+	assert.Empty(t, sender.events(), "a window was sent during Close")
+	assert.Equal(t, "2026-12-09", store.stored(t).Day)
 }
 
 func TestDayThatEndedUnsentIsKeptOverTheNewOneAtClose(t *testing.T) {

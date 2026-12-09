@@ -115,7 +115,13 @@ type Service struct {
 	// deleted; Close tries again
 	deleteOwed bool
 
-	// checkMu makes a check and the start of Close exclude each other
+	// finished is a day that ended unsent while the collector closes: every
+	// check from then on stores it in place of the open window, once
+	// (finishedStored). Both are guarded by mu.
+	finished       *Window
+	finishedStored bool
+
+	// checkMu runs the checks one at a time
 	checkMu sync.Mutex
 	kickCh  chan struct{}
 	stop    chan struct{}
@@ -304,13 +310,12 @@ func (s *Service) Close(ctx context.Context) error {
 	if !s.active.Load() {
 		return nil
 	}
-	// from here on no check rotates or sends, also one that is asked for
-	// already: a check that runs right now is waited for first
-	s.checkMu.Lock()
+	// From here on no check rotates or sends, also one that is asked for
+	// already and waits for the check that runs right now. Only that one,
+	// which began before Close, can still send.
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
-	s.checkMu.Unlock()
 	if s.manual {
 		s.check(false)
 	} else {
@@ -384,14 +389,24 @@ func (s *Service) check(rotate bool) {
 	dirty := s.dirty || len(closed) > 0
 	s.dirty = false
 	cp := checkpoint{win: s.win, gen: s.gen}
-	keep := s.closing && len(closed) > 0
-	if keep {
+	keep := false
+	if s.closing {
 		// A day ended and its window was not sent before the collector
 		// closes. It is not sent now. The complete day is what is kept: the
-		// next start sends it, and the little that the new day has counted
-		// is given up for it.
-		cp.win = closed[0]
+		// next start sends it, and what the new day has counted, also in a
+		// later check, is given up for it.
+		if len(closed) > 0 && s.finished == nil {
+			finished := closed[0]
+			s.finished = &finished
+		}
 		closed = nil
+		if s.finished != nil {
+			if s.finishedStored {
+				s.mu.Unlock()
+				return
+			}
+			cp.win, keep, dirty = *s.finished, true, true
+		}
 	}
 	s.mu.Unlock()
 
@@ -405,7 +420,11 @@ func (s *Service) check(rotate bool) {
 	defer cancel()
 	var err error
 	if keep {
-		err = s.store.Save(ctx, &cp.win)
+		if err = s.store.Save(ctx, &cp.win); err == nil {
+			s.mu.Lock()
+			s.finishedStored = true
+			s.mu.Unlock()
+		}
 	} else {
 		err = s.writeCheckpoint(ctx, cp)
 	}
