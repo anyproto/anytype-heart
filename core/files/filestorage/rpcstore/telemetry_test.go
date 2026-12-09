@@ -13,6 +13,7 @@ import (
 	format "github.com/ipfs/go-ipld-format"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zeebo/errs"
 	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
@@ -250,9 +251,29 @@ func TestDeviceReadErrorIsClassifiedWithoutAllocating(t *testing.T) {
 	for name, err := range map[string]error{
 		"a transport failure": fmt.Errorf("local peer block get: %w", errors.New("broken pipe")),
 		"a deadline":          fmt.Errorf("acquire device conn: %w", context.DeadlineExceeded),
+		"a deadline that DRPC combined with the close of its stream": fmt.Errorf("local peer block get: %w",
+			errs.Combine(context.DeadlineExceeded, errors.New("stream closed"))),
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Zero(t, testing.AllocsPerRun(100, func() { _ = deviceReadError(err) }))
+		})
+	}
+}
+
+func TestCombinedDeviceReadErrorIsClassifiedByEveryPart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want p2pobs.DeviceReadError
+	}{
+		"a deadline that DRPC combined with the close of its stream": {
+			fmt.Errorf("local peer block get: %w", errs.Combine(context.DeadlineExceeded, errors.New("stream closed"))),
+			p2pobs.DeviceReadTimeout,
+		},
+		"a joined timeout, second":        {errors.Join(errors.New("stream closed"), context.DeadlineExceeded), p2pobs.DeviceReadTimeout},
+		"a combination without a timeout": {errs.Combine(errors.New("broken pipe"), errors.New("stream closed")), p2pobs.DeviceReadOther},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, deviceReadError(tc.err))
 		})
 	}
 }

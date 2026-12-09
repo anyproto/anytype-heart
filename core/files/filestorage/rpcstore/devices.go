@@ -207,13 +207,27 @@ func deviceReadError(err error) p2pobs.DeviceReadError {
 	return p2pobs.DeviceReadOther
 }
 
-// isTimeoutError reports whether an error in the chain says it is a timeout.
-// It walks the chain itself: errors.As would allocate for its target on
-// every read that a device fails.
+// isTimeoutError reports whether an error in the tree says it is a timeout.
+// It walks the tree itself, the errors that combine several as well (DRPC
+// joins the call's error with the one of closing its stream): errors.As
+// would allocate for its target on every read that a device fails.
 func isTimeoutError(err error) bool {
-	for ; err != nil; err = errors.Unwrap(err) {
+	for err != nil {
 		if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
 			return true
+		}
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, e := range wrapped.Unwrap() {
+				if isTimeoutError(e) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
 		}
 	}
 	return false
