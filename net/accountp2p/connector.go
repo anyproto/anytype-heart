@@ -769,13 +769,13 @@ func (s *Service) dial(ctx context.Context, id, ticket string) {
 	generation := s.generation
 	s.mu.Unlock()
 	started := time.Now()
-	s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindDialStarted, PeerId: id, AddrCount: 1})
+	s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindDialStarted, PeerId: id, Scheme: transport.Iroh, AddrCount: 1})
 
 	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	p, err := s.dialDevice(dctx, id, ticket)
 	cancel()
 	if err != nil {
-		s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindDialFailed, PeerId: id, Err: err, Dur: time.Since(started)})
+		s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindDialFailed, PeerId: id, Scheme: transport.Iroh, Err: err, Dur: time.Since(started)})
 	} else {
 		// Reported before the connection can reach the pool, as the stock
 		// accept path does: the pool reports its close, and a close that
@@ -790,7 +790,7 @@ func (s *Service) dial(ctx context.Context, id, ticket string) {
 		outcome, addErr := s.handOff(ctx, id, p, loser)
 		if outcome != handedOff {
 			// the pool never had it, so nothing else reports its close
-			s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: id})
+			s.observer.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: id, Scheme: transport.Iroh})
 		}
 		switch {
 		case addErr != nil:
