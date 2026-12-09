@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
 	//nolint:misspell
@@ -332,4 +333,78 @@ func TestOnlyTheManagerOfAnOpenedSpaceIsCovered(t *testing.T) {
 	t.Run("the manager a pull starts for one attempt is alone in its app", func(t *testing.T) {
 		assert.False(t, newManager(t, false).covered)
 	})
+}
+
+// firstFails is a sub-connection whose first request fails and whose later
+// ones are answered: a device that does not have the Space yet.
+type firstFails struct {
+	drpc.Conn
+	calls int
+}
+
+func (c *firstFails) Invoke(context.Context, string, drpc.Encoding, drpc.Message, drpc.Message) error {
+	c.calls++
+	if c.calls == 1 {
+		return errors.New("space missing")
+	}
+	return nil
+}
+
+func TestEqualComparisonAfterASpacePushIsEqual(t *testing.T) {
+	// given
+	request := &spacesyncproto.HeadSyncRequest{SpaceId: deviceSpace}
+	response := &spacesyncproto.HeadSyncResponse{Results: []*spacesyncproto.HeadSyncResult{{Hash: []byte("hash")}}}
+	rec := &recordedStats{}
+	device := &connPeer{testPeer: newTestPeer("device"), conn: &firstFails{}}
+	counted := &countedPeer{Peer: device, spaceId: deviceSpace, stats: accountp2p.NewHeadSyncStats(), rec: rec}
+	want := []string{fmt.Sprintf("round:equal:bytes=%d", request.SizeVT()+response.SizeVT())}
+
+	// when: the root request fails, the Space is pushed, the root is asked
+	// for again and is equal: no tree, and nothing below the root
+	conn, err := counted.AcquireDrpcConn(context.Background())
+	require.NoError(t, err)
+	require.Error(t, conn.Invoke(context.Background(), headSyncRPC, nil, request, response))
+	require.NoError(t, conn.Invoke(context.Background(), "/spacesync.SpaceSync/SpacePush", nil, request, response))
+	require.NoError(t, conn.Invoke(context.Background(), headSyncRPC, nil, request, response))
+	counted.ObserveTreesSynced(0)
+	counted.ReleaseDrpcConn(context.Background(), conn)
+
+	// then
+	assert.Equal(t, want, rec.got())
+}
+
+func TestReplacementLANConnectionClosingUpdatesTheRoute(t *testing.T) {
+	// given: a LAN connection is served and watched, and a second one
+	// replaces it under the same peer id while the first is still open
+	f, rec := routeFixture(t)
+	first, second := newTestPeer("lan"), newTestPeer("lan")
+	f.cm.serveLocalPeer(first)
+	f.cm.serveLocalPeer(second)
+	f.cm.setNodePeer(nil)
+	route := func(name string) string { return "route:" + deviceSpace + ":7:" + name }
+	want := []string{route("lan"), route("none")}
+
+	// when: the replacement closes first
+	require.NoError(t, second.Close())
+
+	// then: the route follows at once, with no fetch in between
+	require.Eventually(t, func() bool { return len(rec.got()) == len(want) }, 10*time.Second, time.Millisecond)
+	assert.Equal(t, want, rec.got())
+}
+
+func TestUnchangedRouteIsCheckedWithoutAllocating(t *testing.T) {
+	// given: a Space that only a device covers
+	f, _ := routeFixture(t)
+	f.connect("device")
+	f.cm.fetchDevicePeers()
+
+	// when
+	allocs := testing.AllocsPerRun(100, func() {
+		f.cm.Lock()
+		f.cm.reportRouteLocked()
+		f.cm.Unlock()
+	})
+
+	// then
+	assert.Zero(t, allocs)
 }

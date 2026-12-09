@@ -182,6 +182,19 @@ type clientPeerManager struct {
 	routeReported bool
 	routeClosed   bool
 	lastRoute     p2pobs.Coverage
+	// watchedConn is the connection the watcher of each peer id waits on;
+	// routeWatched holds the connections that have a route-only watcher
+	watchedConn  map[string]peer.Peer
+	routeWatched map[peer.Peer]struct{}
+}
+
+// noteWatchedLocked remembers which connection the watcher of its peer id
+// waits on.
+func (n *clientPeerManager) noteWatchedLocked(p peer.Peer) {
+	if n.watchedConn == nil {
+		n.watchedConn = map[string]peer.Peer{}
+	}
+	n.watchedConn[p.Id()] = p
 }
 
 // routeLocked is how the Space is reached right now: its node, else a LAN
@@ -196,7 +209,7 @@ func (n *clientPeerManager) routeLocked() p2pobs.Coverage {
 			return p2pobs.CoverageLAN
 		}
 	}
-	if len(n.liveDevicesLocked()) > 0 {
+	if n.hasLiveDeviceLocked() {
 		return p2pobs.CoverageDevice
 	}
 	if !n.nodeVerdict {
@@ -205,10 +218,60 @@ func (n *clientPeerManager) routeLocked() p2pobs.Coverage {
 	return p2pobs.CoverageNone
 }
 
+// hasLiveDeviceLocked is len(liveDevicesLocked()) > 0 without the list.
+func (n *clientPeerManager) hasLiveDeviceLocked() bool {
+	for _, p := range n.devicePeers {
+		if p.IsClosed() {
+			continue
+		}
+		served := false
+		for _, lp := range n.localPeers {
+			if lp.Id() == p.Id() && !lp.IsClosed() {
+				served = true
+				break
+			}
+		}
+		if !served {
+			return true
+		}
+	}
+	return false
+}
+
+// watchRouteLocked makes sure the close of p is seen by the route. The
+// manager's own watchers are one per peer id: a connection that replaces
+// another under the same id while the old one's watcher still runs has none,
+// and its close would leave the route as it was until something else
+// publishes. Such a connection gets a watcher that only reports.
+func (n *clientPeerManager) watchRouteLocked(p peer.Peer) {
+	if _, watched := n.routeWatched[p]; watched {
+		return
+	}
+	if n.routeWatched == nil {
+		n.routeWatched = map[peer.Peer]struct{}{}
+	}
+	n.routeWatched[p] = struct{}{}
+	go func() {
+		select {
+		case <-p.CloseChan():
+		case <-n.ctx.Done():
+		}
+		n.Lock()
+		delete(n.routeWatched, p)
+		n.reportRouteLocked()
+		n.Unlock()
+	}()
+}
+
 // reportRouteLocked tells the recorder the Space's route when it changed.
 func (n *clientPeerManager) reportRouteLocked() {
-	if !n.covered || n.routeClosed || n.p == nil || n.p.rec == nil {
+	if !n.covered || n.routeClosed || n.p == nil || !p2pobs.Recording(n.p.rec) {
 		return
+	}
+	for _, p := range n.localPeers {
+		if !p.IsClosed() && n.watchedConn[p.Id()] != p {
+			n.watchRouteLocked(p)
+		}
 	}
 	route := n.routeLocked()
 	if n.routeReported && route == n.lastRoute {
@@ -732,6 +795,7 @@ func (n *clientPeerManager) publishLocked() {
 	for _, p := range peers {
 		if _, ok := n.watchingPeers[p.Id()]; !ok {
 			n.watchingPeers[p.Id()] = struct{}{}
+			n.noteWatchedLocked(p)
 			go func(pr peer.Peer) {
 				n.watchPeer(pr)
 			}(p)
@@ -790,6 +854,7 @@ func (n *clientPeerManager) watchPeer(p peer.Peer) {
 	}
 	n.Lock()
 	delete(n.watchingPeers, p.Id())
+	delete(n.watchedConn, p.Id())
 	// the connection that closed takes its route with it, now and not at the
 	// next fetch
 	n.reportRouteLocked()

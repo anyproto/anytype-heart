@@ -349,7 +349,10 @@ func (c *countedPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
 //     to sync: the Spaces differ;
 //   - it completed with none: they are equal, unless the diff went below
 //     the root hash, which it does only when the hashes differ (a difference
-//     in the ACL or the key-value store, or in trees that are deleted here);
+//     in the ACL or the key-value store, or in trees that are deleted here).
+//     Going below the root shows as a second answered request. A request
+//     that failed is none: a device that did not have the Space yet fails
+//     the first one, is pushed the Space, and is asked for the root again;
 //   - it did not complete: the round failed. That covers a request that
 //     failed, a deadline, and an answer in a diff type this version does not
 //     read, which is a request that was answered.
@@ -361,7 +364,7 @@ func (c *countedPeer) roundResult(conn *countedConn) p2pobs.HeadSyncResult {
 	switch {
 	case !compared:
 		return p2pobs.HeadSyncFailed
-	case trees > 0 || conn.rpcs > 1:
+	case trees > 0 || conn.answered > 1:
 		return p2pobs.HeadSyncDiffer
 	}
 	return p2pobs.HeadSyncEqual
@@ -386,8 +389,9 @@ type countedConn struct {
 	sent     int64
 	received int64
 	// okBytes is the request and response size of the requests that were
-	// answered
-	okBytes int64
+	// answered, and answered their number
+	okBytes  int64
+	answered int
 }
 
 type sizedMessage interface {
@@ -412,6 +416,9 @@ func (c *countedConn) Invoke(ctx context.Context, rpc string, enc drpc.Encoding,
 	if m, ok := out.(sizedMessage); ok && err == nil {
 		c.received += int64(m.SizeVT())
 		c.okBytes += int64(m.SizeVT())
+	}
+	if err == nil {
+		c.answered++
 	}
 	return err
 }
