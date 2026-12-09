@@ -140,12 +140,21 @@ func (s *store) getFromDevices(ctx context.Context, spaceId string, k cid.Cid) (
 			s.resetLocalPeer(p.Id())
 			return data, nil
 		}
+		// A block that does not hash to its cid was verified, whatever the
+		// caller did meanwhile: it is counted before the read is given up.
+		mismatch := errors.Is(err, errBlockMismatch)
+		if mismatch {
+			s.recorder().DeviceReadFailed(p2pobs.DeviceReadCIDMismatch)
+		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("get from devices: %w", ctx.Err())
 		}
 		// why this device did not serve the block; a read its caller ended
-		// says nothing about the device
-		s.recorder().DeviceReadFailed(deviceReadError(err))
+		// says nothing else about the device. The error is looked at only
+		// while somebody counts.
+		if !mismatch && p2pobs.Recording(s.rec) {
+			s.recorder().DeviceReadFailed(deviceReadError(err))
+		}
 		if format.IsNotFound(err) {
 			continue
 		}
@@ -182,7 +191,6 @@ func (s *store) getFromDevice(ctx context.Context, p peer.Peer, spaceId string, 
 
 // deviceReadError names the reason a device did not serve a block.
 func deviceReadError(err error) p2pobs.DeviceReadError {
-	var netErr gonet.Error
 	switch {
 	case format.IsNotFound(err):
 		return p2pobs.DeviceReadNotFound
@@ -191,12 +199,24 @@ func deviceReadError(err error) p2pobs.DeviceReadError {
 	case errors.Is(err, errLocalPeerStalled):
 		// the watchdog that ends a transfer that stopped moving
 		return p2pobs.DeviceReadTimeout
-	case errors.As(err, &netErr) && netErr.Timeout():
+	case isTimeoutError(err):
 		// a timeout of the connection, and the bound on opening the
 		// sub-connection: a deadline that passed is a timeout as well
 		return p2pobs.DeviceReadTimeout
 	}
 	return p2pobs.DeviceReadOther
+}
+
+// isTimeoutError reports whether an error in the chain says it is a timeout.
+// It walks the chain itself: errors.As would allocate for its target on
+// every read that a device fails.
+func isTimeoutError(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyBlock checks that data hashes to k.

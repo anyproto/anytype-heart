@@ -225,3 +225,59 @@ func TestDeviceReadErrorIsClassified(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifiedMismatchIsCountedAlsoWhenTheCallerCancels(t *testing.T) {
+	// given: the node cannot be reached, and the device answers with another
+	// block as the caller gives up
+	fx, rec := recordingDeviceFixture(t)
+	fx.pool.node = nil
+	ctx, cancel := context.WithCancel(fx.ctx())
+	fx.device("liar", func(context.Context) ([]byte, error) {
+		cancel()
+		return []byte("something else"), nil
+	})
+	want := []string{"device:cid_mismatch", "read:canceled:backed_up=false:bytes=0"}
+
+	// when
+	_, err := fx.getLocalThenNode(ctx, testSpaceId, testCid("a"))
+
+	// then: the read is canceled, and the mismatch that was seen is counted
+	require.Error(t, err)
+	assert.Equal(t, want, rec.got())
+}
+
+func TestDeviceReadErrorIsClassifiedWithoutAllocating(t *testing.T) {
+	for name, err := range map[string]error{
+		"a transport failure": fmt.Errorf("local peer block get: %w", errors.New("broken pipe")),
+		"a deadline":          fmt.Errorf("acquire device conn: %w", context.DeadlineExceeded),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Zero(t, testing.AllocsPerRun(100, func() { _ = deviceReadError(err) }))
+		})
+	}
+}
+
+// countingClassifier counts the errors that were classified for it.
+type inactiveReads struct {
+	p2pobs.Nop
+	failed int
+}
+
+func (r *inactiveReads) Recording() bool                         { return false }
+func (r *inactiveReads) DeviceReadFailed(p2pobs.DeviceReadError) { r.failed++ }
+
+func TestDeviceErrorsAreNotClassifiedWhileNobodyCounts(t *testing.T) {
+	// given: a collector that analytics consent keeps inactive
+	fx, _ := recordingDeviceFixture(t)
+	rec := &inactiveReads{}
+	fx.store.rec = rec
+	fx.pool.node = nil
+	fx.device("device", notFound())
+
+	// when
+	_, err := fx.read(BackedUp)
+
+	// then
+	require.Error(t, err)
+	assert.Zero(t, rec.failed)
+}
