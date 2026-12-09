@@ -320,3 +320,37 @@ func waitFor(t *testing.T, ch <-chan struct{}, what string) {
 		t.Fatalf("timed out waiting for %s", what)
 	}
 }
+
+func TestService_SendWithEnvelope(t *testing.T) {
+	t.Run("the event keeps the given envelope, not the process identity", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.switchTo(envelopeA)
+		want := [][]sentEvent{{
+			{EventType: "own account", Properties: "{}", Envelope: envelopeB},
+			{EventType: "process identity", Properties: "{}", Envelope: envelopeA},
+		}}
+
+		// when
+		fx.SendWithEnvelope(&namedEvent{name: "own account"}, envelopeB)
+		fx.Send(&namedEvent{name: "process identity"})
+		err := fx.flush()
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, fx.server.received())
+		assert.Equal(t, envelopeA.UserId, fx.GetUserId(), "the process identity is unchanged")
+	})
+
+	t.Run("nothing is queued while telemetry is disabled", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		fx.SetEnabled(false)
+
+		// when
+		fx.SendWithEnvelope(&namedEvent{name: "own account"}, envelopeB)
+
+		// then
+		assert.Equal(t, 0, fx.client.getBatcher().Len())
+	})
+}

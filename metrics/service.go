@@ -32,6 +32,12 @@ type MetricsService interface {
 	SetPlatform(p string)
 	SetUserId(id string)
 	Send(ev anymetry.Event)
+	// SendWithEnvelope queues ev with env as its envelope instead of the
+	// process identity that Send captures. It is for events that belong to
+	// one account, such as the daily window an account's own collector
+	// sends, which must keep that account's identity whatever account the
+	// process serves at that moment. Like Send, it never blocks.
+	SendWithEnvelope(ev anymetry.Event, env anymetry.Envelope)
 	SetEnabled(isEnabled bool)
 	IsEnabled() bool
 
@@ -200,6 +206,18 @@ func (s *service) Send(ev anymetry.Event) {
 	s.lock.RUnlock()
 
 	backend.send(ev, envelope)
+}
+
+func (s *service) SendWithEnvelope(ev anymetry.Event, env anymetry.Envelope) {
+	s.lock.RLock()
+	if !s.isEnabled || ev == nil {
+		s.lock.RUnlock()
+		return
+	}
+	backend := s.getBackend(ev.GetBackend())
+	s.lock.RUnlock()
+
+	backend.send(ev, env)
 }
 
 func (s *service) getBackend(backend anymetry.MetricsBackend) *client {
