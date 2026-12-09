@@ -10,7 +10,6 @@ import (
 
 	walletComp "github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/metrics"
-	"github.com/anyproto/anytype-heart/pb"
 )
 
 // keepMetricsIdentity restores the process telemetry identity after the test.
@@ -47,8 +46,9 @@ func TestMetricsIdentity(t *testing.T) {
 		assert.Equal(t, want, metricsIdentity())
 	})
 
-	t.Run("stopping the account clears the process telemetry identity", func(t *testing.T) {
-		// given
+	t.Run("closing the account app clears the process telemetry identity", func(t *testing.T) {
+		// given: the close path itself, below AccountStop, whose mobile
+		// branch needs the push notification component an empty app lacks
 		keepMetricsIdentity(t)
 		fx := newStartFixture(t)
 		fx.app = new(app.App)
@@ -56,7 +56,9 @@ func TestMetricsIdentity(t *testing.T) {
 		want := []string{"", ""}
 
 		// when
-		err := fx.AccountStop(&pb.RpcAccountStopRequest{})
+		fx.lock.Lock()
+		err := fx.Service.stop()
+		fx.lock.Unlock()
 
 		// then
 		require.NoError(t, err)
