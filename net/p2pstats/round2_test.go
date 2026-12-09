@@ -241,3 +241,24 @@ func TestSessionDeadlineIsATime(t *testing.T) {
 		assert.Zero(t, got.FirstConnMs.Total())
 	})
 }
+
+func TestResumedWindowKeepsTheSlotOfAPackagedRelayAdded(t *testing.T) {
+	// given: a window of today that a list of one relay collected, resumed
+	// by a run whose list has two
+	before := newWindow("2026-12-09", testVersion, 1)
+	before.Counters.Relays[0].Get[p2pobs.RelayGetOK] = 3
+	fx := newFixture(t, withStored(t, before))
+
+	// when: the new relay answers, and the day ends
+	fx.RelayGet(1, p2pobs.RelayGetOK, 100*time.Millisecond)
+	fx.clock.advance(24 * time.Hour)
+	fx.check(true)
+
+	// then: both relays have their slot
+	require.Len(t, fx.sender.events(), 1)
+	props := wire(t, fx.sender.events()[0])
+	assert.Equal(t, "3", props["relay_0_get_ok"].String())
+	require.Contains(t, props, "relay_1_get_ok", "the slot of the relay that was added is dropped")
+	assert.Equal(t, "1", props["relay_1_get_ok"].String())
+	assert.NotContains(t, props, "relay_custom_get_ok")
+}

@@ -264,7 +264,11 @@ func (s *Service) Run(ctx context.Context) error {
 	var due *Window
 	switch {
 	case found && stored.Day == win.Day && stored.Version == version:
+		// a window goes on with the relays it has, and with the ones the
+		// packaged list has gained: this run counts each of them on its own
+		relays := max(stored.Relays, win.Relays)
 		win = *stored
+		win.Relays = relays
 	case found:
 		// The window of an earlier day or version is closed here, before a
 		// single callback can reach it, and sent as that run left it. Run
