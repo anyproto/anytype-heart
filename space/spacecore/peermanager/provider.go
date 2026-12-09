@@ -35,6 +35,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -67,6 +68,12 @@ type provider struct {
 	// devices is the own-device layer over iroh; nil when not registered
 	devices       deviceSource
 	headSyncStats *accountp2p.HeadSyncStats
+	// rec counts the route of every Space and the head-sync rounds with own
+	// devices (net/p2pstats); nil in tests that build the provider by hand
+	rec p2pobs.Recorder
+	// managerSeq numbers the managers, so the recorder can tell a Space's
+	// current manager from one that closes late
+	managerSeq atomic.Uint64
 	// leases holds the asks of own devices for head updates (leases.go)
 	leases *deviceLeases
 	// ctx is the provider's lifetime: streams to devices are opened with
@@ -137,6 +144,7 @@ func (p *provider) Init(a *app.App) (err error) {
 	poolService := a.MustComponent(pool.CName).(pool.Service)
 	p.pool = poolService
 	p.managers = make(map[*clientPeerManager]struct{})
+	p.rec = p2pobs.FromApp(a)
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
 	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
 		p.devices = devices
@@ -272,6 +280,7 @@ func (p *provider) NewPeerManager(ctx context.Context, spaceId string) (peermana
 		peerStore: p.peerStore,
 		// a pull of the space gets a manager of its own every time
 		deviceRound: p.deviceRoundOf(spaceId),
+		managerId:   p.managerSeq.Inc(),
 	}
 	return pm, nil
 }
