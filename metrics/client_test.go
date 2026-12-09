@@ -149,3 +149,29 @@ func TestClient_SendNextBatchStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_RequeueWhatFits(t *testing.T) {
+	// given: the worker took a full queue's worth as a batch, and one event
+	// arrived during the POST, which then failed transiently
+	fx := newFixture(t, http.StatusServiceUnavailable)
+	fx.client.setBatcher(mb.New[anymetry.EnvelopedEvent](3))
+	fx.switchTo(envelopeA)
+	fx.Send(&namedEvent{name: "first"})
+	fx.Send(&namedEvent{name: "second"})
+	fx.Send(&namedEvent{name: "third"})
+	batcher := fx.client.getBatcher()
+	batch := batcher.GetAll()
+	fx.Send(&namedEvent{name: "arrived during the POST"})
+	want := []string{"arrived during the POST", "first", "second"}
+
+	// when
+	err := fx.client.sendNextBatch(batcher, batch)
+
+	// then
+	require.Error(t, err)
+	var got []string
+	for _, ev := range batcher.GetAll() {
+		got = append(got, ev.Event.(*namedEvent).name)
+	}
+	assert.Equal(t, want, got)
+}

@@ -108,9 +108,29 @@ func (c *client) sendNextBatch(batcher *mb.MB[anymetry.EnvelopedEvent], msgs []a
 		return fmt.Errorf("send telemetry batch: %w", err)
 	}
 	if batcher != nil {
-		_ = batcher.TryAdd(msgs...) //nolint:errcheck
+		requeue(batcher, msgs)
 	}
 	return fmt.Errorf("send telemetry batch: %w", err)
+}
+
+// requeue puts a batch that failed transiently back into batcher for the next
+// round. The events go back one by one: the queue may have filled up during
+// the POST, and adding the batch at once would fail for all of it. What fits
+// is retried; the rest is dropped and counted.
+func requeue(batcher *mb.MB[anymetry.EnvelopedEvent], msgs []anymetry.EnvelopedEvent) {
+	var (
+		dropped int
+		lastErr error
+	)
+	for _, msg := range msgs {
+		if err := batcher.TryAdd(msg); err != nil {
+			dropped++
+			lastErr = err
+		}
+	}
+	if dropped > 0 {
+		clientMetricsLog.Warnw("telemetry events dropped on requeue", "events", dropped, "error", lastErr)
+	}
 }
 
 // send queues an event with the envelope captured when it entered the pipeline.
