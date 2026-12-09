@@ -212,3 +212,18 @@ func TestGlobalP2PPackaged(t *testing.T) {
 		assert.False(t, c.GlobalP2PPackaged())
 	})
 }
+
+func TestPackagedGlobalP2PRelays(t *testing.T) {
+	// given: the network packaged with the app, read the way a start reads it
+	t.Setenv("ANY_SYNC_NETWORK", "")
+	c := New()
+	require.NoError(t, c.initFromFileAndEnv(t.TempDir()))
+	want := len(c.GlobalP2PConfig().PkarrRelayURLs)
+	require.Positive(t, want)
+
+	// when
+	got := PackagedGlobalP2PRelays()
+
+	// then: one per relay of the packaged list
+	assert.Equal(t, want, got)
+}

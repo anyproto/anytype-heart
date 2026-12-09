@@ -417,6 +417,21 @@ func (c *Config) GlobalP2PPackaged() bool {
 	return c.globalP2PPackaged
 }
 
+// PackagedGlobalP2PRelays is the number of account-record relays in the
+// network packaged with the app. The P2P statistics count each of them on
+// its own, so the number follows the packaged file.
+func PackagedGlobalP2PRelays() int {
+	var block struct {
+		P2P struct {
+			Global GlobalP2P `yaml:"global"`
+		} `yaml:"p2p"`
+	}
+	if err := yaml.Unmarshal(nodesConfYmlBytes, &block); err != nil {
+		return 0
+	}
+	return len(block.P2P.Global.PkarrRelayURLs)
+}
+
 // GlobalP2POptedOut reports whether this device opted out of global P2P.
 func (c *Config) GlobalP2POptedOut() bool {
 	c.mu.RLock()
