@@ -3,6 +3,7 @@ package spacecore
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -138,24 +139,46 @@ func TestLANProofAndConnectionAreReported(t *testing.T) {
 		// then
 		assert.Equal(t, want, rec.got())
 	})
-	t.Run("a new connection of the device is a new one, and the old one's close names the old", func(t *testing.T) {
-		// given
-		_, rec, pooled, tech := lanStatsService(t)
-		first := newPooledConn("dev", lanAddr)
-		pooled.put(first)
-		pooled.publish("dev", []string{tech}, true)
-		want := []string{"proof:dev:true", "conn:dev:1:true", "conn:dev:2:true", "conn:dev:1:false"}
+	for _, closesFirst := range []string{"the older", "the newer"} {
+		t.Run("two proved connections of the device: the LAN is gone with the last, when "+closesFirst+" closes first", func(t *testing.T) {
+			// given: an outbound and an inbound connection of one device are
+			// both pooled, and an exchange proved the account on each
+			s, rec, pooled, tech := lanStatsService(t)
+			older, newer := newPooledConn("dev", lanAddr), newPooledConn("dev", lanAddr)
+			pooled.put(older)
+			pooled.publish("dev", []string{tech}, true)
+			pooled.put(newer)
+			pooled.publish("dev", []string{tech}, true)
+			first, last := older, newer
+			if closesFirst == "the newer" {
+				first, last = newer, older
+			}
+			tracked := func(p peer.Peer) bool {
+				s.accountPeers.mu.Lock()
+				defer s.accountPeers.mu.Unlock()
+				_, ok := s.accountPeers.lanConns["dev"][p]
+				return ok
+			}
+			goneReported := func() bool {
+				return slices.Contains(rec.got(), "conn:dev:2:false") || slices.Contains(rec.got(), "conn:dev:1:false")
+			}
+			want := []string{"proof:dev:true", "conn:dev:1:true", "conn:dev:2:true", "conn:dev:2:false"}
 
-		// when: the device reconnects, is exchanged with, and the old
-		// connection closes after that
-		pooled.put(newPooledConn("dev", lanAddr))
-		pooled.publish("dev", []string{tech}, true)
-		require.NoError(t, first.Close())
-		rec.await(t, "conn:dev:1:false")
+			// when: one closes
+			require.NoError(t, first.Close())
+			require.Eventually(t, func() bool { return !tracked(first) }, 10*time.Second, time.Millisecond)
 
-		// then
-		assert.Equal(t, want, rec.got())
-	})
+			// then: the other one is still the LAN of the device
+			assert.Never(t, goneReported, 100*time.Millisecond, 5*time.Millisecond, "the LAN was reported gone while a proved connection is open")
+
+			// when: the other one closes too
+			require.NoError(t, last.Close())
+			rec.await(t, "conn:dev:2:false")
+
+			// then: gone, under the generation the recorder heard last
+			assert.Equal(t, want, rec.got())
+		})
+	}
 	t.Run("a peer that proved nothing is not reported", func(t *testing.T) {
 		// given: a LAN peer of another account, and one whose exchange is
 		// the plaintext one
@@ -307,7 +330,7 @@ func TestLANStatisticsCostNothingWhileNobodyCounts(t *testing.T) {
 			assert.Nil(t, held)
 			s.accountPeers.mu.Lock()
 			defer s.accountPeers.mu.Unlock()
-			assert.Empty(t, s.accountPeers.lanConn)
+			assert.Empty(t, s.accountPeers.lanConns)
 		})
 	}
 }

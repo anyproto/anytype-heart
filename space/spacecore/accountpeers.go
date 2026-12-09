@@ -86,10 +86,14 @@ type accountPeers struct {
 	// is published for a device includes that list, read outside devicesMu:
 	// it is published only if no refresh ran since it was read.
 	pendingGen atomic.Uint64
-	// lanConn is the LAN connection of each peer that proved the account, as
-	// it was last reported to the recorder, and lanConnGen numbers them
-	// (under mu): the recorder hears when that very connection closes
-	lanConn    map[string]peer.Peer
+	// lanConns are the open LAN connections of each peer that proved the
+	// account, as they were reported to the recorder: an outbound and an
+	// inbound one can both be pooled. lanGen is the generation the recorder
+	// last heard as live for the peer, and lanConnGen numbers them (all
+	// under mu). The LAN of a peer is gone when the last of its connections
+	// closes, not when any one does.
+	lanConns   map[string]map[peer.Peer]struct{}
+	lanGen     map[string]uint64
 	lanConnGen uint64
 }
 
@@ -102,7 +106,8 @@ func newAccountPeers() *accountPeers {
 		deviceConn:   map[string]peer.Peer{},
 		deviceAsked:  map[string][]string{},
 		deviceProbes: map[string]*deviceProbeState{},
-		lanConn:      map[string]peer.Peer{},
+		lanConns:     map[string]map[peer.Peer]struct{}{},
+		lanGen:       map[string]uint64{},
 	}
 }
 
@@ -267,21 +272,27 @@ func exchangeConnOf(held *exchangeConn) peer.Peer {
 }
 
 // trackProvedLANConn tells the recorder which LAN connection an own device
-// is on, and later that this very connection closed: the handover to iroh is
-// timed from there. p is the connection the outbound exchange that just
+// is on, and later that its LAN is gone: the last of its proved LAN
+// connections closed. The handover to iroh is timed from there. p is the connection the outbound exchange that just
 // ended ran on. An inbound exchange brings none, and changes nothing.
 func (s *service) trackProvedLANConn(peerId string, p peer.Peer) {
 	if !p2pobs.Recording(s.rec) {
 		return
 	}
 	s.accountPeers.mu.Lock()
-	if p == nil || p.IsClosed() || accountp2p.IsIroh(p) || s.accountPeers.lanConn[peerId] == p {
+	conns := s.accountPeers.lanConns[peerId]
+	if _, tracked := conns[p]; p == nil || tracked || p.IsClosed() || accountp2p.IsIroh(p) {
 		s.accountPeers.mu.Unlock()
 		return
 	}
-	s.accountPeers.lanConn[peerId] = p
+	if conns == nil {
+		conns = map[peer.Peer]struct{}{}
+		s.accountPeers.lanConns[peerId] = conns
+	}
+	conns[p] = struct{}{}
 	s.accountPeers.lanConnGen++
 	gen := s.accountPeers.lanConnGen
+	s.accountPeers.lanGen[peerId] = gen
 	s.accountPeers.mu.Unlock()
 	s.recorder().LANConn(peerId, gen, true)
 	done := s.componentDone()
@@ -292,11 +303,20 @@ func (s *service) trackProvedLANConn(peerId string, p peer.Peer) {
 			return
 		}
 		s.accountPeers.mu.Lock()
-		if s.accountPeers.lanConn[peerId] == p {
-			delete(s.accountPeers.lanConn, peerId)
+		conns := s.accountPeers.lanConns[peerId]
+		delete(conns, p)
+		gone := len(conns) == 0
+		last := s.accountPeers.lanGen[peerId]
+		if gone {
+			delete(s.accountPeers.lanConns, peerId)
+			delete(s.accountPeers.lanGen, peerId)
 		}
 		s.accountPeers.mu.Unlock()
-		s.recorder().LANConn(peerId, gen, false)
+		if gone {
+			// the generation the recorder heard last: the LAN of the peer
+			// is gone with this close
+			s.recorder().LANConn(peerId, last, false)
+		}
 	}()
 }
 
