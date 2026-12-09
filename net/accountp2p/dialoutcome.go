@@ -43,7 +43,17 @@ func classifyDialFailure(ctx context.Context, err error) p2pobs.DialOutcome {
 		return p2pobs.DialFailedZeroRTT
 	case isDialTimeout(err):
 		return p2pobs.DialFailedTimeout
-	case dialWasAnswered(err), isRemoteRefusal(err):
+	case isRemoteRefusal(err):
+		return p2pobs.DialFailedRefused
+	case isRemoteClose(err):
+		// The device closed the connection for another reason: it was
+		// shutting down, or the handshake failed on its side. No outcome
+		// names those. They are answers all the same: dialWasAnswered gives
+		// them the refusal window.
+		return p2pobs.DialFailedOther
+	case dialWasAnswered(err):
+		// a close right after the handshake (errRefusedAfterHandshake), or
+		// an answer that was no close
 		return p2pobs.DialFailedRefused
 	}
 	return p2pobs.DialFailedOther
@@ -60,12 +70,18 @@ const (
 // isRemoteRefusal reports whether the remote device closed the connection
 // to refuse it. go-iroh's error for the close is internal and unwraps to
 // net.ErrClosed; iroh.AsApplicationError reads its side, code and reason.
-// dialWasAnswered counts every close of the remote side as an answer, this
-// one included. TestRemoteRefusalIsToldByItsCode reproduces the refusal
-// between two real endpoints.
+// TestRemoteRefusalIsToldByItsCode reproduces the refusal between two real
+// endpoints.
 func isRemoteRefusal(err error) bool {
 	appErr, ok := goiroh.AsApplicationError(err)
 	return ok && appErr.Remote && appErr.Code == refusedCloseCode && appErr.Reason == refusedCloseReason
+}
+
+// isRemoteClose reports whether the remote device closed the connection
+// with an application error, whatever its code and reason.
+func isRemoteClose(err error) bool {
+	appErr, ok := goiroh.AsApplicationError(err)
+	return ok && appErr.Remote
 }
 
 // isDialTimeout reports whether the dial ran out of time: its own deadline,

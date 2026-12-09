@@ -2,7 +2,9 @@ package accountp2p
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
@@ -13,9 +15,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/dnsserver"
+	goiroh "github.com/tmc/go-iroh/iroh"
+	"github.com/tmc/go-iroh/netaddr"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/net/accountp2p/internal/account"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 func TestFailedLookupKeepsTheLastCountOfDevices(t *testing.T) {
@@ -86,4 +91,68 @@ func TestStopEndsTheSessionBeforeItCancelsTheDial(t *testing.T) {
 	// cancelled after that
 	assert.True(t, endedFirst, "the dial was cancelled before the session ended")
 	assert.Equal(t, []string{"session-ended:stopped", "dial:canceled:timed=false"}, only(rec.got(), "session-ended", "dial:"))
+}
+
+// remoteAppClose returns what a go-iroh connection reports once the other
+// side closed it with code and reason, between two loopback endpoints
+// without a relay, as the dial path wraps it.
+func remoteAppClose(t *testing.T, code uint64, reason string) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	const alpn = "anytype-heart-test/remote-close"
+	loopback := netip.MustParseAddrPort("127.0.0.1:0")
+	server, err := goiroh.Bind(ctx, goiroh.WithALPNs(alpn), goiroh.WithBindAddr(loopback))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+	client, err := goiroh.Bind(ctx, goiroh.WithBindAddr(loopback))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Shutdown(context.Background()) })
+	go func() {
+		if accepted, acceptErr := server.Accept(ctx); acceptErr == nil {
+			_ = accepted.CloseWithError(code, reason)
+		}
+	}()
+	conn, err := client.Connect(ctx, netaddr.NewEndpointAddr(server.ID()).WithIP(server.LocalAddr()), alpn)
+	if err == nil {
+		// the close may also come before the connect returns: then the
+		// connect ends with it
+		select {
+		case <-conn.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("the other side did not close the connection")
+		}
+		_, err = conn.OpenStreamSync(ctx)
+	}
+	require.Error(t, err)
+	closed, ok := goiroh.AsApplicationError(err)
+	require.True(t, ok, "not an application close: %v (%s)", err, errorChain(err))
+	require.True(t, closed.Remote)
+	return fmt.Errorf("iroh dial: %w", err)
+}
+
+func TestOnlyARefusalOfTheDeviceIsFailedRefused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code   uint64
+		reason string
+		want   p2pobs.DialOutcome
+	}{
+		"a refusal":                             {2, "refused", p2pobs.DialFailedRefused},
+		"a handshake that failed on the device": {3, "inbound handshake failed", p2pobs.DialFailedOther},
+		"a device that is closing":              {0, "closing", p2pobs.DialFailedOther},
+		"a device without a usable endpoint id": {2, "unusable endpoint id", p2pobs.DialFailedOther},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// given: the device closed the dialed connection
+			err := remoteAppClose(t, tc.code, tc.reason)
+
+			// when
+			got := classifyDialFailure(context.Background(), err)
+
+			// then: only a refusal is failed_refused, and every close of the
+			// device still gets the refusal window
+			assert.Equal(t, tc.want.String(), got.String(), "%v", err)
+			assert.True(t, dialWasAnswered(err))
+		})
+	}
 }
