@@ -256,7 +256,7 @@ Settled after the first review of this note.
    - bytes the diff RPCs sent and received;
    - trees synced after the diff.
 
-   The counters are a debug-stat provider (`net.accountp2p.headsync`) and a summary log line at most every 10 minutes. No telemetry events.
+   The counters are a debug-stat provider (`net.accountp2p.headsync`) and a summary log line at most every 10 minutes. Those two stay per Space and device, on the device. The fleet-wide answer comes from the P2P statistics event (`net/p2pstats`, group F of `docs/P2PQualityTelemetry.md`): for every round this device runs against an own device it sends whether the round found the Spaces equal, different or failed, and the bytes of the answered requests, as daily aggregates with no Space or device named. A device is picked only while no node is served, so every such round is one without a node, and the share of equal rounds is the number the dedup decision needs.
 
 8. **A reopened endpoint cannot be dialed by the siblings that knew the old one** (section 3): accepted for PR A, fixed upstream.
 9. **The account Object is never created for an existing account, in PR A** (2.10), with the creation marker and publish-after-ready.
