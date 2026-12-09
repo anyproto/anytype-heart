@@ -116,4 +116,41 @@ func TestMetricsIdentity(t *testing.T) {
 		fx.release <- errInit // the start unwinds
 		require.ErrorIs(t, <-selected, errInit)
 	})
+
+	t.Run("a start superseded while a stop cancels the newer one does not republish the identity", func(t *testing.T) {
+		// given: start A in flight, its app booted and about to publish its
+		// identity
+		keepMetricsIdentity(t)
+		metrics.Service.ClearIdentity()
+		s := New()
+		a, _ := startedApp(t)
+		ctxA, cancelA := context.WithCancel(context.Background())
+		var stopped bool
+		s.starting = &startRun{ctx: ctxA, cancel: func() {
+			// start B has taken A's place and cancels A now. If startMu is
+			// free at this boundary, a stop and A's publish can run in
+			// between: run them here.
+			if s.startMu.TryLock() {
+				s.startMu.Unlock()
+				stopped = s.cancelStart()
+				s.publishMetricsIdentity(ctxA, a)
+			}
+			cancelA()
+		}}
+		want := []string{"", ""}
+
+		// when: start B supersedes A, a stop cancels B, A tries to publish
+		_, endB := s.beginStart(context.Background())
+		if !stopped {
+			stopped = s.cancelStart()
+			s.publishMetricsIdentity(ctxA, a)
+		}
+
+		// then
+		require.True(t, stopped, "the stop cancelled start B")
+		assert.Equal(t, want, metricsIdentity())
+		s.lock.Lock()
+		endB()
+		s.lock.Unlock()
+	})
 }

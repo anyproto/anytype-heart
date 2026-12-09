@@ -67,11 +67,15 @@ func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
 	s.startMu.Lock()
 	prev := s.starting
 	s.starting = run
-	s.startMu.Unlock()
 	if prev != nil {
+		// cancelled under startMu, together with losing its place: a stop
+		// that then cancels this start finds the previous one cancelled
+		// already, so that one can't publish its telemetry identity after
+		// the stop cleared it (publishMetricsIdentity checks under startMu)
 		log.Info("cancelling the account start in flight: superseded by a newer start")
 		prev.cancel()
 	}
+	s.startMu.Unlock()
 	end := func() {
 		s.startMu.Lock()
 		if s.starting == run {
