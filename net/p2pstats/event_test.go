@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fastjson"
 
+	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
@@ -67,27 +69,63 @@ func maximalWindow(t *testing.T) Window {
 }
 
 func TestEveryPropertyIsInTheSchema(t *testing.T) {
-	// given: the event that carries everything
-	w := maximalWindow(t)
-	allowed := schema()
+	// The packaged list grows: with every number of relays it may have, the
+	// event that carries everything has exactly the keys of the schema.
+	for _, relays := range []int{0, 1, config.PackagedGlobalP2PRelays(), 5, maxPackagedRelays} {
+		t.Run(fmt.Sprintf("%d relays in the packaged list", relays), func(t *testing.T) {
+			// given: the event that carries everything
+			w := maximalWindow(t)
+			allowed := schema(relays)
+
+			// when
+			props := wire(t, newEvent(&w, day1.Add(72*time.Hour), relays))
+
+			// then: exactly the keys the schema lists, each of its type
+			got := make([]string, 0, len(props))
+			for key := range props {
+				got = append(got, key)
+			}
+			want := make([]string, 0, len(allowed))
+			for key := range allowed {
+				want = append(want, key)
+			}
+			sort.Strings(got)
+			sort.Strings(want)
+			assert.Equal(t, want, got)
+			for key, value := range props {
+				assertAllowed(t, allowed, key, value)
+			}
+		})
+	}
+}
+
+func TestARelayAddedToThePackagedListAddsItsKeys(t *testing.T) {
+	// given
+	today := config.PackagedGlobalP2PRelays()
+	require.Positive(t, today, "the packaged network names no account-record relay")
+	require.LessOrEqual(t, today, maxPackagedRelays, "the stored document has no room for the packaged list")
+	now, grown := schema(today), schema(today+1)
+	perRelay := int(p2pobs.NumRelayGetResults) + len(histSuffixes) + int(p2pobs.NumRelayPutResults)
+	wantNew := []string{}
+	for key := range schema(1) {
+		if strings.HasPrefix(key, "relay_0_") {
+			wantNew = append(wantNew, strings.Replace(key, "relay_0_", fmt.Sprintf("relay_%d_", today), 1))
+		}
+	}
 
 	// when
-	props := wire(t, newEvent(&w, day1.Add(72*time.Hour)))
+	added := []string{}
+	for key := range grown {
+		if _, known := now[key]; !known {
+			added = append(added, key)
+		}
+	}
 
-	// then: the event has exactly the keys the schema lists, each of its type
-	got := make([]string, 0, len(props))
-	for key := range props {
-		got = append(got, key)
-	}
-	want := make([]string, 0, len(allowed))
-	for key := range allowed {
-		want = append(want, key)
-	}
-	sort.Strings(got)
-	sort.Strings(want)
-	assert.Equal(t, want, got)
-	for key, value := range props {
-		assertAllowed(t, allowed, key, value)
+	// then: the keys of one more relay, and nothing else
+	assert.Len(t, added, perRelay)
+	assert.ElementsMatch(t, wantNew, added)
+	for key := range now {
+		assert.Contains(t, grown, key)
 	}
 }
 
@@ -124,23 +162,26 @@ func assertAllowed(t *testing.T, allowed map[string]propSpec, key string, value 
 	}
 }
 
-// TestMaximalEventSize measures the event that carries every property. The
-// numbers are the ones to weigh against the backend's limits; the bounds
-// here only catch a property family that grew without anybody looking.
+// TestMaximalEventSize measures the event that carries every property, with
+// the relays the packaged network has today. The numbers are the ones to
+// weigh against the backend's limits; the bounds here only catch a property
+// family that grew without anybody looking. A relay added to the packaged
+// list adds 16 properties and about 500 bytes.
 func TestMaximalEventSize(t *testing.T) {
 	// given
 	w := maximalWindow(t)
+	relays := config.PackagedGlobalP2PRelays()
 
 	// when
-	ev := newEvent(&w, day1.Add(72*time.Hour))
+	ev := newEvent(&w, day1.Add(72*time.Hour), relays)
 	arena := &fastjson.Arena{}
 	size := len((*fastjson.Value)(ev.MarshalFastJson(arena)).MarshalTo(nil))
-	t.Logf("maximal event: %d properties, %d bytes", len(ev.props), size)
+	t.Logf("maximal event with %d packaged relays: %d properties, %d bytes", relays, len(ev.props), size)
 
 	// then
-	assert.Equal(t, len(schema()), len(ev.props))
-	assert.LessOrEqual(t, len(ev.props), 400)
-	assert.LessOrEqual(t, size, 16*1024)
+	assert.Equal(t, len(schema(relays)), len(ev.props))
+	assert.LessOrEqual(t, len(ev.props), 211+16*relays)
+	assert.LessOrEqual(t, size, 7500+600*relays)
 }
 
 func TestTypicalEventOmitsWhatDidNotHappen(t *testing.T) {
@@ -305,7 +346,7 @@ func TestNoIdentifierLeavesTheCollector(t *testing.T) {
 	// then
 	_, err := decodeWindow(stored)
 	require.NoError(t, err, "what is stored is not the typed document")
-	allowed := schema()
+	allowed := schema(testRelays)
 	for key, value := range wire(t, ev) {
 		assertAllowed(t, allowed, key, value)
 	}
@@ -386,4 +427,31 @@ func TestCollectedVersionIsBounded(t *testing.T) {
 			assert.Regexp(t, versionPattern, got)
 		})
 	}
+}
+
+func TestRelaysOnTheWire(t *testing.T) {
+	// given: a packaged list of two relays
+	fx := newFixture(t)
+	fx.RelayGet(0, p2pobs.RelayGetOK, time.Second)
+	fx.RelayPut(1, p2pobs.RelayPutStale)
+	fx.RelayGet(2, p2pobs.RelayGetTimeout, 0)
+	fx.RelayGet(p2pobs.RelayCustom, p2pobs.RelayGetTimeout, 0)
+	want := map[string]string{
+		"relay_0_get_ok": "1", "relay_0_get_ms_n": "1", "relay_0_get_ms_le1000": "1",
+		"relay_1_put_stale":        "1",
+		"relay_custom_get_timeout": "2",
+	}
+
+	// when
+	fx.clock.advance(24 * time.Hour)
+	fx.check(true)
+
+	// then: each relay of the list under its index, the rest as custom
+	got := map[string]string{}
+	for key, value := range wire(t, fx.sender.events()[0]) {
+		if strings.HasPrefix(key, "relay_") {
+			got[key] = value.String()
+		}
+	}
+	assert.Equal(t, want, got)
 }

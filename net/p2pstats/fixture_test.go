@@ -15,6 +15,9 @@ import (
 // day1 is a moment in the middle of a UTC day.
 var day1 = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
+// testRelays is the number of relays in the packaged list of the fixture.
+const testRelays = 2
+
 const testVersion = "desktop:0.50.0/middle:v0.45.0/any-sync:v0.13.11"
 
 type fakeClock struct {
@@ -188,7 +191,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 		store:  &memStore{},
 	}
 	fx.Service = &Service{
-		Collector: newCollector(fx.clock.Now, fx.timers.afterFunc, false),
+		Collector: newCollector(fx.clock.Now, fx.timers.afterFunc, false, testRelays),
 		sender:    fx.sender,
 		store:     fx.store,
 		kickCh:    make(chan struct{}, 1),

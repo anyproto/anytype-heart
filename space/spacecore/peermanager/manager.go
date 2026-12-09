@@ -374,14 +374,12 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 		// broadcasts follow the round, they do not advance it
 		n.advanceDeviceRoundLocked(n.now())
 	}
-	// read where the device is picked: whether this device had its node then
-	nodeServed := n.nodeServedLocked()
 	if device := n.deviceOfRoundLocked(n.now()); device != nil {
 		n.deviceServed = true
 		if counted && n.p != nil {
 			// behind a wrapper that counts its head-sync requests and bounds
 			// its unary calls (devices.go)
-			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats, callTimeout: n.p.deviceCallTimeout, rec: n.p.rec, nodeServed: nodeServed}
+			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats, callTimeout: n.p.deviceCallTimeout, rec: n.p.rec}
 		}
 		peers = append(peers, device)
 	}

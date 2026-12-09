@@ -202,9 +202,8 @@ type countedPeer struct {
 	callTimeout time.Duration
 
 	// rec gets the result of each round (net/p2pstats); nil when nobody
-	// counts. nodeServed: this device had a node when the device was picked.
-	rec        p2pobs.Recorder
-	nodeServed bool
+	// counts
+	rec p2pobs.Recorder
 	// The round in progress (under mu). acquired: a sub-connection was asked
 	// for on this wrapper before. compared: the diff of the round completed
 	// and its result was handed on (ObserveTreesSynced); trees: with how many
@@ -218,7 +217,7 @@ type countedPeer struct {
 // reportRound tells the recorder how a round ended.
 func (c *countedPeer) reportRound(result p2pobs.HeadSyncResult, bytes int64) {
 	if c.rec != nil {
-		c.rec.HeadSyncRound(result, c.nodeServed, bytes)
+		c.rec.HeadSyncRound(result, bytes)
 	}
 }
 

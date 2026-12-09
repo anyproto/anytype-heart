@@ -286,7 +286,7 @@ func TestAccountP2PNodeFirst(t *testing.T) {
 		reads := withNodeUp.FileResults()
 		require.Positive(t, reads["node"], "block reads: %v", reads)
 		require.Zero(t, reads["device_not_backed_up"]+reads["device_after_node_unreachable_backed_up"]+reads["device_after_node_unreachable_unknown"], "block reads: %v", reads)
-		require.Equal(t, [2][p2pobs.NumHeadSyncResults]uint32{}, withNodeUp.HeadSync, "no head-sync round with a device while the node is up")
+		require.Equal(t, [p2pobs.NumHeadSyncResults]uint32{}, withNodeUp.HeadSync, "no head-sync round with a device while the node is up")
 		clock := d.controlStatsClock()
 		var gained [p2pobs.NumCoverage]time.Duration
 		require.Eventually(t, func() bool {
@@ -311,9 +311,8 @@ func TestAccountP2PNodeFirst(t *testing.T) {
 		withoutNodeUp := d.stats()
 		reads = withoutNodeUp.FileResults()
 		require.Positive(t, reads["device_not_backed_up"], "block reads: %v", reads)
-		rounds := withoutNodeUp.HeadSync[0]
-		require.Positive(t, rounds[p2pobs.HeadSyncEqual]+rounds[p2pobs.HeadSyncDiffer], "head-sync rounds with the device: %v", withoutNodeUp.HeadSync)
-		require.Equal(t, [p2pobs.NumHeadSyncResults]uint32{}, withoutNodeUp.HeadSync[1], "a device is picked only while no node is served")
+		rounds := withoutNodeUp.HeadSync
+		require.Positive(t, rounds[p2pobs.HeadSyncEqual]+rounds[p2pobs.HeadSyncDiffer], "head-sync rounds with the device: %v", rounds)
 		require.Eventually(t, func() bool {
 			gained = d.coverageOver(clock, span)
 			return gained[p2pobs.CoverageDevice] > 0 && gained[p2pobs.CoverageDevice]%span == 0 && gained[p2pobs.CoverageNode] == 0

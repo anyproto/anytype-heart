@@ -109,10 +109,12 @@ type Service struct {
 // the process. The acceptance tests replace it (integration.go).
 var newSender = func() sender { return metrics.Service }
 
-// New returns the collector component.
-func New() *Service {
+// New returns the collector component. packagedRelays is the number of
+// account-record relays in the network packaged with the app: each is
+// counted on its own.
+func New(packagedRelays int) *Service {
 	s := &Service{
-		Collector: newCollector(time.Now, afterFunc, runtime.GOOS == "android" || runtime.GOOS == "ios"),
+		Collector: newCollector(time.Now, afterFunc, runtime.GOOS == "android" || runtime.GOOS == "ios", packagedRelays),
 		sender:    newSender(),
 		kickCh:    make(chan struct{}, 1),
 	}
@@ -204,30 +206,6 @@ func (s *Service) Close(context.Context) error {
 	return nil
 }
 
-// Counters returns a copy of the open window's counters, brought up to now:
-// exact, before anything is rounded for the wire. For the debug surface and
-// the acceptance tests.
-func (s *Service) Counters() Counters {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active.Load() {
-		s.advanceLocked(s.now())
-	}
-	return s.win.Counters
-}
-
-// UseClock replaces the collector's clock, for an acceptance test that wants
-// exact durations: from here on time passes only when that clock says so.
-func (s *Service) UseClock(now func() time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active.Load() {
-		s.advanceLocked(s.now())
-	}
-	s.now = now
-	s.last = now()
-}
-
 func (s *Service) requestWrite() {
 	select {
 	case s.kickCh <- struct{}{}:
@@ -283,7 +261,7 @@ func (s *Service) check(rotate bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
 	defer cancel()
 	if closed != nil {
-		s.sender.Send(newEvent(closed, now))
+		s.sender.Send(newEvent(closed, now, s.relays))
 		// sent, then deleted: the checkpoint below puts the new window in
 		// its place
 		if err := s.store.Delete(ctx); err != nil {

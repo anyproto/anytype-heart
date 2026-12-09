@@ -4,6 +4,7 @@ package p2pstats
 
 import (
 	"sync"
+	"time"
 
 	"github.com/anyproto/anytype-heart/metrics/anymetry"
 )
@@ -30,4 +31,28 @@ func (s *integrationSender) Send(ev anymetry.Event) {
 func CollectForIntegration() {
 	keep := &integrationSender{}
 	newSender = func() sender { return keep }
+}
+
+// Counters returns a copy of the open window's counters, brought up to now:
+// exact, before anything is rounded for the wire. For the debug surface and
+// the acceptance tests.
+func (s *Service) Counters() Counters {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active.Load() {
+		s.advanceLocked(s.now())
+	}
+	return s.win.Counters
+}
+
+// UseClock replaces the collector's clock, for an acceptance test that wants
+// exact durations: from here on time passes only when that clock says so.
+func (s *Service) UseClock(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active.Load() {
+		s.advanceLocked(s.now())
+	}
+	s.now = now
+	s.last = now()
 }

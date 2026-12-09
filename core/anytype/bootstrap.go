@@ -259,7 +259,7 @@ func Bootstrap(a *app.App, components ...app.Component) {
 		// the P2P statistics: after the store it keeps its window in, before
 		// every component that reports to it, and always, whether or not the
 		// network offers global P2P
-		Register(p2pstats.New()).
+		Register(p2pstats.New(config.PackagedGlobalP2PRelays())).
 		Register(ftsearch.TantivyNew()).
 		Register(objectstore.New()).
 		Register(backlinks.New()).

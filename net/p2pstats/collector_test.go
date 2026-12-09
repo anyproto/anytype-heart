@@ -222,13 +222,21 @@ func TestSessionThatDidNotConnectSaysWhereItStopped(t *testing.T) {
 			fx.Planned(p2pobs.Plan{Dialable: 1, Considered: 1})
 			fx.DialStarted()
 		}, false, "none_pending"},
-		{"the device is in backoff", func(fx *fixture) {
-			failed(p2pobs.DialFailedTimeout)(fx)
-			fx.Planned(p2pobs.Plan{Dialable: 1, Considered: 1, Backoff: 1})
-		}, false, "none_pending"},
-		{"the dial budget is used up", func(fx *fixture) {
+		{"the dial budget is used up before anything failed", func(fx *fixture) {
 			fx.EndpointOpened()
 			fx.Planned(p2pobs.Plan{Dialable: 1, RateLimited: true})
+		}, false, "none_pending"},
+		{"a dial failed and the device is in backoff: it says how the dial failed", func(fx *fixture) {
+			failed(p2pobs.DialFailedTimeout)(fx)
+			fx.Planned(p2pobs.Plan{Dialable: 1, Considered: 1, Backoff: 1})
+		}, false, "none_dial_failed_timeout"},
+		{"a dial failed and the dial budget is used up: it says how the dial failed", func(fx *fixture) {
+			failed(p2pobs.DialFailedRefused)(fx)
+			fx.Planned(p2pobs.Plan{Dialable: 1, RateLimited: true})
+		}, false, "none_dial_failed_refused"},
+		{"a dial failed and the next one is in flight", func(fx *fixture) {
+			failed(p2pobs.DialFailedRefused)(fx)
+			fx.DialStarted()
 		}, false, "none_pending"},
 		{"the endpoint never opened", func(fx *fixture) {}, false, "none_no_endpoint"},
 		{"the home relay is away", func(fx *fixture) {
@@ -722,4 +730,46 @@ func TestHistBucketBoundaries(t *testing.T) {
 			assert.Equal(t, uint64(1), got.Total())
 		})
 	}
+}
+
+func TestHeadSyncRoundsAreCounted(t *testing.T) {
+	// given
+	fx := newFixture(t)
+	want := [p2pobs.NumHeadSyncResults]uint32{p2pobs.HeadSyncEqual: 2, p2pobs.HeadSyncDiffer: 1, p2pobs.HeadSyncFailed: 1}
+
+	// when
+	fx.HeadSyncRound(p2pobs.HeadSyncEqual, 100)
+	fx.HeadSyncRound(p2pobs.HeadSyncEqual, 100)
+	fx.HeadSyncRound(p2pobs.HeadSyncDiffer, 1000)
+	fx.HeadSyncRound(p2pobs.HeadSyncFailed, 0)
+
+	// then
+	got := fx.counters()
+	assert.Equal(t, want, got.HeadSync)
+	assert.Equal(t, uint64(1200), got.HeadSyncBytes)
+}
+
+func TestEachPackagedRelayHasItsOwnSlot(t *testing.T) {
+	// given: a packaged list of two relays
+	fx := newFixture(t)
+	require.Equal(t, 2, fx.relays)
+	type slots struct{ First, Second, Third, Custom uint32 }
+	want := slots{First: 1, Second: 2, Third: 0, Custom: 3}
+
+	// when: both answer, and so do a relay past the end of the list, a
+	// relay of another network and one with an index that is none
+	fx.RelayGet(0, p2pobs.RelayGetOK, time.Second)
+	fx.RelayGet(1, p2pobs.RelayGetOK, time.Second)
+	fx.RelayGet(1, p2pobs.RelayGetOK, time.Second)
+	fx.RelayGet(2, p2pobs.RelayGetOK, time.Second)
+	fx.RelayGet(p2pobs.RelayCustom, p2pobs.RelayGetOK, time.Second)
+	fx.RelayGet(1<<30, p2pobs.RelayGetOK, time.Second)
+
+	// then: what is not in the list is counted together
+	c := fx.counters()
+	got := slots{
+		c.Relays[0].Get[p2pobs.RelayGetOK], c.Relays[1].Get[p2pobs.RelayGetOK],
+		c.Relays[2].Get[p2pobs.RelayGetOK], c.Relays[relayCustomSlot].Get[p2pobs.RelayGetOK],
+	}
+	assert.Equal(t, want, got)
 }

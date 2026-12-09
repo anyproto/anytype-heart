@@ -394,9 +394,10 @@ type Recorder interface {
 
 	// --- head sync with own devices
 
-	// HeadSyncRound is one round this device ran against an own device;
-	// nodeServed says whether a node was served when the device was picked.
-	HeadSyncRound(result HeadSyncResult, nodeServed bool, bytes int64)
+	// HeadSyncRound is one round this device ran against an own device. A
+	// device is picked only while no node is served, so every round is one
+	// without a node.
+	HeadSyncRound(result HeadSyncResult, bytes int64)
 
 	// --- the account record and its relays
 
@@ -442,7 +443,7 @@ func (Nop) SpaceRoute(string, uint64, Coverage)                      {}
 func (Nop) SpaceClosed(string, uint64)                               {}
 func (Nop) FileRead(FileResult, BackupClass, int)                    {}
 func (Nop) DeviceReadFailed(DeviceReadError)                         {}
-func (Nop) HeadSyncRound(HeadSyncResult, bool, int64)                {}
+func (Nop) HeadSyncRound(HeadSyncResult, int64)                      {}
 func (Nop) Lookup(LookupOutcome, CacheEvidence, time.Duration, bool) {}
 func (Nop) WithdrawalLookup()                                        {}
 func (Nop) RelayGet(int, RelayGetResult, time.Duration)              {}

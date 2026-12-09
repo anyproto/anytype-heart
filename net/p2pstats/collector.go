@@ -65,6 +65,9 @@ type Collector struct {
 	// active is set once, in Run, when analytics are allowed
 	active atomic.Bool
 	mobile bool
+	// relays is the number of relays in the packaged list: each has a slot
+	// of its own
+	relays int
 	now    func() time.Time
 	// afterFunc runs f after d and returns what cancels it
 	afterFunc func(d time.Duration, f func()) (stop func())
@@ -106,9 +109,10 @@ type Collector struct {
 	resuming bool
 }
 
-func newCollector(now func() time.Time, afterFunc func(time.Duration, func()) func(), mobile bool) *Collector {
+func newCollector(now func() time.Time, afterFunc func(time.Duration, func()) func(), mobile bool, packagedRelays int) *Collector {
 	return &Collector{
 		mobile:      mobile,
+		relays:      min(max(packagedRelays, 0), maxPackagedRelays),
 		now:         now,
 		afterFunc:   afterFunc,
 		devices:     map[string]uint64{},
@@ -317,7 +321,12 @@ func (c *Collector) freezeLocked(endedEarly bool) {
 // noneReason says where an eligible session that did not connect stopped.
 func noneReason(s *session, endedEarly bool) int {
 	switch {
-	case s.dialing || (s.planned && (s.lastPlan.Backoff > 0 || s.lastPlan.RateLimited)):
+	case s.dialing:
+		return sessNonePending
+	case s.planned && s.lastPlan.RateLimited && !s.hasFailure:
+		// the budget is used up and nothing failed yet. A session with a
+		// failed dial behind it says how that dial failed, also while the
+		// device is in backoff or the budget is used up
 		return sessNonePending
 	case !s.endpointOpened:
 		return sessNoneNoEndpoint
@@ -792,7 +801,7 @@ func (c *Collector) DeviceReadFailed(e p2pobs.DeviceReadError) {
 
 // --- head sync
 
-func (c *Collector) HeadSyncRound(result p2pobs.HeadSyncResult, nodeServed bool, bytes int64) {
+func (c *Collector) HeadSyncRound(result p2pobs.HeadSyncResult, bytes int64) {
 	if _, ok := c.begin(); !ok {
 		return
 	}
@@ -800,13 +809,9 @@ func (c *Collector) HeadSyncRound(result p2pobs.HeadSyncResult, nodeServed bool,
 	if result >= p2pobs.NumHeadSyncResults {
 		return
 	}
-	family := 0
-	if nodeServed {
-		family = 1
-	}
-	c.win.Counters.HeadSync[family][result]++
+	c.win.Counters.HeadSync[result]++
 	if bytes > 0 {
-		c.win.Counters.HeadSyncBytes[family] += uint64(bytes)
+		c.win.Counters.HeadSyncBytes += uint64(bytes)
 	}
 }
 
@@ -847,9 +852,10 @@ func (c *Collector) WithdrawalLookup() {
 	c.end()
 }
 
-// relaySlot maps a relay's index in the packaged list to its counters.
-func relaySlot(relay int) int {
-	if relay < 0 || relay >= maxPackagedRelays {
+// relaySlot maps a relay's index in the packaged list to its counters: one
+// slot per relay of that list, and one for every other relay.
+func (c *Collector) relaySlot(relay int) int {
+	if relay < 0 || relay >= c.relays {
 		return relayCustomSlot
 	}
 	return relay
@@ -863,7 +869,7 @@ func (c *Collector) RelayGet(relay int, result p2pobs.RelayGetResult, latency ti
 	if result >= p2pobs.NumRelayGetResults {
 		return
 	}
-	r := &c.win.Counters.Relays[relaySlot(relay)]
+	r := &c.win.Counters.Relays[c.relaySlot(relay)]
 	r.Get[result]++
 	if result == p2pobs.RelayGetOK || result == p2pobs.RelayGetNotFound {
 		// the latency of an answer; a timeout has none
@@ -876,7 +882,7 @@ func (c *Collector) RelayPut(relay int, result p2pobs.RelayPutResult) {
 		return
 	}
 	if result < p2pobs.NumRelayPutResults {
-		c.win.Counters.Relays[relaySlot(relay)].Put[result]++
+		c.win.Counters.Relays[c.relaySlot(relay)].Put[result]++
 	}
 	c.end()
 }

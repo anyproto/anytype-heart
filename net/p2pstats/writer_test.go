@@ -240,7 +240,7 @@ func feedEverything(r p2pobs.Recorder, n int) {
 		r.SpaceRoute("space-"+strconv.Itoa(i%4), gen, p2pobs.Coverage(i%int(p2pobs.NumCoverage)))
 		r.FileRead(p2pobs.FileResult(i%int(p2pobs.NumFileResults)), p2pobs.BackupClass(i%int(p2pobs.NumBackupClasses)), i)
 		r.DeviceReadFailed(p2pobs.DeviceReadError(i % int(p2pobs.NumDeviceReadErrors)))
-		r.HeadSyncRound(p2pobs.HeadSyncResult(i%int(p2pobs.NumHeadSyncResults)), i%2 == 0, int64(i))
+		r.HeadSyncRound(p2pobs.HeadSyncResult(i%int(p2pobs.NumHeadSyncResults)), int64(i))
 		r.Lookup(p2pobs.LookupOutcome(i%int(p2pobs.NumLookupOutcomes)), p2pobs.CacheEvidence(i%3), time.Duration(i)*time.Second, i%2 == 0)
 		r.WithdrawalLookup()
 		r.RelayGet(i%10-1, p2pobs.RelayGetResult(i%int(p2pobs.NumRelayGetResults)), time.Duration(i)*time.Second)

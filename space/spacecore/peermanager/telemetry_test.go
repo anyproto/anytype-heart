@@ -45,8 +45,8 @@ func (r *recordedStats) got() []string {
 	return append([]string{}, r.lines...)
 }
 
-func (r *recordedStats) HeadSyncRound(result p2pobs.HeadSyncResult, nodeServed bool, bytes int64) {
-	r.add("round:%s:node=%v:bytes=%d", result, nodeServed, bytes)
+func (r *recordedStats) HeadSyncRound(result p2pobs.HeadSyncResult, bytes int64) {
+	r.add("round:%s:bytes=%d", result, bytes)
 }
 
 func (r *recordedStats) SpaceRoute(spaceId string, manager uint64, route p2pobs.Coverage) {
@@ -91,14 +91,14 @@ func TestHeadSyncRoundResult(t *testing.T) {
 		trees     int
 		want      string
 	}{
-		{name: "the hashes are equal", requests: 1, completed: true, want: fmt.Sprintf("round:equal:node=false:bytes=%d", answered)},
-		{name: "trees differ", requests: 3, completed: true, trees: 5, want: fmt.Sprintf("round:differ:node=false:bytes=%d", 3*answered)},
-		{name: "only the ACL or the key-value store differs: no tree, and no equality", requests: 3, completed: true, want: fmt.Sprintf("round:differ:node=false:bytes=%d", 3*answered)},
+		{name: "the hashes are equal", requests: 1, completed: true, want: fmt.Sprintf("round:equal:bytes=%d", answered)},
+		{name: "trees differ", requests: 3, completed: true, trees: 5, want: fmt.Sprintf("round:differ:bytes=%d", 3*answered)},
+		{name: "only the ACL or the key-value store differs: no tree, and no equality", requests: 3, completed: true, want: fmt.Sprintf("round:differ:bytes=%d", 3*answered)},
 		{
 			name: "one request was answered and the diff did not complete: an answer in a diff type that is not read, or a deadline", requests: 1,
-			want: fmt.Sprintf("round:failed:node=false:bytes=%d", answered),
+			want: fmt.Sprintf("round:failed:bytes=%d", answered),
 		},
-		{name: "a request failed", fail: errors.New("closed"), requests: 1, want: "round:failed:node=false:bytes=0"},
+		{name: "a request failed", fail: errors.New("closed"), requests: 1, want: "round:failed:bytes=0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
@@ -118,7 +118,7 @@ func TestHeadSyncRoundResult(t *testing.T) {
 		// given
 		rec := &recordedStats{}
 		counted := &countedPeer{Peer: failingAcquire{newTestPeer("device")}, spaceId: deviceSpace, stats: accountp2p.NewHeadSyncStats(), rec: rec}
-		want := []string{"round:failed:node=false:bytes=0"}
+		want := []string{"round:failed:bytes=0"}
 
 		// when: head sync asks for its sub-connection, and something else
 		// asks for one after it
@@ -134,7 +134,7 @@ func TestHeadSyncRoundResult(t *testing.T) {
 		rec := &recordedStats{}
 		device := &connPeer{testPeer: newTestPeer("device"), conn: headSyncConn{}}
 		counted := &countedPeer{Peer: device, spaceId: deviceSpace, stats: accountp2p.NewHeadSyncStats(), rec: rec}
-		want := []string{fmt.Sprintf("round:equal:node=false:bytes=%d", answered)}
+		want := []string{fmt.Sprintf("round:equal:bytes=%d", answered)}
 
 		// when
 		round(counted, 1, true, 0)
@@ -149,8 +149,8 @@ func TestHeadSyncRoundResult(t *testing.T) {
 		device := &connPeer{testPeer: newTestPeer("device"), conn: headSyncConn{}}
 		counted := &countedPeer{Peer: device, spaceId: deviceSpace, stats: accountp2p.NewHeadSyncStats(), rec: rec}
 		want := []string{
-			fmt.Sprintf("round:differ:node=false:bytes=%d", answered),
-			fmt.Sprintf("round:failed:node=false:bytes=%d", answered),
+			fmt.Sprintf("round:differ:bytes=%d", answered),
+			fmt.Sprintf("round:failed:bytes=%d", answered),
 		}
 
 		// when: a round that completed, then one that did not
@@ -160,7 +160,7 @@ func TestHeadSyncRoundResult(t *testing.T) {
 		// then
 		assert.Equal(t, want, rec.got())
 	})
-	t.Run("the manager hands the device out with the recorder, and with whether a node was served", func(t *testing.T) {
+	t.Run("the manager hands the device out with the recorder", func(t *testing.T) {
 		// given
 		f := newDeviceFixture(t)
 		rec := &recordedStats{}
@@ -177,7 +177,6 @@ func TestHeadSyncRoundResult(t *testing.T) {
 		counted, ok := peers[0].(*countedPeer)
 		require.True(t, ok)
 		assert.Same(t, p2pobs.Recorder(rec), counted.rec)
-		assert.False(t, counted.nodeServed, "a device is picked only while no node is served")
 	})
 }
 

@@ -50,7 +50,6 @@ var (
 	// withdrawalNames are the age buckets of a withdrawal that is owed, in
 	// days
 	withdrawalNames = []string{"0", "1-2", "3+"}
-	headSyncFamily  = [2]string{"nonode", "node"}
 	stageNames      = [p2pobs.NumEndpointStages]string{"setup", "bind"}
 	deviceErrNames  = [p2pobs.NumDeviceReadErrors]string{"file_dev_not_found", "file_dev_timeout", "cid_mismatch_own_device", "file_dev_other"}
 )
@@ -92,7 +91,7 @@ func withdrawalBucket(w *Window, closedAt time.Time) (bucket string, owed bool) 
 
 // properties lists what a closed window sends. A counter that is zero is
 // left out; so is a state that was never observed.
-func properties(w *Window, closedAt time.Time) []prop {
+func properties(w *Window, closedAt time.Time, relays int) []prop {
 	c := &w.Counters
 	out := make([]prop, 0, 96)
 	count := func(key string, n uint64) {
@@ -169,12 +168,10 @@ func properties(w *Window, closedAt time.Time) []prop {
 	}
 
 	// F
-	for family := range c.HeadSync {
-		for r, n := range c.HeadSync[family] {
-			count("hsync_"+headSyncFamily[family]+"_"+p2pobs.HeadSyncResult(r).String(), uint64(n))
-		}
-		count("hsync_"+headSyncFamily[family]+"_bytes", c.HeadSyncBytes[family])
+	for r, n := range c.HeadSync {
+		count("hsync_"+p2pobs.HeadSyncResult(r).String(), uint64(n))
 	}
+	count("hsync_bytes", c.HeadSyncBytes)
 
 	// R
 	for o, n := range c.Lookups {
@@ -185,7 +182,7 @@ func properties(w *Window, closedAt time.Time) []prop {
 	}
 	hist("lookup_first_ms", &c.FirstAnswerMs)
 	count("withdrawal_lookups", uint64(c.WithdrawalLookups))
-	for slot := range c.Relays {
+	for _, slot := range relaySlots(relays) {
 		r := &c.Relays[slot]
 		name := "relay_" + relaySlotName(slot)
 		for res, n := range r.Get {
@@ -229,8 +226,18 @@ type event struct {
 	time  int64
 }
 
-func newEvent(w *Window, closedAt time.Time) *event {
-	return &event{props: properties(w, closedAt)}
+func newEvent(w *Window, closedAt time.Time, relays int) *event {
+	return &event{props: properties(w, closedAt, relays)}
+}
+
+// relaySlots lists the slots that are sent: one per relay of the packaged
+// list, then the one for every other relay.
+func relaySlots(relays int) []int {
+	slots := make([]int, 0, relays+1)
+	for slot := 0; slot < min(relays, maxPackagedRelays); slot++ {
+		slots = append(slots, slot)
+	}
+	return append(slots, relayCustomSlot)
 }
 
 func (e *event) GetBackend() anymetry.MetricsBackend { return inhouseBackend }
@@ -269,8 +276,9 @@ type propSpec struct {
 // of its value, and for a string the values it may take. It is written out
 // from the names alone, apart from properties, so that a property that
 // properties sends and the schema does not know fails the test that compares
-// the two.
-func schema() map[string]propSpec {
+// the two. relays is the number of relays in the packaged list: each has its
+// keys, so a relay added to that list adds them.
+func schema(relays int) map[string]propSpec {
 	s := map[string]propSpec{
 		"schema":             {kind: propCount},
 		"collection_day":     {kind: propDay},
@@ -283,7 +291,7 @@ func schema() map[string]propSpec {
 	counts := []string{
 		"s_nolan_iroh", "s_nolan_none", "inbound_live", "lan_takeover", "lan_to_iroh_censored",
 		"withdrawal_lookups", "home_up_min", "home_down_min", "endpoint_unopened_min", "endpoint_opens",
-		"adoption_changes", "hsync_nonode_bytes", "hsync_node_bytes",
+		"adoption_changes", "hsync_bytes",
 	}
 	add := func(format string, names ...string) {
 		for _, name := range names {
@@ -314,16 +322,14 @@ func schema() map[string]propSpec {
 	add("file_%s", fileSlotNames[:]...)
 	add("file_bytes_%s", byteSourceNames[:]...)
 	add("%s", deviceErrNames[:]...)
-	for _, family := range headSyncFamily {
-		for r := p2pobs.HeadSyncResult(0); r < p2pobs.NumHeadSyncResults; r++ {
-			add("hsync_"+family+"_%s", r.String())
-		}
+	for r := p2pobs.HeadSyncResult(0); r < p2pobs.NumHeadSyncResults; r++ {
+		add("hsync_%s", r.String())
 	}
 	for o := p2pobs.LookupOutcome(0); o < p2pobs.NumLookupOutcomes; o++ {
 		add("lookup_%s", o.String())
 	}
 	add("lookup_cache_%s", cacheNames[:]...)
-	for slot := 0; slot < numRelaySlots; slot++ {
+	for _, slot := range relaySlots(relays) {
 		name := "relay_" + relaySlotName(slot)
 		for r := p2pobs.RelayGetResult(0); r < p2pobs.NumRelayGetResults; r++ {
 			add(name+"_get_%s", r.String())

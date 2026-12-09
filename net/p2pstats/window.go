@@ -142,9 +142,12 @@ const (
 
 var cacheNames = [numCache]string{"usable", "empty"}
 
-// maxPackagedRelays bounds the relays that are counted by their index in the
-// packaged list; the slot after them takes every other relay.
-const maxPackagedRelays = 8
+// maxPackagedRelays is how many relays the stored document has room for by
+// their index in the packaged list; the slot after them takes every other
+// relay. It is room, not the number of slots: a window has one slot per relay
+// of the packaged list (Collector.relays), which grows with that list, and
+// only those are ever counted or sent.
+const maxPackagedRelays = 32
 
 const (
 	relayCustomSlot = maxPackagedRelays
@@ -182,15 +185,15 @@ type Counters struct {
 	// came back, the account stopped running, or ten minutes passed
 	LANToIrohCensored uint32 `json:"lanToIrohCensored"`
 	// CoverageNs is Space time per route, summed exactly
-	CoverageNs     [p2pobs.NumCoverage]int64            `json:"coverageNs"`
-	FileReads      [numFileSlots]uint32                 `json:"fileReads"`
-	FileBytes      [numByteSources]uint64               `json:"fileBytes"`
-	DeviceReadErrs [p2pobs.NumDeviceReadErrors]uint32   `json:"deviceReadErrs"`
-	HeadSync       [2][p2pobs.NumHeadSyncResults]uint32 `json:"headSync"`
-	HeadSyncBytes  [2]uint64                            `json:"headSyncBytes"`
-	Lookups        [p2pobs.NumLookupOutcomes]uint32     `json:"lookups"`
-	Cache          [numCache]uint32                     `json:"cache"`
-	FirstAnswerMs  Hist                                 `json:"firstAnswerMs"`
+	CoverageNs     [p2pobs.NumCoverage]int64          `json:"coverageNs"`
+	FileReads      [numFileSlots]uint32               `json:"fileReads"`
+	FileBytes      [numByteSources]uint64             `json:"fileBytes"`
+	DeviceReadErrs [p2pobs.NumDeviceReadErrors]uint32 `json:"deviceReadErrs"`
+	HeadSync       [p2pobs.NumHeadSyncResults]uint32  `json:"headSync"`
+	HeadSyncBytes  uint64                             `json:"headSyncBytes"`
+	Lookups        [p2pobs.NumLookupOutcomes]uint32   `json:"lookups"`
+	Cache          [numCache]uint32                   `json:"cache"`
+	FirstAnswerMs  Hist                               `json:"firstAnswerMs"`
 	// WithdrawalLookups counts the fan-outs made to withdraw the own entry
 	WithdrawalLookups uint32                           `json:"withdrawalLookups"`
 	Relays            [numRelaySlots]RelayCounters     `json:"relays"`
