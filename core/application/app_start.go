@@ -9,6 +9,8 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype"
 	"github.com/anyproto/anytype-heart/core/recovery"
+	walletComp "github.com/anyproto/anytype-heart/core/wallet"
+	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/space"
 )
@@ -137,7 +139,26 @@ func (s *Service) startNewApp(ctx context.Context, mode pb.EventAccountRecoveryM
 		}
 		return nil, err
 	}
+	setMetricsIdentity(a)
 	return a, nil
+}
+
+// setMetricsIdentity makes the account of the started app a the process
+// telemetry identity. Only an account start does this: a migration app runs
+// its own wallet next to a running account and must not take it over.
+func setMetricsIdentity(a *app.App) {
+	w := app.MustComponent[walletComp.Wallet](a)
+	metrics.Service.SetDeviceId(w.GetDevicePrivkey().GetPublic().PeerId())
+	metrics.Service.SetUserId(w.GetAccountPrivkey().GetPublic().Account())
+}
+
+// clearMetricsIdentity drops the process telemetry identity when the account
+// app closes, so nothing sent afterwards is attributed to that account. It
+// only resets two fields under the metrics lock: it never blocks on I/O, and
+// running it in place keeps it ordered before the next account's start.
+func clearMetricsIdentity() {
+	metrics.Service.SetUserId("")
+	metrics.Service.SetDeviceId("")
 }
 
 // startFailure prepares a start error for the tracker's classification. A
