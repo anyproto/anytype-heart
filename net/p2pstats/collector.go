@@ -192,14 +192,18 @@ func (c *Collector) setWindowLocked(w Window) {
 }
 
 // rotateLocked closes the open window and opens the one of now. Time is
-// split at the end of the window's day: what ran before midnight stays in
-// the window that closes.
+// split at the end of the window's day: what ran before midnight, up to
+// midnight itself, stays in the window that closes. An interval that is a
+// gap as a whole (gapLocked) is not split: neither day gets any of it. A
+// handover that ran out is counted in the day it ran out in.
 func (c *Collector) rotateLocked(now time.Time) {
-	if !c.dayEnd.IsZero() && c.dayEnd.Before(now) && c.dayEnd.After(c.last) {
+	if !c.dayEnd.IsZero() && !c.dayEnd.After(now) && c.dayEnd.After(c.last) && !c.gapLocked(now) {
 		c.accrueLocked(c.dayEnd)
 	}
 	c.foldHotLocked()
-	c.expireHandoversLocked(now)
+	if !c.dayEnd.IsZero() {
+		c.expireHandoversLocked(c.dayEnd)
+	}
 	old := c.win
 	next := newWindow(dayOf(now), c.version, c.relays)
 	// what is known and still holds goes on into the next window
@@ -211,6 +215,7 @@ func (c *Collector) rotateLocked(now time.Time) {
 	next.Counters.WithdrawalPendingSets = old.Counters.WithdrawalPendingSets
 	c.closed = append(c.closed, old)
 	c.setWindowLocked(next)
+	c.expireHandoversLocked(now)
 	c.gen++
 	c.dirty = true
 	c.wantCheck = true
@@ -312,6 +317,12 @@ func (c *Collector) accrueLocked(now time.Time) {
 		cn.UnopenedNs += int64(dt)
 	}
 	c.dirty = true
+}
+
+// gapLocked reports whether the time from the last reading of the clocks to
+// now went without a heartbeat for so long that the process did not run.
+func (c *Collector) gapLocked(now time.Time) bool {
+	return c.running && c.heartbeat > 0 && now.Sub(c.last) > 3*c.heartbeat
 }
 
 // --- clocks and sessions

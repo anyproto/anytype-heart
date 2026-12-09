@@ -109,3 +109,72 @@ func TestDueWindowIsKeptWhenTheCollectorClosesFirst(t *testing.T) {
 	assert.Equal(t, "2026-12-06", stored.Day)
 	assert.Equal(t, uint32(5), stored.Counters.Dials[p2pobs.DialOKStable])
 }
+
+// closedWindows is a copy of the windows that were rotated out and wait for
+// the writer.
+func (fx *fixture) closedWindows() []Window {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	return append([]Window(nil), fx.closed...)
+}
+
+func TestMidnight(t *testing.T) {
+	const second = int64(time.Second)
+	withHeartbeat := func(fx *fixture) { fx.heartbeat = 10 * time.Second }
+	t.Run("a gap across midnight is counted in neither day", func(t *testing.T) {
+		// given: the last beat at 23:59:40
+		fx := newFixture(t, withHeartbeat)
+		fx.Adoption(p2pobs.AdoptionOn)
+		fx.clock.advance(12*time.Hour - 20*time.Second)
+		fx.Heartbeat()
+
+		// when: the next beat comes at 00:00:20, and one more ten seconds later
+		fx.clock.advance(40 * time.Second)
+		fx.Heartbeat()
+		fx.clock.advance(10 * time.Second)
+		fx.Heartbeat()
+
+		// then
+		closed := fx.closedWindows()
+		require.Len(t, closed, 1)
+		assert.Zero(t, closed[0].Counters.AdoptionNs[p2pobs.AdoptionOn])
+		assert.Equal(t, 10*second, fx.counters().AdoptionNs[p2pobs.AdoptionOn])
+	})
+	t.Run("an interval that ends at midnight belongs to the day that ends", func(t *testing.T) {
+		// given: the last beat at 23:59:55
+		fx := newFixture(t, withHeartbeat)
+		fx.Adoption(p2pobs.AdoptionOn)
+		fx.clock.advance(12*time.Hour - 5*time.Second)
+		fx.Heartbeat()
+
+		// when: the next one at 00:00:00
+		fx.clock.advance(5 * time.Second)
+		fx.Heartbeat()
+
+		// then
+		closed := fx.closedWindows()
+		require.Len(t, closed, 1)
+		assert.Equal(t, 5*second, closed[0].Counters.AdoptionNs[p2pobs.AdoptionOn])
+		assert.Zero(t, fx.counters().AdoptionNs[p2pobs.AdoptionOn])
+	})
+	t.Run("a handover that runs out after midnight is counted in the new day", func(t *testing.T) {
+		// given: a LAN connection that closes at 23:50:03, so its handover
+		// runs out at 00:00:03
+		fx := newFixture(t)
+		fx.SessionStarted(0)
+		fx.LANProof("sibling", true)
+		fx.LANConn("sibling", 1, true)
+		fx.clock.advance(12*time.Hour - 10*time.Minute + 3*time.Second)
+		fx.LANConn("sibling", 1, false)
+
+		// when: the first callback of the new day comes at 00:00:04
+		fx.clock.advance(10*time.Minute + time.Second)
+		fx.Heartbeat()
+
+		// then
+		closed := fx.closedWindows()
+		require.Len(t, closed, 1)
+		assert.Zero(t, closed[0].Counters.LANToIrohCensored)
+		assert.Equal(t, uint32(1), fx.counters().LANToIrohCensored)
+	})
+}
