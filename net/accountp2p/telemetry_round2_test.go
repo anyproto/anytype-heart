@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -190,4 +191,42 @@ func TestFailedRefusedNeedsARefusal(t *testing.T) {
 			assert.Equal(t, tc.want.String(), got.String(), "%v", err)
 		})
 	}
+}
+
+func TestOlderCacheDoesNotCountOverALiveRead(t *testing.T) {
+	// given: this device published itself, so its cache is a valid record
+	// with no sibling; then a sibling published, and this device read it in
+	// a lookup that was cut after the answer, so the cache stayed as it was
+	ctx := context.Background()
+	identity, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	relay := httptest.NewServer(dnsserver.New())
+	defer relay.Close()
+	fx, rec := recordingFixture(t, "a-self")
+	fx.markOpen()
+	self := deviceID(t)
+	ticket, err := iroh.TicketForPeer(self, testRelay, false)
+	require.NoError(t, err)
+	cfg := config.GlobalP2P{Enabled: true, RelayURLs: []string{testRelay}, PkarrRelayURLs: []string{relay.URL}}
+	reader, err := newAccountLayer(identity, self, cfg, "isolated", t.TempDir(), func() string { return ticket }, fx.onDevices)
+	require.NoError(t, err)
+	require.NoError(t, reader.cycle(ctx))
+	sibling, _ := lookupDevice(t, identity, true, relay.URL)
+	sibling.online(t)
+	require.NoError(t, sibling.cycle(ctx))
+	cut, cancel := context.WithCancel(ctx)
+	reader.client = &cancelAfterAnswers{relayClient: reader.client, cancel: cancel}
+	require.Error(t, reader.cycle(cut))
+	require.Equal(t, []string{"tickets:0", "tickets:1"}, only(rec.got(), "tickets"))
+
+	// when: no relay answers the next lookup, and the cache is all there is
+	down := httptest.NewServer(dnsserver.New())
+	down.Close()
+	reader.client, err = account.NewClient([]string{down.URL})
+	require.NoError(t, err)
+	require.Error(t, reader.cycle(ctx))
+
+	// then: the cache is older than what this run read live, and counts
+	// nothing over it
+	assert.Equal(t, []string{"tickets:0", "tickets:1"}, only(rec.got(), "tickets"))
 }

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/net/transport/iroh"
@@ -96,6 +97,10 @@ type accountLayer struct {
 	// record entry that names one is never dialed, and is no sibling to
 	// count.
 	isNode func(peerId string) bool
+	// readLive: a relay answered a lookup of this run. From then on the
+	// cache backs no list on its own: it is older than what was read live,
+	// and the last count stays (onChange's observed).
+	readLive atomic.Bool
 
 	// cycle and cache are owned by the account worker.
 	last                *account.SignedPacket
@@ -188,7 +193,7 @@ func (a *accountLayer) run(ctx context.Context, wake <-chan struct{}) {
 	}
 	if a.last != nil {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
-			a.expose(rec, a.now(), true)
+			a.expose(rec, a.now(), !a.readLive.Load())
 		}
 	}
 	delay := accountRetry
@@ -279,6 +284,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		}
 		merged := a.merge(earlyDevices, now)
 		earlyMu.Unlock()
+		a.readLive.Store(true)
 		a.expose(merged, now, true)
 	})
 	if err := ctx.Err(); err != nil {
@@ -390,9 +396,14 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			}
 		}
 	}
-	// a cycle in which no relay answered and no cache took part has read
-	// nothing: its list, empty or a lone tombstone, is no count of devices
-	a.expose(merged, now, reachable > 0 || cached)
+	// A cycle in which no relay answered has read nothing: its list, empty
+	// or a lone tombstone, is no count of devices. The cache counts only
+	// until a relay has answered in this run.
+	observed := reachable > 0 || (cached && !a.readLive.Load())
+	if reachable > 0 {
+		a.readLive.Store(true)
+	}
+	a.expose(merged, now, observed)
 	if reachable == 0 {
 		return errors.Join(failures...)
 	}
