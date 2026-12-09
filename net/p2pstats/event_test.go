@@ -1,0 +1,348 @@
+package p2pstats
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fastjson"
+
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
+)
+
+// maximalWindow has every counter set, so its event carries every property.
+func maximalWindow(t *testing.T) Window {
+	t.Helper()
+	w := newWindow("2026-12-09", strings.Repeat("v", 128))
+	// every number of the document becomes a large one: the stored form is
+	// rewritten, which also covers a counter added later
+	data, err := encodeWindow(&w)
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(data, &doc))
+	var fill func(v any) any
+	fill = func(v any) any {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, e := range x {
+				x[k] = fill(e)
+			}
+			return x
+		case []any:
+			for i, e := range x {
+				x[i] = fill(e)
+			}
+			return x
+		case float64:
+			return float64(4_000_000_000)
+		}
+		return v
+	}
+	counters := fill(doc["counters"]).(map[string]any)
+	counters["adoption"] = float64(p2pobs.AdoptionNetworkUnavailable)
+	counters["devicesKnown"] = float64(2)
+	counters["withdrawalSince"] = float64(1)
+	for _, key := range []string{"coverageNs", "adoptionNs"} {
+		for i := range counters[key].([]any) {
+			counters[key].([]any)[i] = float64(int64(1000 * time.Hour))
+		}
+	}
+	for _, key := range []string{"relayUpNs", "relayDownNs", "unopenedNs"} {
+		counters[key] = float64(int64(1000 * time.Hour))
+	}
+	data, err = json.Marshal(doc)
+	require.NoError(t, err)
+	filled, err := decodeWindow(data)
+	require.NoError(t, err)
+	return *filled
+}
+
+func TestEveryPropertyIsInTheSchema(t *testing.T) {
+	// given: the event that carries everything
+	w := maximalWindow(t)
+	allowed := schema()
+
+	// when
+	props := wire(t, newEvent(&w, day1.Add(72*time.Hour)))
+
+	// then: the event has exactly the keys the schema lists, each of its type
+	got := make([]string, 0, len(props))
+	for key := range props {
+		got = append(got, key)
+	}
+	want := make([]string, 0, len(allowed))
+	for key := range allowed {
+		want = append(want, key)
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	assert.Equal(t, want, got)
+	for key, value := range props {
+		assertAllowed(t, allowed, key, value)
+	}
+}
+
+var (
+	keyPattern = regexp.MustCompile(`^[a-z0-9_]{1,48}$`)
+	dayPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+)
+
+// assertAllowed checks one property of an event against the schema: a known
+// key, a value of its type, within its bounds.
+func assertAllowed(t *testing.T, allowed map[string]propSpec, key string, value *fastjson.Value) {
+	t.Helper()
+	spec, known := allowed[key]
+	if !assert.True(t, known, "property %q is not in the schema", key) {
+		return
+	}
+	assert.Regexp(t, keyPattern, key)
+	switch spec.kind {
+	case propCount:
+		n, err := value.Uint64()
+		if assert.NoError(t, err, "%s is not a count: %s", key, value) {
+			assert.LessOrEqual(t, n, uint64(1)<<53, "%s does not fit a JSON number", key)
+		}
+	case propFlag:
+		assert.Contains(t, []fastjson.Type{fastjson.TypeTrue, fastjson.TypeFalse}, value.Type(), key)
+	case propEnum:
+		assert.Contains(t, spec.enums, string(value.GetStringBytes()), key)
+	case propDay:
+		assert.Regexp(t, dayPattern, string(value.GetStringBytes()), key)
+	case propVersion:
+		assert.Regexp(t, versionPattern, string(value.GetStringBytes()), key)
+	default:
+		t.Errorf("%s: unknown kind", key)
+	}
+}
+
+// TestMaximalEventSize measures the event that carries every property. The
+// numbers are the ones to weigh against the backend's limits; the bounds
+// here only catch a property family that grew without anybody looking.
+func TestMaximalEventSize(t *testing.T) {
+	// given
+	w := maximalWindow(t)
+
+	// when
+	ev := newEvent(&w, day1.Add(72*time.Hour))
+	arena := &fastjson.Arena{}
+	size := len((*fastjson.Value)(ev.MarshalFastJson(arena)).MarshalTo(nil))
+	t.Logf("maximal event: %d properties, %d bytes", len(ev.props), size)
+
+	// then
+	assert.Equal(t, len(schema()), len(ev.props))
+	assert.LessOrEqual(t, len(ev.props), 400)
+	assert.LessOrEqual(t, size, 16*1024)
+}
+
+func TestTypicalEventOmitsWhatDidNotHappen(t *testing.T) {
+	// given: a desktop on which one device connected once
+	fx := newFixture(t)
+	fx.Adoption(p2pobs.AdoptionOn)
+	fx.RecordTickets(1)
+	fx.SessionStarted(0)
+	fx.DialStarted()
+	fx.DeviceLive("sibling", 1, false)
+	fx.DialSettled(p2pobs.DialOKStable, 700*time.Millisecond)
+	want := []string{
+		"adoption", "collected_version", "collection_day", "devices_known",
+		"dial_handshake_ms_le1000", "dial_handshake_ms_n", "dial_ok_stable",
+		"s_first_ms_le500", "s_first_ms_n", "s_iroh_unknown", "s_nolan_iroh", "schema",
+	}
+
+	// when
+	fx.clock.advance(24 * time.Hour)
+	fx.check(true)
+
+	// then
+	props := wire(t, fx.sender.events()[0])
+	got := make([]string, 0, len(props))
+	for key := range props {
+		// the minutes of the day it ran are there as well
+		if !strings.HasSuffix(key, "_min") {
+			got = append(got, key)
+		}
+	}
+	sort.Strings(got)
+	assert.Equal(t, want, got)
+	assert.Equal(t, "on", string(props["adoption"].GetStringBytes()))
+	assert.Equal(t, "1", string(props["devices_known"].GetStringBytes()))
+}
+
+func TestExposureIsRoundedToMinutesOnTheWire(t *testing.T) {
+	for _, tc := range []struct {
+		d    time.Duration
+		want uint64
+	}{
+		{0, 0}, {29 * time.Second, 0}, {30 * time.Second, 1}, {89 * time.Second, 1}, {90 * time.Second, 2}, {time.Hour, 60},
+	} {
+		assert.Equal(t, tc.want, minutes(int64(tc.d)), tc.d.String())
+	}
+}
+
+func TestWithdrawalPendingBucket(t *testing.T) {
+	closedAt := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		since time.Time
+		day   string
+		want  string
+		owed  bool
+	}{
+		{name: "nothing owed", day: "2026-12-09"},
+		{name: "owed for an hour", since: closedAt.Add(-time.Hour), day: "2026-12-09", want: "0", owed: true},
+		{name: "owed for a day", since: closedAt.Add(-24 * time.Hour), day: "2026-12-09", want: "1-2", owed: true},
+		{name: "owed for almost three days", since: closedAt.Add(-71 * time.Hour), day: "2026-12-09", want: "1-2", owed: true},
+		{name: "owed for three days", since: closedAt.Add(-72 * time.Hour), day: "2026-12-09", want: "3+", owed: true},
+		{
+			name:  "a window that is sent days later is aged at the end of its own day",
+			since: time.Date(2026, 12, 1, 23, 0, 0, 0, time.UTC), day: "2026-12-01", want: "0", owed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			w := newWindow(tc.day, testVersion)
+			if !tc.since.IsZero() {
+				w.Counters.WithdrawalSince = tc.since.Unix()
+			}
+
+			// when
+			got, owed := withdrawalBucket(&w, closedAt)
+
+			// then
+			assert.Equal(t, tc.owed, owed)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestStoredWindowIsTheTypedDocumentOnly(t *testing.T) {
+	valid := newWindow("2026-12-09", testVersion)
+	data, err := encodeWindow(&valid)
+	require.NoError(t, err)
+	mutate := func(edit func(doc map[string]any)) []byte {
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal(data, &doc))
+		edit(doc)
+		out, err := json.Marshal(doc)
+		require.NoError(t, err)
+		return out
+	}
+	t.Run("the document as it is written", func(t *testing.T) {
+		got, err := decodeWindow(data)
+		require.NoError(t, err)
+		assert.Equal(t, &valid, got)
+	})
+	for name, doc := range map[string][]byte{
+		"a field the document does not have": mutate(func(doc map[string]any) { doc["peerId"] = "12D3KooW" }),
+		"a counter field it does not have":   mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["lastError"] = "dial tcp 10.0.0.1:443" }),
+		"text where a number belongs":        mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["inboundLive"] = "12D3KooW" }),
+		"a day that is not a date":           mutate(func(doc map[string]any) { doc["collection_day"] = "https://relay.example" }),
+		"a version that is not a version":    mutate(func(doc map[string]any) { doc["collected_version"] = "https://relay.example/?id=1" }),
+		"another schema":                     mutate(func(doc map[string]any) { doc["schema"] = 2 }),
+		"an adoption state that is none":     mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["adoption"] = 9 }),
+		"a negative duration":                mutate(func(doc map[string]any) { doc["counters"].(map[string]any)["relayUpNs"] = -1 }),
+		"not a document":                     []byte(`"12D3KooW"`),
+	} {
+		t.Run(name+" is refused", func(t *testing.T) {
+			_, err := decodeWindow(doc)
+			require.ErrorIs(t, err, errInvalidWindow)
+		})
+	}
+	t.Run("a stored document that is refused is not carried on", func(t *testing.T) {
+		// given
+		fx := newFixture(t, func(fx *fixture) {
+			fx.store.data = mutate(func(doc map[string]any) { doc["peerId"] = "12D3KooW" })
+		})
+
+		// when
+		fx.DialSettled(p2pobs.DialOKStable, time.Second)
+		fx.check(true)
+
+		// then: a new window took its place
+		assert.Empty(t, fx.sender.events())
+		assert.False(t, bytes.Contains(fx.store.bytes(), []byte("12D3KooW")))
+		assert.Equal(t, uint32(1), fx.store.stored(t).Counters.Dials[p2pobs.DialOKStable])
+	})
+}
+
+// TestNoIdentifierLeavesTheCollector feeds the collector what the producers
+// hold (peer ids, Space ids, relay indices out of range) and checks what is
+// stored and what is sent: only the typed document, only properties of the
+// schema, and none of those strings.
+func TestNoIdentifierLeavesTheCollector(t *testing.T) {
+	// given
+	secrets := []string{"12D3KooWPeerIdOfASibling", "bafyreispaceid.35ks"}
+	fx := newFixture(t)
+	fx.Adoption(p2pobs.AdoptionOn)
+	fx.SessionStarted(0)
+	fx.LANProof("12D3KooWPeerIdOfASibling", true)
+	fx.LANConn("12D3KooWPeerIdOfASibling", 1, true)
+	fx.DeviceLive("12D3KooWPeerIdOfASibling", 1, true)
+	fx.SpaceRoute("bafyreispaceid.35ks", 1, p2pobs.CoverageDevice)
+	fx.RelayGet(9999, p2pobs.RelayGetError, time.Second)
+	fx.RelayGet(p2pobs.RelayCustom, p2pobs.RelayGetOK, time.Second)
+	feedEverything(fx.Collector, 40)
+
+	// when: a checkpoint, then the window is sent
+	fx.check(true)
+	stored := fx.store.bytes()
+	fx.clock.advance(24 * time.Hour)
+	fx.check(true)
+	require.Len(t, fx.sender.events(), 1)
+	ev := fx.sender.events()[0]
+	arena := &fastjson.Arena{}
+	sent := (*fastjson.Value)(ev.MarshalFastJson(arena)).MarshalTo(nil)
+
+	// then
+	_, err := decodeWindow(stored)
+	require.NoError(t, err, "what is stored is not the typed document")
+	allowed := schema()
+	for key, value := range wire(t, ev) {
+		assertAllowed(t, allowed, key, value)
+	}
+	for _, secret := range secrets {
+		assert.NotContains(t, string(stored), secret, "stored")
+		assert.NotContains(t, string(sent), secret, "sent")
+	}
+}
+
+func TestStoreRoundTrip(t *testing.T) {
+	// given
+	store := &memStore{}
+	want := maximalWindow(t)
+
+	// when
+	require.NoError(t, store.Save(context.Background(), &want))
+	got, found, err := store.Load(context.Background())
+
+	// then
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, &want, got)
+}
+
+func TestCollectedVersionIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, want string
+	}{
+		{"a version as the app builds it", testVersion, testVersion},
+		{"characters a version does not have", "ios:1.2(3)<x>?q=1&r=\"2\"", "ios:1.2_3__x__q_1_r__2_"},
+		{"a version that is too long", strings.Repeat("9", 500), strings.Repeat("9", 128)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// when
+			got := sanitizeVersion(tc.version)
+
+			// then
+			assert.Equal(t, tc.want, got)
+			assert.Regexp(t, versionPattern, got)
+		})
+	}
+}
