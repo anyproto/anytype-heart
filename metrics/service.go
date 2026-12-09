@@ -28,9 +28,12 @@ type MetricsService interface {
 	InitWithKeys(inHouseKey string)
 	SetAppVersion(path string)
 	SetStartVersion(v string)
-	SetDeviceId(t string)
 	SetPlatform(p string)
-	SetUserId(id string)
+	// SetIdentity sets the account and the device the process serves. Both
+	// change under one lock, so no event captures one without the other.
+	SetIdentity(userId, deviceId string)
+	// ClearIdentity drops the account and the device at once.
+	ClearIdentity()
 	Send(ev anymetry.Event)
 	// SendWithEnvelope queues ev with env as its envelope instead of the
 	// process identity that Send captures. It is for events that belong to
@@ -102,10 +105,15 @@ func (s *service) InitWithKeys(inHouseKey string) {
 	})
 }
 
-func (s *service) SetDeviceId(t string) {
+func (s *service) SetIdentity(userId, deviceId string) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.deviceId = t
+	s.userId = userId
+	s.deviceId = deviceId
+}
+
+func (s *service) ClearIdentity() {
+	s.SetIdentity("", "")
 }
 
 func (s *service) GetDeviceId() string {
@@ -124,12 +132,6 @@ func (s *service) GetPlatform() string {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	return s.platform
-}
-
-func (s *service) SetUserId(id string) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	s.userId = id
 }
 
 func (s *service) GetUserId() string {

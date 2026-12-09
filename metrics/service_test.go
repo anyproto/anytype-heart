@@ -190,9 +190,8 @@ func newFixture(t *testing.T, statuses ...int) *fixture {
 func (fx *fixture) switchTo(envelope anymetry.Envelope) {
 	fx.SetAppVersion(envelope.AppVersion)
 	fx.SetStartVersion(envelope.StartVersion)
-	fx.SetDeviceId(envelope.DeviceId)
 	fx.SetPlatform(envelope.Platform)
-	fx.SetUserId(envelope.UserId)
+	fx.SetIdentity(envelope.UserId, envelope.DeviceId)
 }
 
 // flush runs one round of the batch worker: everything queued goes out as one batch.
@@ -353,4 +352,41 @@ func TestService_SendWithEnvelope(t *testing.T) {
 		// then
 		assert.Equal(t, 0, fx.client.getBatcher().Len())
 	})
+}
+
+func TestService_IdentityChangesAtOnce(t *testing.T) {
+	// given: events captured while the identity is set and cleared over and
+	// over, as account starts and stops do
+	const flips = 20000
+	s := NewService().(*service)
+	stop := make(chan struct{})
+	mixed := make(chan int, 1)
+	go func() {
+		n := 0
+		defer func() { mixed <- n }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			s.lock.RLock()
+			envelope := s.envelopeLocked() // what Send captures
+			s.lock.RUnlock()
+			if (envelope.UserId == "") != (envelope.DeviceId == "") {
+				n++
+			}
+		}
+	}()
+	want := 0
+
+	// when
+	for i := 0; i < flips; i++ {
+		s.SetIdentity("userA", "deviceA")
+		s.ClearIdentity()
+	}
+	close(stop)
+
+	// then: no capture has one ID without the other
+	assert.Equal(t, want, <-mixed)
 }

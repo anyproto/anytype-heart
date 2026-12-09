@@ -16,11 +16,9 @@ func TestWallet_InitLeavesTheTelemetryIdentity(t *testing.T) {
 	// a wallet of its own
 	userId, deviceId := metrics.Service.GetUserId(), metrics.Service.GetDeviceId()
 	t.Cleanup(func() {
-		metrics.Service.SetUserId(userId)
-		metrics.Service.SetDeviceId(deviceId)
+		metrics.Service.SetIdentity(userId, deviceId)
 	})
-	metrics.Service.SetUserId("running account")
-	metrics.Service.SetDeviceId("running device")
+	metrics.Service.SetIdentity("running account", "running device")
 	accountKey, _, err := crypto.GenerateRandomEd25519KeyPair()
 	require.NoError(t, err)
 	deviceKey, _, err := crypto.GenerateRandomEd25519KeyPair()

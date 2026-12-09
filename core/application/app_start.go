@@ -148,8 +148,7 @@ func (s *Service) startNewApp(ctx context.Context, mode pb.EventAccountRecoveryM
 // its own wallet next to a running account and must not take it over.
 func setMetricsIdentity(a *app.App) {
 	w := app.MustComponent[walletComp.Wallet](a)
-	metrics.Service.SetDeviceId(w.GetDevicePrivkey().GetPublic().PeerId())
-	metrics.Service.SetUserId(w.GetAccountPrivkey().GetPublic().Account())
+	metrics.Service.SetIdentity(w.GetAccountPrivkey().GetPublic().Account(), w.GetDevicePrivkey().GetPublic().PeerId())
 }
 
 // clearMetricsIdentity drops the process telemetry identity when the account
@@ -157,8 +156,7 @@ func setMetricsIdentity(a *app.App) {
 // only resets two fields under the metrics lock: it never blocks on I/O, and
 // running it in place keeps it ordered before the next account's start.
 func clearMetricsIdentity() {
-	metrics.Service.SetUserId("")
-	metrics.Service.SetDeviceId("")
+	metrics.Service.ClearIdentity()
 }
 
 // startFailure prepares a start error for the tracker's classification. A

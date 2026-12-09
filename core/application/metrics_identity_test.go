@@ -18,8 +18,7 @@ func keepMetricsIdentity(t *testing.T) {
 	t.Helper()
 	userId, deviceId := metrics.Service.GetUserId(), metrics.Service.GetDeviceId()
 	t.Cleanup(func() {
-		metrics.Service.SetUserId(userId)
-		metrics.Service.SetDeviceId(deviceId)
+		metrics.Service.SetIdentity(userId, deviceId)
 	})
 }
 
@@ -53,8 +52,7 @@ func TestMetricsIdentity(t *testing.T) {
 		keepMetricsIdentity(t)
 		fx := newStartFixture(t)
 		fx.app = new(app.App)
-		metrics.Service.SetUserId("stopped account")
-		metrics.Service.SetDeviceId("stopped device")
+		metrics.Service.SetIdentity("stopped account", "stopped device")
 		want := []string{"", ""}
 
 		// when
