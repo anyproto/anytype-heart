@@ -130,7 +130,7 @@ func (s *service) InitWithKeys(inHouseKey string) {
 	s.startOnce.Do(func() {
 		s.lock.Lock()
 		defer s.lock.Unlock()
-		s.clients[inhouse].telemetry = anymetry.New(inHouseEndpoint, inHouseKey, true)
+		s.clients[inhouse].telemetry = anymetry.New(inHouseEndpoint, inHouseKey)
 	})
 }
 

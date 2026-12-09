@@ -3,12 +3,10 @@ package anymetry
 import (
 	"bytes"
 	"context"
-	"io"
+	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/klauspost/compress/gzhttp"
-	"github.com/klauspost/compress/gzip"
 	"github.com/valyala/fastjson"
 )
 
@@ -22,7 +20,6 @@ type Client struct {
 	key           string
 	client        *http.Client
 	arenaPool     *fastjson.ArenaPool
-	isCompressed  bool
 }
 
 type AppInfoProvider interface {
@@ -43,20 +40,13 @@ type Event interface {
 type MetricsBackend int
 type JsonEvent *fastjson.Value
 
-// New client with API key
-func New(eventEndpoint string, key string, isCompressed bool) Service {
-	var httpClient *http.Client
-	if isCompressed {
-		httpClient = &http.Client{
-			Transport: gzhttp.Transport(http.DefaultTransport),
-		}
-	} else {
-		httpClient = &http.Client{}
-	}
+// New client with API key. It always sends plain JSON: the endpoint rejects
+// any Content-Encoding other than identity.
+func New(eventEndpoint string, key string) Service {
 	return &Client{
 		eventEndpoint: eventEndpoint,
 		key:           key,
-		client:        httpClient,
+		client:        &http.Client{},
 		arenaPool:     &fastjson.ArenaPool{},
 	}
 }
@@ -112,16 +102,9 @@ func (c *Client) SendEvents(amplEvents []Event, info AppInfoProvider) error {
 		c.arenaPool.Put(arena)
 	}()
 
-	reader, err := c.getBody(evJSON)
+	req, err := http.NewRequestWithContext(ctx, "POST", c.eventEndpoint, bytes.NewReader(evJSON))
 	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, "POST", c.eventEndpoint, reader)
-	if err != nil {
-		return err
-	}
-	if c.isCompressed {
-		req.Header.Set("Content-Encoding", "gzip")
+		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
@@ -130,25 +113,4 @@ func (c *Client) SendEvents(amplEvents []Event, info AppInfoProvider) error {
 	}
 
 	return err
-}
-
-func (c *Client) getBody(evJSON []byte) (io.Reader, error) {
-	if !c.isCompressed {
-		return bytes.NewReader(evJSON), nil
-	}
-
-	var buf *bytes.Buffer
-	gzipWriter := gzip.NewWriter(buf)
-
-	_, err := gzipWriter.Write(evJSON)
-	if err != nil {
-		return nil, err
-	}
-
-	err = gzipWriter.Close()
-	if err != nil {
-		return nil, err
-	}
-
-	return buf, nil
 }
