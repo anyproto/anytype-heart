@@ -17,6 +17,8 @@ import (
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
 	"github.com/quic-go/quic-go"
+
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 // deviceSource is the part of the own-device layer the store needs: the live
@@ -141,6 +143,9 @@ func (s *store) getFromDevices(ctx context.Context, spaceId string, k cid.Cid) (
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("get from devices: %w", ctx.Err())
 		}
+		// why this device did not serve the block; a read its caller ended
+		// says nothing about the device
+		s.recorder().DeviceReadFailed(deviceReadError(err))
 		if format.IsNotFound(err) {
 			continue
 		}
@@ -173,6 +178,25 @@ func (s *store) getFromDevice(ctx context.Context, p peer.Peer, spaceId string, 
 		return nil, err
 	}
 	return data, nil
+}
+
+// deviceReadError names the reason a device did not serve a block.
+func deviceReadError(err error) p2pobs.DeviceReadError {
+	var netErr gonet.Error
+	switch {
+	case format.IsNotFound(err):
+		return p2pobs.DeviceReadNotFound
+	case errors.Is(err, errBlockMismatch):
+		return p2pobs.DeviceReadCIDMismatch
+	case errors.Is(err, errLocalPeerStalled):
+		// the watchdog that ends a transfer that stopped moving
+		return p2pobs.DeviceReadTimeout
+	case errors.As(err, &netErr) && netErr.Timeout():
+		// a timeout of the connection, and the bound on opening the
+		// sub-connection: a deadline that passed is a timeout as well
+		return p2pobs.DeviceReadTimeout
+	}
+	return p2pobs.DeviceReadOther
 }
 
 // verifyBlock checks that data hashes to k.
