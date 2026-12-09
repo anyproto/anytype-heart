@@ -6,6 +6,8 @@ import (
 	gonet "net"
 	"strings"
 
+	goiroh "github.com/tmc/go-iroh/iroh"
+
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
@@ -47,18 +49,23 @@ func classifyDialFailure(ctx context.Context, err error) p2pobs.DialOutcome {
 	return p2pobs.DialFailedOther
 }
 
-// remoteRefusalText is how a refusal of the remote device reads when it
-// reaches the dial as the close of its connection: any-sync's iroh transport
-// closes a connection its filters refuse with the reason "refused", and
-// go-iroh reports the close of the remote side as an application error that
-// names the side and the reason. The error type is internal to go-iroh and
-// unwraps to net.ErrClosed, which by itself is a dial that got no answer.
-const remoteRefusalText = "(remote): refused"
+// refusedCloseCode and refusedCloseReason are the application close any-sync's
+// iroh transport refuses a connection with, before or after the handshake
+// (closeCodeRefused and "refused" in net/transport/iroh, unexported there).
+const (
+	refusedCloseCode   = 2
+	refusedCloseReason = "refused"
+)
 
 // isRemoteRefusal reports whether the remote device closed the connection
-// to refuse it.
+// to refuse it. go-iroh's error for the close is internal and unwraps to
+// net.ErrClosed; iroh.AsApplicationError reads its side, code and reason.
+// dialWasAnswered counts every close of the remote side as an answer, this
+// one included. TestRemoteRefusalIsToldByItsCode reproduces the refusal
+// between two real endpoints.
 func isRemoteRefusal(err error) bool {
-	return err != nil && strings.Contains(err.Error(), remoteRefusalText)
+	appErr, ok := goiroh.AsApplicationError(err)
+	return ok && appErr.Remote && appErr.Code == refusedCloseCode && appErr.Reason == refusedCloseReason
 }
 
 // isDialTimeout reports whether the dial ran out of time: its own deadline,

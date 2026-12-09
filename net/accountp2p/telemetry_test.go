@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	gonet "net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -976,6 +975,9 @@ func TestFailedWithdrawalReportsTheDebt(t *testing.T) {
 
 func TestDialOutcomePrecedenceOnEveryPath(t *testing.T) {
 	const id = "z-device"
+	// go-iroh's errors for a close of either side, made between real
+	// endpoints: their type is internal to go-iroh
+	refusal, closed := realRefusal(t), localClose(t)
 	for _, tc := range []struct {
 		name string
 		dial func(fx *fixture, cancel context.CancelFunc) (peer.Peer, error)
@@ -1027,14 +1029,14 @@ func TestDialOutcomePrecedenceOnEveryPath(t *testing.T) {
 		{
 			name: "the remote device closed the connection to refuse it",
 			dial: func(*fixture, context.CancelFunc) (peer.Peer, error) {
-				return nil, fmt.Errorf("iroh dial: %w", remoteClose{})
+				return nil, refusal
 			},
 			want: "dial:failed_refused:timed=false",
 		},
 		{
 			name: "this device closed the connection itself",
 			dial: func(*fixture, context.CancelFunc) (peer.Peer, error) {
-				return nil, fmt.Errorf("iroh dial: Application error 0x1 (local): refused: %w", gonet.ErrClosed)
+				return nil, fmt.Errorf("iroh dial: %w", closed)
 			},
 			want: "dial:failed_other:timed=false",
 		},
@@ -1059,13 +1061,6 @@ func TestDialOutcomePrecedenceOnEveryPath(t *testing.T) {
 		})
 	}
 }
-
-// remoteClose reads and unwraps as go-iroh's error for a connection the
-// remote side closed with any-sync's refusal.
-type remoteClose struct{}
-
-func (remoteClose) Error() string { return "Application error 0x1 (remote): refused" }
-func (remoteClose) Unwrap() error { return gonet.ErrClosed }
 
 func TestFilterCountersMatchWhatTheTransportReturns(t *testing.T) {
 	// filters returns the filters the transport gave its endpoint, with an
