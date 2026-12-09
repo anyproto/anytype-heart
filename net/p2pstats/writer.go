@@ -105,11 +105,15 @@ type Service struct {
 	manual bool
 }
 
+// newSender returns what a collector sends through: the analytics service of
+// the process. The acceptance tests replace it (integration.go).
+var newSender = func() sender { return metrics.Service }
+
 // New returns the collector component.
 func New() *Service {
 	s := &Service{
 		Collector: newCollector(time.Now, afterFunc, runtime.GOOS == "android" || runtime.GOOS == "ios"),
-		sender:    metrics.Service,
+		sender:    newSender(),
 		kickCh:    make(chan struct{}, 1),
 	}
 	s.Collector.kick = s.requestWrite
@@ -125,14 +129,23 @@ func (s *Service) Name() string { return CName }
 
 func (s *Service) Init(a *app.App) error {
 	if s.store == nil {
-		provider := app.MustComponent[anystoreprovider.Provider](a)
-		kv, err := keyvaluestore.New(provider.GetCommonDb(), collectionName, keyvaluestore.BytesMarshal, keyvaluestore.BytesUnmarshal)
+		store, err := newWindowStore(app.MustComponent[anystoreprovider.Provider](a).GetCommonDb())
 		if err != nil {
 			return fmt.Errorf("init p2p stats store: %w", err)
 		}
-		s.store = kvWindowStore{kv: kv}
+		s.store = store
 	}
 	return nil
+}
+
+// newWindowStore keeps the window in a collection of the account's common
+// database.
+func newWindowStore(db anystore.DB) (windowStore, error) {
+	kv, err := keyvaluestore.New(db, collectionName, keyvaluestore.BytesMarshal, keyvaluestore.BytesUnmarshal)
+	if err != nil {
+		return nil, fmt.Errorf("open the p2p stats collection: %w", err)
+	}
+	return kvWindowStore{kv: kv}, nil
 }
 
 // Run decides, once, whether the collector counts. Analytics consent cannot

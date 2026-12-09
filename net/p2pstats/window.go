@@ -35,7 +35,7 @@ func (h *Hist) Observe(d time.Duration) {
 }
 
 // Total is the number of observations.
-func (h *Hist) Total() (n uint64) {
+func (h Hist) Total() (n uint64) {
 	for _, b := range h {
 		n += uint64(b)
 	}
@@ -210,6 +210,30 @@ type Counters struct {
 	// WithdrawalSince is since when a withdrawal is owed, in Unix seconds;
 	// zero when none is
 	WithdrawalSince int64 `json:"withdrawalSince"`
+}
+
+// SessionOutcomes is the number of sessions per outcome, over every network.
+func (c *Counters) SessionOutcomes() map[string]uint32 {
+	out := map[string]uint32{}
+	for network := range c.Sessions {
+		for outcome, n := range c.Sessions[network] {
+			if n > 0 {
+				out[sessionOutcomeNames[outcome]] += n
+			}
+		}
+	}
+	return out
+}
+
+// FileResults is the number of block reads per result.
+func (c *Counters) FileResults() map[string]uint32 {
+	out := map[string]uint32{}
+	for slot, n := range c.FileReads {
+		if n > 0 {
+			out[fileSlotNames[slot]] = n
+		}
+	}
+	return out
 }
 
 // Window is the stored document: the counters of one UTC day.

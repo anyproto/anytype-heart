@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fastjson"
@@ -313,19 +315,58 @@ func TestNoIdentifierLeavesTheCollector(t *testing.T) {
 	}
 }
 
-func TestStoreRoundTrip(t *testing.T) {
-	// given
-	store := &memStore{}
-	want := maximalWindow(t)
+func TestWindowStoreInTheCommonDatabase(t *testing.T) {
+	ctx := context.Background()
+	open := func(t *testing.T) windowStore {
+		db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "common.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		store, err := newWindowStore(db)
+		require.NoError(t, err)
+		return store
+	}
+	t.Run("nothing is stored at first, and deleting nothing is no error", func(t *testing.T) {
+		// given
+		store := open(t)
 
-	// when
-	require.NoError(t, store.Save(context.Background(), &want))
-	got, found, err := store.Load(context.Background())
+		// when
+		_, found, err := store.Load(ctx)
 
-	// then
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, &want, got)
+		// then
+		require.NoError(t, err)
+		assert.False(t, found)
+		require.NoError(t, store.Delete(ctx))
+	})
+	t.Run("a window comes back as it was saved, the last one saved", func(t *testing.T) {
+		// given
+		store := open(t)
+		first := newWindow("2026-12-08", testVersion)
+		want := maximalWindow(t)
+
+		// when
+		require.NoError(t, store.Save(ctx, &first))
+		require.NoError(t, store.Save(ctx, &want))
+		got, found, err := store.Load(ctx)
+
+		// then
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, &want, got)
+	})
+	t.Run("a deleted window is gone", func(t *testing.T) {
+		// given
+		store := open(t)
+		w := newWindow("2026-12-08", testVersion)
+		require.NoError(t, store.Save(ctx, &w))
+
+		// when
+		require.NoError(t, store.Delete(ctx))
+		_, found, err := store.Load(ctx)
+
+		// then
+		require.NoError(t, err)
+		assert.False(t, found)
+	})
 }
 
 func TestCollectedVersionIsBounded(t *testing.T) {

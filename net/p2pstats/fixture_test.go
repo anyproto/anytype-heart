@@ -208,19 +208,8 @@ func (fx *fixture) counters() Counters {
 	return fx.win.Counters
 }
 
-// sessions is the count of sessions with an outcome, per outcome name, over
-// every network.
-func sessionsOf(c Counters) map[string]uint32 {
-	out := map[string]uint32{}
-	for network := range c.Sessions {
-		for outcome, n := range c.Sessions[network] {
-			if n > 0 {
-				out[sessionOutcomeNames[outcome]] += n
-			}
-		}
-	}
-	return out
-}
+// sessionsOf is the count of sessions per outcome name, over every network.
+func sessionsOf(c Counters) map[string]uint32 { return c.SessionOutcomes() }
 
 // wire is the event as the backend gets it: the properties by key.
 func wire(t *testing.T, ev anymetry.Event) map[string]*fastjson.Value {
