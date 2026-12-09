@@ -523,12 +523,11 @@ func TestRecordTicketsAreReported(t *testing.T) {
 	want := []string{"tickets:2"}
 
 	// when: before the endpoint is open nothing is installed, and nothing
-	// reported; nor is a list that comes before the record was ever read
-	fx.onDevices([]deviceTicket{{peerId: "b", ticket: "ticket-b"}})
+	// reported; nor is a list that no read of the record backs
+	fx.onDevices([]deviceTicket{{peerId: "b", ticket: "ticket-b"}}, true)
 	fx.markOpen()
-	fx.onDevices(nil)
-	fx.layer.observed.Store(true)
-	fx.onDevices([]deviceTicket{{peerId: "b", ticket: "ticket-b"}, {peerId: "c", ticket: "ticket-c"}, {peerId: "node", ticket: "ticket-node"}})
+	fx.onDevices(nil, false)
+	fx.onDevices([]deviceTicket{{peerId: "b", ticket: "ticket-b"}, {peerId: "c", ticket: "ticket-c"}, {peerId: "node", ticket: "ticket-node"}}, true)
 
 	// then
 	assert.Equal(t, want, only(rec.got(), "tickets"))
@@ -1182,7 +1181,7 @@ func TestLookupAccuracy(t *testing.T) {
 
 		// then: the empty list it exposed is not a count of devices
 		assert.Positive(t, d.exposed)
-		assert.False(t, d.observed.Load())
+		assert.False(t, d.lastObserved())
 	})
 	t.Run("a relay that answered, also with nothing, makes it observed", func(t *testing.T) {
 		// given
@@ -1194,7 +1193,7 @@ func TestLookupAccuracy(t *testing.T) {
 		require.NoError(t, d.cycle(ctx))
 
 		// then
-		assert.True(t, d.observed.Load())
+		assert.True(t, d.lastObserved())
 	})
 }
 

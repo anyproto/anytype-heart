@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/net/transport/iroh"
@@ -67,8 +66,11 @@ type accountLayer struct {
 	cachePath string
 	self      string
 	ticket    func() string
-	// onChange receives the siblings the record names, most recently seen first
-	onChange func([]deviceTicket)
+	// onChange receives the siblings the record names, most recently seen
+	// first. observed says that a read of the record backs the list: a
+	// validated answer of a relay in this cycle, or the cache. Without one
+	// an empty list says nothing about the account.
+	onChange func(devices []deviceTicket, observed bool)
 	now      func() time.Time
 	// withdraw makes the cycle publish the record without this device's entry
 	withdraw bool
@@ -94,10 +96,6 @@ type accountLayer struct {
 	// record entry that names one is never dialed, and is no sibling to
 	// count.
 	isNode func(peerId string) bool
-	// observed: the record was read at least once, from the cache or from a
-	// relay. Until then the list this layer exposes is empty because nothing
-	// is known, not because the account has no other device.
-	observed atomic.Bool
 
 	// cycle and cache are owned by the account worker.
 	last                *account.SignedPacket
@@ -107,7 +105,7 @@ type accountLayer struct {
 	known               int
 }
 
-func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, networkID, repo string, ticket func() string, onChange func([]deviceTicket)) (*accountLayer, error) {
+func newAccountLayer(signKey crypto.PrivKey, self string, cfg config.GlobalP2P, networkID, repo string, ticket func() string, onChange func(devices []deviceTicket, observed bool)) (*accountLayer, error) {
 	sign, enc, err := crypto.DeriveDiscoveryKeys(signKey)
 	if err != nil {
 		return nil, fmt.Errorf("derive discovery keys: %w", err)
@@ -190,8 +188,7 @@ func (a *accountLayer) run(ctx context.Context, wake <-chan struct{}) {
 	}
 	if a.last != nil {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
-			a.observed.Store(true)
-			a.expose(rec, a.now())
+			a.expose(rec, a.now(), true)
 		}
 	}
 	delay := accountRetry
@@ -256,7 +253,6 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
 			earlyDevices = append(earlyDevices, rec.Devices...)
-			a.observed.Store(true)
 			cache = p2pobs.CacheEmpty
 			if a.siblings(rec.Devices, now) > 0 {
 				cache = p2pobs.CacheUsable
@@ -271,7 +267,6 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			return
 		}
 		qualifies := a.siblings(rec.Devices, now) > 0
-		a.observed.Store(true)
 		exposeMu.Lock()
 		defer exposeMu.Unlock()
 		earlyMu.Lock()
@@ -284,7 +279,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		}
 		merged := a.merge(earlyDevices, now)
 		earlyMu.Unlock()
-		a.expose(merged, now)
+		a.expose(merged, now, true)
 	})
 	if err := ctx.Err(); err != nil {
 		// canceled, and what it measured before that is kept: a fresh answer
@@ -325,9 +320,12 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			future = packet
 		}
 	}
+	// cached: the cache took part in the list
+	cached := false
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
 			collect(a.last, rec)
+			cached = true
 		}
 	}
 	for i, result := range results {
@@ -348,9 +346,6 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		}
 		reachable++
 		writable[i] = true
-	}
-	if reachable > 0 {
-		a.observed.Store(true)
 	}
 	earlyMu.Lock()
 	lookupFirst, lookupAnswered := firstAnswer, answered
@@ -395,7 +390,9 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			}
 		}
 	}
-	a.expose(merged, now)
+	// a cycle in which no relay answered and no cache took part has read
+	// nothing: its list, empty or a lone tombstone, is no count of devices
+	a.expose(merged, now, reachable > 0 || cached)
 	if reachable == 0 {
 		return errors.Join(failures...)
 	}
@@ -555,12 +552,12 @@ func preferOnTie(relay, over string) bool {
 // expose hands the dialable siblings to the service. merge sorts newest
 // first, and that order is the connector's dial order. No lock is held
 // across the callback.
-func (a *accountLayer) expose(rec account.Record, now time.Time) {
+func (a *accountLayer) expose(rec account.Record, now time.Time, observed bool) {
 	devices := a.usable(rec.Devices, now)
 	a.mu.Lock()
 	a.known = len(devices)
 	a.mu.Unlock()
-	a.onChange(devices)
+	a.onChange(devices, observed)
 }
 
 // usable lists the siblings among devices that can be dialed: each has an

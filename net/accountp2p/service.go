@@ -678,8 +678,9 @@ func (s *Service) closeSession() {
 	s.layer.client.Close()
 }
 
-// onDevices receives the siblings the account record names.
-func (s *Service) onDevices(devices []deviceTicket) {
+// onDevices receives the siblings the account record names; observed says
+// that a read of the record backs them (accountLayer.onChange).
+func (s *Service) onDevices(devices []deviceTicket, observed bool) {
 	s.mu.Lock()
 	opened := s.opened
 	s.mu.Unlock()
@@ -689,10 +690,10 @@ func (s *Service) onDevices(devices []deviceTicket) {
 	s.book.setTickets(devices)
 	// Every device here has a ticket built from a relay the network lists.
 	// The count is one of siblings: an entry that names a node is never
-	// dialed. And it is reported only once the record was read: an empty
-	// list after a lookup that reached no relay says nothing about the
-	// account.
-	if s.layer.observed.Load() {
+	// dialed. And it is reported only when a read of the record backs it: an
+	// empty list after a lookup that reached no relay says nothing about the
+	// account, and leaves the count of the last read as it is.
+	if observed {
 		siblings := 0
 		for _, d := range devices {
 			if !s.isNode(d.peerId) {
