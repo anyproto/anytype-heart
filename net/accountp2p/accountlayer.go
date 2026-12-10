@@ -254,12 +254,15 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		cache       = p2pobs.CacheNone
 		firstAnswer time.Duration
 		answered    bool
+		// counting: the statistics count. The siblings of a record are
+		// counted for them only, so only then.
+		counting = p2pobs.Recording(a.rec)
 	)
 	if a.last != nil && now.Sub(a.readAt) <= account.MaxAge {
 		if rec, err := account.Open(a.keys, a.last); err == nil {
 			earlyDevices = append(earlyDevices, rec.Devices...)
 			cache = p2pobs.CacheEmpty
-			if a.siblings(rec.Devices, now) > 0 {
+			if counting && a.siblings(rec.Devices, now) > 0 {
 				cache = p2pobs.CacheUsable
 			}
 		}
@@ -271,7 +274,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 		if err != nil {
 			return
 		}
-		qualifies := a.siblings(rec.Devices, now) > 0
+		qualifies := counting && a.siblings(rec.Devices, now) > 0
 		exposeMu.Lock()
 		defer exposeMu.Unlock()
 		earlyMu.Lock()
@@ -348,7 +351,7 @@ func (a *accountLayer) resolveAndPublish(ctx context.Context) error {
 			collect(result.Packet, rec)
 			records[i] = rec
 			withRecords++
-			found = found || a.siblings(rec.Devices, now) > 0
+			found = found || (counting && a.siblings(rec.Devices, now) > 0)
 		}
 		reachable++
 		writable[i] = true
