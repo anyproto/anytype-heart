@@ -312,6 +312,19 @@ func (s *Service) pick(peerId string) peer.Peer {
 	return p
 }
 
+// pickNow returns the pooled connection to a peer as the pool holds it now:
+// an entry that is still loading is none, and nothing is waited for (a
+// cancelled context still returns an entry that has loaded).
+func (s *Service) pickNow(peerId string) peer.Peer {
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+	p, err := s.pool.Pick(ctx, peerId)
+	if err != nil || p == nil || p.IsClosed() {
+		return nil
+	}
+	return p
+}
+
 // pickIroh returns the pooled connection to a peer when it runs over iroh.
 func (s *Service) pickIroh(peerId string) peer.Peer {
 	if p := s.pick(peerId); p != nil && IsIroh(p) {
@@ -1147,10 +1160,14 @@ func (s *Service) replacedBy(ctx context.Context, id string, err error) replacem
 	deadline := time.Now().Add(wait)
 	for {
 		if s.book.HasLAN(id) {
-			// marked by discovery; a LAN connection that is in the pool
-			// already is the takeover itself
-			if p := s.pick(id); p != nil && !IsIroh(p) {
-				return replacedByPooledLAN
+			// Marked by discovery. Only for the statistics, and only while
+			// they count: a LAN connection that is in the pool already is
+			// the takeover itself. The pool is asked as it is now; an
+			// entry that still loads is no takeover yet.
+			if p2pobs.Recording(s.rec) {
+				if p := s.pickNow(id); p != nil && !IsIroh(p) {
+					return replacedByPooledLAN
+				}
 			}
 			return replacedByLANMark
 		}
