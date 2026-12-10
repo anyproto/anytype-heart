@@ -51,6 +51,7 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		// time — fires once per cold select.
 		log.Warnw("AccountSelect: cold start", "accountId", req.Id)
 	}
+	removeLeftoverAccountStopFile(rootPath, req.Id)
 	curMigration, err := s.migrationManager.getOrCreateMigration(rootPath, req.Id, req.FulltextPrimaryLanguage)
 	if err != nil {
 		return nil, errors.Join(ErrFailedToStartApplication, err)
@@ -108,6 +109,21 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 
 	return s.start(ctx, req.Id, rootPath, req.DisableLocalNetworkSync, req.JsonApiListenAddr,
 		req.PreferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, req.FulltextPrimaryLanguage, req.JoinStreamURL, req.EnableMembershipV2, req.PreferredSpaceId, req.GlobalP2P)
+}
+
+// accountStopFile is where an older version kept its AccountStop analytics
+// event between an account stop and the next select, which sent and removed
+// it. Nothing writes or reads it any more.
+const accountStopFile = "account_stop.json"
+
+// removeLeftoverAccountStopFile removes the account_stop.json an older
+// version may have left in the account directory, at the select that used
+// to remove it. Best effort: a failure is only logged.
+func removeLeftoverAccountStopFile(rootPath, accountId string) {
+	err := os.Remove(filepath.Join(rootPath, accountId, accountStopFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Debugw("remove leftover account_stop.json", "error", err)
+	}
 }
 
 func (s *Service) start(
