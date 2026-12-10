@@ -87,7 +87,7 @@ type Event interface {
 type MetricsBackend int
 type JsonEvent *fastjson.Value
 
-// Envelope is the identity and version data serialised next to every event.
+// Envelope is the identity and version data serialized next to every event.
 // It is captured when the event is queued, so an event keeps the values that
 // were current then, even if the account or the app version changes before
 // its batch is sent or retried.
@@ -104,11 +104,11 @@ type EnvelopedEvent struct {
 	Event    Event
 	Envelope Envelope
 	// InsertId is a random UUIDv4 generated when the event is queued and
-	// serialised as the event's insert_id. Retries keep it, so the endpoint can
+	// serialized as the event's insert_id. Retries keep it, so the endpoint can
 	// deduplicate an event that is sent again, even in a different batch. An
-	// empty InsertId is not serialised.
+	// empty InsertId is not serialized.
 	InsertId string
-	// QueuedAt is when the event entered the queue. It is not serialised.
+	// QueuedAt is when the event entered the queue. It is not serialized.
 	QueuedAt time.Time
 }
 

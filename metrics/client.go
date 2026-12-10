@@ -114,7 +114,7 @@ func (c *client) sendBatches(r *run) {
 			msgs, err = cond.WithMin(1).Wait(r.ctx)
 		}
 		if err != nil {
-			// the queue is closed or the run is cancelled
+			// the queue is closed or the run is canceled
 			return
 		}
 

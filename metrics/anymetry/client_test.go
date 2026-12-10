@@ -128,7 +128,7 @@ func TestClient_SendEvents(t *testing.T) {
 		assert.Equal(t, want, requests[0].body)
 	})
 
-	t.Run("each event is serialised with its own envelope and insert_id", func(t *testing.T) {
+	t.Run("each event is serialized with its own envelope and insert_id", func(t *testing.T) {
 		// given
 		fx := newFixture(t)
 		envelopeA := Envelope{AppVersion: "1.0.0", StartVersion: "1.0.0-start", DeviceId: "deviceA", Platform: "mac", UserId: "userA"}
@@ -151,7 +151,7 @@ func TestClient_SendEvents(t *testing.T) {
 		assert.Equal(t, want, requests[0].body)
 	})
 
-	t.Run("a timestamp above 2^31 milliseconds is serialised in full", func(t *testing.T) {
+	t.Run("a timestamp above 2^31 milliseconds is serialized in full", func(t *testing.T) {
 		// given
 		fx := newFixture(t)
 		const timestamp = int64(1796774400000) // 2026-12-09T00:00:00Z, far above 2^31
