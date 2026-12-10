@@ -88,6 +88,12 @@ type telemetryServer struct {
 	// onRequest, when set before the first request, runs for request n
 	// (counted from 0) before it is answered
 	onRequest func(n int)
+	// fallback, when set before the first request, answers the requests
+	// after the queued statuses instead of 200
+	fallback int
+	// retryAfter, when set before the first request, is sent as the
+	// Retry-After header of every non-2xx answer
+	retryAfter string
 }
 
 func newTelemetryServer(t *testing.T, statuses ...int) *telemetryServer {
@@ -123,6 +129,9 @@ func newTelemetryServer(t *testing.T, statuses ...int) *telemetryServer {
 		srv.batches = append(srv.batches, batch)
 		srv.insertIds = append(srv.insertIds, insertIds)
 		status := http.StatusOK
+		if srv.fallback != 0 {
+			status = srv.fallback
+		}
 		if len(srv.statuses) > 0 {
 			status = srv.statuses[0]
 			srv.statuses = srv.statuses[1:]
@@ -130,6 +139,9 @@ func newTelemetryServer(t *testing.T, statuses ...int) *telemetryServer {
 		srv.lock.Unlock()
 		if srv.onRequest != nil {
 			srv.onRequest(n)
+		}
+		if srv.retryAfter != "" && (status < 200 || status > 299) {
+			rw.Header().Set("Retry-After", srv.retryAfter)
 		}
 		rw.WriteHeader(status)
 	}))

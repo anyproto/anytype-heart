@@ -63,6 +63,9 @@ type fixture struct {
 	lock     sync.Mutex
 	statuses []int
 	requests []request
+	// retryAfter, when set before the first request, is sent as the
+	// Retry-After header of every answer
+	retryAfter string
 }
 
 // newFixture starts a fake telemetry endpoint that answers the given statuses
@@ -84,6 +87,9 @@ func newFixture(t *testing.T, statuses ...int) *fixture {
 			fx.statuses = fx.statuses[1:]
 		}
 		fx.lock.Unlock()
+		if fx.retryAfter != "" {
+			rw.Header().Set("Retry-After", fx.retryAfter)
+		}
 		rw.WriteHeader(status)
 		_, _ = rw.Write([]byte(`{"code":"answer"}`))
 	}))
@@ -300,4 +306,53 @@ func TestClient_SendEventsTimeout(t *testing.T) {
 	// then
 	require.NoError(t, err)
 	assert.Equal(t, want, timeout{hasDeadline: hasDeadline, beyondProxyWait: deadline.Sub(start) > proxyWait})
+}
+
+func TestClient_SendEventsRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   time.Duration
+	}{
+		{name: "429 carries the wait it asked for", status: http.StatusTooManyRequests, want: 2 * time.Minute},
+		{name: "503 carries the wait it asked for", status: http.StatusServiceUnavailable, want: 2 * time.Minute},
+		{name: "500 carries none", status: http.StatusInternalServerError, want: 0},
+		{name: "400 carries none", status: http.StatusBadRequest, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			fx := newFixture(t, tc.status)
+			fx.retryAfter = "120"
+
+			// when
+			err := fx.SendEvents([]EnvelopedEvent{{Event: &testEvent{}, Envelope: testEnvelope}})
+
+			// then
+			var statusErr *StatusError
+			require.ErrorAs(t, err, &statusErr)
+			assert.Equal(t, tc.want, statusErr.RetryAfter)
+		})
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{value: "600", want: 10 * time.Minute},
+		{value: " 30 ", want: 30 * time.Second},
+		{value: now.Add(90 * time.Second).Format(http.TimeFormat), want: 90 * time.Second},
+		{value: now.Add(-time.Minute).Format(http.TimeFormat), want: 0},
+		{value: "99999999999999", want: maxRetryAfter},
+		{value: "0", want: 0},
+		{value: "-5", want: 0},
+		{value: "soon", want: 0},
+		{value: "", want: 0},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			assert.Equal(t, tc.want, parseRetryAfter(tc.value, now))
+		})
+	}
 }

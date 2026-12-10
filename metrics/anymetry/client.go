@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/valyala/fastjson"
@@ -26,9 +27,13 @@ type Service interface {
 var ErrPermanent = errors.New("telemetry batch rejected permanently")
 
 // StatusError is a non-2xx answer from the telemetry endpoint. It carries
-// only the status code, never the payload, so it is safe to log.
+// only the status code and the wait the endpoint asked for, never the
+// payload, so it is safe to log.
 type StatusError struct {
 	StatusCode int
+	// RetryAfter is the wait a 429 or 503 answer asked for in its Retry-After
+	// header, zero when it asked for none.
+	RetryAfter time.Duration
 }
 
 func (e *StatusError) Error() string {
@@ -183,7 +188,45 @@ func (c *Client) SendEvents(events []EnvelopedEvent) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
-	return fmt.Errorf("post events: %w", &StatusError{StatusCode: resp.StatusCode})
+	statusErr := &StatusError{StatusCode: resp.StatusCode}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		statusErr.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	}
+	return fmt.Errorf("post events: %w", statusErr)
+}
+
+// maxRetryAfter bounds the wait a Retry-After header can ask for, so an
+// absurd value can't overflow a duration.
+const maxRetryAfter = 7 * 24 * time.Hour
+
+// parseRetryAfter reads a Retry-After header: delay seconds or an HTTP date.
+// It returns zero for a missing, malformed or past value.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	at, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	wait := at.Sub(now)
+	if wait <= 0 {
+		return 0
+	}
+	if wait > maxRetryAfter {
+		return maxRetryAfter
+	}
+	return wait
 }
 
 // drainAndClose reads what is left of a response body, up to maxDrainBytes,

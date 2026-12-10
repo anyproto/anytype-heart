@@ -19,6 +19,19 @@ var (
 	sendingQueueLimitMax = 100
 )
 
+const (
+	// successDelay is the pause after a delivered batch.
+	successDelay = 2 * time.Second
+	// retryBaseDelay is the wait after a failed attempt; it doubles with every
+	// further consecutive failure, up to maxRetryDelay.
+	retryBaseDelay = 5 * time.Second
+	maxRetryDelay  = time.Hour
+	// maxEventAge is how long an event is retried: once it has waited in the
+	// queue this long, it is dropped. With the backoff above, an outage costs
+	// at most about 33 attempts per event.
+	maxEventAge = 24 * time.Hour
+)
+
 type client struct {
 	lock      sync.RWMutex
 	telemetry anymetry.Service
@@ -75,38 +88,60 @@ func (c *client) start() *run {
 }
 
 // sendBatches is the worker of run r: it sends r's queue in batches until r
-// is closed.
+// is closed. A batch goes out once it is full or has waited sendingTimeLimit;
+// after a failure, the retry waits for the backoff instead (retryDelay).
 func (c *client) sendBatches(r *run) {
 	defer close(r.done)
 	waitCtx := mb.CtxWithTimeLimit(r.ctx, sendingTimeLimit)
-	attempt := 0
+	failures := 0
 	for {
-		msgs, err := r.batcher.NewCond().
-			WithMin(sendingQueueLimitMin).
-			WithMax(sendingQueueLimitMax).
-			Wait(waitCtx)
+		cond := r.batcher.NewCond().WithMax(sendingQueueLimitMax)
+		var (
+			msgs []anymetry.EnvelopedEvent
+			err  error
+		)
+		if failures == 0 {
+			msgs, err = cond.WithMin(sendingQueueLimitMin).Wait(waitCtx)
+		} else {
+			// retrying: the backoff has decided when, take what is queued
+			msgs, err = cond.WithMin(1).Wait(r.ctx)
+		}
 		if err != nil {
 			// the queue is closed or the run is cancelled
 			return
 		}
 
-		err = c.sendNextBatch(r.batcher, msgs)
-		timeout := time.Second * 2
-		if err == nil {
-			attempt = 0
+		delay := successDelay
+		if err := c.sendNextBatch(r.batcher, msgs); err != nil {
+			failures++
+			delay = retryDelay(failures, err)
 		} else {
-			timeout = time.Second * 5 * time.Duration(attempt+1)
-			if timeout > maxTimeout {
-				timeout = maxTimeout
-			}
-			attempt++
+			failures = 0
 		}
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-c.after(timeout):
+		case <-c.after(delay):
 		}
 	}
+}
+
+// retryDelay is the wait before the next attempt after the given number of
+// consecutive failures: exponential from retryBaseDelay, capped at
+// maxRetryDelay, or longer if the endpoint asked for it with Retry-After (up
+// to maxEventAge, past which the events are dropped anyway).
+func retryDelay(failures int, err error) time.Duration {
+	delay := maxRetryDelay
+	if failures <= 20 {
+		if backoff := retryBaseDelay << (failures - 1); backoff < maxRetryDelay {
+			delay = backoff
+		}
+	}
+	var statusErr *anymetry.StatusError
+	if errors.As(err, &statusErr) && statusErr.RetryAfter > delay {
+		delay = min(statusErr.RetryAfter, maxEventAge)
+	}
+	return delay
 }
 
 // Close ends the current run: its worker stops and its queue is closed.
@@ -144,6 +179,7 @@ func (c *client) getBatcher() *mb.MB[anymetry.EnvelopedEvent] {
 // A permanent rejection (anymetry.ErrPermanent) drops the batch: sending the
 // same events again cannot succeed.
 func (c *client) sendNextBatch(batcher *mb.MB[anymetry.EnvelopedEvent], msgs []anymetry.EnvelopedEvent) error {
+	msgs = c.dropExpired(msgs)
 	if len(msgs) == 0 {
 		return nil
 	}
@@ -163,6 +199,23 @@ func (c *client) sendNextBatch(batcher *mb.MB[anymetry.EnvelopedEvent], msgs []a
 		requeue(batcher, msgs)
 	}
 	return fmt.Errorf("send telemetry batch: %w", err)
+}
+
+// dropExpired drops the events that have waited in the queue longer than
+// maxEventAge, so a sustained outage costs a bounded number of attempts.
+func (c *client) dropExpired(msgs []anymetry.EnvelopedEvent) []anymetry.EnvelopedEvent {
+	now := c.now()
+	kept := make([]anymetry.EnvelopedEvent, 0, len(msgs))
+	for _, msg := range msgs {
+		if !msg.QueuedAt.IsZero() && now.Sub(msg.QueuedAt) > maxEventAge {
+			continue
+		}
+		kept = append(kept, msg)
+	}
+	if dropped := len(msgs) - len(kept); dropped > 0 {
+		clientMetricsLog.Warnw("telemetry events dropped: not delivered within the retry horizon", "events", dropped)
+	}
+	return kept
 }
 
 // requeue puts a batch that failed transiently back into batcher for the next

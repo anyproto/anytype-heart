@@ -3,7 +3,6 @@ package metrics
 
 import (
 	"sync"
-	"time"
 
 	"github.com/anyproto/anytype-heart/metrics/anymetry"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
@@ -12,7 +11,6 @@ import (
 var (
 	Service          = NewService()
 	clientMetricsLog = logging.Logger("service-metrics")
-	maxTimeout       = 30 * time.Second
 	eventsLimit      = 1000 // throttle
 )
 
