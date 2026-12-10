@@ -267,3 +267,38 @@ func TestClient_DropsEventsPastTheRetryHorizon(t *testing.T) {
 	assert.Equal(t, want, fx.server.received())
 	assert.Equal(t, 0, fx.client.getBatcher().Len())
 }
+
+func TestClient_QueueAgeIsWallClock(t *testing.T) {
+	t.Run("the queue time carries no monotonic reading", func(t *testing.T) {
+		// given: the real clock, whose monotonic reading stops while a Mac
+		// sleeps; an age computed from it would not grow over the sleep
+		fx := newFixture(t)
+		fx.switchTo(envelopeA)
+
+		// when
+		fx.Send(&namedEvent{name: "event"})
+
+		// then
+		queued := fx.client.getBatcher().GetAll()
+		require.Len(t, queued, 1)
+		at := queued[0].QueuedAt
+		assert.True(t, at == at.Round(0), "QueuedAt %v must be wall clock only", at)
+	})
+
+	t.Run("an event exactly 24 h old is dropped", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		clock := newVirtualClock()
+		fx.client.clock = clock
+		fx.switchTo(envelopeA)
+		fx.Send(&namedEvent{name: "queued 24 h ago"})
+		clock.advance(24 * time.Hour)
+
+		// when
+		err := fx.flush()
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, fx.server.received())
+	})
+}

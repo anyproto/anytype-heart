@@ -210,13 +210,14 @@ func (c *client) sendNextBatch(batcher *mb.MB[anymetry.EnvelopedEvent], msgs []a
 	return fmt.Errorf("send telemetry batch: %w", err)
 }
 
-// dropExpired drops the events that have waited in the queue longer than
-// maxEventAge, so a sustained outage costs a bounded number of attempts.
+// dropExpired drops the events that have waited in the queue for maxEventAge
+// or longer, by the wall clock, so a sustained outage costs a bounded number
+// of attempts.
 func (c *client) dropExpired(msgs []anymetry.EnvelopedEvent) []anymetry.EnvelopedEvent {
-	now := c.now()
+	now := c.now().Round(0)
 	kept := make([]anymetry.EnvelopedEvent, 0, len(msgs))
 	for _, msg := range msgs {
-		if !msg.QueuedAt.IsZero() && now.Sub(msg.QueuedAt) > maxEventAge {
+		if !msg.QueuedAt.IsZero() && now.Sub(msg.QueuedAt) >= maxEventAge {
 			continue
 		}
 		kept = append(kept, msg)
@@ -263,6 +264,9 @@ func (c *client) send(e anymetry.Event, envelope anymetry.Envelope) {
 		Event:    e,
 		Envelope: envelope,
 		InsertId: uuid.NewString(),
-		QueuedAt: c.now(),
+		// wall clock only (Round(0) drops the monotonic reading): the
+		// monotonic clock stops while a Mac sleeps, and the queue age must
+		// grow over a sleep for an old event to expire
+		QueuedAt: c.now().Round(0),
 	})
 }
