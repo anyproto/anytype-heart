@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
+	"weak"
 
 	"go.uber.org/zap"
 	"storj.io/drpc"
@@ -144,18 +146,45 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 	return lan, nil
 }
 
+// displacedRef is an iroh connection that a LAN connection was counted as
+// taking over from, held weakly. It keeps nothing of the connection alive,
+// neither the peer nor its transport, and it tells that connection from any
+// other, also from one allocated where it was after it was collected.
+type displacedRef = weak.Pointer[byte]
+
+// displacedRefOf is the weak reference to the connection; false for a
+// connection that is no pointer, which cannot be told apart.
+func displacedRefOf(p peer.Peer) (displacedRef, bool) {
+	v := reflect.ValueOf(p)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
+		return displacedRef{}, false
+	}
+	return weak.Make((*byte)(v.UnsafePointer())), true
+}
+
 // firstToDisplace reports whether nobody reported this iroh connection as
-// displaced before.
+// displaced before. The connections that were collected are forgotten: no
+// exchange holds one any more, so none can report it again, and the map
+// holds no more than the connections that are still around.
 func (s *service) firstToDisplace(peerId string, displaced peer.Peer) bool {
+	ref, ok := displacedRefOf(displaced)
+	if !ok {
+		return true
+	}
 	s.displacedMu.Lock()
 	defer s.displacedMu.Unlock()
-	if s.lastDisplaced == nil {
-		s.lastDisplaced = map[string]peer.Peer{}
-	}
-	if s.lastDisplaced[peerId] == displaced {
+	if s.lastDisplaced[peerId] == ref {
 		return false
 	}
-	s.lastDisplaced[peerId] = displaced
+	for id, old := range s.lastDisplaced {
+		if old.Value() == nil {
+			delete(s.lastDisplaced, id)
+		}
+	}
+	if s.lastDisplaced == nil {
+		s.lastDisplaced = map[string]displacedRef{}
+	}
+	s.lastDisplaced[peerId] = ref
 	return true
 }
 
