@@ -138,6 +138,9 @@ type Service struct {
 	stopWrites  context.CancelFunc
 	saveGivenUp bool
 
+	// packagedRelays tells the number of relays in the packaged list (New)
+	packagedRelays func() int
+
 	// checkMu runs the checks one at a time
 	checkMu sync.Mutex
 	kickCh  chan struct{}
@@ -155,14 +158,16 @@ const heartbeatInterval = 10 * time.Second
 // the process. The acceptance tests replace it (integration.go).
 var newSender = func() sender { return metrics.Service }
 
-// New returns the collector component. packagedRelays is the number of
+// New returns the collector component. packagedRelays tells the number of
 // account-record relays in the network packaged with the app: each is
-// counted on its own.
-func New(packagedRelays int) *Service {
+// counted on its own. It is asked in Run, and only by a collector that
+// counts.
+func New(packagedRelays func() int) *Service {
 	s := &Service{
-		Collector: newCollector(time.Now, afterFunc, runtime.GOOS == "android" || runtime.GOOS == "ios", packagedRelays),
-		sender:    newSender(),
-		kickCh:    make(chan struct{}, 1),
+		Collector:      newCollector(time.Now, afterFunc, runtime.GOOS == "android" || runtime.GOOS == "ios", 0),
+		sender:         newSender(),
+		kickCh:         make(chan struct{}, 1),
+		packagedRelays: packagedRelays,
 	}
 	s.Collector.heartbeat = heartbeatInterval
 	s.Collector.kick = s.requestWrite
@@ -270,6 +275,9 @@ func (s *Service) Run(ctx context.Context) error {
 		// a document that is not the typed one is not carried on
 		log.Warn("p2p stats window dropped", zap.Error(err))
 		found = false
+	}
+	if s.packagedRelays != nil {
+		s.relays = min(max(s.packagedRelays(), 0), maxPackagedRelays)
 	}
 	now := s.now()
 	version := collectedVersion(s.sender.GetAppVersion())

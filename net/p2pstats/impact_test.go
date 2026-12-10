@@ -158,3 +158,43 @@ func TestCloseIsBoundedWhileTheDatabaseIsBusy(t *testing.T) {
 		assert.Less(t, took, 3*budget)
 	})
 }
+
+func TestPackagedRelaysAreAskedForOnlyByACollectorThatCounts(t *testing.T) {
+	newCounted := func(consent bool) (*Service, *atomic.Int32) {
+		asked := &atomic.Int32{}
+		s := New(func() int {
+			asked.Add(1)
+			return 2
+		})
+		s.sender = &fakeSender{enabled: consent, version: testAppVersion}
+		s.store = &memStore{}
+		s.manual = true
+		return s, asked
+	}
+	t.Run("not when the component is made, and not without consent", func(t *testing.T) {
+		// given
+		s, asked := newCounted(false)
+		require.Zero(t, asked.Load(), "asked when the component is made")
+
+		// when
+		require.NoError(t, s.Run(context.Background()))
+
+		// then
+		assert.Zero(t, asked.Load())
+		require.NoError(t, s.Close(context.Background()))
+	})
+	t.Run("once, by a collector that counts", func(t *testing.T) {
+		// given
+		s, asked := newCounted(true)
+
+		// when
+		require.NoError(t, s.Run(context.Background()))
+
+		// then: and each relay has its slot
+		assert.Equal(t, int32(1), asked.Load())
+		s.mu.Lock()
+		assert.Equal(t, 2, s.win.Relays)
+		s.mu.Unlock()
+		require.NoError(t, s.Close(context.Background()))
+	})
+}

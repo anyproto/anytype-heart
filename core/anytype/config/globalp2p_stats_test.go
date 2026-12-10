@@ -145,8 +145,9 @@ func TestPackagedGlobalP2PRelays(t *testing.T) {
 	// when
 	got := PackagedGlobalP2PRelays()
 
-	// then: one per relay of the packaged list
+	// then: one per relay of the packaged list, read from the file once
 	assert.Equal(t, want, got)
+	assert.Zero(t, testing.AllocsPerRun(10, func() { _ = PackagedGlobalP2PRelays() }), "the packaged file is read again")
 }
 
 func TestCustomNetworkBuiltIntoTheBinaryIsNotThePackagedOne(t *testing.T) {

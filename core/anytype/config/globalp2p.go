@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -335,10 +336,15 @@ func (c *Config) GlobalP2PPackaged() bool {
 
 // PackagedGlobalP2PRelays is the number of account-record relays in the
 // network packaged with the app. The P2P statistics count each of them on
-// its own, so the number follows the packaged file.
+// its own, so the number follows the packaged file. The file is read the
+// first time it is asked for, once.
 func PackagedGlobalP2PRelays() int {
-	return packagedRelayCount(nodesConfYmlBytes, packagedNetworkIsCustom)
+	return packagedGlobalP2PRelays()
 }
+
+var packagedGlobalP2PRelays = sync.OnceValue(func() int {
+	return packagedRelayCount(nodesConfYmlBytes, packagedNetworkIsCustom)
+})
 
 func packagedRelayCount(network []byte, custom bool) int {
 	if custom {

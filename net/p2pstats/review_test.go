@@ -40,7 +40,7 @@ func (f *failingStore) Delete(ctx context.Context) error {
 func TestCollectorNeverFailsTheStart(t *testing.T) {
 	t.Run("an app without a database or an account: Init and Run succeed, and nothing is counted", func(t *testing.T) {
 		// given
-		s := New(2)
+		s := New(func() int { return 2 })
 		s.sender = &fakeSender{enabled: true, version: testAppVersion}
 
 		// when
@@ -59,7 +59,7 @@ func TestCollectorNeverFailsTheStart(t *testing.T) {
 		db, err := anystore.Open(context.Background(), filepath.Join(t.TempDir(), "common.db"), nil)
 		require.NoError(t, err)
 		require.NoError(t, db.Close())
-		s := New(2)
+		s := New(func() int { return 2 })
 		s.sender = &fakeSender{enabled: true, version: testAppVersion}
 		s.commonDb = func() anystore.DB { return db }
 
@@ -76,7 +76,7 @@ func TestCollectorNeverFailsTheStart(t *testing.T) {
 		db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "common.db"), nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		s := New(2)
+		s := New(func() int { return 2 })
 		s.sender = &fakeSender{enabled: false}
 		s.commonDb = func() anystore.DB { return db }
 
@@ -97,7 +97,7 @@ func TestCollectorNeverFailsTheStart(t *testing.T) {
 		require.NoError(t, err)
 		w := newWindow("2026-12-08", testVersion, testRelays)
 		require.NoError(t, store.Save(ctx, &w))
-		s := New(2)
+		s := New(func() int { return 2 })
 		s.sender = &fakeSender{enabled: false}
 		s.commonDb = func() anystore.DB { return db }
 
