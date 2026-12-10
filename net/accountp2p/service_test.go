@@ -433,6 +433,8 @@ func TestConnectorDial(t *testing.T) {
 		// then
 		require.Eventually(t, func() bool { _, ok := fx.ConnectedDevice("a-device"); return ok }, 2*time.Second, 5*time.Millisecond)
 		assert.Equal(t, 1, fx.pool.addedCount())
+		// the observers are told after the connection is listed
+		require.Eventually(t, func() bool { connected, _ := fx.events.counts(); return connected > 0 }, 2*time.Second, 5*time.Millisecond)
 		connected, disconnected := fx.events.counts()
 		assert.Equal(t, 1, connected)
 		assert.Zero(t, disconnected)
