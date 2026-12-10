@@ -233,7 +233,7 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 // and closes it, so the connection can be reused. A close error is ignored:
 // the status code has already decided the outcome.
 func drainAndClose(body io.ReadCloser) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes)) //nolint:errcheck // Draining is best effort.
 	_ = body.Close()
 }
 
