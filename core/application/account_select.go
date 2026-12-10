@@ -51,7 +51,6 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		// time — fires once per cold select.
 		log.Warnw("AccountSelect: cold start", "accountId", req.Id)
 	}
-	removeLeftoverAccountStopFile(rootPath, req.Id)
 	curMigration, err := s.migrationManager.getOrCreateMigration(rootPath, req.Id, req.FulltextPrimaryLanguage)
 	if err != nil {
 		return nil, errors.Join(ErrFailedToStartApplication, err)
@@ -106,6 +105,10 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 	if err := s.switchAccountLease(ctx, rootPath, req.Id); err != nil {
 		return nil, err
 	}
+	// here the start is published, so a stop can cancel it while the
+	// cleanup runs, and the lease names the account directory under the
+	// validated, canonical root
+	removeLeftoverAccountStopFile(s.accountLease.AccountDir())
 
 	return s.start(ctx, req.Id, rootPath, req.DisableLocalNetworkSync, req.JsonApiListenAddr,
 		req.PreferYamuxTransport, req.NetworkMode, req.NetworkCustomConfigFilePath, req.FulltextPrimaryLanguage, req.JoinStreamURL, req.EnableMembershipV2, req.PreferredSpaceId, req.GlobalP2P)
@@ -117,11 +120,26 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 const accountStopFile = "account_stop.json"
 
 // removeLeftoverAccountStopFile removes the account_stop.json an older
-// version may have left in the account directory, at the select that used
-// to remove it. Best effort: a failure is only logged.
-func removeLeftoverAccountStopFile(rootPath, accountId string) {
-	err := os.Remove(filepath.Join(rootPath, accountId, accountStopFile))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+// version may have left in accountDir, at the select that used to remove it.
+// accountDir must be absolute, and only a regular file of that name goes: a
+// directory or a link of that name is not what an older version wrote. Best
+// effort: a failure is only logged.
+func removeLeftoverAccountStopFile(accountDir string) {
+	if !filepath.IsAbs(accountDir) {
+		return
+	}
+	path := filepath.Join(accountDir, accountStopFile)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Debugw("remove leftover account_stop.json", "error", err)
+		}
+		return
+	}
+	if !info.Mode().IsRegular() {
+		return
+	}
+	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Debugw("remove leftover account_stop.json", "error", err)
 	}
 }
