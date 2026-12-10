@@ -10,6 +10,7 @@ package accountp2p
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 const CName = "net.accountp2p"
@@ -142,8 +144,11 @@ type Service struct {
 	// nodeIds reports whether a peer id is one of the network's nodes
 	nodeIds func(peerId string) bool
 	stats   debugstat.StatService
-	self    string
-	mobile  bool
+	// rec counts what the layer does (net/p2pstats); the no-op when the
+	// collector is not part of the app
+	rec    p2pobs.Recorder
+	self   string
+	mobile bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -157,13 +162,19 @@ type Service struct {
 	// with it
 	adopting *session
 
+	// sessionMu orders the session reports (reportSessionStarted); taken
+	// before mu
+	sessionMu       sync.Mutex
 	mu              sync.Mutex
 	closed          bool
 	opened          bool
 	foreground      bool
 	backgroundSince time.Time
 	reopen          bool
-	observers       []DeviceObserver
+	// intended: global P2P is on and the endpoint is meant to be open, as
+	// the recorder was last told (reportSessionStarted, reportSessionEnded)
+	intended  bool
+	observers []DeviceObserver
 	// accountReady: the account is usable on this device (see AccountReady)
 	accountReady atomic.Bool
 
@@ -180,6 +191,7 @@ func New() (*AddrBook, *Transport, *Service) {
 		book:           book,
 		kick:           make(chan struct{}, 1),
 		foreground:     true,
+		rec:            p2pobs.Nop{},
 		mobile:         runtime.GOOS == "android" || runtime.GOOS == "ios",
 		connectorState: newConnectorState(),
 	}
@@ -192,6 +204,8 @@ func New() (*AddrBook, *Transport, *Service) {
 	}
 	tr.allowIncoming = s.allowIncoming
 	tr.allowHandshake = s.allowHandshake
+	tr.retiredIncoming = func() { s.rec.IncomingFilter(p2pobs.IncomingClosed) }
+	tr.admitHandshake = s.admitHandshake
 	return book, tr, s
 }
 
@@ -201,6 +215,7 @@ func (s *Service) Init(a *app.App) error {
 	s.conf = app.MustComponent[globalConfig](a)
 	s.cfg = s.conf.GlobalP2PConfig()
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.rec = p2pobs.FromApp(a)
 	if !s.cfg.Enabled {
 		// the network offers no global P2P: the preference is still stored
 		return nil
@@ -222,6 +237,9 @@ func (s *Service) Init(a *app.App) error {
 		return fmt.Errorf("init account layer: %w", err)
 	}
 	s.layer.ready = s.accountReady.Load
+	packaged, _ := s.conf.(interface{ GlobalP2PPackaged() bool })
+	s.layer.observe(s.rec, packaged != nil && packaged.GlobalP2PPackaged())
+	s.layer.isNode = s.nodeIds
 	// written before the first publication of this device's entry, removed
 	// after its withdrawal: an opt-out finds out from it whether a
 	// withdrawal is owed, whenever and however the device opted out
@@ -241,7 +259,15 @@ func (s *Service) Init(a *app.App) error {
 }
 
 func (s *Service) Run(context.Context) error {
+	s.rec.Adoption(s.adoption())
+	s.reportWithdrawalDebt()
 	if !s.cfg.Enabled {
+		// no lifecycle goroutine: the account's clocks follow the app state
+		// directly (StateChange)
+		s.mu.Lock()
+		active := !s.mobile || s.foreground
+		s.mu.Unlock()
+		s.rec.AccountActive(active)
 		return nil
 	}
 	s.wg.Add(1)
@@ -256,6 +282,9 @@ func (s *Service) Close(context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
+	// The session ends before its dials are canceled: a dial that is
+	// pending at the stop counts as pending, not as a dial that ended it.
+	s.reportSessionEnded(p2pobs.SessionEndStopped)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -304,6 +333,8 @@ func (s *Service) SetEnabled(enabled bool) error {
 	if err := s.conf.SetGlobalP2POptOut(!enabled); err != nil {
 		return fmt.Errorf("set global p2p preference: %w", err)
 	}
+	s.rec.Adoption(s.adoption())
+	s.reportWithdrawalDebt()
 	// The lifecycle goroutine withdraws the entry of a device that opted
 	// out, whether or not the endpoint is open right now (a mobile app in
 	// the background has closed it already).
@@ -311,10 +342,49 @@ func (s *Service) SetEnabled(enabled bool) error {
 	return nil
 }
 
+// adoption is where this device stands with global P2P.
+func (s *Service) adoption() p2pobs.Adoption {
+	switch {
+	case s.conf.GlobalP2PConfigError() != nil:
+		return p2pobs.AdoptionInvalid
+	case !s.cfg.Enabled:
+		return p2pobs.AdoptionNetworkUnavailable
+	case s.conf.GlobalP2POptedOut():
+		return p2pobs.AdoptionUserOptOut
+	}
+	return p2pobs.AdoptionOn
+}
+
+// withdrawalDebt is the part of the configuration that knows whether a
+// withdrawal is owed.
+type withdrawalDebt interface {
+	GlobalP2PWithdrawalOwed() (relaySets int, owed bool)
+}
+
+// reportWithdrawalDebt tells the recorder whether this device owes the
+// withdrawal of its entry, and on how many relay sets.
+func (s *Service) reportWithdrawalDebt() {
+	debt, ok := s.conf.(withdrawalDebt)
+	if !ok {
+		return
+	}
+	relaySets, owed := debt.GlobalP2PWithdrawalOwed()
+	s.rec.WithdrawalPending(owed, relaySets)
+}
+
 // StateChange follows the app state: on mobile the endpoint and the relay
 // connection exist in the foreground only.
 func (s *Service) StateChange(state int) {
 	NoteAppState(state)
+	if s.mobile && !s.cfg.Enabled {
+		// nothing to open or close; the account's clocks still follow the app
+		switch domain.CompState(state) {
+		case domain.CompStateAppWentBackground:
+			s.rec.AccountActive(false)
+		case domain.CompStateAppWentForeground:
+			s.rec.AccountActive(true)
+		}
+	}
 	if !s.mobile || !s.cfg.Enabled {
 		return
 	}
@@ -358,17 +428,36 @@ func signal(ch chan struct{}) {
 // lifecycle goroutine reads it after every wake-up, so a burst of events
 // costs one transition.
 func (s *Service) wantOpen(now time.Time) (want, reopen bool) {
-	optedOut := s.conf.GlobalP2POptedOut()
+	d := s.desired(now)
+	return d.want, d.reopen
+}
+
+// desiredState is what the lifecycle goroutine works towards.
+type desiredState struct {
+	// want: the endpoint is meant to be open; reopen: and it must be a new
+	// one
+	want, reopen bool
+	// active: the account runs, which on mobile means the app is in the
+	// foreground or within the grace after it
+	active bool
+	// optedOut: the device opted out of global P2P
+	optedOut bool
+}
+
+// desired reads the desired state. It consumes the reopen flag, so it is
+// read once per pass of the lifecycle goroutine.
+func (s *Service) desired(time.Time) (d desiredState) {
+	d.optedOut = s.conf.GlobalP2POptedOut()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	reopen, s.reopen = s.reopen, false
-	if s.closed || optedOut {
-		return false, false
+	d.reopen, s.reopen = s.reopen, false
+	d.active = !s.mobile || s.foreground || sinceWithSleep(s.backgroundSince) < backgroundGrace
+	if s.closed || d.optedOut || !d.active {
+		d.reopen = false
+		return d
 	}
-	if s.mobile && !s.foreground && sinceWithSleep(s.backgroundSince) >= backgroundGrace {
-		return false, false
-	}
-	return true, reopen
+	d.want = true
+	return d
 }
 
 // sinceWithSleep is the time since t, counting the time the device slept. Go's
@@ -389,8 +478,25 @@ func (s *Service) lifecycle() {
 	bindDelay := bindRetryMin
 	withdrawDelay := withdrawRetryMin
 	var retry, withdrawRetry <-chan time.Time
+	// what the recorder was last told
+	active, activeTold := false, false
 	for {
-		want, reopen := s.wantOpen(time.Now())
+		d := s.desired(time.Now())
+		want, reopen := d.want, d.reopen
+		if !activeTold || active != d.active {
+			active, activeTold = d.active, true
+			s.rec.AccountActive(active)
+		}
+		if !want || reopen {
+			// Before the teardown: closing the session cancels the dial in
+			// flight, and the session is to be classified as it was when it
+			// ended, with that dial pending.
+			reason := p2pobs.SessionEndBackground
+			if d.optedOut {
+				reason = p2pobs.SessionEndDisabled
+			}
+			s.reportSessionEnded(reason)
+		}
 		if s.session != nil && (!want || reopen) {
 			s.closeSession()
 		}
@@ -403,9 +509,21 @@ func (s *Service) lifecycle() {
 			withdrawRetry = time.After(withdrawDelay)
 			withdrawDelay = min(2*withdrawDelay, withdrawRetryMax)
 		}
+		if want {
+			// Only here, after the session of before was closed: a long
+			// suspension leaves sockets behind that look live, and a session
+			// that started on the foreground report would find its devices
+			// "already connected".
+			s.reportSessionStarted()
+		}
 		retry = nil
 		if s.session == nil && want {
+			s.rec.EndpointOpenAttempt()
 			if err := s.openSession(); err != nil {
+				var failed *openError
+				if errors.As(err, &failed) {
+					s.rec.EndpointOpenFailed(failed.stage)
+				}
 				log.Warn("iroh endpoint unavailable, retrying", zap.Duration("in", bindDelay), zap.Error(err))
 				retry = time.After(bindDelay)
 				bindDelay = min(2*bindDelay, bindRetryMax)
@@ -415,6 +533,8 @@ func (s *Service) lifecycle() {
 		}
 		select {
 		case <-s.ctx.Done():
+			// Close has reported the end already; this is a no-op then
+			s.reportSessionEnded(p2pobs.SessionEndStopped)
 			if s.session != nil {
 				s.closeSession()
 			}
@@ -424,6 +544,46 @@ func (s *Service) lifecycle() {
 		case <-withdrawRetry:
 		}
 	}
+}
+
+// reportSessionStarted tells the recorder that the session the lifecycle
+// intends starts, unless it was told so already or the service closes. The
+// session reports are made one at a time (sessionMu), so a start can never
+// come after the end that Close reports.
+func (s *Service) reportSessionStarted() {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	s.mu.Lock()
+	start := !s.intended && !s.closed
+	if start {
+		s.intended = true
+	}
+	s.mu.Unlock()
+	if start {
+		s.rec.SessionStarted(s.lastConnGen())
+	}
+}
+
+// reportSessionEnded tells the recorder that the intended session ended,
+// once.
+func (s *Service) reportSessionEnded(reason p2pobs.SessionEnd) {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	s.mu.Lock()
+	ended := s.intended
+	s.intended = false
+	s.mu.Unlock()
+	if ended {
+		s.rec.SessionEnded(reason)
+	}
+}
+
+// lastConnGen is the generation of the newest connection that entered the
+// live set.
+func (s *Service) lastConnGen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connGen
 }
 
 func (s *Service) openSession() error {
@@ -437,6 +597,7 @@ func (s *Service) openSession() error {
 	s.opened = true
 	s.adopting = ss
 	s.mu.Unlock()
+	s.rec.EndpointOpened()
 	updates := s.transport.ticketUpdates()
 	ss.wg.Add(3)
 	go func() {
@@ -492,6 +653,9 @@ func (s *Service) withdrawIfOwed() (settled bool) {
 	s.layer.client.Close()
 	if err != nil {
 		log.Info("own account record entry not withdrawn", zap.Error(err))
+		// still owed, and maybe only since this run published: the debt is
+		// reported while the retries go on
+		s.reportWithdrawalDebt()
 		return s.ctx.Err() != nil
 	}
 	// only now: the tombstone is on the relays of this set
@@ -499,6 +663,7 @@ func (s *Service) withdrawIfOwed() (settled bool) {
 		// the withdrawal is repeated at the next start: harmless
 		log.Warn("record the withdrawal of the own account record entry", zap.Error(err))
 	}
+	s.reportWithdrawalDebt()
 	return true
 }
 
@@ -525,14 +690,19 @@ func (s *Service) closeSession() {
 		_ = p.Close()
 	}
 	s.transport.close()
+	// every connection of the endpoint is gone with it, whatever its watcher
+	// has reported so far
+	s.rec.EndpointClosed(s.lastConnGen())
 	// the tickets go: every device falls back to its LAN list, if it has one
 	s.book.setTickets(nil)
+	s.rec.RecordReset()
 	s.resetConnector()
 	s.layer.client.Close()
 }
 
-// onDevices receives the siblings the account record names.
-func (s *Service) onDevices(devices []deviceTicket) {
+// onDevices receives the siblings the account record names; observed says
+// that a read of the record backs them (accountLayer.onChange).
+func (s *Service) onDevices(devices []deviceTicket, observed bool) {
 	s.mu.Lock()
 	opened := s.opened
 	s.mu.Unlock()
@@ -540,6 +710,20 @@ func (s *Service) onDevices(devices []deviceTicket) {
 		return
 	}
 	s.book.setTickets(devices)
+	// Every device here has a ticket built from a relay the network lists.
+	// The count is one of siblings: an entry that names a node is never
+	// dialed. And it is reported only when a read of the record backs it: an
+	// empty list after a lookup that reached no relay says nothing about the
+	// account, and leaves the count of the last read as it is.
+	if observed {
+		siblings := 0
+		for _, d := range devices {
+			if !s.isNode(d.peerId) {
+				siblings++
+			}
+		}
+		s.rec.RecordTickets(siblings)
+	}
 	signal(s.wake)
 }
 

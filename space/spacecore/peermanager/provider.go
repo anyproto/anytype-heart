@@ -35,6 +35,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -67,6 +68,12 @@ type provider struct {
 	// devices is the own-device layer over iroh; nil when not registered
 	devices       deviceSource
 	headSyncStats *accountp2p.HeadSyncStats
+	// rec counts the route of every Space and the head-sync rounds with own
+	// devices (net/p2pstats); nil in tests that build the provider by hand
+	rec p2pobs.Recorder
+	// managerSeq numbers the managers, so the recorder can tell a Space's
+	// current manager from one that closes late
+	managerSeq atomic.Uint64
 	// leases holds the asks of own devices for head updates (leases.go)
 	leases *deviceLeases
 	// ctx is the provider's lifetime: streams to devices are opened with
@@ -89,7 +96,85 @@ type provider struct {
 	mu       sync.Mutex
 	managers map[*clientPeerManager]struct{}
 
+	// routeWatch runs one watcher per connection for the managers whose
+	// route has to follow its close (clientPeerManager.watchRouteLocked),
+	// however many Spaces the connection serves
+	routeWatchMu sync.Mutex
+	routeWatch   map[peer.Peer]*routeWatchers
+
 	stats providerStats
+}
+
+// routeWatchers are the managers that wait for the close of one connection,
+// and stop ends its watcher once none does.
+type routeWatchers struct {
+	managers map[*clientPeerManager]struct{}
+	stop     chan struct{}
+}
+
+// watchRoute makes the close of conn reach n's route. The first manager
+// starts the connection's one watcher.
+func (p *provider) watchRoute(conn peer.Peer, n *clientPeerManager) {
+	p.routeWatchMu.Lock()
+	defer p.routeWatchMu.Unlock()
+	w := p.routeWatch[conn]
+	if w == nil {
+		if p.routeWatch == nil {
+			p.routeWatch = map[peer.Peer]*routeWatchers{}
+		}
+		w = &routeWatchers{managers: map[*clientPeerManager]struct{}{}, stop: make(chan struct{})}
+		p.routeWatch[conn] = w
+		go p.runRouteWatch(conn, w)
+	}
+	w.managers[n] = struct{}{}
+}
+
+// unwatchRoute takes n off the managers that wait for conn; the last one
+// ends the watcher.
+func (p *provider) unwatchRoute(conn peer.Peer, n *clientPeerManager) {
+	p.routeWatchMu.Lock()
+	defer p.routeWatchMu.Unlock()
+	w := p.routeWatch[conn]
+	if w == nil {
+		return
+	}
+	delete(w.managers, n)
+	if len(w.managers) == 0 {
+		delete(p.routeWatch, conn)
+		close(w.stop)
+	}
+}
+
+// runRouteWatch is the one watcher of conn: on its close each manager that
+// waits for it updates its route.
+func (p *provider) runRouteWatch(conn peer.Peer, w *routeWatchers) {
+	var done <-chan struct{}
+	if p.ctx != nil {
+		done = p.ctx.Done()
+	}
+	select {
+	case <-conn.CloseChan():
+	case <-w.stop:
+		return
+	case <-done:
+		return
+	}
+	p.routeWatchMu.Lock()
+	if p.routeWatch[conn] == w {
+		delete(p.routeWatch, conn)
+	}
+	managers := make([]*clientPeerManager, 0, len(w.managers))
+	for n := range w.managers {
+		managers = append(managers, n)
+	}
+	clear(w.managers)
+	p.routeWatchMu.Unlock()
+	for _, n := range managers {
+		n.Lock()
+		delete(n.routeWatched, conn)
+		n.reportRouteLocked()
+		n.Unlock()
+	}
 }
 
 // providerStats counts how the connectivity-driven peer machinery is
@@ -137,6 +222,7 @@ func (p *provider) Init(a *app.App) (err error) {
 	poolService := a.MustComponent(pool.CName).(pool.Service)
 	p.pool = poolService
 	p.managers = make(map[*clientPeerManager]struct{})
+	p.rec = p2pobs.FromApp(a)
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
 	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
 		p.devices = devices
@@ -272,6 +358,7 @@ func (p *provider) NewPeerManager(ctx context.Context, spaceId string) (peermana
 		peerStore: p.peerStore,
 		// a pull of the space gets a manager of its own every time
 		deviceRound: p.deviceRoundOf(spaceId),
+		managerId:   p.managerSeq.Inc(),
 	}
 	return pm, nil
 }

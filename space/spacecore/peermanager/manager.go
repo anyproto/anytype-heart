@@ -23,6 +23,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -168,6 +169,118 @@ type clientPeerManager struct {
 	unsubscribeMessage drpc.Message
 	// timeNow is a seam for tests
 	timeNow func() time.Time
+
+	// The route of the Space, for the P2P statistics (under the mutex).
+	// managerId numbers this manager among all of them. covered: this is the
+	// manager of an opened Space, not the one a pull of a missing Space makes
+	// for a single attempt. nodeVerdict: a node lookup has completed, with or
+	// without a node. routeReported, lastRoute: what the recorder was last
+	// told; routeClosed: the manager closed and reports nothing more.
+	managerId     uint64
+	covered       bool
+	nodeVerdict   bool
+	routeReported bool
+	routeClosed   bool
+	lastRoute     p2pobs.Coverage
+	// watchedConn is the connection the watcher of each peer id waits on;
+	// routeWatched holds the connections that have a route-only watcher
+	watchedConn  map[string]peer.Peer
+	routeWatched map[peer.Peer]struct{}
+}
+
+// countsRouteLocked reports whether this manager tells the recorder the
+// route of its Space: it belongs to an opened Space, and somebody counts.
+// Without that it keeps no state for the route.
+func (n *clientPeerManager) countsRouteLocked() bool {
+	return n.covered && n.p != nil && p2pobs.Recording(n.p.rec)
+}
+
+// noteWatchedLocked remembers which connection the watcher of its peer id
+// waits on, for the route only.
+func (n *clientPeerManager) noteWatchedLocked(p peer.Peer) {
+	if !n.countsRouteLocked() {
+		return
+	}
+	if n.watchedConn == nil {
+		n.watchedConn = map[string]peer.Peer{}
+	}
+	n.watchedConn[p.Id()] = p
+}
+
+// routeLocked is how the Space is reached right now: its node, else a LAN
+// peer, else an own device over iroh that is hinted for it, else nothing.
+// Until the first node lookup has answered, "nothing" is not known yet.
+func (n *clientPeerManager) routeLocked() p2pobs.Coverage {
+	if n.nodeServedLocked() {
+		return p2pobs.CoverageNode
+	}
+	for _, p := range n.localPeers {
+		if !p.IsClosed() {
+			return p2pobs.CoverageLAN
+		}
+	}
+	if n.hasLiveDeviceLocked() {
+		return p2pobs.CoverageDevice
+	}
+	if !n.nodeVerdict {
+		return p2pobs.CoverageUnknown
+	}
+	return p2pobs.CoverageNone
+}
+
+// hasLiveDeviceLocked is len(liveDevicesLocked()) > 0 without the list.
+func (n *clientPeerManager) hasLiveDeviceLocked() bool {
+	for _, p := range n.devicePeers {
+		if p.IsClosed() {
+			continue
+		}
+		served := false
+		for _, lp := range n.localPeers {
+			if lp.Id() == p.Id() && !lp.IsClosed() {
+				served = true
+				break
+			}
+		}
+		if !served {
+			return true
+		}
+	}
+	return false
+}
+
+// watchRouteLocked makes sure the close of p is seen by the route. The
+// manager's own watchers are one per peer id: a connection that replaces
+// another under the same id while the old one's watcher still runs has none,
+// and its close would leave the route as it was until something else
+// publishes. Such a connection is watched for the route only, by one
+// watcher of the provider for every Space it serves (provider.watchRoute).
+func (n *clientPeerManager) watchRouteLocked(p peer.Peer) {
+	if _, watched := n.routeWatched[p]; watched {
+		return
+	}
+	if n.routeWatched == nil {
+		n.routeWatched = map[peer.Peer]struct{}{}
+	}
+	n.routeWatched[p] = struct{}{}
+	n.p.watchRoute(p, n)
+}
+
+// reportRouteLocked tells the recorder the Space's route when it changed.
+func (n *clientPeerManager) reportRouteLocked() {
+	if n.routeClosed || !n.countsRouteLocked() {
+		return
+	}
+	for _, p := range n.localPeers {
+		if !p.IsClosed() && n.watchedConn[p.Id()] != p {
+			n.watchRouteLocked(p)
+		}
+	}
+	route := n.routeLocked()
+	if n.routeReported && route == n.lastRoute {
+		return
+	}
+	n.routeReported, n.lastRoute = true, route
+	n.p.rec.SpaceRoute(n.spaceId, n.managerId, route)
 }
 
 func (n *clientPeerManager) now() time.Time {
@@ -195,6 +308,10 @@ func (n *clientPeerManager) Init(a *app.App) (err error) {
 	if c := a.Component(headsync.CName); c != nil {
 		n.headSync, _ = c.(headsync.HeadSync)
 	}
+	// A Space that is opened has its head sync next to its peer manager. The
+	// manager that a pull of a missing Space starts for one attempt is alone
+	// in its app, and its Space is not counted.
+	n.covered = n.headSync != nil
 
 	var keepAliveMsg = &spacesyncproto.SpaceSubscription{
 		SpaceIds: []string{n.spaceId},
@@ -222,6 +339,9 @@ func (n *clientPeerManager) Run(ctx context.Context) (err error) {
 	if n.p != nil {
 		n.p.registerManager(n)
 	}
+	n.Lock()
+	n.reportRouteLocked()
+	n.Unlock()
 	go n.peerToPeerStatus.RegisterSpace(n.spaceId)
 	go n.manageResponsiblePeers()
 	if n.p != nil && n.p.devices != nil {
@@ -324,7 +444,7 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 		if counted && n.p != nil {
 			// behind a wrapper that counts its head-sync requests and bounds
 			// its unary calls (devices.go)
-			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats, callTimeout: n.p.deviceCallTimeout}
+			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats, callTimeout: n.p.deviceCallTimeout, rec: n.p.rec}
 		}
 		peers = append(peers, device)
 	}
@@ -625,6 +745,8 @@ func (n *clientPeerManager) getLocalPeer(peerId string) (peer.Peer, error) {
 func (n *clientPeerManager) setNodePeer(p peer.Peer) {
 	n.Lock()
 	n.nodePeer = p
+	// a lookup has answered: without a node, the Space now has none
+	n.nodeVerdict = true
 	n.publishLocked()
 	n.Unlock()
 	// the node is back, or gone: the ask to the devices follows it
@@ -675,6 +797,7 @@ func (n *clientPeerManager) publishLocked() {
 	for _, p := range peers {
 		if _, ok := n.watchingPeers[p.Id()]; !ok {
 			n.watchingPeers[p.Id()] = struct{}{}
+			n.noteWatchedLocked(p)
 			go func(pr peer.Peer) {
 				n.watchPeer(pr)
 			}(p)
@@ -700,6 +823,7 @@ func (n *clientPeerManager) publishLocked() {
 		close(n.availableResponsiblePeers)
 		n.availableResponsiblePeers = nil
 	}
+	n.reportRouteLocked()
 }
 
 // kickDiffSyncOnReconnect runs one immediate head-sync (diff) round in the
@@ -732,6 +856,10 @@ func (n *clientPeerManager) watchPeer(p peer.Peer) {
 	}
 	n.Lock()
 	delete(n.watchingPeers, p.Id())
+	delete(n.watchedConn, p.Id())
+	// the connection that closed takes its route with it, now and not at the
+	// next fetch
+	n.reportRouteLocked()
 	n.Unlock()
 	if n.ctx.Err() == nil {
 		n.signalFetch()
@@ -803,6 +931,21 @@ func (n *clientPeerManager) Close(ctx context.Context) (err error) {
 		}
 	}
 	n.ctxCancel()
+	n.Lock()
+	reported := n.routeReported
+	n.routeClosed = true
+	watched := make([]peer.Peer, 0, len(n.routeWatched))
+	for p := range n.routeWatched {
+		watched = append(watched, p)
+	}
+	clear(n.routeWatched)
+	n.Unlock()
+	for _, p := range watched {
+		n.p.unwatchRoute(p, n)
+	}
+	if reported {
+		n.p.rec.SpaceClosed(n.spaceId, n.managerId)
+	}
 	n.peerToPeerStatus.UnregisterSpace(n.spaceId)
 	return
 }

@@ -115,13 +115,14 @@ func (s *service) exchangeWithKnownPeers() {
 			return
 		}
 		ctx, cancel := context.WithTimeout(s.componentCtx, reexchangePeerTimeout)
+		ctx, held := s.withExchangeConn(ctx)
 		shared, proof, err := s.exchangeFn(ctx, peerId, own)
 		cancel()
 		if err != nil {
 			log.Debug("re-exchange with local peer failed", zap.String("peerId", peerId), zap.Error(err))
 			continue
 		}
-		s.publishLocalPeer(peerId, shared, proof, directionOutbound)
+		s.publishLocalPeerVia(peerId, shared, proof, directionOutbound, exchangeConnOf(held))
 	}
 }
 

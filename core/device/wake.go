@@ -193,6 +193,16 @@ func (n *networkState) observeGapLocked(source string) (newGen bool) {
 	if !o.newGen {
 		return false
 	}
+	if n.rec != nil {
+		// The sleep is no time the account ran. Where the monotonic clock
+		// stands still in sleep nothing was counted; where it runs on
+		// (Windows), the estimate of the sleep has to be given back.
+		counted := time.Duration(0)
+		if n.monoCountsSleep {
+			counted = o.frozen
+		}
+		n.rec.WakeGap(counted)
+	}
 	w.lastSource = source
 	rule := "drift"
 	if n.monoCountsSleep {

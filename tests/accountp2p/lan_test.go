@@ -20,6 +20,11 @@ type testLAN struct {
 	dir, role string
 	mu        sync.Mutex
 	stop      context.CancelFunc
+	// what the bridge was started with, for a device that comes back to
+	// the LAN (announce, discover)
+	notifier localdiscovery.ProviderNotifier
+	port     int
+	id       string
 }
 type serviceAddress struct {
 	ID   string
@@ -28,16 +33,37 @@ type serviceAddress struct {
 
 func (l *testLAN) Provide(n localdiscovery.ProviderNotifier, port int, id, _ string) {
 	l.Remove()
-	ctx, cancel := context.WithCancel(context.Background())
 	l.mu.Lock()
-	l.stop = cancel
+	l.notifier, l.port, l.id = n, port, id
 	l.mu.Unlock()
-	data, _ := json.Marshal(serviceAddress{id, port})
-	tmp := filepath.Join(l.dir, l.role+".lan.tmp")
-	addr := filepath.Join(l.dir, l.role+".lan")
-	if os.WriteFile(tmp, data, 0600) != nil || os.Rename(tmp, addr) != nil {
+	if !l.announce() {
 		return
 	}
+	l.discover()
+}
+
+// announce puts this device's listener on the test LAN, without looking for
+// the other device: the other one can find it, and it finds nobody.
+func (l *testLAN) announce() bool {
+	l.mu.Lock()
+	data, _ := json.Marshal(serviceAddress{l.id, l.port})
+	l.mu.Unlock()
+	tmp := filepath.Join(l.dir, l.role+".lan.tmp")
+	addr := filepath.Join(l.dir, l.role+".lan")
+	return os.WriteFile(tmp, data, 0600) == nil && os.Rename(tmp, addr) == nil
+}
+
+// discover looks for the other device on the test LAN and reports it to
+// Heart once, and again whenever its address changes.
+func (l *testLAN) discover() {
+	ctx, cancel := context.WithCancel(context.Background())
+	l.mu.Lock()
+	if l.stop != nil {
+		l.stop()
+	}
+	l.stop = cancel
+	n := l.notifier
+	l.mu.Unlock()
 	other := "first"
 	if l.role == "first" {
 		other = "second"
@@ -65,12 +91,15 @@ func (l *testLAN) Provide(n localdiscovery.ProviderNotifier, port int, id, _ str
 		}
 	}()
 }
+
+// Remove takes the device off the test LAN: it stops looking for the other
+// device and is not announced any more.
 func (l *testLAN) Remove() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.stop != nil {
 		l.stop()
 		l.stop = nil
-		_ = os.Remove(filepath.Join(l.dir, l.role+".lan"))
 	}
+	_ = os.Remove(filepath.Join(l.dir, l.role+".lan"))
 }

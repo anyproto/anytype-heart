@@ -38,6 +38,14 @@ type testDevice struct {
 	mu         sync.Mutex
 	peers      map[string]string
 	exposed    int
+	// observed is what the last list exposed said of itself
+	observed bool
+}
+
+func (d *testDevice) lastObserved() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.observed
 }
 
 func (d *testDevice) knows(id string) bool {
@@ -51,7 +59,7 @@ func testLayer(t *testing.T, identity crypto.PrivKey, repo string, urls ...strin
 	t.Helper()
 	d := &testDevice{id: deviceID(t)}
 	cfg := config.GlobalP2P{Enabled: true, RelayURLs: []string{testRelay}, PkarrRelayURLs: urls}
-	a, err := newAccountLayer(identity, d.id, cfg, "isolated", repo, func() string { return d.ticket }, func(devices []deviceTicket) {
+	a, err := newAccountLayer(identity, d.id, cfg, "isolated", repo, func() string { return d.ticket }, func(devices []deviceTicket, observed bool) {
 		peers := make(map[string]string, len(devices))
 		for _, dev := range devices {
 			peers[dev.peerId] = dev.ticket
@@ -59,6 +67,7 @@ func testLayer(t *testing.T, identity crypto.PrivKey, repo string, urls ...strin
 		d.mu.Lock()
 		d.peers = peers
 		d.exposed++
+		d.observed = observed
 		d.mu.Unlock()
 	})
 	require.NoError(t, err)
@@ -165,7 +174,7 @@ func TestDiscoveryCacheScopedToSelectedNetwork(t *testing.T) {
 	writer.online(t)
 	require.NoError(t, writer.cycle(t.Context()))
 	store.Close()
-	other, err := newAccountLayer(identity, deviceID(t), writer.cfg, "other", repo, func() string { return "" }, func([]deviceTicket) {})
+	other, err := newAccountLayer(identity, deviceID(t), writer.cfg, "other", repo, func() string { return "" }, func([]deviceTicket, bool) {})
 	require.NoError(t, err)
 	other.loadCache()
 	require.Nil(t, other.last)

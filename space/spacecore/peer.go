@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
+	"weak"
 
 	"go.uber.org/zap"
 	"storj.io/drpc"
@@ -19,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync/net/transport"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 )
 
@@ -79,6 +82,7 @@ func (s *service) PeerDiscovered(ctx context.Context, discovered localdiscovery.
 	// two to three minutes, so a cable peer is exchanged with at that pace,
 	// which also teaches a restarted peer, or one whose route to us
 	// expired, our address on the cable again
+	ctx, held := s.withExchangeConn(ctx)
 	shared, proof, err := s.exchangeFn(ctx, discovered.PeerId, &own)
 	if err != nil {
 		if !slices.Contains(s.peerStore.AllLocalPeers(), discovered.PeerId) {
@@ -88,7 +92,7 @@ func (s *service) PeerDiscovered(ctx context.Context, discovered localdiscovery.
 		}
 		return
 	}
-	s.publishLocalPeer(discovered.PeerId, shared, proof, directionOutbound)
+	s.publishLocalPeerVia(discovered.PeerId, shared, proof, directionOutbound, exchangeConnOf(held))
 }
 
 // setLANActive tells the address book whether the peer is present on the LAN.
@@ -111,6 +115,8 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 		return nil, fmt.Errorf("get peer: %w", err)
 	}
 	if !accountp2p.IsIroh(pooled) {
+		// the exchange runs on this connection
+		noteExchangeConn(ctx, pooled)
 		return pooled, nil
 	}
 	// no global-dial flag: only the LAN list is tried
@@ -118,6 +124,10 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 	if err != nil {
 		return nil, fmt.Errorf("dial lan peer: %w", err)
 	}
+	// only for the count, and only while somebody counts: was the iroh
+	// connection still there to be displaced
+	counted := p2pobs.Recording(s.rec)
+	displaced := counted && !pooled.IsClosed()
 	if err = s.poolManager.UnaryPeerPool().AddPeer(ctx, lan); err != nil {
 		_ = lan.Close()
 		// The dial reported the connection. The pool never had it, so
@@ -126,7 +136,56 @@ func (s *service) lanPeer(ctx context.Context, peerId string) (peer.Peer, error)
 		s.peerEvents.Notify(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: peerId})
 		return nil, fmt.Errorf("pool lan peer: %w", err)
 	}
+	// The pool held an iroh connection to this device, and the LAN one took
+	// its place. One iroh connection is displaced once: of two exchanges
+	// that both dialed the LAN over it, one took it over.
+	if displaced && s.firstToDisplace(peerId, pooled) {
+		s.recorder().LANTakeover()
+	}
+	noteExchangeConn(ctx, lan)
 	return lan, nil
+}
+
+// displacedRef is an iroh connection that a LAN connection was counted as
+// taking over from, held weakly. It keeps nothing of the connection alive,
+// neither the peer nor its transport, and it tells that connection from any
+// other, also from one allocated where it was after it was collected.
+type displacedRef = weak.Pointer[byte]
+
+// displacedRefOf is the weak reference to the connection; false for a
+// connection that is no pointer, which cannot be told apart.
+func displacedRefOf(p peer.Peer) (displacedRef, bool) {
+	v := reflect.ValueOf(p)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
+		return displacedRef{}, false
+	}
+	return weak.Make((*byte)(v.UnsafePointer())), true
+}
+
+// firstToDisplace reports whether nobody reported this iroh connection as
+// displaced before. The connections that were collected are forgotten: no
+// exchange holds one any more, so none can report it again, and the map
+// holds no more than the connections that are still around.
+func (s *service) firstToDisplace(peerId string, displaced peer.Peer) bool {
+	ref, ok := displacedRefOf(displaced)
+	if !ok {
+		return true
+	}
+	s.displacedMu.Lock()
+	defer s.displacedMu.Unlock()
+	if s.lastDisplaced[peerId] == ref {
+		return false
+	}
+	for id, old := range s.lastDisplaced {
+		if old.Value() == nil {
+			delete(s.lastDisplaced, id)
+		}
+	}
+	if s.lastDisplaced == nil {
+		s.lastDisplaced = map[string]displacedRef{}
+	}
+	s.lastDisplaced[peerId] = ref
+	return true
 }
 
 // exchangeOutbound is the outbound handshake with one LAN peer: the v2 token

@@ -26,6 +26,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -183,6 +184,17 @@ type store struct {
 	// devices is the own-device layer over iroh; nil when global P2P is not
 	// part of the app
 	devices deviceSource
+	// rec counts how each block read ended (net/p2pstats); nil when nobody
+	// counts
+	rec p2pobs.Recorder
+}
+
+// recorder is the P2P statistics recorder, the no-op without one.
+func (s *store) recorder() p2pobs.Recorder {
+	if s.rec == nil {
+		return p2pobs.Nop{}
+	}
+	return s.rec
 }
 
 func newStore(pool pool.Pool, peerStore peerstore.PeerStore) *store {
@@ -364,9 +376,21 @@ func (s *store) Get(ctx context.Context, k cid.Cid) (blocks.Block, error) {
 //
 // Without a connected device both orders are exactly LAN, then node.
 func (s *store) getLocalThenNode(ctx context.Context, spaceId string, k cid.Cid) ([]byte, error) {
+	data, result, err := s.readLocalThenNode(ctx, spaceId, k)
+	// one result per read, whichever source ended it
+	backup := p2pobs.BackupUnknown
+	if BackupStateFromContext(ctx) == BackedUp {
+		backup = p2pobs.BackupBackedUp
+	}
+	s.recorder().FileRead(result, backup, len(data))
+	return data, err
+}
+
+// readLocalThenNode is getLocalThenNode with the source that ended the read.
+func (s *store) readLocalThenNode(ctx context.Context, spaceId string, k cid.Cid) ([]byte, p2pobs.FileResult, error) {
 	data, err := s.getFromLocalPeers(ctx, spaceId, k)
 	if err == nil {
-		return data, nil
+		return data, p2pobs.FileLAN, nil
 	}
 	// no fallback log when every local peer is absent or banned: that is the
 	// normal state without LAN peers and would log once per block
@@ -376,7 +400,7 @@ func (s *store) getLocalThenNode(ctx context.Context, spaceId string, k cid.Cid)
 	notBackedUp := BackupStateFromContext(ctx) == NotBackedUp
 	if notBackedUp {
 		if data, err = s.getFromDevices(ctx, spaceId, k); err == nil {
-			return data, nil
+			return data, p2pobs.FileDeviceNotBackedUp, nil
 		}
 		if !errors.Is(err, errNoDevices) {
 			log.Debug("device block get failed, trying node", zap.String("cid", k.String()), zap.Error(err))
@@ -384,15 +408,24 @@ func (s *store) getLocalThenNode(ctx context.Context, spaceId string, k cid.Cid)
 	}
 	data, nodeErr := s.getFromNodePeer(ctx, spaceId, k)
 	if nodeErr == nil || notBackedUp || ctx.Err() != nil || !isNodeUnreachable(nodeErr) {
-		return data, nodeErr
+		switch {
+		case nodeErr == nil:
+			return data, p2pobs.FileNode, nil
+		case ctx.Err() != nil:
+			return data, p2pobs.FileCanceled, nodeErr
+		}
+		return data, p2pobs.FileFailedOther, nodeErr
 	}
 	if data, err = s.getFromDevices(ctx, spaceId, k); err == nil {
-		return data, nil
+		return data, p2pobs.FileDeviceAfterNodeUnreachable, nil
 	}
 	if !errors.Is(err, errNoDevices) {
 		log.Debug("device block get failed after the node was unreachable", zap.String("cid", k.String()), zap.Error(err))
 	}
-	return nil, nodeErr
+	if ctx.Err() != nil {
+		return nil, p2pobs.FileCanceled, nodeErr
+	}
+	return nil, p2pobs.FileFailedAfterNodeUnreachable, nodeErr
 }
 
 // getFromLocalPeers fetches a block from a local (LAN) peer. Only connecting

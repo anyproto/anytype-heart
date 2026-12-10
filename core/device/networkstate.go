@@ -61,6 +61,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/device/networkkey"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/net/addrs"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
@@ -122,8 +123,14 @@ type networkState struct {
 	networkState         model.DeviceNetworkType
 	networkId            string
 	networkStateReported bool
-	objectsRefresher     openedObjectRefresher
-	networkMu            sync.Mutex
+	// reportedSnapshot is the type reported to this app, plus one; zero
+	// while nothing was reported to it (see NetworkSnapshot)
+	reportedSnapshot atomic.Int32
+	// rec hears the network type and the wake gaps (net/p2pstats); nil in
+	// tests that do not run Init
+	rec              p2pobs.Recorder
+	objectsRefresher openedObjectRefresher
+	networkMu        sync.Mutex
 
 	onNetworkUpdateHooks []func(network model.DeviceNetworkType)
 	connectivityHooks    []func(online bool)
@@ -418,6 +425,7 @@ func (n *networkState) Init(a *app.App) (err error) {
 	n.pool = app.MustComponent[pool.Service](a)
 	n.objectsRefresher = app.MustComponent[openedObjectRefresher](a)
 	n.spaceSyncer = app.MustComponent[spaceHeadSyncer](a)
+	n.rec = p2pobs.FromApp(a)
 	if statService, err := app.GetComponent[debugstat.StatService](a); err == nil {
 		n.statService = statService
 		statService.AddProvider(n)
@@ -427,6 +435,9 @@ func (n *networkState) Init(a *app.App) (err error) {
 
 func (n *networkState) Run(ctx context.Context) (err error) {
 	n.runCtx, n.runCancel = context.WithCancel(context.Background())
+	// what is known at the start: nothing, or what the client reported to
+	// the app before this one
+	n.reportNetworkType()
 	n.monitor = newNetMonitor(n.triggerRecovery, n.onMonitorSnapshot, n.onHeartbeat, n.monitorGetAddrs)
 	n.monitor.heartbeatEvery = n.heartbeatPeriod()
 
@@ -507,6 +518,59 @@ func (n *networkState) GetNetworkState() model.DeviceNetworkType {
 	return n.networkState
 }
 
+// NetworkSnapshot is what is known about the network type right now.
+type NetworkSnapshot struct {
+	// Type is the type last reported. It is meaningful only when Reported or
+	// Carried is set: the zero value reads as Wi-Fi.
+	Type model.DeviceNetworkType
+	// Reported: the client reported the type to this app.
+	Reported bool
+	// Carried: nothing was reported to this app yet, and Type is what the
+	// client reported to the app before it, in the same process.
+	Carried bool
+}
+
+// NetworkSnapshotter is implemented by the network state: a read of the
+// network type that takes no lock, for callers on a hot path.
+type NetworkSnapshotter interface {
+	NetworkSnapshot() NetworkSnapshot
+}
+
+// NetworkSnapshot reads the network type without a lock.
+func (n *networkState) NetworkSnapshot() NetworkSnapshot {
+	if reported := n.reportedSnapshot.Load(); reported > 0 {
+		return NetworkSnapshot{Type: model.DeviceNetworkType(reported - 1), Reported: true}
+	}
+	if carried := lastReportedNetworkType.Load(); carried > 0 {
+		return NetworkSnapshot{Type: model.DeviceNetworkType(carried - 1), Carried: true}
+	}
+	return NetworkSnapshot{}
+}
+
+// statsNetwork is the network type as the P2P statistics count it. Only
+// mobile clients report a type, so a desktop is always "unknown".
+func (n *networkState) statsNetwork() p2pobs.Network {
+	snapshot := n.NetworkSnapshot()
+	if !n.mobile || (!snapshot.Reported && !snapshot.Carried) {
+		return p2pobs.NetworkUnknown
+	}
+	switch snapshot.Type {
+	case model.DeviceNetworkType_WIFI:
+		return p2pobs.NetworkWifi
+	case model.DeviceNetworkType_CELLULAR:
+		return p2pobs.NetworkCellular
+	case model.DeviceNetworkType_NOT_CONNECTED:
+		return p2pobs.NetworkOffline
+	}
+	return p2pobs.NetworkUnknown
+}
+
+func (n *networkState) reportNetworkType() {
+	if n.rec != nil {
+		n.rec.NetworkType(n.statsNetwork())
+	}
+}
+
 func (n *networkState) SetNetworkState(networkState model.DeviceNetworkType, networkId string) {
 	n.stats.networkReports.Inc()
 	n.networkMu.Lock()
@@ -525,6 +589,10 @@ func (n *networkState) SetNetworkState(networkState model.DeviceNetworkType, net
 	}
 	n.networkStateReported = true
 	lastReportedNetworkType.Store(int32(networkState) + 1)
+	// refreshed here, before the early return of a report that changes
+	// nothing: the first Wi-Fi report of a process is such a report (Wi-Fi is
+	// the zero value), and it is the one that turns "unknown" into "Wi-Fi"
+	n.reportedSnapshot.Store(int32(networkState) + 1)
 	typeChanged := previous != networkState
 	// The identity only counts as changed when known both before and after —
 	// an empty id (older clients, callbacks without one) keeps type-only
@@ -535,6 +603,8 @@ func (n *networkState) SetNetworkState(networkState model.DeviceNetworkType, net
 	}
 	n.networkState = networkState
 	n.networkMu.Unlock()
+	// before the early return, as the snapshot it is read from
+	n.reportNetworkType()
 
 	if !typeChanged && !idChanged {
 		// to avoid unnecessary hook calls

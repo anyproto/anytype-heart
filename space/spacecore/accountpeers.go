@@ -1,6 +1,7 @@
 package spacecore
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,8 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
 
+	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 )
 
@@ -83,6 +86,15 @@ type accountPeers struct {
 	// is published for a device includes that list, read outside devicesMu:
 	// it is published only if no refresh ran since it was read.
 	pendingGen atomic.Uint64
+	// lanConns are the open LAN connections of each peer that proved the
+	// account, as they were reported to the recorder: an outbound and an
+	// inbound one can both be pooled. lanGen is the generation the recorder
+	// last heard as live for the peer, and lanConnGen numbers them (all
+	// under mu). The LAN of a peer is gone when the last of its connections
+	// closes, not when any one does.
+	lanConns   map[string]map[peer.Peer]struct{}
+	lanGen     map[string]uint64
+	lanConnGen uint64
 }
 
 func newAccountPeers() *accountPeers {
@@ -94,6 +106,8 @@ func newAccountPeers() *accountPeers {
 		deviceConn:   map[string]peer.Peer{},
 		deviceAsked:  map[string][]string{},
 		deviceProbes: map[string]*deviceProbeState{},
+		lanConns:     map[string]map[peer.Peer]struct{}{},
+		lanGen:       map[string]uint64{},
 	}
 }
 
@@ -104,6 +118,12 @@ func newAccountPeers() *accountPeers {
 // space. UpdateLocalPeer replaces the list, so the full set is computed here
 // every time.
 func (s *service) publishLocalPeer(peerId string, shared []string, proof bool, direction exchangeDirection) {
+	s.publishLocalPeerVia(peerId, shared, proof, direction, nil)
+}
+
+// publishLocalPeerVia is publishLocalPeer for an outbound exchange that ran
+// on conn (exchangeConnOf), nil when nobody counts.
+func (s *service) publishLocalPeerVia(peerId string, shared []string, proof bool, direction exchangeDirection, conn peer.Peer) {
 	tech := s.techSpaceExchangeInfo()
 	s.accountPeers.mu.Lock()
 	switch direction {
@@ -122,15 +142,24 @@ func (s *service) publishLocalPeer(peerId string, shared []string, proof bool, d
 	// the peer reports its own holdings against the list we asked about. The
 	// inbound intersection is bounded by our disk, so on a warm device it
 	// contains the tech space no matter how empty the peer is.
+	gainedProof := false
 	if proof && direction == directionOutbound && tech.id != "" && slices.Contains(shared, tech.id) {
 		if _, known := s.accountPeers.proven[peerId]; !known {
 			log.Info("local peer proved the account", zap.String("peerId", peerId))
+			gainedProof = true
 		}
 		s.accountPeers.proven[peerId] = struct{}{}
 	}
 	_, proven := s.accountPeers.proven[peerId]
 	confirmed := union(s.accountPeers.outbound[peerId], s.accountPeers.inbound[peerId])
 	s.accountPeers.mu.Unlock()
+	if gainedProof {
+		s.recorder().LANProof(peerId, true)
+	}
+	if proven && direction == directionOutbound && conn != nil {
+		// an outbound exchange with an own device ran on its connection
+		s.trackProvedLANConn(peerId, conn)
+	}
 	if !proven {
 		s.peerStore.UpdateLocalPeer(peerId, confirmed)
 		return
@@ -189,10 +218,115 @@ func (s *service) refreshProvenPeers(loading ...string) {
 // directions and the proof. Re-discovery goes through publishLocalPeer again.
 func (s *service) forgetLocalPeer(peerId string) {
 	s.accountPeers.mu.Lock()
-	defer s.accountPeers.mu.Unlock()
+	_, wasProven := s.accountPeers.proven[peerId]
 	delete(s.accountPeers.proven, peerId)
 	delete(s.accountPeers.outbound, peerId)
 	delete(s.accountPeers.inbound, peerId)
+	s.accountPeers.mu.Unlock()
+	if wasProven {
+		s.recorder().LANProof(peerId, false)
+	}
+}
+
+// recorder is the P2P statistics recorder, the no-op without one.
+func (s *service) recorder() p2pobs.Recorder {
+	if s.rec == nil {
+		return p2pobs.Nop{}
+	}
+	return s.rec
+}
+
+// exchangeConnKey is the context key of an outbound exchange's connection.
+type exchangeConnKey struct{}
+
+// exchangeConn is the connection one outbound exchange with a LAN peer ran
+// on. Each exchange holds its own, in its context: the exchange that proves
+// the account names its own connection, whatever another exchange with the
+// same peer runs on meanwhile, and one that fails leaves nothing behind.
+type exchangeConn struct{ conn peer.Peer }
+
+// withExchangeConn returns the context an outbound exchange runs in, and
+// what holds its connection once lanPeer noted it. Nothing is held while
+// nobody counts.
+func (s *service) withExchangeConn(ctx context.Context) (context.Context, *exchangeConn) {
+	if !p2pobs.Recording(s.rec) {
+		return ctx, nil
+	}
+	held := &exchangeConn{}
+	return context.WithValue(ctx, exchangeConnKey{}, held), held
+}
+
+// noteExchangeConn notes the connection the exchange of ctx runs on.
+func noteExchangeConn(ctx context.Context, p peer.Peer) {
+	if held, ok := ctx.Value(exchangeConnKey{}).(*exchangeConn); ok {
+		held.conn = p
+	}
+}
+
+// exchangeConnOf is the connection held, nil without one.
+func exchangeConnOf(held *exchangeConn) peer.Peer {
+	if held == nil {
+		return nil
+	}
+	return held.conn
+}
+
+// trackProvedLANConn tells the recorder which LAN connection an own device
+// is on, and later that its LAN is gone: the last of its proved LAN
+// connections closed. The handover to iroh is timed from there. p is the connection the outbound exchange that just
+// ended ran on. An inbound exchange brings none, and changes nothing.
+func (s *service) trackProvedLANConn(peerId string, p peer.Peer) {
+	if !p2pobs.Recording(s.rec) {
+		return
+	}
+	s.accountPeers.mu.Lock()
+	conns := s.accountPeers.lanConns[peerId]
+	if _, tracked := conns[p]; p == nil || tracked || p.IsClosed() || accountp2p.IsIroh(p) {
+		s.accountPeers.mu.Unlock()
+		return
+	}
+	if conns == nil {
+		conns = map[peer.Peer]struct{}{}
+		s.accountPeers.lanConns[peerId] = conns
+	}
+	conns[p] = struct{}{}
+	s.accountPeers.lanConnGen++
+	gen := s.accountPeers.lanConnGen
+	s.accountPeers.lanGen[peerId] = gen
+	s.accountPeers.mu.Unlock()
+	s.recorder().LANConn(peerId, gen, true)
+	done := s.componentDone()
+	go func() {
+		select {
+		case <-p.CloseChan():
+		case <-done:
+			return
+		}
+		s.accountPeers.mu.Lock()
+		conns := s.accountPeers.lanConns[peerId]
+		delete(conns, p)
+		gone := len(conns) == 0
+		last := s.accountPeers.lanGen[peerId]
+		if gone {
+			delete(s.accountPeers.lanConns, peerId)
+			delete(s.accountPeers.lanGen, peerId)
+		}
+		s.accountPeers.mu.Unlock()
+		if gone {
+			// the generation the recorder heard last: the LAN of the peer
+			// is gone with this close
+			s.recorder().LANConn(peerId, last, false)
+		}
+	}()
+}
+
+// componentDone is closed when the service closes; nil in tests that build
+// the service by hand, where a watcher then lives as long as its connection.
+func (s *service) componentDone() <-chan struct{} {
+	if s.componentCtx == nil {
+		return nil
+	}
+	return s.componentCtx.Done()
 }
 
 // pendingSpaceIds is every space we know of but do not hold on disk: the
