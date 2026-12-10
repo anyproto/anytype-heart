@@ -103,6 +103,8 @@ type EnvelopedEvent struct {
 	// deduplicate an event that is sent again, even in a different batch. An
 	// empty InsertId is not serialised.
 	InsertId string
+	// QueuedAt is when the event entered the queue. It is not serialised.
+	QueuedAt time.Time
 }
 
 // New client with API key. It always sends plain JSON: the endpoint rejects

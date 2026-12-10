@@ -22,7 +22,29 @@ var (
 type client struct {
 	lock      sync.RWMutex
 	telemetry anymetry.Service
-	run       *run // nil when not running
+	run       *run  // nil when not running
+	clock     clock // nil: the real clock
+}
+
+// clock is the time source of the batch worker's waits and of the queue
+// times of events; tests replace it with a virtual one.
+type clock interface {
+	Now() time.Time
+	After(d time.Duration) <-chan time.Time
+}
+
+func (c *client) now() time.Time {
+	if c.clock == nil {
+		return time.Now()
+	}
+	return c.clock.Now()
+}
+
+func (c *client) after(d time.Duration) <-chan time.Time {
+	if c.clock == nil {
+		return time.After(d)
+	}
+	return c.clock.After(d)
 }
 
 // run is one Run..Close cycle of a client: its queue, and the context that
@@ -82,7 +104,7 @@ func (c *client) sendBatches(r *run) {
 		select {
 		case <-r.ctx.Done():
 			return
-		case <-time.After(timeout):
+		case <-c.after(timeout):
 		}
 	}
 }
@@ -179,5 +201,6 @@ func (c *client) send(e anymetry.Event, envelope anymetry.Envelope) {
 		Event:    e,
 		Envelope: envelope,
 		InsertId: uuid.NewString(),
+		QueuedAt: c.now(),
 	})
 }
