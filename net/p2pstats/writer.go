@@ -38,6 +38,11 @@ const (
 	storeTimeout = 10 * time.Second
 )
 
+// closeBudget bounds Close as a whole, within the caller's context: the
+// account stop waits no longer for the database. A variable so tests can
+// shorten it.
+var closeBudget = 2 * time.Second
+
 // sender is the part of metrics.Service the collector uses.
 type sender interface {
 	IsEnabled() bool
@@ -124,6 +129,14 @@ type Service struct {
 	due            *Window
 	finished       *Window
 	finishedStored bool
+
+	// writes is what every write of the window runs within, from Run on;
+	// Close cancels it when its budget is used up (stopWrites).
+	// saveGivenUp: the last write did not finish in time (under mu); a
+	// collector that closes then tries no fresh one.
+	writes      context.Context
+	stopWrites  context.CancelFunc
+	saveGivenUp bool
 
 	// checkMu runs the checks one at a time
 	checkMu sync.Mutex
@@ -288,6 +301,7 @@ func (s *Service) Run(ctx context.Context) error {
 	s.running = !s.mobile
 	s.mu.Unlock()
 	s.stop, s.done = make(chan struct{}), make(chan struct{})
+	s.writes, s.stopWrites = context.WithCancel(context.Background())
 	s.active.Store(true)
 	if s.manual {
 		return nil
@@ -311,7 +325,14 @@ func (s *Service) send(w *Window) {
 
 // Close writes a last checkpoint. It sends nothing: a window is sent only
 // when its day is over, and never by a collector that is closing.
+//
+// Close is bounded: by the caller's context, and by closeBudget in all. A
+// write the database does not take within that is given up, the one in
+// flight included, and none is tried after it: what was counted since the
+// last checkpoint is lost, and the account stop does not wait for it.
 func (s *Service) Close(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, closeBudget)
+	defer cancel()
 	if s.deleteOwed {
 		if err := s.deleteStored(ctx); err != nil {
 			log.Warn("delete the p2p stats window of a device without analytics consent", zap.Error(err))
@@ -322,6 +343,10 @@ func (s *Service) Close(ctx context.Context) error {
 	if !s.active.Load() {
 		return nil
 	}
+	// the writes, the one in flight included, end with the budget
+	stopWrites := context.AfterFunc(ctx, s.stopWrites)
+	defer stopWrites()
+	defer s.stopWrites()
 	// From here on no check rotates or sends, also one that is asked for
 	// already and waits for the check that runs right now. Only that one,
 	// which began before Close, can still send.
@@ -408,6 +433,11 @@ func (s *Service) check(rotate bool) {
 	dirty := s.dirty || len(closed) > 0
 	s.dirty = false
 	cp := checkpoint{win: s.win, gen: s.gen}
+	if s.closing && s.saveGivenUp {
+		// a write that did not finish in time is not followed by another
+		// while the collector closes
+		dirty = false
+	}
 	keep := false
 	if s.closing {
 		// A day ended and its window was not sent before the collector
@@ -424,7 +454,7 @@ func (s *Service) check(rotate bool) {
 				s.mu.Unlock()
 				return
 			}
-			cp.win, keep, dirty = *s.finished, true, true
+			cp.win, keep, dirty = *s.finished, true, !s.saveGivenUp
 		}
 	}
 	s.mu.Unlock()
@@ -438,7 +468,11 @@ func (s *Service) check(rotate bool) {
 	if !dirty {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
+	writes := s.writes
+	if writes == nil {
+		writes = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(writes, storeTimeout)
 	defer cancel()
 	var err error
 	if keep {
@@ -450,11 +484,15 @@ func (s *Service) check(rotate bool) {
 	} else {
 		err = s.writeCheckpoint(ctx, cp)
 	}
+	s.mu.Lock()
+	// a write that ran out of time, or that Close cut short
+	s.saveGivenUp = err != nil && ctx.Err() != nil
+	if err != nil {
+		s.dirty = true
+	}
+	s.mu.Unlock()
 	if err != nil {
 		log.Warn("p2p stats checkpoint", zap.Error(err))
-		s.mu.Lock()
-		s.dirty = true
-		s.mu.Unlock()
 	}
 }
 
