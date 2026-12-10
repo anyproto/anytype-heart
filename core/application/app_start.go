@@ -72,10 +72,14 @@ func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
 		// that then cancels this start finds the previous one cancelled
 		// already, so that one can't publish its telemetry identity after
 		// the stop cleared it (publishMetricsIdentity checks under startMu)
-		log.Info("cancelling the account start in flight: superseded by a newer start")
 		prev.cancel()
 	}
 	s.startMu.Unlock()
+	// logged after the unlock: a stalled log sink must not hold up the
+	// starts and stops that wait for startMu
+	if prev != nil {
+		log.Info("cancelled the account start in flight: superseded by a newer start")
+	}
 	end := func() {
 		s.startMu.Lock()
 		if s.starting == run {
@@ -113,15 +117,17 @@ func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
 // before the clear or sees the cancel and publishes nothing.
 func (s *Service) cancelStart() bool {
 	s.startMu.Lock()
-	defer s.startMu.Unlock()
 	run := s.starting
 	s.starting = nil
 	if run == nil {
+		s.startMu.Unlock()
 		return false
 	}
-	log.Info("cancelling the account start in flight: stop requested")
 	run.cancel()
 	clearMetricsIdentity()
+	s.startMu.Unlock()
+	// logged after the unlock, like the superseded start in beginStart
+	log.Info("cancelled the account start in flight: stop requested")
 	return true
 }
 
