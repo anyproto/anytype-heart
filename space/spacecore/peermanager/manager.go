@@ -252,7 +252,8 @@ func (n *clientPeerManager) hasLiveDeviceLocked() bool {
 // manager's own watchers are one per peer id: a connection that replaces
 // another under the same id while the old one's watcher still runs has none,
 // and its close would leave the route as it was until something else
-// publishes. Such a connection gets a watcher that only reports.
+// publishes. Such a connection is watched for the route only, by one
+// watcher of the provider for every Space it serves (provider.watchRoute).
 func (n *clientPeerManager) watchRouteLocked(p peer.Peer) {
 	if _, watched := n.routeWatched[p]; watched {
 		return
@@ -261,16 +262,7 @@ func (n *clientPeerManager) watchRouteLocked(p peer.Peer) {
 		n.routeWatched = map[peer.Peer]struct{}{}
 	}
 	n.routeWatched[p] = struct{}{}
-	go func() {
-		select {
-		case <-p.CloseChan():
-		case <-n.ctx.Done():
-		}
-		n.Lock()
-		delete(n.routeWatched, p)
-		n.reportRouteLocked()
-		n.Unlock()
-	}()
+	n.p.watchRoute(p, n)
 }
 
 // reportRouteLocked tells the recorder the Space's route when it changed.
@@ -942,7 +934,15 @@ func (n *clientPeerManager) Close(ctx context.Context) (err error) {
 	n.Lock()
 	reported := n.routeReported
 	n.routeClosed = true
+	watched := make([]peer.Peer, 0, len(n.routeWatched))
+	for p := range n.routeWatched {
+		watched = append(watched, p)
+	}
+	clear(n.routeWatched)
 	n.Unlock()
+	for _, p := range watched {
+		n.p.unwatchRoute(p, n)
+	}
 	if reported {
 		n.p.rec.SpaceClosed(n.spaceId, n.managerId)
 	}
