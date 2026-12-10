@@ -92,7 +92,8 @@ func (c *client) start() *run {
 
 // sendBatches is the worker of run r: it sends r's queue in batches until r
 // is closed. A batch goes out once it is full or has waited sendingTimeLimit;
-// after a failure, the retry waits for the backoff instead (retryDelay).
+// after a transient failure, the retry waits for the backoff instead
+// (retryDelay).
 func (c *client) sendBatches(r *run) {
 	defer close(r.done)
 	waitCtx := mb.CtxWithTimeLimit(r.ctx, sendingTimeLimit)
@@ -118,10 +119,12 @@ func (c *client) sendBatches(r *run) {
 		}
 
 		delay := successDelay
-		if err := c.sendNextBatch(r.batcher, msgs); err != nil {
+		if err := c.sendNextBatch(r.batcher, msgs); err != nil && !errors.Is(err, anymetry.ErrPermanent) {
 			failures++
 			delay = retryDelay(failures, err)
 		} else {
+			// delivered, or rejected for good and dropped: either way the
+			// endpoint answered, so the next batch owes nothing to a backoff
 			failures = 0
 		}
 		select {

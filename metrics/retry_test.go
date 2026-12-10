@@ -203,6 +203,34 @@ func TestClient_RetrySchedule(t *testing.T) {
 		assert.Equal(t, constant429, scheduleOf(fx.posts()))
 	})
 
+	t.Run("a batch rejected for good does not delay the next one", func(t *testing.T) {
+		// given: an outage of ten 503s, then a 413 for the batch, while
+		// fresh events arrive
+		statuses := make([]int, 0, 11)
+		for i := 0; i < 10; i++ {
+			statuses = append(statuses, http.StatusServiceUnavailable)
+		}
+		statuses = append(statuses, http.StatusRequestEntityTooLarge)
+		fx := newRetryFixture(t, statuses...)
+		fx.hold = func(n int) {
+			if n == 10 {
+				fx.sendFullBatch()
+			}
+		}
+		// the endpoint answered: the next batch goes after the pause that
+		// follows any answered batch, not after the outage's backoff
+		want := successDelay
+
+		// when
+		fx.sendFullBatch()
+		fx.clock.drive(t, 4*time.Hour)
+
+		// then
+		posts := fx.posts()
+		require.Len(t, posts, 12)
+		assert.Equal(t, want, posts[11]-posts[10])
+	})
+
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status)+": Retry-After is honoured", func(t *testing.T) {
 			// given: one refusal asking for 10 minutes, then success
