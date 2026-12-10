@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/net/transport/iroh"
+	goiroh "github.com/tmc/go-iroh/iroh"
 	"go.uber.org/zap"
 )
 
@@ -969,11 +970,12 @@ var errNotIroh = errors.New("own device dial returned a connection that is not o
 // later. The pool also closes the old connection before it holds the new
 // one, so a single look can fall into the gap between the two.
 func (s *Service) replacedLocally(ctx context.Context, id string, err error) (replaced, byLAN bool) {
-	// Every answer of the device gets the window: a close after the
-	// handshake, and a refusal before it, which is what a device answers
-	// that already holds a LAN connection to this one. A dial that got no
-	// answer gets none: the connector dials one device at a time, and the
-	// next one must not wait two seconds behind a sibling that is offline.
+	// Every answer of the device gets the window (dialWasAnswered): a close
+	// after the handshake, and a refusal before it (a close of the device
+	// with an application error), which is what a device answers that
+	// already holds a LAN connection to this one. A dial that got no answer
+	// gets none: the connector dials one device at a time, and the next one
+	// must not wait two seconds behind a sibling that is offline.
 	wait := time.Duration(0)
 	if ctx.Err() == nil && dialWasAnswered(err) {
 		wait = refusedWindow
@@ -1002,11 +1004,19 @@ func (s *Service) replacedLocally(ctx context.Context, id string, err error) (re
 }
 
 // dialWasAnswered reports whether a failed dial got an answer of the device:
-// a refusal, or a close after the handshake. A dial that timed out (its own
-// deadline, or the transport's idle timeout, which surfaces as a closed
-// connection) or that never left this device was not answered.
+// a close after the handshake, or a close of the connection by the device,
+// which go-iroh reports as an application error of the remote side. That is
+// how the stock iroh transport refuses a connection (code 2, "refused"). The
+// error unwraps to net.ErrClosed, as an idle timeout and a local close do, so
+// its side is checked first. A dial that timed out (its own deadline, or the
+// transport's idle timeout, which surfaces as a closed connection), whose
+// connection this device closed, or that never left this device was not
+// answered.
 func dialWasAnswered(err error) bool {
 	if errors.Is(err, errRefusedAfterHandshake) {
+		return true
+	}
+	if appErr, ok := goiroh.AsApplicationError(err); ok && appErr.Remote {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gonet.ErrClosed) {
