@@ -199,18 +199,18 @@ func (c *Client) SendEvents(events []EnvelopedEvent) error {
 // absurd value can't overflow a duration.
 const maxRetryAfter = 7 * 24 * time.Hour
 
-// parseRetryAfter reads a Retry-After header: delay seconds or an HTTP date.
-// It returns zero for a missing, malformed or past value.
+// parseRetryAfter reads a Retry-After header: delay seconds (digits only, as
+// RFC 9110 defines them) or an HTTP date. It returns zero for a missing,
+// malformed or past value, and maxRetryAfter for one beyond it, however long.
 func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
-		if seconds <= 0 {
-			return 0
-		}
-		if seconds > int64(maxRetryAfter/time.Second) {
+	if isDigits(value) {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxRetryAfter/time.Second) {
+			// all digits, so the only error is a value past uint64
 			return maxRetryAfter
 		}
 		return time.Duration(seconds) * time.Second
@@ -235,4 +235,13 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 func drainAndClose(body io.ReadCloser) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
 	_ = body.Close()
+}
+
+func isDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
 }

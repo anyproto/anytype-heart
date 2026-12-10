@@ -346,6 +346,9 @@ func TestParseRetryAfter(t *testing.T) {
 		{value: now.Add(90 * time.Second).Format(http.TimeFormat), want: 90 * time.Second},
 		{value: now.Add(-time.Minute).Format(http.TimeFormat), want: 0},
 		{value: "99999999999999", want: maxRetryAfter},
+		{value: "9223372036854775808", want: maxRetryAfter}, // past int64: still the cap, not none
+		{value: "+86400", want: 0},                          // delay-seconds are digits only
+		{value: "1e3", want: 0},
 		{value: "0", want: 0},
 		{value: "-5", want: 0},
 		{value: "soon", want: 0},
