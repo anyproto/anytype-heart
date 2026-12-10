@@ -74,9 +74,6 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		s.accountLease != nil &&
 		s.accountLease.Matches(rootPath, req.Id) &&
 		s.accountLease.Usable()
-	if !warm && !s.claimColdStart(run) {
-		return nil, context.Canceled
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -99,6 +96,20 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		return acc, nil
 	}
 
+	// a select of this target booted while this one waited for the lock, and
+	// failed: that is the answer, not a second boot
+	if err := s.sharedBootFailure(run); err != nil {
+		return nil, err
+	}
+
+	acc, err := s.coldSelect(ctx, req, rootPath)
+	if err != nil && ctx.Err() == nil {
+		s.shareBootFailure(run, err)
+	}
+	return acc, err
+}
+
+func (s *Service) coldSelect(ctx context.Context, req *pb.RpcAccountSelectRequest, rootPath string) (*model.Account, error) {
 	// in case user selected account other than the first one(used to perform search)
 	// or this is the first time in this session we run the Anytype node
 	if err := s.switchAccountLease(ctx, rootPath, req.Id); err != nil {

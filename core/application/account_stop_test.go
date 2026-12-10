@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +29,8 @@ type startFixture struct {
 	rootPath  string
 	entered   chan struct{} // closed when the start reaches the sender's Init
 	enterOnce sync.Once
-	release   chan error // what the sender's Init returns, once sent
+	release   chan error   // what the sender's Init returns, once sent
+	boots     atomic.Int32 // starts that reached the sender's Init
 
 	mu         sync.Mutex
 	broadcasts []*pb.Event
@@ -53,6 +55,7 @@ func newStartFixture(t *testing.T) *startFixture {
 	sender := mock_event.NewMockSender(t)
 	sender.EXPECT().Name().Return("service").Maybe()
 	sender.EXPECT().Init(mock.Anything).RunAndReturn(func(*app.App) error {
+		fx.boots.Add(1)
 		fx.enterOnce.Do(func() { close(fx.entered) })
 		return <-fx.release
 	}).Maybe()
@@ -78,6 +81,13 @@ func (fx *startFixture) inFlight() *startRun {
 		return nil
 	}
 	return fx.starting[len(fx.starting)-1]
+}
+
+// pending is the number of starts published and not yet finished.
+func (fx *startFixture) pending() int {
+	fx.startMu.Lock()
+	defer fx.startMu.Unlock()
+	return len(fx.starting)
 }
 
 // stop runs AccountStop and fails the test if it does not return promptly:

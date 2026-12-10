@@ -28,13 +28,17 @@ import (
 // space service's tech-space load, the wait that blocks in local-only mode,
 // runs under it.
 //
-// Select and create publish their cancellation before waiting for s.lock. Selects of
-// the same account and canonical root can all attach if the account is
-// already running. Until one holds s.lock and can check the app and lease,
-// keep those selects pending independently. If it needs a cold start, only
-// the newest select may boot. A different target or a create supersedes the
-// whole set immediately. A network restart waits for s.lock before publishing
-// because it needs the currently running app.
+// Select and create publish their cancellation before waiting for s.lock.
+// Selects of the same account and canonical root never cancel each other:
+// they stay pending independently, and whichever takes s.lock first either
+// attaches to the running account or boots it. The others wait for s.lock
+// and attach to what it booted. If the boot fails, the selects that waited
+// for it return its error instead of booting again one by one; a boot that
+// ended because its own caller went away is not an answer for anybody else,
+// so the next select in line boots. A different target or a create
+// supersedes the whole set immediately, and so does an explicit stop. A
+// network restart waits for s.lock before publishing because it needs the
+// currently running app.
 //
 // What is not covered. any-sync's Init loop takes no context, so a cancel
 // fired during it is first seen by the Run loop; and a component that ignores
@@ -46,8 +50,11 @@ import (
 type startRun struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	// Nonempty only for a select that may attach to this running account.
+	// Nonempty only for a select: the account and canonical root it wants.
 	target string
+	// Set under startMu on a select that waited for a boot of its target
+	// which failed: the error it returns instead of booting again.
+	bootErr error
 }
 
 func (s *Service) beginStart(ctx context.Context, target string) *startRun {
@@ -82,21 +89,25 @@ func (s *Service) publishStartLocked(ctx context.Context, cancel context.CancelF
 	return run
 }
 
-// Called under s.lock once a select has ruled out attaching. Any subsequent
-// select must be able to supersede the boot, even for this same target.
-func (s *Service) claimColdStart(run *startRun) bool {
+// shareBootFailure hands the error of a failed boot to the selects of the
+// same target that are waiting for s.lock behind it. Called under s.lock by
+// the select that booted.
+func (s *Service) shareBootFailure(run *startRun, err error) {
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
-	n := len(s.starting)
-	if n == 0 || s.starting[n-1] != run {
-		return false
+	for _, waiting := range s.starting {
+		if waiting != run && waiting.target == run.target {
+			waiting.bootErr = err
+		}
 	}
-	for _, prev := range s.starting[:n-1] {
-		prev.cancel()
-	}
-	s.starting = []*startRun{run}
-	run.target = ""
-	return true
+}
+
+// sharedBootFailure is the error of the boot this select waited for, nil if
+// it has to boot itself.
+func (s *Service) sharedBootFailure(run *startRun) error {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	return run.bootErr
 }
 
 // endStart runs under s.lock. Only a start that supplies the running app

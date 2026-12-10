@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -216,7 +217,8 @@ func TestAccountSelectRunningAccount(t *testing.T) {
 		require.Same(t, lease, f.accountLease)
 	})
 
-	t.Run("a select supersedes a cold boot of the same target", func(t *testing.T) {
+	t.Run("a select does not cancel a cold boot of the same target", func(t *testing.T) {
+		// given: a cold select inside its boot
 		f := newStartFixture(t)
 		initErr := errors.New("stop before network bootstrap")
 		f.release = make(chan error, 2)
@@ -233,25 +235,34 @@ func TestAccountSelectRunningAccount(t *testing.T) {
 		waitAccountCall(t, f.entered)
 		boot := f.inFlight()
 		require.NotNil(t, boot)
+
+		// when: a second select of the same target is published
 		second := asyncAccountCall(t, context.Background(), selectAccount)
-		waitAccountCall(t, boot.ctx.Done())
-		require.ErrorIs(t, boot.ctx.Err(), context.Canceled)
+		require.Eventually(t, func() bool { return f.pending() == 2 }, selectTestTimeout, time.Millisecond)
+
+		// then: the boot goes on, and both get its result
+		require.NoError(t, boot.ctx.Err())
 		release()
 		require.ErrorIs(t, waitAccountCall(t, first), initErr)
 		require.ErrorIs(t, waitAccountCall(t, second), initErr)
+		require.EqualValues(t, 1, f.boots.Load())
 	})
 
-	t.Run("a canceled newer cold select supersedes an older pending select", func(t *testing.T) {
+	t.Run("a canceled newer cold select leaves an older pending select alone", func(t *testing.T) {
+		// given: an older select published and waiting for the lifecycle lock
 		f := newStartFixture(t)
 		m, err := f.migrationManager.getOrCreateMigration(f.rootPath, f.accountId, "")
 		require.NoError(t, err)
-		// Publish the older select and give the newer one the lifecycle lock first.
 		older := f.beginStart(context.Background(), m.key)
+
+		// when: a newer select of the same target arrives already canceled
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, err = f.AccountSelect(ctx, f.selectRequest())
+
+		// then
 		require.ErrorIs(t, err, context.Canceled)
-		require.ErrorIs(t, older.ctx.Err(), context.Canceled)
+		require.NoError(t, older.ctx.Err())
 		f.lock.Lock()
 		f.endStart(older, nil)
 		f.lock.Unlock()
@@ -326,4 +337,114 @@ func TestAccountSelectRunningAccount(t *testing.T) {
 			}
 		})
 	}
+}
+
+// On launch the desktop restores every tab, and every tab selects the
+// account. A tab whose select fails recovers the wallet, which invalidates
+// the session tokens of all the others: no select of the account that is
+// booting may be answered with a cancellation because of another one.
+func TestAccountSelectColdFromSeveralTabs(t *testing.T) {
+	for _, tabs := range []int{2, 3} {
+		t.Run(fmt.Sprintf("%d selects of the same account share one boot", tabs), func(t *testing.T) {
+			// given: a cold select inside its boot
+			f := newStartFixture(t)
+			initErr := errors.New("boot failed in component initialization")
+			f.release = make(chan error, tabs)
+			release := sync.OnceFunc(func() {
+				for i := 0; i < tabs; i++ {
+					f.release <- initErr
+				}
+			})
+			defer release()
+			alias := f.rootPath + string(os.PathSeparator) + "."
+			selectRoot := func(root string) <-chan error {
+				return asyncAccountCall(t, context.Background(), func(ctx context.Context) error {
+					_, err := f.AccountSelect(ctx, &pb.RpcAccountSelectRequest{Id: f.accountId, RootPath: root})
+					return err
+				})
+			}
+			results := []<-chan error{selectRoot(f.rootPath)}
+			waitAccountCall(t, f.entered)
+
+			// when: the other tabs select the same account, one by another
+			// spelling of the root, and then the boot fails
+			for i := 1; i < tabs; i++ {
+				root := f.rootPath
+				if i%2 == 1 {
+					root = alias
+				}
+				results = append(results, selectRoot(root))
+				require.Eventually(t, func() bool { return f.pending() == i+1 }, selectTestTimeout, time.Millisecond)
+			}
+			release()
+
+			// then: one boot, and its result for every tab
+			for i, done := range results {
+				err := waitAccountCall(t, done)
+				assert.ErrorIs(t, err, initErr, "select #%d", i+1)
+				assert.NotErrorIs(t, err, context.Canceled, "select #%d", i+1)
+			}
+			assert.EqualValues(t, 1, f.boots.Load(), "boots that reached component initialization")
+			assert.Nil(t, f.GetApp())
+		})
+	}
+
+	t.Run("a select whose boot ended with its caller does not answer for the others", func(t *testing.T) {
+		// given: a cold select inside its boot, and a second tab waiting
+		f := newStartFixture(t)
+		initErr := errors.New("boot failed in component initialization")
+		f.release = make(chan error, 2)
+		selectAccount := func(ctx context.Context) error {
+			_, err := f.AccountSelect(ctx, f.selectRequest())
+			return err
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		first := asyncAccountCall(t, ctx, selectAccount)
+		waitAccountCall(t, f.entered)
+		second := asyncAccountCall(t, context.Background(), selectAccount)
+		require.Eventually(t, func() bool { return f.pending() == 2 }, selectTestTimeout, time.Millisecond)
+
+		// when: the first tab goes away and its boot unwinds
+		cancel()
+		f.release <- initErr
+		f.release <- initErr
+
+		// then: the second tab boots for itself
+		require.Error(t, waitAccountCall(t, first))
+		err := waitAccountCall(t, second)
+		assert.ErrorIs(t, err, initErr)
+		assert.NotErrorIs(t, err, context.Canceled)
+		assert.EqualValues(t, 2, f.boots.Load(), "boots that reached component initialization")
+	})
+
+	t.Run("a select of another target still supersedes a cold boot", func(t *testing.T) {
+		// given: a cold select inside its boot
+		f := newStartFixture(t)
+		initErr := errors.New("boot failed in component initialization")
+		f.release = make(chan error, 2)
+		first := asyncAccountCall(t, context.Background(), func(ctx context.Context) error {
+			_, err := f.AccountSelect(ctx, f.selectRequest())
+			return err
+		})
+		waitAccountCall(t, f.entered)
+		boot := f.inFlight()
+		require.NotNil(t, boot)
+
+		// when: the same account is selected from another root
+		second := asyncAccountCall(t, context.Background(), func(ctx context.Context) error {
+			_, err := f.AccountSelect(ctx, &pb.RpcAccountSelectRequest{Id: f.accountId, RootPath: t.TempDir()})
+			return err
+		})
+		waitAccountCall(t, boot.ctx.Done())
+		f.release <- initErr
+		f.release <- initErr
+
+		// then: the first boot was canceled, so it published no verdict, and
+		// the second select booted for itself
+		require.Error(t, waitAccountCall(t, first))
+		assert.ErrorIs(t, waitAccountCall(t, second), initErr)
+		assert.EqualValues(t, 2, f.boots.Load(), "boots that reached component initialization")
+		assert.Equal(t, 1, f.verdicts(), "only the boot that was not canceled reports a failure")
+	})
 }
