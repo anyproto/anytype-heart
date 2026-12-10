@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/anyproto/any-sync/app"
 
@@ -27,20 +28,12 @@ import (
 // space service's tech-space load, the wait that blocks in local-only mode,
 // runs under it.
 //
-// Begin, cancel, retract. Every cancellable start — AccountSelect,
-// AccountCreate and the restart in AccountChangeNetworkConfigAndRestart —
-// publishes itself in s.starting with beginStart before it waits for s.lock,
-// so a stop has something to aim at from the first instruction, not only
-// during app.Start. There is one slot: a newer start supersedes, that is
-// cancels, the one published before it, which is how a newer select or create
-// wins over one still booting. AccountStop cancels the slot's start with
-// cancelStart and returns at once; from then on the start owns its cleanup.
-// startNewApp refuses to boot once the context is cancelled, and end — run
-// under s.lock as the last thing a start does — retracts the run, unless a
-// newer one has replaced it (hence the identity check), and closes the app
-// the start published if the cancel came too late to prevent it. Because the
-// retraction happens under the lock, a stop that takes s.lock afterwards
-// never finds a start that has already finished.
+// A start publishes its cancellation before waiting for s.lock. Selects of
+// the same account and canonical root can all attach if the account is
+// already running. Until one holds s.lock and can check the app and lease,
+// keep those selects pending independently. If it needs a cold start, only
+// the newest select may boot. A different target or a create supersedes the
+// whole set immediately.
 //
 // What is not covered. any-sync's Init loop takes no context, so a cancel
 // fired during it is first seen by the Run loop; and a component that ignores
@@ -49,67 +42,91 @@ import (
 // (RecoverFromLegacy) boots its app without publishing itself and cannot be
 // cancelled.
 
-// startRun is one in-flight start. ctx is the context it runs under; end
-// consults it to learn whether the start was told to stop.
 type startRun struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	// Nonempty only for a select that may attach to this running account.
+	target string
 }
 
-// beginStart publishes a start as the in-flight one, superseding any start
-// published before it, and returns the context it runs under and the end to
-// defer. end must run under s.lock: defer it after s.lock.Unlock.
-func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
+func (s *Service) beginStart(ctx context.Context, target string) *startRun {
 	ctx, cancel := context.WithCancel(ctx)
-	run := &startRun{ctx: ctx, cancel: cancel}
+	run := &startRun{ctx: ctx, cancel: cancel, target: target}
 	s.startMu.Lock()
-	prev := s.starting
-	s.starting = run
-	s.startMu.Unlock()
-	if prev != nil {
-		log.Info("cancelling the account start in flight: superseded by a newer start")
-		prev.cancel()
+	defer s.startMu.Unlock()
+	if n := len(s.starting); n > 0 && (target == "" || s.starting[n-1].target != target) {
+		log.Info("cancelling account start: superseded by a newer start")
+		s.cancelStartsLocked()
 	}
-	end := func() {
-		s.startMu.Lock()
-		if s.starting == run {
-			s.starting = nil
-		}
-		s.startMu.Unlock()
-		if ctx.Err() != nil {
-			// told to stop — by AccountStop, by a newer start or by the
-			// caller — and the stop has already returned: nothing this start
-			// published may outlive it
-			if s.app != nil {
-				log.Info("closing the app of a cancelled account start")
-				_ = s.stop()
-			}
-			return
-		}
-		if s.app == nil {
-			cancel()
-		}
-		// a running app keeps its context: any-sync handed it to every Run
-		// and objectgc holds it for the app's lifetime, so only the caller's
-		// context ends it — as it did before this protocol existed
-	}
-	return ctx, end
+	s.starting = append(s.starting, run)
+	return run
 }
 
-// cancelStart cancels the in-flight start, if there is one, and takes it, so
-// a second caller finds nothing. It reports whether there was one: that is
-// how AccountStop tells "I stopped a pending start" from "nothing to stop".
-func (s *Service) cancelStart() bool {
+// Called under s.lock once a select has ruled out attaching. Any subsequent
+// select must be able to supersede the boot, even for this same target.
+func (s *Service) claimColdStart(run *startRun) bool {
 	s.startMu.Lock()
-	run := s.starting
-	s.starting = nil
-	s.startMu.Unlock()
-	if run == nil {
+	defer s.startMu.Unlock()
+	n := len(s.starting)
+	if n == 0 || s.starting[n-1] != run {
 		return false
 	}
-	log.Info("cancelling the account start in flight: stop requested")
-	run.cancel()
+	for _, prev := range s.starting[:n-1] {
+		prev.cancel()
+	}
+	s.starting = []*startRun{run}
+	run.target = ""
 	return true
+}
+
+// endStart runs under s.lock. Only a start that supplies the running app
+// keeps its context: any-sync handed it to every component's Run. Cancelling
+// an ordinary attach ends just that request.
+func (s *Service) endStart(run *startRun, original *app.App) {
+	s.startMu.Lock()
+	s.starting = slices.DeleteFunc(s.starting, func(r *startRun) bool { return r == run })
+	s.startMu.Unlock()
+	s.finishPendingStop()
+	ownsApp := s.app != nil && s.app != original
+	if ownsApp && run.ctx.Err() != nil {
+		log.Info("closing the app of a cancelled account start")
+		_ = s.stop()
+	}
+	if !ownsApp || s.app == nil {
+		run.cancel()
+	}
+}
+
+func (s *Service) cancelStartsLocked() {
+	for _, run := range s.starting {
+		run.cancel()
+	}
+	s.starting = nil
+}
+
+// An explicit stop must close the running app even when all it interrupted
+// were attaches. The current lock holder fulfills it on exit, or a newer
+// start that wins the lock first fulfills it before using the app.
+func (s *Service) cancelStart() bool {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if len(s.starting) == 0 {
+		return false
+	}
+	log.Info("cancelling account start: stop requested")
+	s.stopPending = true
+	s.cancelStartsLocked()
+	return true
+}
+
+func (s *Service) finishPendingStop() {
+	s.startMu.Lock()
+	stop := s.stopPending
+	s.stopPending = false
+	s.startMu.Unlock()
+	if stop && s.app != nil {
+		_ = s.stop()
+	}
 }
 
 // startNewApp is where every start boots its app, the cancellable ones and

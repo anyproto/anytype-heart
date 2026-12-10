@@ -28,10 +28,15 @@ import (
 func (s *Service) AccountCreate(ctx context.Context, req *pb.RpcAccountCreateRequest) (newAcc *model.Account, err error) {
 	// published before the lock wait, so a stop can reach this start at any
 	// point of it; retracted under the lock, last (see app_start.go)
-	ctx, end := s.beginStart(ctx)
+	run := s.beginStart(ctx, "")
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	defer end()
+	s.finishPendingStop()
+	defer s.endStart(run, s.app)
+	ctx = run.ctx
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	s.requireClientWithVersion()
 

@@ -67,6 +67,7 @@ type RecoverFromLegacyResponse struct {
 func (s *Service) RecoverFromLegacy(req *pb.RpcAccountRecoverFromLegacyExportRequest) (response RecoverFromLegacyResponse, err error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.finishPendingStop()
 
 	profile, err := getUserProfile(req)
 	if err != nil {
