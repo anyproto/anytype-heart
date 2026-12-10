@@ -198,3 +198,45 @@ func TestPackagedRelaysAreAskedForOnlyByACollectorThatCounts(t *testing.T) {
 		require.NoError(t, s.Close(context.Background()))
 	})
 }
+
+// stallingStore is a store whose writes wait for their deadline while it
+// stalls, and go through once it recovered.
+type stallingStore struct {
+	*memStore
+	stalled atomic.Bool
+}
+
+func (s *stallingStore) Save(ctx context.Context, w *Window) error {
+	if s.stalled.Load() {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.memStore.Save(ctx, w)
+}
+
+func TestAnEarlierCheckpointThatTimedOutDoesNotStopTheLastSave(t *testing.T) {
+	// given: a checkpoint ran out of its own time while the database was
+	// busy; the database recovered, and more was counted
+	timeout := storeTimeout
+	storeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { storeTimeout = timeout })
+	fx := newFixture(t)
+	store := &stallingStore{memStore: fx.store}
+	fx.Service.store = store
+	fx.DialSettled(p2pobs.DialOKStable, time.Second)
+	store.stalled.Store(true)
+	fx.check(true)
+	require.Zero(t, fx.store.saves, "the stalled checkpoint went through")
+	store.stalled.Store(false)
+	fx.DialSettled(p2pobs.DialOKStable, time.Second)
+	fx.DialSettled(p2pobs.DialFailedOther, 0)
+
+	// when: the account stops before the next checkpoint, with its whole
+	// budget
+	require.NoError(t, fx.Close(context.Background()))
+
+	// then: the last save is made, with everything counted
+	stored := fx.store.stored(t)
+	assert.Equal(t, uint32(2), stored.Counters.Dials[p2pobs.DialOKStable])
+	assert.Equal(t, uint32(1), stored.Counters.Dials[p2pobs.DialFailedOther])
+}

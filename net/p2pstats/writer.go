@@ -34,9 +34,11 @@ const (
 	// checkInterval is how often an active collector checks its window and
 	// writes a checkpoint.
 	checkInterval = time.Hour
-	// storeTimeout bounds one write of the window.
-	storeTimeout = 10 * time.Second
 )
+
+// storeTimeout bounds one write of the window. A variable so tests can
+// shorten it.
+var storeTimeout = 10 * time.Second
 
 // closeBudget bounds Close as a whole, within the caller's context: the
 // account stop waits no longer for the database. A variable so tests can
@@ -131,12 +133,10 @@ type Service struct {
 	finishedStored bool
 
 	// writes is what every write of the window runs within, from Run on;
-	// Close cancels it when its budget is used up (stopWrites).
-	// saveGivenUp: the last write did not finish in time (under mu); a
-	// collector that closes then tries no fresh one.
-	writes      context.Context
-	stopWrites  context.CancelFunc
-	saveGivenUp bool
+	// Close cancels it when its budget is used up (stopWrites), and only
+	// then (budgetSpent).
+	writes     context.Context
+	stopWrites context.CancelFunc
 
 	// packagedRelays tells the number of relays in the packaged list (New)
 	packagedRelays func() int
@@ -441,9 +441,12 @@ func (s *Service) check(rotate bool) {
 	dirty := s.dirty || len(closed) > 0
 	s.dirty = false
 	cp := checkpoint{win: s.win, gen: s.gen}
-	if s.closing && s.saveGivenUp {
-		// a write that did not finish in time is not followed by another
-		// while the collector closes
+	// A collector that closes and has used up its budget, under the write in
+	// flight or before, tries no fresh write. A write that ran out of its
+	// own time earlier says nothing about the budget: the database may have
+	// recovered since.
+	spent := s.closing && s.budgetSpent()
+	if spent {
 		dirty = false
 	}
 	keep := false
@@ -462,7 +465,7 @@ func (s *Service) check(rotate bool) {
 				s.mu.Unlock()
 				return
 			}
-			cp.win, keep, dirty = *s.finished, true, !s.saveGivenUp
+			cp.win, keep, dirty = *s.finished, true, !spent
 		}
 	}
 	s.mu.Unlock()
@@ -492,16 +495,20 @@ func (s *Service) check(rotate bool) {
 	} else {
 		err = s.writeCheckpoint(ctx, cp)
 	}
-	s.mu.Lock()
-	// a write that ran out of time, or that Close cut short
-	s.saveGivenUp = err != nil && ctx.Err() != nil
 	if err != nil {
+		s.mu.Lock()
 		s.dirty = true
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	if err != nil {
 		log.Warn("p2p stats checkpoint", zap.Error(err))
 	}
+}
+
+// budgetSpent reports whether Close has used up its budget: it cancels the
+// writes then, and nothing else does.
+func (s *Service) budgetSpent() bool {
+	return s.writes != nil && s.writes.Err() != nil
 }
 
 // writeCheckpoint stores a checkpoint unless the window it was taken of has
