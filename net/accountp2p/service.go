@@ -282,7 +282,7 @@ func (s *Service) Close(context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
-	// The session ends before its dials are cancelled: a dial that is
+	// The session ends before its dials are canceled: a dial that is
 	// pending at the stop counts as pending, not as a dial that ended it.
 	s.reportSessionEnded(p2pobs.SessionEndStopped)
 	if s.cancel != nil {
@@ -451,7 +451,7 @@ func (s *Service) desired(time.Time) (d desiredState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d.reopen, s.reopen = s.reopen, false
-	d.active = !(s.mobile && !s.foreground && sinceWithSleep(s.backgroundSince) >= backgroundGrace)
+	d.active = !s.mobile || s.foreground || sinceWithSleep(s.backgroundSince) < backgroundGrace
 	if s.closed || d.optedOut || !d.active {
 		d.reopen = false
 		return d

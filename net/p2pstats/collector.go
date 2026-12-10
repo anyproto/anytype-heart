@@ -10,6 +10,7 @@
 package p2pstats
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -495,7 +496,7 @@ func (c *Collector) freezeLocked(endedEarly bool) {
 		c.settleLocked(s.route)
 		return
 	}
-	if !(s.liveAtStart || s.recordUsable || s.lanProof || s.inbound) {
+	if !s.liveAtStart && !s.recordUsable && !s.lanProof && !s.inbound {
 		if s.recordRead {
 			c.settleLocked(sessObservedEmpty)
 		} else {
@@ -748,7 +749,14 @@ func (c *Collector) RecordTickets(usable int) {
 		return
 	}
 	c.usable = max(usable, 0)
-	c.win.Counters.DevicesKnown = int8(min(c.usable, 2))
+	switch {
+	case c.usable >= 2:
+		c.win.Counters.DevicesKnown = 2
+	case c.usable == 1:
+		c.win.Counters.DevicesKnown = 1
+	default:
+		c.win.Counters.DevicesKnown = 0
+	}
 	if c.sess.open && c.usable > 0 {
 		c.sess.recordUsable = true
 	}
@@ -813,7 +821,7 @@ func (c *Collector) LANConn(peerId string, gen uint64, live bool) {
 
 // censorHandoversLocked drops every handover that is being timed.
 func (c *Collector) censorHandoversLocked() {
-	c.win.Counters.LANToIrohCensored += uint32(len(c.lanClosedAt))
+	c.win.Counters.LANToIrohCensored += count32(len(c.lanClosedAt))
 	clear(c.lanClosedAt)
 }
 
@@ -894,6 +902,9 @@ func count32(n int) uint32 {
 	if n < 0 {
 		return 0
 	}
+	if int64(n) > math.MaxUint32 {
+		return math.MaxUint32
+	}
 	return uint32(n)
 }
 
@@ -959,7 +970,8 @@ func (c *Collector) FileRead(result p2pobs.FileResult, backup p2pobs.BackupClass
 		return
 	}
 	backedUp := backup == p2pobs.BackupBackedUp
-	slot, source := -1, -1
+	var slot int
+	source := -1
 	switch result {
 	case p2pobs.FileLAN:
 		slot, source = fileLAN, bytesLAN

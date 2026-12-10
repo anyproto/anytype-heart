@@ -169,8 +169,8 @@ func New(packagedRelays func() int) *Service {
 		kickCh:         make(chan struct{}, 1),
 		packagedRelays: packagedRelays,
 	}
-	s.Collector.heartbeat = heartbeatInterval
-	s.Collector.kick = s.requestWrite
+	s.heartbeat = heartbeatInterval
+	s.kick = s.requestWrite
 	return s
 }
 
@@ -181,7 +181,7 @@ func afterFunc(d time.Duration, f func()) (stop func()) {
 
 func (s *Service) Name() string { return CName }
 
-// Init only looks its neighbours up. It touches no storage and returns no
+// Init only looks its neighbors up. It touches no storage and returns no
 // error.
 func (s *Service) Init(a *app.App) error {
 	if provider, err := app.GetComponent[anystoreprovider.Provider](a); err == nil && s.commonDb == nil {

@@ -551,7 +551,7 @@ func (n *networkState) NetworkSnapshot() NetworkSnapshot {
 // mobile clients report a type, so a desktop is always "unknown".
 func (n *networkState) statsNetwork() p2pobs.Network {
 	snapshot := n.NetworkSnapshot()
-	if !n.mobile || !(snapshot.Reported || snapshot.Carried) {
+	if !n.mobile || (!snapshot.Reported && !snapshot.Carried) {
 		return p2pobs.NetworkUnknown
 	}
 	switch snapshot.Type {

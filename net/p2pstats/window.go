@@ -318,7 +318,8 @@ func (w *Window) validate() error {
 		// the collector never counts more sets than that
 		return fmt.Errorf("%w: withdrawal sets", errInvalidWindow)
 	}
-	durations := []int64{c.RelayUpNs, c.RelayDownNs, c.UnopenedNs}
+	durations := make([]int64, 0, 3+len(c.CoverageNs)+len(c.AdoptionNs))
+	durations = append(durations, c.RelayUpNs, c.RelayDownNs, c.UnopenedNs)
 	durations = append(durations, c.CoverageNs[:]...)
 	durations = append(durations, c.AdoptionNs[:]...)
 	for _, d := range durations {

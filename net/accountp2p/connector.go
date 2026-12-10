@@ -314,7 +314,7 @@ func (s *Service) pick(peerId string) peer.Peer {
 
 // pickNow returns the pooled connection to a peer as the pool holds it now:
 // an entry that is still loading is none, and nothing is waited for (a
-// cancelled context still returns an entry that has loaded).
+// canceled context still returns an entry that has loaded).
 func (s *Service) pickNow(peerId string) peer.Peer {
 	ctx, cancel := context.WithCancel(s.ctx)
 	cancel()

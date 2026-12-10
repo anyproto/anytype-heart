@@ -52,7 +52,7 @@ type RequestObserver interface {
 // SetObserver registers the observer. Call it before the first request.
 func (c *Client) SetObserver(o RequestObserver) { c.observer = o }
 
-// observeGet reports one GET. A request its caller cancelled says nothing
+// observeGet reports one GET. A request its caller canceled says nothing
 // about the relay and is not reported.
 func (c *Client) observeGet(relay int, packet *SignedPacket, err error, latency time.Duration) {
 	if c.observer == nil || errors.Is(err, context.Canceled) {
