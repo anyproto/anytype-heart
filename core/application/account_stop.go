@@ -82,12 +82,12 @@ func (s *Service) AccountChangeNetworkConfigAndRestart(ctx context.Context, req 
 	}
 	// published only now, under the lock: a restart that superseded the
 	// select it was queued behind would find no app left to restart
-	run := s.beginStart(ctx, "")
-	defer s.endStart(run, s.app)
-	s.finishPendingStop()
-	if s.app == nil {
+	run := s.beginRestart(ctx)
+	if run == nil {
+		s.finishPendingStop()
 		return ErrApplicationIsNotRunning
 	}
+	defer s.endStart(run, s.app)
 	ctx = run.ctx
 	if err := ctx.Err(); err != nil {
 		return err

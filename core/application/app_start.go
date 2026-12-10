@@ -28,12 +28,13 @@ import (
 // space service's tech-space load, the wait that blocks in local-only mode,
 // runs under it.
 //
-// A start publishes its cancellation before waiting for s.lock. Selects of
+// Select and create publish their cancellation before waiting for s.lock. Selects of
 // the same account and canonical root can all attach if the account is
 // already running. Until one holds s.lock and can check the app and lease,
 // keep those selects pending independently. If it needs a cold start, only
 // the newest select may boot. A different target or a create supersedes the
-// whole set immediately.
+// whole set immediately. A network restart waits for s.lock before publishing
+// because it needs the currently running app.
 //
 // What is not covered. any-sync's Init loop takes no context, so a cancel
 // fired during it is first seen by the Run loop; and a component that ignores
@@ -51,13 +52,32 @@ type startRun struct {
 
 func (s *Service) beginStart(ctx context.Context, target string) *startRun {
 	ctx, cancel := context.WithCancel(ctx)
-	run := &startRun{ctx: ctx, cancel: cancel, target: target}
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
+	return s.publishStartLocked(ctx, cancel, target)
+}
+
+// A restart needs the currently running app. Check for an outstanding stop
+// in the same critical section that would supersede any queued selects:
+// a select published after the stop must survive the rejected restart.
+func (s *Service) beginRestart(ctx context.Context) *startRun {
+	ctx, cancel := context.WithCancel(ctx)
+	s.startMu.Lock()
+	if s.stopPending {
+		s.startMu.Unlock()
+		cancel()
+		return nil
+	}
+	defer s.startMu.Unlock()
+	return s.publishStartLocked(ctx, cancel, "")
+}
+
+func (s *Service) publishStartLocked(ctx context.Context, cancel context.CancelFunc, target string) *startRun {
 	if n := len(s.starting); n > 0 && (target == "" || s.starting[n-1].target != target) {
-		log.Info("cancelling account start: superseded by a newer start")
+		log.Info("canceling account start: superseded by a newer start")
 		s.cancelStartsLocked()
 	}
+	run := &startRun{ctx: ctx, cancel: cancel, target: target}
 	s.starting = append(s.starting, run)
 	return run
 }
@@ -80,7 +100,7 @@ func (s *Service) claimColdStart(run *startRun) bool {
 }
 
 // endStart runs under s.lock. Only a start that supplies the running app
-// keeps its context: any-sync handed it to every component's Run. Cancelling
+// keeps its context: any-sync handed it to every component's Run. Canceling
 // an ordinary attach ends just that request.
 func (s *Service) endStart(run *startRun, original *app.App) {
 	s.startMu.Lock()
@@ -89,8 +109,10 @@ func (s *Service) endStart(run *startRun, original *app.App) {
 	s.finishPendingStop()
 	ownsApp := s.app != nil && s.app != original
 	if ownsApp && run.ctx.Err() != nil {
-		log.Info("closing the app of a cancelled account start")
-		_ = s.stop()
+		log.Info("closing the app of a canceled account start")
+		if err := s.stop(); err != nil {
+			log.Errorf("failed to stop the app after start cancellation: %v", err)
+		}
 	}
 	if !ownsApp || s.app == nil {
 		run.cancel()
@@ -113,7 +135,7 @@ func (s *Service) cancelStart() bool {
 	if len(s.starting) == 0 {
 		return false
 	}
-	log.Info("cancelling account start: stop requested")
+	log.Info("canceling account start: stop requested")
 	s.stopPending = true
 	s.cancelStartsLocked()
 	return true
@@ -125,7 +147,9 @@ func (s *Service) finishPendingStop() {
 	s.stopPending = false
 	s.startMu.Unlock()
 	if stop && s.app != nil {
-		_ = s.stop()
+		if err := s.stop(); err != nil {
+			log.Errorf("failed to finish pending account stop: %v", err)
+		}
 	}
 }
 

@@ -36,6 +36,8 @@ type warmSelectFixture struct {
 	tokens  []string
 }
 
+var errColdStartInit = errors.New("cold start reached component initialization")
+
 func newWarmSelectFixture(t *testing.T, tabs int) *warmSelectFixture {
 	t.Helper()
 	fx := &startFixture{Service: New(), rootPath: t.TempDir()}
@@ -62,7 +64,7 @@ func newWarmSelectFixture(t *testing.T, tabs int) *warmSelectFixture {
 	t.Cleanup(func() { require.NoError(t, f.releaseAccountLease()) })
 	sender := mock_event.NewMockSender(t)
 	sender.EXPECT().Name().Return("service").Maybe()
-	sender.EXPECT().Init(mock.Anything).Return(errors.New("unexpected account restart")).Maybe()
+	sender.EXPECT().Init(mock.Anything).Return(errColdStartInit).Maybe()
 	sender.EXPECT().Broadcast(mock.Anything).Maybe()
 	f.SetEventSender(sender)
 	return f
@@ -110,6 +112,45 @@ func (f *warmSelectFixture) selectAsync(t *testing.T, ctx context.Context, root 
 		acc, err := f.AccountSelect(ctx, &pb.RpcAccountSelectRequest{Id: f.accountId, RootPath: root})
 		return selectResult{acc, err}
 	})
+}
+
+// Pause the restart when it derives its cancellation context under the lifecycle lock.
+type restartTestContext struct {
+	context.Context
+	pause func()
+}
+
+func (c restartTestContext) Done() <-chan struct{} {
+	c.pause()
+	return c.Context.Done()
+}
+
+func TestNetworkRestartPreservesSelectAfterStop(t *testing.T) {
+	f := newWarmSelectFixture(t, 1)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	restarted := asyncAccountCall(t, context.Background(), func(ctx context.Context) error {
+		ctx = restartTestContext{ctx, sync.OnceFunc(func() {
+			close(entered)
+			<-resume
+		})}
+		return f.AccountChangeNetworkConfigAndRestart(ctx, &pb.RpcAccountChangeNetworkConfigAndRestartRequest{})
+	})
+	waitAccountCall(t, entered)
+
+	old := f.selectAsync(t, context.Background(), f.rootPath)
+	require.Eventually(t, func() bool { return f.inFlight() != nil }, selectTestTimeout, time.Millisecond)
+	require.NoError(t, f.stop(t))
+	fresh := f.selectAsync(t, context.Background(), f.rootPath)
+	require.Eventually(t, func() bool { return f.inFlight() != nil }, selectTestTimeout, time.Millisecond)
+	release()
+
+	require.ErrorIs(t, waitAccountCall(t, restarted), ErrApplicationIsNotRunning)
+	require.ErrorIs(t, waitAccountCall(t, old).err, context.Canceled)
+	require.ErrorIs(t, waitAccountCall(t, fresh).err, errColdStartInit)
+	require.Nil(t, f.GetApp())
+	require.Nil(t, f.accountLease)
 }
 
 func TestAccountSelectRunningAccount(t *testing.T) {
