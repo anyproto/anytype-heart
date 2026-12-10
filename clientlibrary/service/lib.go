@@ -40,7 +40,6 @@ func init() {
 		&ClientCommandsHandlerProxy{
 			client: mw,
 			interceptors: []func(ctx context.Context, req any, methodName string, actualCall func(ctx context.Context, req any) (any, error)) (any, error){
-				metrics.SharedTraceInterceptor,
 				metrics.SharedLongMethodsInterceptor,
 			},
 		})

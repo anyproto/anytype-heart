@@ -9,6 +9,8 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype"
 	"github.com/anyproto/anytype-heart/core/recovery"
+	walletComp "github.com/anyproto/anytype-heart/core/wallet"
+	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/space"
 )
@@ -35,7 +37,7 @@ import (
 // cancels, the one published before it, which is how a newer select or create
 // wins over one still booting. AccountStop cancels the slot's start with
 // cancelStart and returns at once; from then on the start owns its cleanup.
-// startNewApp refuses to boot once the context is cancelled, and end — run
+// startNewApp refuses to boot once the context is canceled, and end — run
 // under s.lock as the last thing a start does — retracts the run, unless a
 // newer one has replaced it (hence the identity check), and closes the app
 // the start published if the cancel came too late to prevent it. Because the
@@ -47,7 +49,7 @@ import (
 // its context keeps the start, and s.lock, for as long as it blocks — the
 // stop still returns, the select does not. The deprecated legacy-export path
 // (RecoverFromLegacy) boots its app without publishing itself and cannot be
-// cancelled.
+// canceled.
 
 // startRun is one in-flight start. ctx is the context it runs under; end
 // consults it to learn whether the start was told to stop.
@@ -65,10 +67,18 @@ func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
 	s.startMu.Lock()
 	prev := s.starting
 	s.starting = run
-	s.startMu.Unlock()
 	if prev != nil {
-		log.Info("cancelling the account start in flight: superseded by a newer start")
+		// canceled under startMu, together with losing its place: a stop
+		// that then cancels this start finds the previous one canceled
+		// already, so that one can't publish its telemetry identity after
+		// the stop cleared it (publishMetricsIdentity checks under startMu)
 		prev.cancel()
+	}
+	s.startMu.Unlock()
+	// logged after the unlock: a stalled log sink must not hold up the
+	// starts and stops that wait for startMu
+	if prev != nil {
+		log.Info("canceled the account start in flight: superseded by a newer start")
 	}
 	end := func() {
 		s.startMu.Lock()
@@ -81,7 +91,7 @@ func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
 			// caller — and the stop has already returned: nothing this start
 			// published may outlive it
 			if s.app != nil {
-				log.Info("closing the app of a cancelled account start")
+				log.Info("closing the app of a canceled account start")
 				_ = s.stop()
 			}
 			return
@@ -99,22 +109,31 @@ func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
 // cancelStart cancels the in-flight start, if there is one, and takes it, so
 // a second caller finds nothing. It reports whether there was one: that is
 // how AccountStop tells "I stopped a pending start" from "nothing to stop".
+//
+// It also clears the telemetry identity the start may have published: the
+// stop can return before that start unwinds to closeApp. The cancel and the
+// clear happen under startMu, where a start publishes its identity only while
+// its context is alive (publishMetricsIdentity), so a start either published
+// before the clear or sees the cancel and publishes nothing.
 func (s *Service) cancelStart() bool {
 	s.startMu.Lock()
 	run := s.starting
 	s.starting = nil
-	s.startMu.Unlock()
 	if run == nil {
+		s.startMu.Unlock()
 		return false
 	}
-	log.Info("cancelling the account start in flight: stop requested")
 	run.cancel()
+	clearMetricsIdentity()
+	s.startMu.Unlock()
+	// logged after the unlock, like the superseded start in beginStart
+	log.Info("canceled the account start in flight: stop requested")
 	return true
 }
 
 // startNewApp is where every start boots its app, the cancellable ones and
 // the legacy-export path alike. It refuses a start whose context is already
-// cancelled — a stop that landed during the lock wait, the previous app's
+// canceled — a stop that landed during the lock wait, the previous app's
 // close or the repo bootstrap boots nothing and opens no run — and brackets
 // anytype.StartNewApp with the recovery tracker's run lifecycle: Begin before
 // the start, so the tracker is registered ahead of every bootstrap component
@@ -124,7 +143,7 @@ func (s *Service) cancelStart() bool {
 // what lets AccountRecoveryState serve it without touching s.lock.
 func (s *Service) startNewApp(ctx context.Context, mode pb.EventAccountRecoveryMode, comps ...app.Component) (*app.App, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("account start cancelled before app start: %w", err)
+		return nil, fmt.Errorf("account start canceled before app start: %w", err)
 	}
 	if s.recovery != nil {
 		s.recovery.Begin(recovery.Run{Mode: mode, Sender: s.eventSender})
@@ -137,11 +156,40 @@ func (s *Service) startNewApp(ctx context.Context, mode pb.EventAccountRecoveryM
 		}
 		return nil, err
 	}
+	s.publishMetricsIdentity(ctx, a)
 	return a, nil
 }
 
+// publishMetricsIdentity makes the started account the process telemetry
+// identity, unless its start was canceled meanwhile. The check and the set
+// share startMu with cancelStart, which cancels and clears under it.
+func (s *Service) publishMetricsIdentity(ctx context.Context, a *app.App) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	setMetricsIdentity(a)
+}
+
+// setMetricsIdentity makes the account of the started app a the process
+// telemetry identity. Only an account start does this: a migration app runs
+// its own wallet next to a running account and must not take it over.
+func setMetricsIdentity(a *app.App) {
+	w := app.MustComponent[walletComp.Wallet](a)
+	metrics.Service.SetIdentity(w.GetAccountPrivkey().GetPublic().Account(), w.GetDevicePrivkey().GetPublic().PeerId())
+}
+
+// clearMetricsIdentity drops the process telemetry identity when the account
+// app closes, so nothing sent afterwards is attributed to that account. It
+// only resets two fields under the metrics lock: it never blocks on I/O, and
+// running it in place keeps it ordered before the next account's start.
+func clearMetricsIdentity() {
+	metrics.Service.ClearIdentity()
+}
+
 // startFailure prepares a start error for the tracker's classification. A
-// start that returns after its context was cancelled was stopped, whatever
+// start that returns after its context was canceled was stopped, whatever
 // the failing component reported, so the context's error is joined in and the
 // tracker sees the cancel. Otherwise sentinels defined above core/recovery
 // that replace the any-sync error chain are joined with the tracker's own, so

@@ -15,7 +15,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 
-	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
@@ -110,11 +109,9 @@ func (r *wallet) Init(a *app.App) (err error) {
 		return fmt.Errorf("failed to create app link directory: %w", err)
 	}
 
-	peerId := r.deviceKey.GetPublic().PeerId()
-	accountId := r.accountKey.GetPublic().Account()
-	metrics.Service.SetDeviceId(peerId)
-	metrics.Service.SetUserId(accountId)
-
+	// The telemetry identity is not set here: a migration app runs its own
+	// wallet next to a running account, and must not take the identity over.
+	// The account's app sets it once started (core/application).
 	r.accountData = accountdata.New(r.deviceKey, r.accountKey)
 	return nil
 }

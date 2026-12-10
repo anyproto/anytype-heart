@@ -124,6 +124,7 @@ func (s *Service) closeApp() error {
 	defer task.End()
 
 	if s != nil && s.app != nil {
+		clearMetricsIdentity()
 		mwVersion := vcs.GetVCSInfo().Version()
 		log.Infow("closing app: initiated", "mwVersion", mwVersion)
 		s.app.SetDeviceState(int(domain.CompStateAppClosingInitiated))

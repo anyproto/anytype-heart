@@ -20,17 +20,17 @@ func (_m *MockService) EXPECT() *MockService_Expecter {
 	return &MockService_Expecter{mock: &_m.Mock}
 }
 
-// SendEvents provides a mock function with given fields: amplEvents, info
-func (_m *MockService) SendEvents(amplEvents []anymetry.Event, info anymetry.AppInfoProvider) error {
-	ret := _m.Called(amplEvents, info)
+// SendEvents provides a mock function with given fields: events
+func (_m *MockService) SendEvents(events []anymetry.EnvelopedEvent) error {
+	ret := _m.Called(events)
 
 	if len(ret) == 0 {
 		panic("no return value specified for SendEvents")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func([]anymetry.Event, anymetry.AppInfoProvider) error); ok {
-		r0 = rf(amplEvents, info)
+	if rf, ok := ret.Get(0).(func([]anymetry.EnvelopedEvent) error); ok {
+		r0 = rf(events)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -44,15 +44,14 @@ type MockService_SendEvents_Call struct {
 }
 
 // SendEvents is a helper method to define mock.On call
-//   - amplEvents []anymetry.Event
-//   - info anymetry.AppInfoProvider
-func (_e *MockService_Expecter) SendEvents(amplEvents interface{}, info interface{}) *MockService_SendEvents_Call {
-	return &MockService_SendEvents_Call{Call: _e.mock.On("SendEvents", amplEvents, info)}
+//   - events []anymetry.EnvelopedEvent
+func (_e *MockService_Expecter) SendEvents(events interface{}) *MockService_SendEvents_Call {
+	return &MockService_SendEvents_Call{Call: _e.mock.On("SendEvents", events)}
 }
 
-func (_c *MockService_SendEvents_Call) Run(run func(amplEvents []anymetry.Event, info anymetry.AppInfoProvider)) *MockService_SendEvents_Call {
+func (_c *MockService_SendEvents_Call) Run(run func(events []anymetry.EnvelopedEvent)) *MockService_SendEvents_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].([]anymetry.Event), args[1].(anymetry.AppInfoProvider))
+		run(args[0].([]anymetry.EnvelopedEvent))
 	})
 	return _c
 }
@@ -62,7 +61,7 @@ func (_c *MockService_SendEvents_Call) Return(_a0 error) *MockService_SendEvents
 	return _c
 }
 
-func (_c *MockService_SendEvents_Call) RunAndReturn(run func([]anymetry.Event, anymetry.AppInfoProvider) error) *MockService_SendEvents_Call {
+func (_c *MockService_SendEvents_Call) RunAndReturn(run func([]anymetry.EnvelopedEvent) error) *MockService_SendEvents_Call {
 	_c.Call.Return(run)
 	return _c
 }
