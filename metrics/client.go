@@ -37,6 +37,9 @@ type client struct {
 	telemetry anymetry.Service
 	run       *run  // nil when not running
 	clock     clock // nil: the real clock
+	// idleHook, set by tests only, runs each time the worker is about to
+	// wait on its queue, with the number of events queued at that moment
+	idleHook func(queued int)
 }
 
 // clock is the time source of the batch worker's waits and of the queue
@@ -100,6 +103,9 @@ func (c *client) sendBatches(r *run) {
 			msgs []anymetry.EnvelopedEvent
 			err  error
 		)
+		if c.idleHook != nil {
+			c.idleHook(r.batcher.Len())
+		}
 		if failures == 0 {
 			msgs, err = cond.WithMin(sendingQueueLimitMin).Wait(waitCtx)
 		} else {

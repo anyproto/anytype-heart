@@ -10,13 +10,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// virtualClock is a clock the test moves by hand. Every wait the worker asks
-// for is reported on waits and fires once the test advances past it.
+// virtualClock is a clock the test moves by hand. The worker reports every
+// wait it asks for on waits, and that it is about to wait on an empty queue on
+// idle; both channels are unbuffered, so a busy worker (a POST in flight) just
+// keeps the driver waiting, instead of looking idle.
 type virtualClock struct {
 	mu     sync.Mutex
 	now    time.Time
 	timers []virtualTimer
 	waits  chan time.Duration
+	idle   chan struct{}
 }
 
 type virtualTimer struct {
@@ -27,7 +30,8 @@ type virtualTimer struct {
 func newVirtualClock() *virtualClock {
 	return &virtualClock{
 		now:   time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
-		waits: make(chan time.Duration, 16),
+		waits: make(chan time.Duration),
+		idle:  make(chan struct{}),
 	}
 }
 
@@ -62,9 +66,11 @@ func (c *virtualClock) advance(d time.Duration) {
 }
 
 // drive lets every wait the worker asks for pass at once, for up to horizon
-// of virtual time, and returns the waits in order. It stops early when the
-// worker waits for events rather than for time.
-func (c *virtualClock) drive(horizon time.Duration) []time.Duration {
+// of virtual time, and returns the waits in order. It returns when the worker
+// is about to wait on an empty queue after its first wait; an idle signal
+// before that is the worker starting up.
+func (c *virtualClock) drive(t *testing.T, horizon time.Duration) []time.Duration {
+	t.Helper()
 	start := c.Now()
 	var waits []time.Duration
 	for c.Now().Sub(start) < horizon {
@@ -72,41 +78,70 @@ func (c *virtualClock) drive(horizon time.Duration) []time.Duration {
 		case d := <-c.waits:
 			waits = append(waits, d)
 			c.advance(d)
-		case <-time.After(time.Second):
-			return waits
+		case <-c.idle:
+			if len(waits) > 0 {
+				return waits
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the worker neither waited nor went idle; waits so far: %v", waits)
 		}
 	}
 	return waits
 }
 
-// newRetryFixture starts the real worker on a virtual clock and records the
+// retryFixture runs the real worker on a virtual clock and records the
 // virtual time of every POST, relative to the start.
-func newRetryFixture(t *testing.T, statuses ...int) (*fixture, *virtualClock, func() []time.Duration) {
-	fx := newFixture(t, statuses...)
+type retryFixture struct {
+	*fixture
+	clock *virtualClock
+	start time.Time
+	mu    sync.Mutex
+	at    []time.Duration
+	// hold, when set before the first event is sent, runs for request n
+	// before it is answered
+	hold func(n int)
+}
+
+func newRetryFixture(t *testing.T, statuses ...int) *retryFixture {
 	clock := newVirtualClock()
-	fx.client.clock = clock
-	start := clock.Now()
-	var (
-		mu    sync.Mutex
-		posts []time.Duration
-	)
-	fx.server.onRequest = func(int) {
-		mu.Lock()
-		defer mu.Unlock()
-		posts = append(posts, clock.Now().Sub(start))
+	rf := &retryFixture{fixture: newFixture(t, statuses...), clock: clock, start: clock.Now()}
+	rf.client.clock = clock
+	rf.client.idleHook = func(queued int) {
+		if queued == 0 {
+			clock.idle <- struct{}{}
+		}
 	}
-	fx.switchTo(envelopeA)
-	fx.Run()
-	run := fx.client.currentRun()
+	rf.server.onRequest = func(n int) {
+		rf.mu.Lock()
+		rf.at = append(rf.at, clock.Now().Sub(rf.start))
+		rf.mu.Unlock()
+		if rf.hold != nil {
+			rf.hold(n)
+		}
+	}
+	rf.switchTo(envelopeA)
+	rf.Run()
+	run := rf.client.currentRun()
 	t.Cleanup(func() {
-		fx.Close()
-		<-run.done
+		rf.Close()
+		// a worker blocked on reporting to the clock still has to exit
+		for {
+			select {
+			case <-run.done:
+				return
+			case <-clock.waits:
+			case <-clock.idle:
+			}
+		}
 	})
-	return fx, clock, func() []time.Duration {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]time.Duration(nil), posts...)
-	}
+	return rf
+}
+
+// posts returns the virtual time of every POST so far.
+func (rf *retryFixture) posts() []time.Duration {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return append([]time.Duration(nil), rf.at...)
 }
 
 // sendFullBatch queues a full batch, so the worker posts it without waiting
@@ -118,47 +153,69 @@ func (fx *fixture) sendFullBatch() {
 }
 
 func TestClient_RetrySchedule(t *testing.T) {
-	t.Run("a constant 429 costs a bounded number of attempts, and none after 24 h", func(t *testing.T) {
-		// given
-		fx, clock, posts := newRetryFixture(t)
-		fx.server.fallback = http.StatusTooManyRequests
-		type schedule struct {
-			firstDay    int
-			afterOneDay int
-		}
-		// backoff from 5 s doubling to the 1 h cap: 10 attempts in the first
-		// 85 min, then one an hour until the events expire at 24 h
-		want := schedule{firstDay: 33, afterOneDay: 0}
-
-		// when
-		fx.sendFullBatch()
-		clock.drive(30 * time.Hour)
-
-		// then
+	type schedule struct {
+		firstDay    int
+		afterOneDay int
+	}
+	scheduleOf := func(posts []time.Duration) schedule {
 		var got schedule
-		for _, at := range posts() {
+		for _, at := range posts {
 			if at <= 24*time.Hour {
 				got.firstDay++
 			} else {
 				got.afterOneDay++
 			}
 		}
-		assert.Equal(t, want, got)
+		return got
+	}
+	// backoff from 5 s doubling to the 1 h cap: 10 attempts in the first
+	// 85 min, then one an hour until the events expire at 24 h
+	constant429 := schedule{firstDay: 33, afterOneDay: 0}
+
+	t.Run("a constant 429 costs a bounded number of attempts, and none after 24 h", func(t *testing.T) {
+		// given
+		fx := newRetryFixture(t)
+		fx.server.fallback = http.StatusTooManyRequests
+
+		// when
+		fx.sendFullBatch()
+		fx.clock.drive(t, 30*time.Hour)
+
+		// then
+		assert.Equal(t, constant429, scheduleOf(fx.posts()))
+	})
+
+	t.Run("a slow POST does not end the schedule early", func(t *testing.T) {
+		// given: the first answer takes a while, as on a slow runner
+		fx := newRetryFixture(t)
+		fx.server.fallback = http.StatusTooManyRequests
+		fx.hold = func(n int) {
+			if n == 0 {
+				time.Sleep(1500 * time.Millisecond)
+			}
+		}
+
+		// when
+		fx.sendFullBatch()
+		fx.clock.drive(t, 30*time.Hour)
+
+		// then
+		assert.Equal(t, constant429, scheduleOf(fx.posts()))
 	})
 
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status)+": Retry-After is honoured", func(t *testing.T) {
 			// given: one refusal asking for 10 minutes, then success
-			fx, clock, posts := newRetryFixture(t, status)
+			fx := newRetryFixture(t, status)
 			fx.server.retryAfter = "600"
 			want := []time.Duration{0, 10 * time.Minute}
 
 			// when
 			fx.sendFullBatch()
-			clock.drive(time.Hour)
+			fx.clock.drive(t, time.Hour)
 
 			// then: the retry waited what the endpoint asked for
-			assert.Equal(t, want, posts())
+			assert.Equal(t, want, fx.posts())
 		})
 	}
 }
