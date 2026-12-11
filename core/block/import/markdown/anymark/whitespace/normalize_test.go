@@ -28,6 +28,11 @@ func TestWhitespaceNormalizeString(t *testing.T) {
 			want: "من می\u200cروم\n",
 		},
 		{
+			name: "keeps the Mongolian vowel separator inside a word",
+			in:   "ᠬᠠᠷ\u180eᠠ",
+			want: "ᠬᠠᠷ\u180eᠠ",
+		},
+		{
 			name: "ditches carriage return, zero width space, word joiner and BOM",
 			in:   "a\rb\u200bc\u2060d\ufeffe",
 			want: "abcde",

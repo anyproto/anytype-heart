@@ -18,10 +18,13 @@ var (
 	}
 
 	// Whitespace replacement character map.
+	//
+	// U+180E (Mongolian vowel separator) must not be here: it has not been
+	// whitespace since Unicode 6.3, and it selects the final form of the vowel
+	// after it, so replacing it with a space splits the word.
 	unicodeWhitespaceRepl = map[rune]struct{}{
 		'\u0009': struct{}{}, // Character tabulation (HT.)
 		'\u00A0': struct{}{}, // No-break space.
-		'\u180E': struct{}{}, // Mongolian vowel separator.
 		'\u2000': struct{}{}, // En quad.
 		'\u2001': struct{}{}, // Em quad.
 		'\u2002': struct{}{}, // En space.
