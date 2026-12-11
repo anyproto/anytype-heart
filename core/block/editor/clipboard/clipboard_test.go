@@ -5102,6 +5102,10 @@ func TestPasteFromStartOfNestedBlock(t *testing.T) {
 // A range outside the focused block's text is rejected, whichever branch of singleRange it
 // would otherwise reach, and the document is left alone. GO-7647 made the caret-at-start
 // branch return before RangeSplit, which is what used to reject it.
+//
+// An HTML paste that fails is retried from the text slot, and with an empty text slot that
+// retry did nothing and reported success, so the range error never reached the caller. A
+// range error is not retried.
 func TestPasteRejectsInvalidRange(t *testing.T) {
 	known := []string{"p", "c1", "g1", "c2", "after"}
 	for _, r := range []model.Range{
@@ -5112,26 +5116,37 @@ func TestPasteRejectsInvalidRange(t *testing.T) {
 		{From: 0, To: 7},
 		{From: 7, To: 7},
 	} {
-		t.Run(fmt.Sprintf("%d..%d", r.From, r.To), func(t *testing.T) {
-			// given
-			sb := newParentPage(model.BlockContentText_Toggle, "parent", nil)
-			want := renderTreeWithIds(t, sb, known, nil)
-			cb := newFixture(t, sb)
-
-			// when
-			_, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
-				FocusedBlockId:    "p",
-				SelectedTextRange: &r,
-				AnySlot: []*model.Block{
+		for _, sl := range []struct {
+			name  string
+			apply func(req *pb.RpcBlockPasteRequest)
+		}{
+			{name: "blocks", apply: func(req *pb.RpcBlockPasteRequest) {
+				req.AnySlot = []*model.Block{
 					textBlock("a1", "one", model.BlockContentText_Paragraph),
 					textBlock("a2", "two", model.BlockContentText_Paragraph),
-				},
-			}, "")
+				}
+			}},
+			{name: "html only", apply: func(req *pb.RpcBlockPasteRequest) {
+				req.HtmlSlot = "<p>one</p><p>two</p>"
+			}},
+		} {
+			t.Run(fmt.Sprintf("%d..%d, %s", r.From, r.To, sl.name), func(t *testing.T) {
+				// given
+				sb := newParentPage(model.BlockContentText_Toggle, "parent", nil)
+				want := renderTreeWithIds(t, sb, known, nil)
+				cb := newFixture(t, sb)
+				rng := r
+				req := &pb.RpcBlockPasteRequest{FocusedBlockId: "p", SelectedTextRange: &rng}
+				sl.apply(req)
 
-			// then
-			require.ErrorIs(t, err, text.ErrOutOfRange)
-			assert.Equal(t, want, renderTreeWithIds(t, sb, known, nil), "a rejected paste must leave the document alone")
-		})
+				// when
+				_, _, _, _, err := cb.Paste(nil, req, "")
+
+				// then
+				require.ErrorIs(t, err, text.ErrOutOfRange)
+				assert.Equal(t, want, renderTreeWithIds(t, sb, known, nil), "a rejected paste must leave the document alone")
+			})
+		}
 	}
 }
 

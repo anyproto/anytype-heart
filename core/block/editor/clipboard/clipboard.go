@@ -93,7 +93,10 @@ func (cb *clipboard) Paste(ctx session.Context, req *pb.RpcBlockPasteRequest, gr
 	} else if len(req.HtmlSlot) > 0 {
 		blockIds, uploadArr, caretPosition, isSameBlockCaret, err = cb.pasteHtml(ctx, req, groupId)
 
-		if err != nil {
+		// A range outside the focused block fails whatever the slot, so a retry from the
+		// text slot could only fail the same way, or, with nothing in the text slot, do
+		// nothing and report success.
+		if err != nil && !errors.Is(err, text.ErrOutOfRange) {
 			blockIds, uploadArr, caretPosition, isSameBlockCaret, err = cb.pasteText(ctx, req, groupId)
 		}
 
