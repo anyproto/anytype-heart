@@ -733,6 +733,176 @@ func TestMarkdown_WholeLineLinkBecomesBookmarkOnlyInParagraph(t *testing.T) {
 	}
 }
 
+// importLinksFile imports a directory holding links.md with the given content,
+// notes.md and spec.pdf, and returns the directory, the blocks of links.md and
+// the object id of notes.md.
+func importLinksFile(t *testing.T, md string) (dir string, blocks []*model.Block, notesId string) {
+	t.Helper()
+	dir = t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "links.md"), []byte(md), os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes.md"), []byte("# Notes"), os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "spec.pdf"), []byte("%PDF-1.4"), os.ModePerm))
+	h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+	h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+	sn, ce := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+		Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+			MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{dir}},
+		},
+		Type: model.Import_Markdown,
+		Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+	}, process.NewNoOp())
+	require.Nil(t, ce)
+
+	for _, snapshot := range sn.Snapshots {
+		switch snapshot.FileName {
+		case filepath.Join(dir, "links.md"):
+			blocks = snapshot.Snapshot.Data.Blocks
+		case filepath.Join(dir, "notes.md"):
+			notesId = snapshot.Id
+		}
+	}
+	require.NotEmpty(t, blocks)
+	require.NotEmpty(t, notesId)
+	return dir, blocks, notesId
+}
+
+type importedText struct {
+	Style   model.BlockContentTextStyle
+	Checked bool
+	Text    string
+	Marks   []*model.BlockContentTextMark
+}
+
+// importedLinkContent returns the non-empty text blocks of blocks and whether
+// any block was replaced by a bookmark, a file block or a link to notesId.
+func importedLinkContent(blocks []*model.Block, notesId string) (texts []importedText, replaced bool) {
+	for _, b := range blocks {
+		switch {
+		case b.GetBookmark() != nil, b.GetFile() != nil:
+			replaced = true
+		case b.GetLink() != nil && b.GetLink().TargetBlockId == notesId:
+			replaced = true
+		case b.GetText() != nil && b.GetText().Text != "":
+			txt := b.GetText()
+			texts = append(texts, importedText{Style: txt.Style, Checked: txt.Checked, Text: txt.Text, Marks: txt.GetMarks().GetMarks()})
+		}
+	}
+	return texts, replaced
+}
+
+func TestMarkdown_WholeLineLinkReplacesOnlyPlainParagraph(t *testing.T) {
+	italic := func(from, to int32) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Italic}
+	}
+	link := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}
+	}
+	mention := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Mention, Param: param}
+	}
+	for _, tc := range []struct {
+		name         string
+		md           string
+		wantReplaced bool
+		want         func(dir, notesId string) []importedText
+	}{
+		{
+			name: "checked task linking to a local pdf, with a nested mark",
+			md:   "- [x] [review *spec*](spec.pdf)",
+			want: func(dir, _ string) []importedText {
+				return []importedText{{Style: model.BlockContentText_Checkbox, Checked: true, Text: "review spec",
+					Marks: []*model.BlockContentTextMark{italic(7, 11), link(0, 11, filepath.Join(dir, "spec.pdf"))}}}
+			},
+		},
+		{
+			name: "checked task linking to a local pdf",
+			md:   "- [x] [review spec](spec.pdf)",
+			want: func(dir, _ string) []importedText {
+				return []importedText{{Style: model.BlockContentText_Checkbox, Checked: true, Text: "review spec",
+					Marks: []*model.BlockContentTextMark{link(0, 11, filepath.Join(dir, "spec.pdf"))}}}
+			},
+		},
+		{
+			name: "checked task linking to a local md",
+			md:   "- [x] [notes](notes.md)",
+			want: func(_, notesId string) []importedText {
+				return []importedText{{Style: model.BlockContentText_Checkbox, Checked: true, Text: "notes",
+					Marks: []*model.BlockContentTextMark{mention(0, 5, notesId)}}}
+			},
+		},
+		{
+			name: "table cell that is a link with a nested mark",
+			md:   "| h |\n|---|\n| [read *docs*](https://x.io) |",
+			want: func(_, _ string) []importedText {
+				return []importedText{
+					{Style: model.BlockContentText_Paragraph, Text: "h"},
+					{Style: model.BlockContentText_Paragraph, Text: "read docs",
+						Marks: []*model.BlockContentTextMark{italic(5, 9), link(0, 9, "https://x.io")}},
+				}
+			},
+		},
+		{
+			name: "table cell that is a link",
+			md:   "| h |\n|---|\n| [read docs](https://x.io) |",
+			want: func(_, _ string) []importedText {
+				return []importedText{
+					{Style: model.BlockContentText_Paragraph, Text: "h"},
+					{Style: model.BlockContentText_Paragraph, Text: "read docs",
+						Marks: []*model.BlockContentTextMark{link(0, 9, "https://x.io")}},
+				}
+			},
+		},
+		{
+			name: "link around a wiki link keeps the mention",
+			md:   "[See [[notes]]](https://x.io)",
+			want: func(_, notesId string) []importedText {
+				return []importedText{{Style: model.BlockContentText_Paragraph, Text: "See notes",
+					Marks: []*model.BlockContentTextMark{mention(4, 9, notesId), link(0, 9, "https://x.io")}}}
+			},
+		},
+		{
+			name: "a whole-line link that is not replaced does not stop the next link",
+			md:   "- [x] [ [[https://x.io]] ](notes.md)",
+			want: func(_, notesId string) []importedText {
+				return []importedText{{Style: model.BlockContentText_Checkbox, Checked: true, Text: "https://x.io ",
+					Marks: []*model.BlockContentTextMark{link(0, 12, "https://x.io"), mention(0, 13, notesId)}}}
+			},
+		},
+		{
+			name:         "paragraph linking to a local pdf becomes a file block",
+			md:           "[review spec](spec.pdf)",
+			wantReplaced: true,
+			want:         func(_, _ string) []importedText { return nil },
+		},
+		{
+			name:         "paragraph linking to a local md becomes a link block",
+			md:           "[notes](notes.md)",
+			wantReplaced: true,
+			want:         func(_, _ string) []importedText { return nil },
+		},
+		{
+			name:         "paragraph link with formatting becomes a bookmark",
+			md:           "[read *docs*](https://x.io)",
+			wantReplaced: true,
+			want:         func(_, _ string) []importedText { return nil },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			dir, blocks, notesId := importLinksFile(t, tc.md)
+			want := tc.want(dir, notesId)
+
+			// when
+			gotTexts, gotReplaced := importedLinkContent(blocks, notesId)
+
+			// then
+			assert.Equal(t, tc.wantReplaced, gotReplaced)
+			assert.Equal(t, want, gotTexts)
+		})
+	}
+}
+
 func TestMarkdown_YAMLFrontMatterImport(t *testing.T) {
 	t.Run("import markdown with YAML front matter creates properties and types", func(t *testing.T) {
 		// given

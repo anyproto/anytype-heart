@@ -135,21 +135,60 @@ func (m *mdConverter) fillFilesInfo(importSource source.Source, fileInfo map[str
 }
 
 func (m *mdConverter) processBlocks(shortPath string, file *FileInfo, files *fileContainer, importSource source.Source) {
+	tableCells := tableCellIds(file.ParsedBlocks)
 	for _, block := range file.ParsedBlocks {
-		m.processTextBlock(block, files, importSource)
+		_, inTable := tableCells[block.Id]
+		m.processTextBlock(block, files, importSource, !inTable)
 	}
 	m.processLinkBlock(shortPath, file, files)
 }
 
-func (m *mdConverter) processTextBlock(block *model.Block, files *fileContainer, importSource source.Source) {
+func (m *mdConverter) processTextBlock(block *model.Block, files *fileContainer, importSource source.Source, outsideTable bool) {
 	txt := block.GetText()
 	if txt != nil && txt.Marks != nil {
+		replaceable := outsideTable && canReplaceTextBlock(txt)
 		if len(txt.Marks.Marks) == 1 && txt.Marks.Marks[0].Type == model.BlockContentTextMark_Link {
-			m.handleSingleMark(block, files, importSource)
+			m.handleSingleMark(block, files, importSource, replaceable)
 		} else {
-			m.handleMultipleMarks(block, files, importSource)
+			m.handleMultipleMarks(block, files, importSource, replaceable)
 		}
 	}
+}
+
+// canReplaceTextBlock reports whether a text block that is only a link may be
+// replaced by a bookmark, file or link block. Only a plain paragraph may: a
+// checkbox, list item, heading, quote, toggle or callout would lose its style,
+// checked state and label. Its link must also be the only link, object or
+// mention mark, or the others would be lost; formatting marks are fine.
+func canReplaceTextBlock(txt *model.BlockContentText) bool {
+	if txt.Style != model.BlockContentText_Paragraph {
+		return false
+	}
+	links := 0
+	for _, mark := range txt.GetMarks().GetMarks() {
+		switch mark.Type {
+		case model.BlockContentTextMark_Link:
+			links++
+		case model.BlockContentTextMark_Object, model.BlockContentTextMark_Mention:
+			return false
+		}
+	}
+	return links == 1
+}
+
+// tableCellIds returns the ids of the table cells among blocks. A cell keeps
+// its text even when its whole value is a link.
+func tableCellIds(blocks []*model.Block) map[string]struct{} {
+	cells := make(map[string]struct{})
+	for _, b := range blocks {
+		if b.GetTableRow() == nil {
+			continue
+		}
+		for _, id := range b.ChildrenIds {
+			cells[id] = struct{}{}
+		}
+	}
+	return cells
 }
 
 func normalizePath(path string) string {
@@ -208,11 +247,14 @@ func findCommonPrefix(path1, path2 string) string {
 	return result
 }
 
-func (m *mdConverter) handleSingleMark(block *model.Block, files *fileContainer, importSource source.Source) {
+// handleSingleMark resolves the only mark of a block, a link. replaceable says
+// whether the block may be replaced by a bookmark, file or link block.
+func (m *mdConverter) handleSingleMark(block *model.Block, files *fileContainer, importSource source.Source, replaceable bool) {
 	txt := block.GetText()
-	link := normalizePath(txt.Marks.Marks[0].Param)
+	mark := txt.Marks.Marks[0]
+	link := normalizePath(mark.Param)
 
-	wholeLineLink := m.isWholeLineLink(txt.Text, txt.Marks.Marks[0])
+	wholeLineLink := replaceable && m.isWholeLineLink(txt.Text, mark)
 	ext := filepath.Ext(link)
 
 	if ext == "" || strings.Contains(ext, " ") {
@@ -221,38 +263,43 @@ func (m *mdConverter) handleSingleMark(block *model.Block, files *fileContainer,
 
 	link = m.getOriginalName(link, importSource)
 	if file := findFile(files, link); file != nil {
-		txt.Marks.Marks[0].Type = model.BlockContentTextMark_Mention
-		if strings.EqualFold(ext, ".csv") {
-			txt.Marks.Marks[0].Param = link
+		switch {
+		case strings.EqualFold(ext, ".csv"):
+			mark.Type = model.BlockContentTextMark_Mention
+			mark.Param = link
 			m.processCSVFileLink(block, files, link, wholeLineLink)
 			return
-		}
-		if strings.EqualFold(ext, ".md") {
+		case strings.EqualFold(ext, ".md"):
 			// only convert if this is the only link in the row
-			txt.Marks.Marks[0].Param = link
+			mark.Type = model.BlockContentTextMark_Mention
+			mark.Param = link
 			m.convertToAnytypeLinkBlock(block, wholeLineLink)
-		} else {
+		case replaceable:
 			block.Content = anymark.ConvertTextToFile(link)
 		}
 		file.HasInboundLinks = true
 	} else if wholeLineLink {
-		m.convertTextToBookmark(txt.Marks.Marks[0].Param, block)
+		m.convertTextToBookmark(mark.Param, block)
 	}
 }
 
-func (m *mdConverter) handleMultipleMarks(block *model.Block, files *fileContainer, importSource source.Source) {
+// handleMultipleMarks resolves every link mark of a block until one of them
+// replaces the block.
+func (m *mdConverter) handleMultipleMarks(block *model.Block, files *fileContainer, importSource source.Source, replaceable bool) {
 	txt := block.GetText()
 	for _, mark := range txt.Marks.Marks {
 		if mark.Type == model.BlockContentTextMark_Link {
-			if stop := m.handleSingleLinkMark(block, files, mark, txt, importSource); stop {
+			if replaced := m.handleSingleLinkMark(block, files, mark, txt, importSource, replaceable); replaced {
 				return
 			}
 		}
 	}
 }
 
-func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContainer, mark *model.BlockContentTextMark, txt *model.BlockContentText, importSource source.Source) bool {
-	isWholeLink := m.isWholeLineLink(txt.Text, mark)
+// handleSingleLinkMark resolves one link mark and reports whether it replaced
+// the block.
+func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContainer, mark *model.BlockContentTextMark, txt *model.BlockContentText, importSource source.Source, replaceable bool) bool {
+	isWholeLink := replaceable && m.isWholeLineLink(txt.Text, mark)
 	link := normalizePath(mark.Param)
 	ext := filepath.Ext(link)
 	if ext == "" || strings.Contains(ext, " ") {
@@ -273,8 +320,7 @@ func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContai
 			return true
 		}
 	} else if isWholeLink {
-		m.convertTextToBookmark(mark.Param, block)
-		return true
+		return m.convertTextToBookmark(mark.Param, block)
 	}
 	return false
 }
@@ -399,16 +445,11 @@ func (m *mdConverter) convertTextToPageLink(block *model.Block) {
 	}
 }
 
-// convertTextToBookmark turns a plain paragraph that is only a link into a
-// bookmark. Other text styles (checkbox, list item, heading, quote, toggle,
-// callout) keep the text with its link mark: a bookmark would drop the style,
-// the checked state and the label.
-func (m *mdConverter) convertTextToBookmark(url string, block *model.Block) {
-	if txt := block.GetText(); txt == nil || txt.Style != model.BlockContentText_Paragraph {
-		return
-	}
+// convertTextToBookmark replaces the block with a bookmark to url and reports
+// whether it did: url must be a web address. Callers check canReplaceTextBlock.
+func (m *mdConverter) convertTextToBookmark(url string, block *model.Block) bool {
 	if !anymark.IsUrl(url) {
-		return
+		return false
 	}
 
 	block.Content = &model.BlockContentOfBookmark{
@@ -416,6 +457,7 @@ func (m *mdConverter) convertTextToBookmark(url string, block *model.Block) {
 			Url: url,
 		},
 	}
+	return true
 }
 
 func (m *mdConverter) convertTextToPageMention(block *model.Block) {
