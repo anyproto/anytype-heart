@@ -2125,6 +2125,33 @@ func TestPasteKeepsZeroWidthNonJoiner(t *testing.T) {
 	})
 }
 
+func TestPasteKeepsMongolianVowelSeparator(t *testing.T) {
+	// U+180E selects the final form of the vowel after it; a space in its place splits the word
+	const word = "ᠬᠠᠷ\u180eᠠ"
+
+	t.Run("html slot", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteHtml(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "<p>"+word+"</p>")
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
+	})
+
+	t.Run("text slot only", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, word)
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
+	})
+}
+
 func Test_CopyAndCutText(t *testing.T) {
 
 	t.Run("preserve style - when empty text copied", func(t *testing.T) {
