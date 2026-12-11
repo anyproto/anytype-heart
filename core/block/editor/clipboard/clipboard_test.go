@@ -5451,3 +5451,97 @@ func TestPasteIntoDescriptionFromStartIsUnchanged(t *testing.T) {
 	assert.Equal(t, wantResult, want{tree: renderTreeWithIds(t, sb, known, blockIds), caret: caret})
 	assertReportedLiveInOrder(t, sb, blockIds)
 }
+
+// The first pasted line written into the focused block keeps its marks as they were parsed.
+// Text.SetText normalizes link targets, which turned a relative "guide.md" into
+// "http://guide.md": a paste over a block's whole text did so since GO-7647 made it reuse the
+// block, and a paste into an empty block always had. A pasted block that lands on its own,
+// or a single block merged into the text, keeps the target as written, and so do these now.
+func TestPasteKeepsRelativeLinkTargets(t *testing.T) {
+	known := []string{"p", "after"}
+	type want struct {
+		tree  []string
+		caret int32
+	}
+	for _, tc := range []struct {
+		name string
+		text string
+		rng  *model.Range
+		want want
+	}{
+		{
+			name: "whole text selected",
+			text: "old",
+			rng:  rng(0, 3),
+			want: want{tree: flatLines(
+				reportedLines("p Quote See guide [Link 4..9 guide.md]", "new Paragraph Next"),
+				[]string{"after Paragraph after"},
+			), caret: -1},
+		},
+		{
+			// an empty block takes the first line and is then forked to a fresh id
+			name: "empty block",
+			rng:  rng(0, 0),
+			want: want{tree: flatLines(
+				reportedLines("new Quote See guide [Link 4..9 guide.md]", "new Paragraph Next"),
+				[]string{"after Paragraph after"},
+			), caret: -1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			sb := smarttest.New("test")
+			sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
+				blockbuilder.ID("root"),
+				blockbuilder.Children(
+					blockbuilder.Text(tc.text, blockbuilder.ID("p"), blockbuilder.TextStyle(model.BlockContentText_Quote)),
+					blockbuilder.Text("after", blockbuilder.ID("after")),
+				)))
+			cb := newFixture(t, sb)
+
+			// when
+			blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+				FocusedBlockId:    "p",
+				SelectedTextRange: tc.rng,
+				TextSlot:          "See [guide](guide.md)\n\nNext",
+			}, "")
+
+			// then
+			require.NoError(t, err)
+			got := want{tree: renderTreeWithIds(t, sb, known, blockIds), caret: caret}
+			assert.Equal(t, tc.want, got)
+			assertReportedLiveInOrder(t, sb, blockIds)
+		})
+	}
+}
+
+// A copied block can arrive bound to a detail, and is then built as a details-bound text
+// block. Writing its line into the focused block must work from its model like any other
+// pasted block's: Text.Merge, for one, refuses anything but a plain text block.
+func TestPasteOverWholeTextWithDetailBoundFirstBlock(t *testing.T) {
+	// given
+	sb := newParentPage(model.BlockContentText_Toggle, "parent", nil)
+	known := []string{"p", "c1", "g1", "c2", "after"}
+	first := textBlock("a1", "one", model.BlockContentText_Checkbox)
+	first.Fields = &types.Struct{Fields: map[string]*types.Value{
+		text.DetailsKeyFieldName: pbtypes.StringList([]string{"", "done"}),
+	}}
+	cb := newFixture(t, sb)
+	want := flatLines(reportedLines("p Toggle one"), []string{
+		"  c1 Paragraph child one",
+		"    g1 Paragraph grandchild",
+		"  c2 Paragraph child two",
+	}, reportedLines("new Paragraph two"), []string{"after Paragraph after"})
+
+	// when
+	blockIds, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    "p",
+		SelectedTextRange: rng(0, 6),
+		AnySlot:           []*model.Block{first, textBlock("a2", "two", model.BlockContentText_Paragraph)},
+	}, "")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, want, renderTreeWithIds(t, sb, known, blockIds))
+	assertReportedLiveInOrder(t, sb, blockIds)
+}

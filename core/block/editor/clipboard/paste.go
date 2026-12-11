@@ -16,6 +16,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/simple/text"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+	"github.com/anyproto/anytype-heart/util/pbtypes"
 	textutil "github.com/anyproto/anytype-heart/util/text"
 )
 
@@ -378,7 +379,14 @@ func (p *pasteCtrl) singleRange() (err error) {
 		switch {
 		case reusable && firstPasteText != nil:
 			p.mode.removeSelection = false
-			selText.SetText(firstPasteText.GetText(), firstPasteText.Model().GetText().Marks)
+			// Not SetText with the pasted marks: it normalizes link targets, which would
+			// turn a relative "guide.md" into "http://guide.md". RangeTextPaste moves the
+			// marks over as parsed, the way intoBlock writes a single pasted block, and works
+			// from the pasted block's model, so it takes any kind of text block.
+			selText.SetText("", nil)
+			if _, err = selText.RangeTextPaste(0, 0, pbtypes.CopyBlock(firstPasteText.Model()), false); err != nil {
+				return fmt.Errorf("write the first pasted line into the focused block: %w", err)
+			}
 			if err = p.rehomeFirstPasteChildren(selText, firstPasteText); err != nil {
 				return
 			}
