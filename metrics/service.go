@@ -2,12 +2,7 @@
 package metrics
 
 import (
-	"context"
-	"path/filepath"
 	"sync"
-	"time"
-
-	"github.com/cheggaaa/mb/v3"
 
 	"github.com/anyproto/anytype-heart/metrics/anymetry"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
@@ -16,9 +11,6 @@ import (
 var (
 	Service          = NewService()
 	clientMetricsLog = logging.Logger("service-metrics")
-	sendInterval     = 30.0 * time.Second
-	maxTimeout       = 30 * time.Second
-	bufferSize       = 500
 	eventsLimit      = 1000 // throttle
 )
 
@@ -28,27 +20,27 @@ const (
 	inhouse anymetry.MetricsBackend = iota
 )
 
-const inHouseEndpoint = "https://telemetry.anytype.io/2/httpapi"
-
-type SamplableEvent interface {
-	anymetry.Event
-
-	Key() string
-	Aggregate(other SamplableEvent) SamplableEvent
-}
+const inHouseEndpoint = "https://amplitude.anytype.io/2/httpapi"
 
 type MetricsService interface {
 	InitWithKeys(inHouseKey string)
-	SetWorkingDir(workingDir string, accountId string)
 	SetAppVersion(path string)
-	getWorkingDir() string
 	SetStartVersion(v string)
-	SetDeviceId(t string)
 	SetPlatform(p string)
-	SetUserId(id string)
+	// SetIdentity sets the account and the device the process serves. Both
+	// change under one lock, so no event captures one without the other.
+	SetIdentity(userId, deviceId string)
+	// ClearIdentity drops the account and the device at once.
+	ClearIdentity()
 	Send(ev anymetry.Event)
-	SendSampled(ev SamplableEvent)
+	// SendWithEnvelope queues ev with env as its envelope instead of the
+	// process identity that Send captures. It is for events that belong to
+	// one account, such as the daily window an account's own collector
+	// sends, which must keep that account's identity whatever account the
+	// process serves at that moment. Like Send, it never blocks.
+	SendWithEnvelope(ev anymetry.Event, env anymetry.Envelope)
 	SetEnabled(isEnabled bool)
+	IsEnabled() bool
 
 	Run()
 	Close()
@@ -63,26 +55,9 @@ type service struct {
 	userId         string
 	deviceId       string
 	platform       string
-	workingDir     string
 	clients        [1]*client
 	alreadyRunning bool
 	isEnabled      bool
-}
-
-func (s *service) SendSampled(ev SamplableEvent) {
-	s.lock.RLock()
-	if !s.isEnabled {
-		s.lock.RUnlock()
-		return
-	}
-	if ev == nil {
-		s.lock.RUnlock()
-		return
-	}
-	backend := s.getBackend(ev.GetBackend())
-	s.lock.RUnlock()
-
-	backend.sendSampled(ev)
 }
 
 func (s *service) SetEnabled(isEnabled bool) {
@@ -91,46 +66,52 @@ func (s *service) SetEnabled(isEnabled bool) {
 	s.isEnabled = isEnabled
 }
 
-func NewService() MetricsService {
-	ctx := context.Background()
-	ctx, cancel := context.WithCancel(ctx)
-	return &service{
-		startOnce: &sync.Once{},
-		clients: [1]*client{
-			inhouse: {
-				aggregatableMap:  make(map[string]SamplableEvent),
-				aggregatableChan: make(chan SamplableEvent, bufferSize),
-				ctx:              ctx,
-				cancel:           cancel,
-			},
-		},
+func (s *service) IsEnabled() bool {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	return s.isEnabled
+}
+
+// envelopeLocked captures the envelope an event is sent with. It is called
+// when the event enters the pipeline, so a later account switch or version
+// change doesn't rewrite events that are already queued. The caller holds
+// s.lock, which makes the five values one consistent snapshot.
+func (s *service) envelopeLocked() anymetry.Envelope {
+	return anymetry.Envelope{
+		AppVersion:   s.appVersion,
+		StartVersion: s.startVersion,
+		DeviceId:     s.deviceId,
+		Platform:     s.platform,
+		UserId:       s.userId,
 	}
 }
 
-func (s *service) SetWorkingDir(workingDir string, accountId string) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	s.workingDir = filepath.Join(workingDir, accountId)
-}
-
-func (s *service) getWorkingDir() string {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	return s.workingDir
+func NewService() MetricsService {
+	return &service{
+		startOnce: &sync.Once{},
+		clients: [1]*client{
+			inhouse: {},
+		},
+	}
 }
 
 func (s *service) InitWithKeys(inHouseKey string) {
 	s.startOnce.Do(func() {
 		s.lock.Lock()
 		defer s.lock.Unlock()
-		s.clients[inhouse].telemetry = anymetry.New(inHouseEndpoint, inHouseKey, true)
+		s.clients[inhouse].telemetry = anymetry.New(inHouseEndpoint, inHouseKey)
 	})
 }
 
-func (s *service) SetDeviceId(t string) {
+func (s *service) SetIdentity(userId, deviceId string) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.deviceId = t
+	s.userId = userId
+	s.deviceId = deviceId
+}
+
+func (s *service) ClearIdentity() {
+	s.SetIdentity("", "")
 }
 
 func (s *service) GetDeviceId() string {
@@ -149,12 +130,6 @@ func (s *service) GetPlatform() string {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	return s.platform
-}
-
-func (s *service) SetUserId(id string) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	s.userId = id
 }
 
 func (s *service) GetUserId() string {
@@ -200,10 +175,7 @@ func (s *service) Run() {
 	s.alreadyRunning = true
 
 	for _, c := range s.clients {
-		c.ctx, c.cancel = context.WithCancel(context.Background())
-		c.setBatcher(mb.New[anymetry.Event](eventsLimit))
-		go c.startAggregating()
-		go c.startSendingBatchMessages(s)
+		c.start()
 	}
 }
 
@@ -230,9 +202,22 @@ func (s *service) Send(ev anymetry.Event) {
 		return
 	}
 	backend := s.getBackend(ev.GetBackend())
+	envelope := s.envelopeLocked()
 	s.lock.RUnlock()
 
-	backend.send(ev)
+	backend.send(ev, envelope)
+}
+
+func (s *service) SendWithEnvelope(ev anymetry.Event, env anymetry.Envelope) {
+	s.lock.RLock()
+	if !s.isEnabled || ev == nil {
+		s.lock.RUnlock()
+		return
+	}
+	backend := s.getBackend(ev.GetBackend())
+	s.lock.RUnlock()
+
+	backend.send(ev, env)
 }
 
 func (s *service) getBackend(backend anymetry.MetricsBackend) *client {

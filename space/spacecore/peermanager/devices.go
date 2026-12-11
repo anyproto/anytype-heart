@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
 	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/net/accountp2p"
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 // Own devices connected over iroh take part in a space's sync only while no
@@ -198,7 +200,30 @@ type countedPeer struct {
 	stats   *accountp2p.HeadSyncStats
 	// callTimeout bounds a unary call; zero means the default
 	callTimeout time.Duration
+
+	// rec gets the result of each round (net/p2pstats); nil when nobody
+	// counts
+	rec p2pobs.Recorder
+	// The round in progress (under mu). acquired: a sub-connection was asked
+	// for on this wrapper before. compared: the diff of the round completed
+	// and its result was handed on (ObserveTreesSynced); trees: with how many
+	// trees.
+	mu       sync.Mutex
+	acquired bool
+	compared bool
+	trees    int
 }
+
+// reportRound tells the recorder how a round ended.
+func (c *countedPeer) reportRound(result p2pobs.HeadSyncResult, bytes int64) {
+	if c.rec != nil {
+		c.rec.HeadSyncRound(result, bytes)
+	}
+}
+
+// recording reports whether somebody counts the rounds: without that, what
+// only the result of a round needs is not kept.
+func (c *countedPeer) recording() bool { return p2pobs.Recording(c.rec) }
 
 // deviceCallTimeoutDefault bounds one unary call to a device made through
 // DoDrpc: a space pull, above all. The caller's context is the whole start
@@ -282,10 +307,24 @@ func (c *callConn) NewStream(ctx context.Context, rpc string, enc drpc.Encoding)
 
 func (c *countedPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 	conn, err := c.Peer.AcquireDrpcConn(ctx)
+	counting := c.recording()
+	first := false
+	if counting {
+		c.mu.Lock()
+		first = !c.acquired
+		c.acquired = true
+		c.mu.Unlock()
+	}
 	if err != nil {
+		if first {
+			// Head sync asks for the sub-connection of its diff before
+			// anything else is done with the wrapper. Without it the round
+			// made no request, and it failed all the same.
+			c.reportRound(p2pobs.HeadSyncFailed, 0)
+		}
 		return nil, err
 	}
-	return &countedConn{Conn: conn}, nil
+	return &countedConn{Conn: conn, counting: counting}, nil
 }
 
 // ReleaseDrpcConn closes the round: head sync acquires one sub-connection
@@ -306,12 +345,48 @@ func (c *countedPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
 		failed = 1
 	}
 	c.stats.Initiated(c.spaceId, c.Id(), counted.rpcs, failed, counted.sent, counted.received)
+	if counted.counting && counted.rpcs > 0 {
+		c.reportRound(c.roundResult(counted), counted.okBytes)
+	}
 	c.Peer.ReleaseDrpcConn(ctx, counted.Conn)
+}
+
+// roundResult is the result of the round that ran on conn, taken from what
+// the diff handed on, not from how many requests it took:
+//   - the diff completed (the tree syncer was given its result) with trees
+//     to sync: the Spaces differ;
+//   - it completed with none: they are equal, unless the diff went below
+//     the root hash, which it does only when the hashes differ (a difference
+//     in the ACL or the key-value store, or in trees that are deleted here).
+//     Going below the root shows as a second answered request. A request
+//     that failed is none: a device that did not have the Space yet fails
+//     the first one, is pushed the Space, and is asked for the root again;
+//   - it did not complete: the round failed. That covers a request that
+//     failed, a deadline, and an answer in a diff type this version does not
+//     read, which is a request that was answered.
+func (c *countedPeer) roundResult(conn *countedConn) p2pobs.HeadSyncResult {
+	c.mu.Lock()
+	compared, trees := c.compared, c.trees
+	c.compared, c.trees = false, 0
+	c.mu.Unlock()
+	switch {
+	case !compared:
+		return p2pobs.HeadSyncFailed
+	case trees > 0 || conn.answered > 1:
+		return p2pobs.HeadSyncDiffer
+	}
+	return p2pobs.HeadSyncEqual
 }
 
 // ObserveTreesSynced is called by the tree syncer with the trees a round
 // handed to tree sync.
 func (c *countedPeer) ObserveTreesSynced(trees int) {
+	if c.recording() {
+		c.mu.Lock()
+		c.compared = true
+		c.trees += trees
+		c.mu.Unlock()
+	}
 	c.stats.TreesHandedToSync(c.spaceId, c.Id(), trees)
 }
 
@@ -323,6 +398,12 @@ type countedConn struct {
 	failed   int
 	sent     int64
 	received int64
+	// counting: somebody counts the round (countedPeer.recording). okBytes
+	// is the request and response size of the requests that were answered,
+	// and answered their number; both only while counting
+	counting bool
+	okBytes  int64
+	answered int
 }
 
 type sizedMessage interface {
@@ -339,10 +420,21 @@ func (c *countedConn) Invoke(ctx context.Context, rpc string, enc drpc.Encoding,
 		c.failed++
 	}
 	if m, ok := in.(sizedMessage); ok {
-		c.sent += int64(m.SizeVT())
+		size := int64(m.SizeVT())
+		c.sent += size
+		if c.counting && err == nil {
+			c.okBytes += size
+		}
 	}
 	if m, ok := out.(sizedMessage); ok && err == nil {
-		c.received += int64(m.SizeVT())
+		size := int64(m.SizeVT())
+		c.received += size
+		if c.counting {
+			c.okBytes += size
+		}
+	}
+	if c.counting && err == nil {
+		c.answered++
 	}
 	return err
 }

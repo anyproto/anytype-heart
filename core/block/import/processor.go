@@ -20,8 +20,6 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/domain/objectorigin"
 	"github.com/anyproto/anytype-heart/core/event"
-	"github.com/anyproto/anytype-heart/metrics"
-	"github.com/anyproto/anytype-heart/metrics/anymetry"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
@@ -61,11 +59,8 @@ func (p *importProcessor) Execute(ctx context.Context) *ImportResponse {
 		return p.response
 	}
 
-	importId := uuid.New().String()
-	recordEvent(&metrics.ImportStartedEvent{ID: importId, ImportType: p.request.Type.String()})
-
 	defer func() {
-		p.finalize(ctx, importId)
+		p.finalize(ctx)
 	}()
 
 	if p.request.Progress == nil {
@@ -481,11 +476,10 @@ func (p *importProcessor) readResults(pool *workerpool.WorkerPool) map[string]*d
 	return details
 }
 
-func (p *importProcessor) finalize(ctx context.Context, importId string) {
+func (p *importProcessor) finalize(ctx context.Context) {
 	p.finishImportProcess()
 	p.sendFileEvents()
 	p.addRootCollectionWidget(ctx)
-	recordEvent(&metrics.ImportFinishedEvent{ID: importId, ImportType: p.request.Type.String()})
 	p.sendImportFinishEvent()
 }
 
@@ -598,10 +592,6 @@ func shouldReturnError(e error, res *common.Response, req *pb.RpcObjectImportReq
 		errors.Is(e, common.ErrNotionServerExceedRateLimit) || errors.Is(e, common.ErrCsvLimitExceeded) ||
 		(common.IsNoObjectError(e) && (res == nil || len(res.Snapshots) == 0)) || // return error only if we don't have object to import
 		errors.Is(e, common.ErrCancel)
-}
-
-func recordEvent(event anymetry.Event) {
-	metrics.Service.Send(event)
 }
 
 func calculateObjectCount(details map[string]*domain.Details, rootCollectionID string) int64 {

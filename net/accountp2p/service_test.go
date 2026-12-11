@@ -150,6 +150,10 @@ type fakeInner struct {
 }
 
 type fakeEndpoints struct {
+	// the filters the transport gave the last endpoint
+	filterMu  sync.Mutex
+	incoming  func(string) bool
+	handshake func(string, crypto.PubKey) bool
 	failBinds atomic.Int32
 	runs      atomic.Int32
 	closes    atomic.Int32
@@ -165,11 +169,19 @@ func newFakeEndpoints() *fakeEndpoints {
 
 func (e *fakeEndpoints) open() int32 { return e.runs.Load() - e.closes.Load() }
 
-func (f *fakeInner) Init(*app.App) error                                 { return nil }
-func (f *fakeInner) Name() string                                        { return transport.IrohCName }
-func (f *fakeInner) SetAccepter(transport.Accepter)                      {}
-func (f *fakeInner) SetIncomingFilter(func(string) bool)                 {}
-func (f *fakeInner) SetHandshakeFilter(func(string, crypto.PubKey) bool) {}
+func (f *fakeInner) Init(*app.App) error            { return nil }
+func (f *fakeInner) Name() string                   { return transport.IrohCName }
+func (f *fakeInner) SetAccepter(transport.Accepter) {}
+func (f *fakeInner) SetIncomingFilter(filter func(string) bool) {
+	f.shared.filterMu.Lock()
+	f.shared.incoming = filter
+	f.shared.filterMu.Unlock()
+}
+func (f *fakeInner) SetHandshakeFilter(filter func(string, crypto.PubKey) bool) {
+	f.shared.filterMu.Lock()
+	f.shared.handshake = filter
+	f.shared.filterMu.Unlock()
+}
 func (f *fakeInner) Run(context.Context) error {
 	if f.shared.failBinds.Load() > 0 {
 		f.shared.failBinds.Add(-1)
@@ -433,6 +445,8 @@ func TestConnectorDial(t *testing.T) {
 		// then
 		require.Eventually(t, func() bool { _, ok := fx.ConnectedDevice("a-device"); return ok }, 2*time.Second, 5*time.Millisecond)
 		assert.Equal(t, 1, fx.pool.addedCount())
+		// the observers are told after the connection is listed
+		require.Eventually(t, func() bool { connected, _ := fx.events.counts(); return connected > 0 }, 2*time.Second, 5*time.Millisecond)
 		connected, disconnected := fx.events.counts()
 		assert.Equal(t, 1, connected)
 		assert.Zero(t, disconnected)

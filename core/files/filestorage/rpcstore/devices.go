@@ -17,6 +17,8 @@ import (
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
 	"github.com/quic-go/quic-go"
+
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 // deviceSource is the part of the own-device layer the store needs: the live
@@ -138,8 +140,20 @@ func (s *store) getFromDevices(ctx context.Context, spaceId string, k cid.Cid) (
 			s.resetLocalPeer(p.Id())
 			return data, nil
 		}
+		// A block that does not hash to its cid was verified, whatever the
+		// caller did meanwhile: it is counted before the read is given up.
+		mismatch := errors.Is(err, errBlockMismatch)
+		if mismatch {
+			s.recorder().DeviceReadFailed(p2pobs.DeviceReadCIDMismatch)
+		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("get from devices: %w", ctx.Err())
+		}
+		// why this device did not serve the block; a read its caller ended
+		// says nothing else about the device. The error is looked at only
+		// while somebody counts.
+		if !mismatch && p2pobs.Recording(s.rec) {
+			s.recorder().DeviceReadFailed(deviceReadError(err))
 		}
 		if format.IsNotFound(err) {
 			continue
@@ -173,6 +187,50 @@ func (s *store) getFromDevice(ctx context.Context, p peer.Peer, spaceId string, 
 		return nil, err
 	}
 	return data, nil
+}
+
+// deviceReadError names the reason a device did not serve a block.
+func deviceReadError(err error) p2pobs.DeviceReadError {
+	switch {
+	case format.IsNotFound(err):
+		return p2pobs.DeviceReadNotFound
+	case errors.Is(err, errBlockMismatch):
+		return p2pobs.DeviceReadCIDMismatch
+	case errors.Is(err, errLocalPeerStalled):
+		// the watchdog that ends a transfer that stopped moving
+		return p2pobs.DeviceReadTimeout
+	case isTimeoutError(err):
+		// a timeout of the connection, and the bound on opening the
+		// sub-connection: a deadline that passed is a timeout as well
+		return p2pobs.DeviceReadTimeout
+	}
+	return p2pobs.DeviceReadOther
+}
+
+// isTimeoutError reports whether an error in the tree says it is a timeout.
+// It walks the tree itself, the errors that combine several as well (DRPC
+// joins the call's error with the one of closing its stream): errors.As
+// would allocate for its target on every read that a device fails.
+func isTimeoutError(err error) bool {
+	for err != nil {
+		if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
+			return true
+		}
+		switch wrapped := err.(type) {
+		case interface{ Unwrap() error }:
+			err = wrapped.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, e := range wrapped.Unwrap() {
+				if isTimeoutError(e) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // verifyBlock checks that data hashes to k.

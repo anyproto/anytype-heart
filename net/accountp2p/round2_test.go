@@ -394,12 +394,14 @@ func TestRefusalOrReplacement(t *testing.T) {
 				_ = dialed.Close()
 			}
 		}
-		looksAfterClose := 0
+		// the connector looks from more than one goroutine: the dial and
+		// the live connection's watcher
+		var looksAfterClose atomic.Int32
 		fx.pool.onPick = func(id string) {
 			if id != "z-device" || !dialed.IsClosed() {
 				return
 			}
-			if looksAfterClose++; looksAfterClose == 2 {
+			if looksAfterClose.Add(1) == 2 {
 				fx.pool.put(lanPeer("z-device"))
 			}
 		}
@@ -409,7 +411,7 @@ func TestRefusalOrReplacement(t *testing.T) {
 		fx.dial(fx.ctx, id, ticket)
 
 		// then: no backoff, and no attempt
-		assert.GreaterOrEqual(t, looksAfterClose, 2)
+		assert.GreaterOrEqual(t, looksAfterClose.Load(), int32(2))
 		assert.Zero(t, fx.retryOf("z-device").delay, "the replacement on the device's side was counted as a refusal")
 		assert.Zero(t, fx.attemptCount())
 	})

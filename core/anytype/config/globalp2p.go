@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -36,6 +37,9 @@ type networkConfig struct {
 	} `yaml:"p2p"`
 	// globalErr is why the p2p.global block was rejected; the block is then off
 	globalErr error
+	// packaged: the configuration is the one packaged with the app, not a
+	// file
+	packaged bool
 }
 
 // readNetwork selects a single YAML source for both node identities and global P2P.
@@ -60,6 +64,9 @@ func (c *Config) readNetwork() (networkConfig, error) {
 		return n, fmt.Errorf("%w: unknown network mode %d", ErrNetworkFileFailedToRead, c.NetworkMode)
 	}
 	data := nodesConfYmlBytes
+	// a custom network that is built into the binary is not the packaged
+	// production one: its relays have no place in the production list
+	n.packaged = path == "" && !packagedNetworkIsCustom
 	if path != "" {
 		var err error
 		data, err = os.ReadFile(path)
@@ -233,6 +240,20 @@ func (c *Config) GlobalP2PPublishedOn(scope string) bool {
 	return c.globalP2PPublished.on(scope)
 }
 
+// GlobalP2PWithdrawalOwed reports whether this device owes the withdrawal of
+// its entry from the account record, and on how many named relay sets. A
+// device that counts as published everywhere (a publication file that could
+// not be read) owes one on every relay set it has not settled, named or not.
+func (c *Config) GlobalP2PWithdrawalOwed() (relaySets int, owed bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.globalP2POptOut {
+		return 0, false
+	}
+	p := c.globalP2PPublished
+	return len(p.RelaySets), len(p.RelaySets) > 0 || p.Everywhere
+}
+
 // SetGlobalP2PPublishedOn persists whether this device's entry may be in the
 // account record on the relay set named by scope, then makes it current.
 func (c *Config) SetGlobalP2PPublishedOn(scope string, published bool) error {
@@ -302,6 +323,42 @@ func (c *Config) GlobalP2PConfigError() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.globalP2PErr
+}
+
+// GlobalP2PPackaged reports whether the network, and with it the relay lists
+// of global P2P, is the one packaged with the app rather than read from a
+// file.
+func (c *Config) GlobalP2PPackaged() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.globalP2PPackaged
+}
+
+// PackagedGlobalP2PRelays is the number of account-record relays in the
+// network packaged with the app. The P2P statistics count each of them on
+// its own, so the number follows the packaged file. The file is read the
+// first time it is asked for, once.
+func PackagedGlobalP2PRelays() int {
+	return packagedGlobalP2PRelays()
+}
+
+var packagedGlobalP2PRelays = sync.OnceValue(func() int {
+	return packagedRelayCount(nodesConfYmlBytes, packagedNetworkIsCustom)
+})
+
+func packagedRelayCount(network []byte, custom bool) int {
+	if custom {
+		return 0
+	}
+	var block struct {
+		P2P struct {
+			Global GlobalP2P `yaml:"global"`
+		} `yaml:"p2p"`
+	}
+	if err := yaml.Unmarshal(network, &block); err != nil {
+		return 0
+	}
+	return len(block.P2P.Global.PkarrRelayURLs)
 }
 
 // GlobalP2POptedOut reports whether this device opted out of global P2P.
@@ -383,6 +440,7 @@ func (c *Config) initGlobalP2P(repoPath string, network networkConfig) error {
 	}
 	c.globalP2POptOut = optOut
 	c.globalP2P = network.P2P.Global
+	c.globalP2PPackaged = network.packaged
 	c.globalP2PErr = network.globalErr
 	if network.globalErr != nil {
 		log.Warnf("ignoring the network's p2p.global block, this device opted out: %v", network.globalErr)

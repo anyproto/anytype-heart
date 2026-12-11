@@ -10,6 +10,8 @@ These scenarios cover PR A: transport, discovery, warm sync and file reads over 
 | `TestAccountP2PForeignAccount` | no | Two accounts on one network dial each other's ticket. Both dials are refused and no device is recorded. |
 | `TestAccountP2PNodeFirst` | yes | The routing priority through the real routing code. While the node is up, the devices are connected over iroh and take no part: no head-sync round with a device is counted on either side, and a backed-up file is not read from a device. After the node stops, head sync and the read of a file that is not backed up go through the device. |
 
+The scenarios also read the P2P statistics of the devices (`net/p2pstats`), as they are counted and before anything is rounded: `TestAccountP2PWarmSync` stages the handover in both directions on the second device (iroh, then the LAN replaces it: one takeover; then that LAN connection closes and iroh comes back: one timed handover), `TestAccountP2PForeignAccount` checks the verdict of the handshake filter on the device that was dialed, and `TestAccountP2PNodeFirst` checks the session outcome of a start without a LAN, and the routes and block reads with the node up and gone, with the statistics clock in the test's hand. The devices count without analytics consent and send nothing (`p2pstats.CollectForIntegration`).
+
 ## Running
 
 Use the Go version of the repository and the native libraries under `deps/libs`, as for a desktop build. From the Heart checkout:

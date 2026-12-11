@@ -14,6 +14,8 @@ import (
 
 	"github.com/tmc/go-iroh/key"
 	"github.com/tmc/go-iroh/pkarr"
+
+	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 )
 
 const (
@@ -35,6 +37,60 @@ type Client struct {
 	urls      []*url.URL
 	http      *http.Client
 	transport *http.Transport
+	// observer hears of every request; nil when nobody counts
+	observer RequestObserver
+}
+
+// RequestObserver hears how each request to a relay ended. It is called from
+// the goroutine of that relay, so a relay is timed on its own, whatever the
+// others do. relay is the relay's index in the configured list.
+type RequestObserver interface {
+	RelayGet(relay int, result p2pobs.RelayGetResult, latency time.Duration)
+	RelayPut(relay int, result p2pobs.RelayPutResult)
+}
+
+// SetObserver registers the observer. Call it before the first request.
+func (c *Client) SetObserver(o RequestObserver) { c.observer = o }
+
+// observeGet reports one GET. A request its caller canceled says nothing
+// about the relay and is not reported.
+func (c *Client) observeGet(relay int, packet *SignedPacket, err error, latency time.Duration) {
+	if c.observer == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	result := p2pobs.RelayGetError
+	switch {
+	case err == nil && packet != nil:
+		result = p2pobs.RelayGetOK
+	case err == nil:
+		result = p2pobs.RelayGetNotFound
+	case isTimeout(err):
+		result = p2pobs.RelayGetTimeout
+	}
+	c.observer.RelayGet(relay, result, latency)
+}
+
+// observePut reports one PUT to a relay that was written to.
+func (c *Client) observePut(relay int, err error) {
+	if c.observer == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	result := p2pobs.RelayPutError
+	switch {
+	case err == nil:
+		result = p2pobs.RelayPutOK
+	case errors.Is(err, ErrStale):
+		result = p2pobs.RelayPutStale
+	}
+	c.observer.RelayPut(relay, result)
+}
+
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
 // Close drops the client's idle connections. The transport is the client's
@@ -103,7 +159,10 @@ func (c *Client) ResolveAll(ctx context.Context, pub key.PublicKey, early func(*
 	target := pub.EndpointID().Z32()
 	results := make([]RelayResult, len(c.urls))
 	c.each(func(i int, base *url.URL) {
+		// timed here, in the relay's own goroutine
+		started := time.Now()
 		results[i].Packet, results[i].Err = c.get(ctx, base, target, pub)
+		c.observeGet(i, results[i].Packet, results[i].Err, time.Since(started))
 		if early != nil && results[i].Err == nil && results[i].Packet != nil {
 			early(results[i].Packet)
 		}
@@ -120,6 +179,7 @@ func (c *Client) PublishAll(ctx context.Context, packet *SignedPacket, writable 
 	c.each(func(i int, base *url.URL) {
 		if writable[i] {
 			errs[i] = c.put(ctx, base, target, payload)
+			c.observePut(i, errs[i])
 		}
 	})
 	return errs
