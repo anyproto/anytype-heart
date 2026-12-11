@@ -2226,6 +2226,35 @@ func TestPasteKeepsNarrowNoBreakSpaceAroundMarks(t *testing.T) {
 	}
 }
 
+// A line with no visible content must stay a blank line: before U+202F was
+// kept, such a line became spaces and ended the table above it.
+func TestPasteKeepsBlankLineWithNarrowNoBreakSpace(t *testing.T) {
+	t.Run("line of only a narrow no-break space ends a table", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "", model.Range{}, []string{}, "| A |\n|---|\n| 1 |\n\u202f\nTotal | 12\u202f345\u202f€")
+
+		// then
+		ids := sb.Pick("test").Model().ChildrenIds
+		require.Len(t, ids, 2)
+		assert.NotNil(t, sb.Pick(ids[0]).Model().GetTable())
+		assert.Equal(t, "Total | 12\u202f345\u202f€", sb.Pick(ids[1]).Model().GetText().GetText())
+	})
+
+	t.Run("narrow no-break space next to text stays", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "", model.Range{}, []string{}, "Prix\u202f: 12\u202f345\u202f€\n\nb")
+
+		// then
+		checkBlockText(t, sb, []string{"Prix\u202f: 12\u202f345\u202f€", "b"})
+	})
+}
+
 func Test_CopyAndCutText(t *testing.T) {
 
 	t.Run("preserve style - when empty text copied", func(t *testing.T) {

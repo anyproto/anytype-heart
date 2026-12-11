@@ -43,6 +43,26 @@ func TestWhitespaceNormalizeString(t *testing.T) {
 			want: "Attention\u202f: oui\u202f!",
 		},
 		{
+			name: "turns a line of only a narrow no-break space into a blank line",
+			in:   "a\n\u202f\nb",
+			want: "a\n \nb",
+		},
+		{
+			name: "turns a line of only whitespace with a narrow no-break space into a blank line",
+			in:   "a\n \u202f\t\nb",
+			want: "a\n   \nb",
+		},
+		{
+			name: "drops a zero width non-joiner or vowel separator alone on a line",
+			in:   "a\n\u200c\n\u180e \nb",
+			want: "a\n\n \nb",
+		},
+		{
+			name: "keeps a narrow no-break space next to visible text on its line",
+			in:   "a\n\u202f!\nb\u202f",
+			want: "a\n\u202f!\nb\u202f",
+		},
+		{
 			name: "ditches carriage return, zero width space, word joiner and BOM",
 			in:   "a\rb\u200bc\u2060d\ufeffe",
 			want: "abcde",

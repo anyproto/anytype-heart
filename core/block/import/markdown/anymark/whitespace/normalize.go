@@ -1,6 +1,9 @@
 package whitespace
 
 import (
+	"strings"
+	"unicode"
+
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -77,5 +80,38 @@ func normalizeString(in string, spaceTbl, ditchTbl map[rune]struct{}) string {
 // Normalizes the string to NFC and replaces all non-line-breaking Unicode
 // whitespace characters with regular spaces, and ditches any carriage returns.
 func WhitespaceNormalizeString(in string) string {
-	return normalizeString(in, unicodeWhitespaceRepl, unicodeWhitespaceDitch)
+	return blankInvisibleLines(normalizeString(in, unicodeWhitespaceRepl, unicodeWhitespaceDitch))
+}
+
+// keptInvisibles are kept inside text but show nothing on a line of their own.
+const keptInvisibles = "\u202F\u200C\u180E"
+
+// blankInvisibleLines keeps a line without visible content a blank line for
+// markdown. Such a line used to become spaces; with U+202F, U+200C and U+180E
+// kept it would be content, and could, say, add a row to the table above it.
+// On those lines U+202F becomes a regular space and U+200C and U+180E go.
+func blankInvisibleLines(in string) string {
+	if !strings.ContainsAny(in, keptInvisibles) {
+		return in
+	}
+	lines := strings.Split(in, "\n")
+	for i, line := range lines {
+		if strings.TrimFunc(line, isInvisible) != "" {
+			continue
+		}
+		lines[i] = strings.Map(func(r rune) rune {
+			switch r {
+			case '\u202F':
+				return ' '
+			case '\u200C', '\u180E':
+				return -1
+			}
+			return r
+		}, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func isInvisible(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune(keptInvisibles, r)
 }
