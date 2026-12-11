@@ -149,7 +149,7 @@ func (r *rpcHandler) SpaceExchangeV2(ctx context.Context, request *clientspacepr
 		return nil, fmt.Errorf("all space ids: %w", err)
 	}
 	selfPeerId := r.s.wallet.GetDevicePrivkey().GetPublic().PeerId()
-	keys := r.s.discoveryKeys.DiscoveryKeys(ctx, allIds)
+	keys := r.s.exchangeDiscoveryKeys(ctx, allIds)
 	// we are the responder, so the pair is ordered (them, us)
 	shared, respTokens := respondTokens(allIds, keys, request.SpaceTokens, request.Nonce, callerPeerId, selfPeerId)
 	// a request without LocalServer is a plain probe: answer the proofs but

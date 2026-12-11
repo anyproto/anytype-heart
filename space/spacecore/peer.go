@@ -231,7 +231,7 @@ func (s *service) spaceExchangeV2(ctx context.Context, unaryPeer peer.Peer, peer
 		return nil, fmt.Errorf("nonce: %w", err)
 	}
 	selfPeerId := s.wallet.GetDevicePrivkey().GetPublic().PeerId()
-	keys := s.discoveryKeys.DiscoveryKeys(ctx, allIds)
+	keys := s.exchangeDiscoveryKeys(ctx, allIds)
 	// we are the caller, so the pair is ordered (us, them)
 	tokens, err := requestTokens(allIds, keys, nonce, selfPeerId, peerId)
 	if err != nil {

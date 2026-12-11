@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/anyproto/any-sync/commonspace/clientspaceproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
@@ -63,13 +62,9 @@ func (s *service) deriveTechSpaceExchange() (techSpaceExchange, error) {
 	if err != nil {
 		return techSpaceExchange{}, fmt.Errorf("build acl list: %w", err)
 	}
-	firstKeys, ok := aclList.AclState().Keys()[aclList.Id()]
-	if !ok || firstKeys.ReadKey == nil {
-		return techSpaceExchange{}, list.ErrNoReadKey
-	}
-	key, err := clientspaceproto.DeriveDiscoveryKey(firstKeys.ReadKey, id)
+	key, err := discoveryKeyOf(aclList, id)
 	if err != nil {
-		return techSpaceExchange{}, fmt.Errorf("derive discovery key: %w", err)
+		return techSpaceExchange{}, fmt.Errorf("tech space discovery key: %w", err)
 	}
 	return techSpaceExchange{id: id, key: key}, nil
 }
