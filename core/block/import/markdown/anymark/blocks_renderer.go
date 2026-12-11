@@ -94,9 +94,14 @@ func (r *blocksRenderer) GetMarkStart() int {
 	return 0
 }
 
+// AddMark stores a mark that ends at the current position and pops the start
+// pushed by the matching SetMarkStart. Callers read GetMarkStart before calling
+// AddMark, so the pop belongs here, in every branch: a start left on the stack
+// would be read as the start of the mark that encloses this one.
 func (r *blocksRenderer) AddMark(mark model.BlockContentTextMark) {
 	if len(r.openedTextBlocks) > 0 {
 		last := r.openedTextBlocks[len(r.openedTextBlocks)-1]
+		last.marksStartQueue = popMarkStart(last.marksStartQueue)
 
 		// IMPORTANT: ignore if current block is not support markup.
 		if last.GetText().Style != model.BlockContentText_Header1 &&
@@ -109,12 +114,15 @@ func (r *blocksRenderer) AddMark(mark model.BlockContentTextMark) {
 		return
 	}
 
-	s := r.marksStartQueue
-	if len(s) > 0 {
-		r.marksStartQueue = s[:len(s)-1]
-	}
-
+	r.marksStartQueue = popMarkStart(r.marksStartQueue)
 	r.marksBuffer = append(r.marksBuffer, &mark)
+}
+
+func popMarkStart(starts []int) []int {
+	if len(starts) == 0 {
+		return starts
+	}
+	return starts[:len(starts)-1]
 }
 
 func (r *blocksRenderer) OpenNewTextBlock(style model.BlockContentTextStyle, fields *types.Struct) {

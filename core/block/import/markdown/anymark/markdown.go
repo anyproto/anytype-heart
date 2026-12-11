@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	html2md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/JohannesKaufmann/html-to-markdown/plugin"
@@ -292,8 +294,98 @@ func getCustomHTMLRules() []html2md.Rule {
 		},
 	}
 
+	spaceBetweenInlines := html2md.Rule{
+		Filter:      []string{"#text"},
+		Replacement: keepSpaceBetweenInlineElements,
+	}
+
 	return []html2md.Rule{span, del, underscore, br, anohref,
-		simpleText, blockquote, summary, details, italic, code, bdo, div, img, table}
+		simpleText, blockquote, summary, details, italic, code, bdo, div, img, table, spaceBetweenInlines}
+}
+
+// inlineTextElements are the inline elements whose text ends up in the same
+// paragraph as their siblings.
+var inlineTextElements = map[string]bool{
+	"a": true, "abbr": true, "b": true, "big": true, "cite": true, "code": true, "del": true,
+	"dfn": true, "em": true, "font": true, "i": true, "ins": true, "kbd": true, "label": true,
+	"mark": true, "s": true, "samp": true, "small": true, "span": true, "strike": true,
+	"strong": true, "sub": true, "sup": true, "time": true, "tt": true, "u": true, "var": true,
+}
+
+// keepSpaceBetweenInlineElements keeps a whitespace-only text node that sits
+// between two inline elements as a single space. The library's #text rule
+// drops such a node and expects the elements on both sides to add the space
+// back with AddSpaceIfNessesary. Only links, code/kbd/tt and s/strike do that
+// here: the strong/b/em/i rules of our fork and our custom rules do not, so
+// "<b>a</b> <i>b</i>" became "**a***b*", which goldmark reads as literal
+// asterisks. Returning nil falls back to the library's #text rule.
+func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2md.Options) *string {
+	if len(selec.Nodes) == 0 {
+		return nil
+	}
+	node := selec.Nodes[0]
+	// The same test the library uses to drop the node.
+	if node.Data == "" || strings.Trim(node.Data, "\t\v\f\r ") != "" {
+		return nil
+	}
+	prev, next := node.PrevSibling, node.NextSibling
+	if !isInlineTextElement(prev) || !isInlineTextElement(next) {
+		return nil
+	}
+	prevText, nextText := html2md.CollectText(prev), html2md.CollectText(next)
+	if strings.TrimSpace(prevText) == "" || strings.TrimSpace(nextText) == "" {
+		return nil
+	}
+	firstNext, _ := utf8.DecodeRuneInString(nextText)
+	lastPrev, _ := utf8.DecodeLastRuneInString(prevText)
+	if unicode.IsSpace(lastPrev) || unicode.IsSpace(firstNext) {
+		// One of the neighbours already carries the space.
+		return nil
+	}
+	if addsSpaceAround(next) {
+		// next sees prev's text, which does not end with a space, and adds one
+		// in front of itself.
+		return nil
+	}
+	if addsSpaceAround(prev) && !isTrimmedByLibrary(next) && !unicode.IsPunct(firstNext) {
+		// prev adds a space after itself unless next is an element the library
+		// trims (it then assumes next adds the space) or starts with punctuation.
+		return nil
+	}
+	return html2md.String(" ")
+}
+
+func isInlineTextElement(n *html.Node) bool {
+	return n != nil && n.Type == html.ElementNode && inlineTextElements[n.Data]
+}
+
+// addsSpaceAround reports whether the rule that converts n calls
+// AddSpaceIfNessesary: library rules for links with a target, code/kbd/tt, and
+// s/strike from the strikethrough plugin. del, samp and the formatting tags are
+// handled by rules that do not.
+func addsSpaceAround(n *html.Node) bool {
+	switch n.Data {
+	case "code", "kbd", "tt", "s", "strike":
+		return true
+	case "a":
+		for _, attr := range n.Attr {
+			if attr.Key == "href" {
+				href := strings.TrimSpace(attr.Val)
+				return href != "" && href != "#"
+			}
+		}
+	}
+	return false
+}
+
+// isTrimmedByLibrary mirrors the element list the library's AddSpaceIfNessesary
+// treats as "adds its own space".
+func isTrimmedByLibrary(n *html.Node) bool {
+	switch n.Data {
+	case "a", "strong", "b", "i", "em", "del", "s", "strike", "code":
+		return true
+	}
+	return false
 }
 
 func extractImageSource(selec *goquery.Selection) string {
