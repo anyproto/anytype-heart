@@ -42,6 +42,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
+	"github.com/anyproto/anytype-heart/pkg/lib/datastore/anystoreprovider"
 	"github.com/anyproto/anytype-heart/space/spacecore/keyvalueobserver"
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
@@ -139,6 +140,9 @@ type service struct {
 	probeDeviceExchange func(ctx context.Context, p peer.Peer, ids []string) ([]string, error)
 	beforeDevicePublish func()
 	discoveryKeys       *discoveryKeySource
+	// keyWork is the background work on the discovery keys: the backfill,
+	// and the keys of loaded spaces
+	keyWork keyWork
 	// peerDiscoveryObserver is the recovery status tracker, when registered
 	peerDiscoveryObserver PeerDiscoveryObserver
 	// pullObserver is the same tracker, fed with SpacePull progress
@@ -206,6 +210,11 @@ func (s *service) Init(a *app.App) (err error) {
 	s.rec = p2pobs.FromApp(a)
 	s.spaceStorageProvider = a.MustComponent(spacestorage.CName).(storage.ClientStorage)
 	s.discoveryKeys = newDiscoveryKeySource(s.spaceStorageProvider, s.accountKeys)
+	if provider, err := app.GetComponent[anystoreprovider.Provider](a); err == nil {
+		// the keys outlive the run: no start opens a space database for them
+		s.discoveryKeys.keepIn(provider.GetCommonDb)
+		s.discoveryKeys.load()
+	}
 	s.peerStore = a.MustComponent(peerstore.CName).(peerstore.PeerStore)
 	s.peerService = a.MustComponent(peerservice.CName).(peerservice.PeerService)
 	localDiscovery := a.MustComponent(localdiscovery.CName).(localdiscovery.LocalDiscovery)
@@ -254,6 +263,7 @@ func (s *service) Run(ctx context.Context) (err error) {
 	if s.devices != nil {
 		s.runDeviceReprobe()
 	}
+	s.runDiscoveryKeyBackfill()
 	return
 }
 
@@ -478,6 +488,8 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 	if err = ns.Init(ctx); err != nil {
 		return
 	}
+	// the ACL is in memory now: its discovery key costs no database open
+	s.learnDiscoveryKeyOfLoaded(id, ns.Space)
 	return ns, nil
 }
 
@@ -491,6 +503,7 @@ func (s *service) getOpenedSpaceIds() (ids []string) {
 
 func (s *service) Close(ctx context.Context) (err error) {
 	s.componentCtxCancel()
+	s.keyWork.close()
 	if s.reexchange != nil {
 		s.reexchange.close()
 	}
