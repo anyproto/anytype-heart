@@ -2611,6 +2611,174 @@ func Test_PasteText(t *testing.T) {
 	})
 }
 
+func TestPasteKeepsZeroWidthNonJoiner(t *testing.T) {
+	// the Persian word "mi-ravam" ("I go") is misspelled without its zero width non-joiner
+	const word = "می\u200cروم"
+
+	t.Run("html slot", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteHtml(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "<p>"+word+"</p>")
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
+	})
+
+	t.Run("text slot only", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, word)
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
+	})
+
+	t.Run("text slot with two paragraphs", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "من "+word+"\n\n"+word)
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab", "من " + word, word, "e"})
+	})
+}
+
+func TestPasteKeepsMongolianSeparators(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		word string
+	}{
+		{
+			// U+180E selects the final form of the vowel after it
+			name: "vowel separator",
+			word: "ᠬᠠᠷ\u180eᠠ",
+		},
+		{
+			// U+202F joins the stem to its suffix and affects shaping
+			name: "vowel separator and narrow no-break space before a suffix",
+			word: "ᠰᠠᠷ\u180eᠠ\u202fᠶᠢᠨ",
+		},
+	} {
+		t.Run(tc.name+", html slot", func(t *testing.T) {
+			// given
+			sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+			// when
+			pasteHtml(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "<p>"+tc.word+"</p>")
+
+			// then
+			checkBlockText(t, sb, []string{"11111", "ab" + tc.word + "e"})
+		})
+
+		t.Run(tc.name+", text slot only", func(t *testing.T) {
+			// given
+			sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+			// when
+			pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, tc.word)
+
+			// then
+			checkBlockText(t, sb, []string{"11111", "ab" + tc.word + "e"})
+		})
+	}
+}
+
+// French puts U+202F before ":;?!". It is Unicode whitespace, so the markdown
+// delimiters next to it must parse as they did when it became a regular space.
+func TestPasteKeepsNarrowNoBreakSpaceAroundMarks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		paste     func(t *testing.T, sb *smarttest.SmartTest)
+		wantText  string
+		wantMarks []*model.BlockContentTextMark
+	}{
+		{
+			name: "html slot",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteHtml(t, sb, "", model.Range{}, []string{}, "<p>Attention\u202f: <b>gras</b>\u202f!</p>")
+			},
+			wantText:  "Attention\u202f: gras\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 12, To: 16}, Type: model.BlockContentTextMark_Bold}},
+		},
+		{
+			name: "text slot only",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteText(t, sb, "", model.Range{}, []string{}, "Attention\u202f: **gras**\u202f!")
+			},
+			wantText:  "Attention\u202f: gras\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 12, To: 16}, Type: model.BlockContentTextMark_Bold}},
+		},
+		// The closing delimiter follows a period, so it only closes because
+		// U+202F after it counts as whitespace.
+		{
+			name: "html slot, bold ending with punctuation",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteHtml(t, sb, "", model.Range{}, []string{}, "<p><b>Oui.</b>\u202f!</p>")
+			},
+			wantText:  "Oui.\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Bold}},
+		},
+		{
+			name: "text slot only, bold ending with punctuation",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteText(t, sb, "", model.Range{}, []string{}, "**Oui.**\u202f!")
+			},
+			wantText:  "Oui.\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Bold}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			sb := createPage(t, createBlocks([]string{}, []string{}, emptyMarks))
+
+			// when
+			tc.paste(t, sb)
+
+			// then
+			ids := sb.Pick("test").Model().ChildrenIds
+			require.Len(t, ids, 1)
+			got := sb.Pick(ids[0]).Model().GetText()
+			assert.Equal(t, tc.wantText, got.Text)
+			assert.Equal(t, tc.wantMarks, got.GetMarks().GetMarks())
+		})
+	}
+}
+
+// A line with no visible content must stay a blank line: before U+202F was
+// kept, such a line became spaces and ended the table above it.
+func TestPasteKeepsBlankLineWithNarrowNoBreakSpace(t *testing.T) {
+	t.Run("line of only a narrow no-break space ends a table", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "", model.Range{}, []string{}, "| A |\n|---|\n| 1 |\n\u202f\nTotal | 12\u202f345\u202f€")
+
+		// then
+		ids := sb.Pick("test").Model().ChildrenIds
+		require.Len(t, ids, 2)
+		assert.NotNil(t, sb.Pick(ids[0]).Model().GetTable())
+		assert.Equal(t, "Total | 12\u202f345\u202f€", sb.Pick(ids[1]).Model().GetText().GetText())
+	})
+
+	t.Run("narrow no-break space next to text stays", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "", model.Range{}, []string{}, "Prix\u202f: 12\u202f345\u202f€\n\nb")
+
+		// then
+		checkBlockText(t, sb, []string{"Prix\u202f: 12\u202f345\u202f€", "b"})
+	})
+}
+
 func Test_CopyAndCutText(t *testing.T) {
 
 	t.Run("preserve style - when empty text copied", func(t *testing.T) {

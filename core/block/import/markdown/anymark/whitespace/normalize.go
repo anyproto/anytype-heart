@@ -1,24 +1,38 @@
 package whitespace
 
 import (
+	"strings"
+	"unicode"
+
 	"golang.org/x/text/unicode/norm"
 )
 
 var (
 	// Unicode ditch table.
+	//
+	// U+200C (zero width non-joiner) must not be here: it is part of correct
+	// spelling in Persian, Urdu, Kurdish and Pashto and controls conjuncts in
+	// Indic scripts, so dropping it changes the text.
 	unicodeWhitespaceDitch = map[rune]struct{}{
 		'\r':     struct{}{},
 		'\u200B': struct{}{}, // Zero width space.
-		'\u200C': struct{}{}, // Zero width non-joiner.
 		'\u2060': struct{}{}, // Word joiner.
 		'\uFEFF': struct{}{}, // Zero width no-break.
 	}
 
 	// Whitespace replacement character map.
+	//
+	// U+180E (Mongolian vowel separator) must not be here: it has not been
+	// whitespace since Unicode 6.3, and it selects the final form of the vowel
+	// after it, so replacing it with a space splits the word.
+	//
+	// U+202F (narrow no-break space) must not be here either: in Mongolian it
+	// joins a stem to its suffix and affects shaping, and French puts it before
+	// ":;?!". It is Unicode whitespace, so markdown emphasis next to it parses
+	// as it does next to a regular space.
 	unicodeWhitespaceRepl = map[rune]struct{}{
 		'\u0009': struct{}{}, // Character tabulation (HT.)
 		'\u00A0': struct{}{}, // No-break space.
-		'\u180E': struct{}{}, // Mongolian vowel separator.
 		'\u2000': struct{}{}, // En quad.
 		'\u2001': struct{}{}, // Em quad.
 		'\u2002': struct{}{}, // En space.
@@ -32,7 +46,6 @@ var (
 		'\u200A': struct{}{}, // Hair space.
 		'\u2028': struct{}{}, // Line separator.
 		'\u2029': struct{}{}, // Paragraph separator.
-		'\u202F': struct{}{}, // Narrow no-break space.
 		'\u205F': struct{}{}, // Medium mathemtical space.
 		'\u3000': struct{}{}, // Ideographic space.
 	}
@@ -67,5 +80,38 @@ func normalizeString(in string, spaceTbl, ditchTbl map[rune]struct{}) string {
 // Normalizes the string to NFC and replaces all non-line-breaking Unicode
 // whitespace characters with regular spaces, and ditches any carriage returns.
 func WhitespaceNormalizeString(in string) string {
-	return normalizeString(in, unicodeWhitespaceRepl, unicodeWhitespaceDitch)
+	return blankInvisibleLines(normalizeString(in, unicodeWhitespaceRepl, unicodeWhitespaceDitch))
+}
+
+// keptInvisibles are kept inside text but show nothing on a line of their own.
+const keptInvisibles = "\u202F\u200C\u180E"
+
+// blankInvisibleLines keeps a line without visible content a blank line for
+// markdown. Such a line used to become spaces; with U+202F, U+200C and U+180E
+// kept it would be content, and could, say, add a row to the table above it.
+// On those lines U+202F becomes a regular space and U+200C and U+180E go.
+func blankInvisibleLines(in string) string {
+	if !strings.ContainsAny(in, keptInvisibles) {
+		return in
+	}
+	lines := strings.Split(in, "\n")
+	for i, line := range lines {
+		if strings.TrimFunc(line, isInvisible) != "" {
+			continue
+		}
+		lines[i] = strings.Map(func(r rune) rune {
+			switch r {
+			case '\u202F':
+				return ' '
+			case '\u200C', '\u180E':
+				return -1
+			}
+			return r
+		}, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func isInvisible(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune(keptInvisibles, r)
 }
