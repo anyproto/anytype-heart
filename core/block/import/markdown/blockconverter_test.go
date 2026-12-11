@@ -105,26 +105,44 @@ func Test_processFiles(t *testing.T) {
 }
 
 func TestHandleSingleMark_CSVLink(t *testing.T) {
-	csvPath := filepath.Join("import", "data", "inventory.csv")
-	rowPath := filepath.Join("import", "data", "inventory", "apple.md")
-	// strayPath is in the folder named after the link by file name, which
-	// is not the folder of the CSV's rows.
-	strayPath := filepath.Join("import", "inventory", "pear.md")
-	indexPath := filepath.Join("import", "index.md")
+	dataCSV := filepath.Join("import", "data", "inventory.csv")
+	dataRow := filepath.Join("import", "data", "inventory", "apple.md")
+	archiveCSV := filepath.Join("import", "archive", "inventory.csv")
+	archiveRow := filepath.Join("import", "archive", "inventory", "pear.md")
+	// stray is in the folder named after the link by file name, which is not
+	// the folder of any CSV's rows.
+	stray := filepath.Join("import", "inventory", "plum.md")
+	index := filepath.Join("import", "index.md")
 	for _, tc := range []struct {
-		name string
-		link string
+		name             string
+		link             string
+		wantTarget       string
+		wantInboundLinks map[string]bool
 	}{
-		{name: "link by path", link: csvPath},
-		{name: "link by file name", link: filepath.Join("import", "inventory.csv")},
+		{
+			name:       "link by path wins over the file the name leads to",
+			link:       dataCSV,
+			wantTarget: dataCSV,
+			wantInboundLinks: map[string]bool{index: false, stray: false,
+				dataCSV: true, dataRow: true, archiveCSV: false, archiveRow: false},
+		},
+		{
+			name:       "link by file name",
+			link:       filepath.Join("import", "inventory.csv"),
+			wantTarget: archiveCSV,
+			wantInboundLinks: map[string]bool{index: false, stray: false,
+				dataCSV: false, dataRow: false, archiveCSV: true, archiveRow: true},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
 			converter := newMDConverter(&MockTempDir{})
 			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
-			for _, path := range []string{indexPath, csvPath, rowPath, strayPath} {
+			for _, path := range []string{index, dataCSV, dataRow, archiveCSV, archiveRow, stray} {
 				files.setFile(path, &FileInfo{OriginalPath: path})
 			}
+			// The name of both CSV files leads to the archived one.
+			files.byName["inventory.csv"] = archiveCSV
 			block := &model.Block{Content: &model.BlockContentOfText{Text: &model.BlockContentText{
 				Text: "inventory",
 				Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
@@ -132,10 +150,9 @@ func TestHandleSingleMark_CSVLink(t *testing.T) {
 				}},
 			}}}
 			wantContent := &model.BlockContentOfLink{Link: &model.BlockContentLink{
-				TargetBlockId: csvPath,
+				TargetBlockId: tc.wantTarget,
 				Style:         model.BlockContentLink_Page,
 			}}
-			wantInboundLinks := map[string]bool{indexPath: false, csvPath: true, rowPath: true, strayPath: false}
 
 			// when
 			converter.handleSingleMark(block, files, &testMockSource{}, true)
@@ -146,7 +163,7 @@ func TestHandleSingleMark_CSVLink(t *testing.T) {
 				gotInboundLinks[path] = file.HasInboundLinks
 			}
 			assert.Equal(t, wantContent, block.Content)
-			assert.Equal(t, wantInboundLinks, gotInboundLinks)
+			assert.Equal(t, tc.wantInboundLinks, gotInboundLinks)
 		})
 	}
 }
@@ -245,6 +262,7 @@ func TestNormalizePath_KeepsWebURL(t *testing.T) {
 func TestProcessTextBlock_LinkFoundByFileName(t *testing.T) {
 	csvPath := filepath.Join("import", "data", "inventory.csv")
 	pdfPath := filepath.Join("import", "docs", "spec.pdf")
+	mdPath := filepath.Join("import", "docs", "notes.md")
 	indexPath := filepath.Join("import", "index.md")
 	link := func(from, to int32, param string) *model.BlockContentTextMark {
 		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}
@@ -271,6 +289,19 @@ func TestProcessTextBlock_LinkFoundByFileName(t *testing.T) {
 			want:    text("See inventory and docs", mention(4, 13, csvPath), link(18, 22, "https://x.io")),
 		},
 		{
+			name:    "whole-line md link becomes a link block to the md's path",
+			content: text("notes", link(0, 5, filepath.Join("import", "notes.md"))),
+			want: &model.BlockContentOfLink{Link: &model.BlockContentLink{
+				TargetBlockId: mdPath,
+				Style:         model.BlockContentLink_Page,
+			}},
+		},
+		{
+			name:    "md link inside text becomes a mention of the md's path",
+			content: text("See notes", link(4, 9, filepath.Join("import", "notes.md"))),
+			want:    text("See notes", mention(4, 9, mdPath)),
+		},
+		{
 			name:    "whole-line link to a file becomes a file block with the file's path",
 			content: text("spec", link(0, 4, filepath.Join("import", "spec.pdf"))),
 			want:    anymark.ConvertTextToFile(pdfPath),
@@ -285,7 +316,7 @@ func TestProcessTextBlock_LinkFoundByFileName(t *testing.T) {
 			// given
 			converter := newMDConverter(&MockTempDir{})
 			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
-			for _, path := range []string{indexPath, csvPath, pdfPath} {
+			for _, path := range []string{indexPath, csvPath, pdfPath, mdPath} {
 				files.setFile(path, &FileInfo{OriginalPath: path})
 			}
 			block := &model.Block{Content: tc.content}
