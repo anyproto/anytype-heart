@@ -304,12 +304,24 @@ func getCustomHTMLRules() []html2md.Rule {
 }
 
 // inlineTextElements are the inline elements whose text ends up in the same
-// paragraph as their siblings.
+// paragraph as their siblings. bdi, acronym, data, nobr, output and ruby have no
+// rule and pass through as plain text.
 var inlineTextElements = map[string]bool{
-	"a": true, "abbr": true, "b": true, "big": true, "cite": true, "code": true, "del": true,
-	"dfn": true, "em": true, "font": true, "i": true, "ins": true, "kbd": true, "label": true,
-	"mark": true, "s": true, "samp": true, "small": true, "span": true, "strike": true,
+	"a": true, "abbr": true, "acronym": true, "b": true, "bdi": true, "big": true, "cite": true,
+	"code": true, "data": true, "del": true, "dfn": true, "em": true, "font": true, "i": true,
+	"ins": true, "kbd": true, "label": true, "mark": true, "nobr": true, "output": true,
+	"ruby": true, "s": true, "samp": true, "small": true, "span": true, "strike": true,
 	"strong": true, "sub": true, "sup": true, "time": true, "tt": true, "u": true, "var": true,
+}
+
+// droppedElements are removed by the converter together with their text.
+var droppedElements = map[string]bool{"script": true, "style": true, "textarea": true, "noscript": true}
+
+// edgeTrimmingElements are converted by rules that trim the whitespace at the
+// edges of their content: our custom del, u/ins/abbr and cite/dfn rules, and
+// the strikethrough plugin for s/strike.
+var edgeTrimmingElements = map[string]bool{
+	"del": true, "u": true, "ins": true, "abbr": true, "cite": true, "dfn": true, "s": true, "strike": true,
 }
 
 // keepSpaceBetweenInlineElements keeps a whitespace-only text node that sits
@@ -332,42 +344,73 @@ func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2
 	if !isInlineTextElement(prev) || !isInlineTextElement(next) {
 		return nil
 	}
-	prevText, nextText := renderedText(prev), renderedText(next)
-	if strings.TrimSpace(prevText) == "" || strings.TrimSpace(nextText) == "" {
+	// The library decides from the raw text, dropped elements included, and
+	// looks past a neighbour without text: leave those cases to it.
+	rawPrev, rawNext := html2md.CollectText(prev), html2md.CollectText(next)
+	if strings.TrimSpace(rawPrev) == "" || strings.TrimSpace(rawNext) == "" {
 		return nil
 	}
-	firstNext, _ := utf8.DecodeRuneInString(nextText)
-	lastPrev, _ := utf8.DecodeLastRuneInString(prevText)
+	if libraryAddsSpaceBefore(next, prev, rawPrev) || libraryAddsSpaceAfter(prev, next, rawNext) {
+		return nil
+	}
+	// What the neighbours render decides whether one of them already ends or
+	// starts with whitespace or a line break.
+	renderedPrev, renderedNext := renderedText(prev), renderedText(next)
+	if strings.TrimSpace(renderedPrev) == "" || strings.TrimSpace(renderedNext) == "" {
+		return nil
+	}
+	lastPrev, _ := utf8.DecodeLastRuneInString(renderedPrev)
+	firstNext, _ := utf8.DecodeRuneInString(renderedNext)
 	if unicode.IsSpace(lastPrev) || unicode.IsSpace(firstNext) {
-		// One of the neighbours already carries the space.
-		return nil
-	}
-	if addsSpaceAround(next) {
-		// next sees prev's text, which does not end with a space, and adds one
-		// in front of itself.
-		return nil
-	}
-	if addsSpaceAround(prev) && !isTrimmedByLibrary(next) && !unicode.IsPunct(firstNext) {
-		// prev adds a space after itself unless next is an element the library
-		// trims (it then assumes next adds the space) or starts with punctuation.
 		return nil
 	}
 	return html2md.String(" ")
 }
 
-// renderedText returns the text of n without the script, style and noscript
-// elements the converter drops, so a neighbour that ends with a space before a
-// <script> is seen as ending with that space.
+// libraryAddsSpaceBefore reports whether the rule for next adds a space in
+// front of it: it does when prev's text, trimmed if the library treats prev as
+// trimmed, does not end with whitespace.
+func libraryAddsSpaceBefore(next, prev *html.Node, rawPrev string) bool {
+	if !addsSpaceAround(next) {
+		return false
+	}
+	if isTrimmedByLibrary(prev) {
+		rawPrev = strings.TrimSpace(rawPrev)
+	}
+	last, _ := utf8.DecodeLastRuneInString(rawPrev)
+	return !unicode.IsSpace(last)
+}
+
+// libraryAddsSpaceAfter reports whether the rule for prev adds a space after
+// it: it does unless next is an element the library treats as trimmed (it then
+// expects next to add the space) or next's text starts with whitespace or
+// punctuation.
+func libraryAddsSpaceAfter(prev, next *html.Node, rawNext string) bool {
+	if !addsSpaceAround(prev) || isTrimmedByLibrary(next) {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(rawNext)
+	return !unicode.IsSpace(first) && !unicode.IsPunct(first)
+}
+
+// renderedText approximates the text the converter emits for n: dropped
+// elements give nothing, a <br> gives a line break, and elements whose rule
+// trims its content lose their edge whitespace.
 func renderedText(n *html.Node) string {
 	switch {
 	case n.Type == html.TextNode:
 		return n.Data
-	case n.Type == html.ElementNode && (n.Data == "script" || n.Data == "style" || n.Data == "noscript"):
+	case n.Type != html.ElementNode || droppedElements[n.Data]:
 		return ""
+	case n.Data == "br":
+		return "\n"
 	}
 	var b strings.Builder
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
 		b.WriteString(renderedText(c))
+	}
+	if edgeTrimmingElements[n.Data] {
+		return strings.TrimSpace(b.String())
 	}
 	return b.String()
 }

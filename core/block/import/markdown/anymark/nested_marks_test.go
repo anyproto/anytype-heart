@@ -384,6 +384,57 @@ func TestHTMLToBlocksKeepsSpaceBetweenInlineElements(t *testing.T) {
 			html: `<p><span>A <script>0</script></span> <span>B</span></p>`,
 			want: paragraph("A B"),
 		},
+		{
+			name: "span ending with a space before a textarea",
+			html: `<p><span>A <textarea hidden>state</textarea></span> <span>B</span></p>`,
+			want: paragraph("A B"),
+		},
+		// The library decides the link's own space from the raw text, script
+		// included: "0(draft)" does not start with punctuation, so it adds one.
+		{
+			name: "link and span starting with a script and a parenthesis",
+			html: `<p><a href="/x">ref</a> <span><script>0</script>(draft)</span></p>`,
+			want: paragraph("ref (draft)", link(0, 3, "/x.md")),
+		},
+		// A line break at the edge of a neighbour already separates the words.
+		{
+			name: "span ending with a line break in a table cell",
+			html: `<table><tr><th>h</th></tr><tr><td><span>one<br></span> <span>two</span></td></tr></table>`,
+			want: []wantTextBlock{
+				{Style: model.BlockContentText_Paragraph, Text: "h"},
+				{Style: model.BlockContentText_Paragraph, Text: "one\ntwo"},
+			},
+		},
+		{
+			name: "span starting with a line break in a table cell",
+			html: `<table><tr><th>h</th></tr><tr><td><span>one</span> <span><br>two</span></td></tr></table>`,
+			want: []wantTextBlock{
+				{Style: model.BlockContentText_Paragraph, Text: "h"},
+				{Style: model.BlockContentText_Paragraph, Text: "one\ntwo"},
+			},
+		},
+		// These rules trim the content, so the space inside does not survive.
+		{
+			name: "underline ending with a space and a span",
+			html: `<p><u>Due </u> <span>today</span></p>`,
+			want: paragraph("Due today", underline(0, 3)),
+		},
+		{
+			name: "strikethrough ending with a space and bold",
+			html: `<p><s>x </s> <b>y</b></p>`,
+			want: paragraph("x y", wantMark{Type: model.BlockContentTextMark_Strikethrough, From: 0, To: 1}, bold(2, 3)),
+		},
+		// Inline elements the converter passes through as plain text.
+		{
+			name: "bdi and span",
+			html: `<p><bdi>Alice</bdi> <span>joined</span></p>`,
+			want: paragraph("Alice joined"),
+		},
+		{
+			name: "acronym, data, nobr, output and ruby",
+			html: `<p><acronym>A</acronym> <data value="1">B</data> <nobr>C</nobr> <output>D</output> <ruby>E</ruby> <span>F</span></p>`,
+			want: paragraph("A B C D E F"),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// when
