@@ -332,7 +332,7 @@ func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2
 	if !isInlineTextElement(prev) || !isInlineTextElement(next) {
 		return nil
 	}
-	prevText, nextText := html2md.CollectText(prev), html2md.CollectText(next)
+	prevText, nextText := renderedText(prev), renderedText(next)
 	if strings.TrimSpace(prevText) == "" || strings.TrimSpace(nextText) == "" {
 		return nil
 	}
@@ -353,6 +353,23 @@ func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2
 		return nil
 	}
 	return html2md.String(" ")
+}
+
+// renderedText returns the text of n without the script, style and noscript
+// elements the converter drops, so a neighbour that ends with a space before a
+// <script> is seen as ending with that space.
+func renderedText(n *html.Node) string {
+	switch {
+	case n.Type == html.TextNode:
+		return n.Data
+	case n.Type == html.ElementNode && (n.Data == "script" || n.Data == "style" || n.Data == "noscript"):
+		return ""
+	}
+	var b strings.Builder
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		b.WriteString(renderedText(c))
+	}
+	return b.String()
 }
 
 func isInlineTextElement(n *html.Node) bool {

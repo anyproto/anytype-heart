@@ -365,6 +365,25 @@ func TestHTMLToBlocksKeepsSpaceBetweenInlineElements(t *testing.T) {
 			html: `<p><strong>b </strong> <em>c</em></p>`,
 			want: paragraph("b c", bold(0, 1), italic(2, 3)),
 		},
+		// The link adds no space before text that starts with punctuation.
+		{
+			name: "link and span starting with a parenthesis",
+			html: `<p><a href="/x">ref</a> <span>(draft)</span></p>`,
+			want: paragraph("ref (draft)", link(0, 3, "/x.md")),
+		},
+		// "[" is escaped to a private-use rune before conversion, so the link adds
+		// the space itself; this case guards against a doubled one.
+		{
+			name: "link and span starting with a bracket",
+			html: `<p><a href="/x">ref</a> <span>[draft]</span></p>`,
+			want: paragraph("ref [draft]", link(0, 3, "/x.md")),
+		},
+		// The converter drops the script, so the span ends with its space.
+		{
+			name: "span ending with a space before a script",
+			html: `<p><span>A <script>0</script></span> <span>B</span></p>`,
+			want: paragraph("A B"),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// when
