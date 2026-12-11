@@ -248,6 +248,10 @@ func rawHTMLBlockText(source []byte, node ast.Node) string {
 }
 
 var (
+	// A raw u tag in any case; the opening one may carry attributes.
+	reRawUnderlineOpen  = regexp.MustCompile(`(?is)^<u(\s[^>]*)?>$`)
+	reRawUnderlineClose = regexp.MustCompile(`(?is)^</u\s*>$`)
+
 	reDetailsOpen = regexp.MustCompile(`(?is)<details\b[^>]*>`)
 	reSummary     = regexp.MustCompile(`(?is)<summary\b[^>]*>(.*?)</summary>`)
 	reDetailsEnd  = regexp.MustCompile(`(?is)</details\s*>`)
@@ -831,16 +835,16 @@ func (r *Renderer) renderRawHTML(_ util.BufWriter,
 	for i := 0; i < n.Segments.Len(); i++ {
 		segment := n.Segments.At(i)
 		tag := segment.Value(source)
-		switch string(tag) {
-		case "<u>":
+		switch {
+		case reRawUnderlineOpen.Match(tag):
 			if !entering {
 				r.OpenRawUnderline()
 			}
-		case "</u>":
+		case reRawUnderlineClose.Match(tag):
 			if entering {
 				r.CloseRawUnderline()
 			}
-		case "<br>", "<br/>", "<br />":
+		case string(tag) == "<br>" || string(tag) == "<br/>" || string(tag) == "<br />":
 			if entering {
 				r.AddTextToBuffer("\n")
 			}

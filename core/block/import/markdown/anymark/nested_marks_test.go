@@ -129,6 +129,21 @@ func TestRawUnderlineMarks(t *testing.T) {
 				want: paragraph("a b c", underline(2, 3), bold(0, 5)),
 			},
 			{
+				name: "tag with an attribute",
+				md:   `<u class="term">word</u>`,
+				want: paragraph("word", underline(0, 4)),
+			},
+			{
+				name: "upper case tag",
+				md:   "<U>word</U>",
+				want: paragraph("word", underline(0, 4)),
+			},
+			{
+				name: "tag with a quoted attribute inside bold",
+				md:   `**a <u title="x y">b</u> c**`,
+				want: paragraph("a b c", underline(2, 3), bold(0, 5)),
+			},
+			{
 				name: "tags in different paragraphs",
 				md:   "<u>a\n\nb</u>",
 				want: []wantTextBlock{
