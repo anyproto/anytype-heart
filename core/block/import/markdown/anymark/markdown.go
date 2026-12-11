@@ -345,7 +345,7 @@ func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2
 		return nil
 	}
 	// The library decides from the raw text, dropped elements included, and
-	// looks past a neighbour without text: leave those cases to it.
+	// looks past a neighbor without text: leave those cases to it.
 	if _, ok := edgeRune(prev, true, rawText, isNotSpace); !ok {
 		return nil
 	}
@@ -355,7 +355,7 @@ func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2
 	if libraryAddsSpaceBefore(next, prev) || libraryAddsSpaceAfter(prev, next) {
 		return nil
 	}
-	// What the neighbours render decides whether one of them already ends or
+	// What the neighbors render decides whether one of them already ends or
 	// starts with whitespace or a line break.
 	if _, ok := edgeRune(prev, true, renderedText, isNotSpace); !ok {
 		return nil

@@ -412,7 +412,7 @@ func TestHTMLToBlocksKeepsSpaceBetweenInlineElements(t *testing.T) {
 			html: `<p><a href="/x">ref</a> <span><script>0</script>(draft)</span></p>`,
 			want: paragraph("ref (draft)", link(0, 3, "/x.md")),
 		},
-		// A line break at the edge of a neighbour already separates the words.
+		// A line break at the edge of a neighbor already separates the words.
 		{
 			name: "span ending with a line break in a table cell",
 			html: `<table><tr><th>h</th></tr><tr><td><span>one<br></span> <span>two</span></td></tr></table>`,
@@ -463,7 +463,7 @@ func TestHTMLToBlocksKeepsSpaceBetweenInlineElements(t *testing.T) {
 	}
 }
 
-// The space rule reads only the edges of its neighbours; a long run of text
+// The space rule reads only the edges of its neighbors; a long run of text
 // inside nested spans must come out unchanged around each separator.
 func TestHTMLToBlocksKeepsSpacesAroundLongNestedRun(t *testing.T) {
 	// given

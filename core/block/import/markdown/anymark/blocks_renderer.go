@@ -138,7 +138,7 @@ func (r *blocksRenderer) CloseRawUnderline() {
 	from := (*starts)[len(*starts)-1]
 	*starts = (*starts)[:len(*starts)-1]
 	r.storeMark(model.BlockContentTextMark{
-		Range: &model.Range{From: int32(from), To: int32(text.UTF16RuneCountString(r.GetText()))},
+		Range: &model.Range{From: int32(from), To: int32(text.UTF16RuneCountString(r.GetText()))}, // nolint:gosec
 		Type:  model.BlockContentTextMark_Underscored,
 	})
 }
