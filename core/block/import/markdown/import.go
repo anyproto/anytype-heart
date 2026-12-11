@@ -464,7 +464,7 @@ func (m *Markdown) linkPagesWithRootFile(files *fileContainer, progress process.
 				csvFile.HasInboundLinks = true
 				csvFile.CollectionsObjectsIds = m.retrieveCollectionObjectsIds(f.Name, files)
 
-				blocks = append(blocks, m.getLinkBlock(file))
+				blocks = append(blocks, m.getLinkBlock(csvFile))
 			} else {
 				blocks = append(blocks, file.ParsedBlocks[i])
 			}
