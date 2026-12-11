@@ -82,8 +82,16 @@ func (s *Service) AccountChangeNetworkConfigAndRestart(ctx context.Context, req 
 	}
 	// published only now, under the lock: a restart that superseded the
 	// select it was queued behind would find no app left to restart
-	ctx, end := s.beginStart(ctx)
-	defer end()
+	run := s.beginRestart(ctx)
+	if run == nil {
+		s.finishPendingStop()
+		return ErrApplicationIsNotRunning
+	}
+	defer s.endStart(run, s.app)
+	ctx = run.ctx
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	rootPath := s.app.MustComponent(walletComp.CName).(walletComp.Wallet).RootPath()
 	lang := s.app.MustComponent(walletComp.CName).(walletComp.Wallet).FtsPrimaryLang()

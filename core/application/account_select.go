@@ -14,6 +14,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype"
 	"github.com/anyproto/anytype-heart/core/anytype/account"
+	"github.com/anyproto/anytype-heart/core/configfetcher"
 	walletComp "github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/metrics"
 	"github.com/anyproto/anytype-heart/pb"
@@ -66,25 +67,24 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		s.traceRecorder.start()
 		defer s.traceRecorder.stop()
 	}
-	// published before the lock wait, so a stop can reach this start at any
-	// point of it; retracted under the lock, last (see app_start.go)
-	ctx, end := s.beginStart(ctx)
+	run := s.beginStart(ctx, curMigration.key)
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	defer end()
+	s.finishPendingStop()
+	defer s.endStart(run, s.app)
+	ctx = run.ctx
 
 	s.requireClientWithVersion()
 
-	// we already have this account running, lets just stop events
-	if s.app != nil &&
+	warm := s.app != nil &&
 		req.Id == s.app.MustComponent(walletComp.CName).(walletComp.Wallet).GetAccountPrivkey().GetPublic().Account() &&
 		s.accountLease != nil &&
 		s.accountLease.Matches(rootPath, req.Id) &&
-		s.accountLease.Usable() {
-		// TODO What should we do?
-		// objectCache := app.MustComponent[objectcache.Cache](s.app)
-		// objectCache.CloseBlocks()
-
+		s.accountLease.Usable()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if warm {
 		// the running account takes a new global P2P preference at runtime
 		if err := s.applyGlobalP2PPreference(req.GlobalP2P); err != nil {
 			return nil, err
@@ -96,10 +96,27 @@ func (s *Service) AccountSelect(ctx context.Context, req *pb.RpcAccountSelectReq
 		if err != nil {
 			return nil, err
 		}
-		go s.refreshRemoteAccountState()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		go app.MustComponent[configfetcher.ConfigFetcher](s.app).Refetch()
 		return acc, nil
 	}
 
+	// a select of this target booted while this one waited for the lock, and
+	// failed: that is the answer, not a second boot
+	if err := s.sharedBootFailure(run); err != nil {
+		return nil, err
+	}
+
+	acc, err := s.coldSelect(ctx, req, rootPath)
+	if err != nil && ctx.Err() == nil {
+		s.shareBootFailure(run, err)
+	}
+	return acc, err
+}
+
+func (s *Service) coldSelect(ctx context.Context, req *pb.RpcAccountSelectRequest, rootPath string) (*model.Account, error) {
 	// in case user selected account other than the first one(used to perform search)
 	// or this is the first time in this session we run the Anytype node
 	if err := s.switchAccountLease(ctx, rootPath, req.Id); err != nil {

@@ -126,7 +126,7 @@ func TestMetricsIdentity(t *testing.T) {
 		a, _ := startedApp(t)
 		ctxA, cancelA := context.WithCancel(context.Background())
 		var stopped bool
-		s.starting = &startRun{ctx: ctxA, cancel: func() {
+		s.starting = []*startRun{{ctx: ctxA, cancel: func() {
 			// start B has taken A's place and cancels A now. If startMu is
 			// free at this boundary, a stop and A's publish can run in
 			// between: run them here.
@@ -136,11 +136,11 @@ func TestMetricsIdentity(t *testing.T) {
 				s.publishMetricsIdentity(ctxA, a)
 			}
 			cancelA()
-		}}
+		}}}
 		want := []string{"", ""}
 
 		// when: start B supersedes A, a stop cancels B, A tries to publish
-		_, endB := s.beginStart(context.Background())
+		runB := s.beginStart(context.Background(), "")
 		if !stopped {
 			stopped = s.cancelStart()
 			s.publishMetricsIdentity(ctxA, a)
@@ -150,7 +150,7 @@ func TestMetricsIdentity(t *testing.T) {
 		require.True(t, stopped, "the stop cancelled start B")
 		assert.Equal(t, want, metricsIdentity())
 		s.lock.Lock()
-		endB()
+		s.endStart(runB, nil)
 		s.lock.Unlock()
 	})
 }

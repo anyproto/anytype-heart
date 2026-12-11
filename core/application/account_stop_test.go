@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +29,8 @@ type startFixture struct {
 	rootPath  string
 	entered   chan struct{} // closed when the start reaches the sender's Init
 	enterOnce sync.Once
-	release   chan error // what the sender's Init returns, once sent
+	release   chan error   // what the sender's Init returns, once sent
+	boots     atomic.Int32 // starts that reached the sender's Init
 
 	mu         sync.Mutex
 	broadcasts []*pb.Event
@@ -53,6 +55,7 @@ func newStartFixture(t *testing.T) *startFixture {
 	sender := mock_event.NewMockSender(t)
 	sender.EXPECT().Name().Return("service").Maybe()
 	sender.EXPECT().Init(mock.Anything).RunAndReturn(func(*app.App) error {
+		fx.boots.Add(1)
 		fx.enterOnce.Do(func() { close(fx.entered) })
 		return <-fx.release
 	}).Maybe()
@@ -74,7 +77,17 @@ func (fx *startFixture) selectRequest() *pb.RpcAccountSelectRequest {
 func (fx *startFixture) inFlight() *startRun {
 	fx.startMu.Lock()
 	defer fx.startMu.Unlock()
-	return fx.starting
+	if len(fx.starting) == 0 {
+		return nil
+	}
+	return fx.starting[len(fx.starting)-1]
+}
+
+// pending is the number of starts published and not yet finished.
+func (fx *startFixture) pending() int {
+	fx.startMu.Lock()
+	defer fx.startMu.Unlock()
+	return len(fx.starting)
 }
 
 // stop runs AccountStop and fails the test if it does not return promptly:
@@ -194,14 +207,14 @@ func TestService_AccountStop(t *testing.T) {
 		// given: a start that booted its app before the cancel reached it,
 		// about to finish under s.lock
 		fx := newStartFixture(t)
-		_, end := fx.beginStart(context.Background())
+		run := fx.beginStart(context.Background(), "")
 		fx.lock.Lock()
 		defer fx.lock.Unlock()
 		fx.app = new(app.App)
 
 		// when
 		require.NoError(t, fx.stop(t))
-		end()
+		fx.endStart(run, nil)
 
 		// then
 		assert.Nil(t, fx.app)
@@ -211,56 +224,56 @@ func TestService_AccountStop(t *testing.T) {
 	t.Run("a start that finished cleanly keeps its app and its context", func(t *testing.T) {
 		// given
 		fx := newStartFixture(t)
-		ctx, end := fx.beginStart(context.Background())
+		run := fx.beginStart(context.Background(), "")
 		fx.lock.Lock()
 		defer fx.lock.Unlock()
 		fx.app = new(app.App)
 
 		// when
-		end()
+		fx.endStart(run, nil)
 
 		// then
 		assert.NotNil(t, fx.app)
-		assert.NoError(t, ctx.Err(), "the app's components run under this context")
+		assert.NoError(t, run.ctx.Err(), "the app's components run under this context")
 		assert.Nil(t, fx.inFlight())
 	})
 
 	t.Run("a newer start supersedes the one in flight, and only the newest can be stopped", func(t *testing.T) {
 		// given
 		fx := newStartFixture(t)
-		first, endFirst := fx.beginStart(context.Background())
+		first := fx.beginStart(context.Background(), "")
 
 		// when
-		second, endSecond := fx.beginStart(context.Background())
+		second := fx.beginStart(context.Background(), "")
 
 		// then
-		require.ErrorIs(t, first.Err(), context.Canceled)
-		require.NoError(t, second.Err())
+		require.ErrorIs(t, first.ctx.Err(), context.Canceled)
+		require.NoError(t, second.ctx.Err())
 
 		// and the superseded start ending does not retract the newer one
 		fx.lock.Lock()
-		endFirst()
+		fx.endStart(first, nil)
 		fx.lock.Unlock()
 		require.NotNil(t, fx.inFlight())
 		require.NoError(t, fx.stop(t))
-		require.ErrorIs(t, second.Err(), context.Canceled)
+		require.ErrorIs(t, second.ctx.Err(), context.Canceled)
 		fx.lock.Lock()
-		endSecond()
+		fx.endStart(second, nil)
 		fx.lock.Unlock()
 	})
 
 	t.Run("process shutdown cancels a start in flight instead of waiting for it", func(t *testing.T) {
 		// given
 		fx := newStartFixture(t)
-		ctx, end := fx.beginStart(context.Background())
+		run := fx.beginStart(context.Background(), "")
 
 		// when
 		require.NoError(t, fx.Stop())
 
 		// then
-		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.ErrorIs(t, run.ctx.Err(), context.Canceled)
 		fx.lock.Lock()
-		end()
+		fx.endStart(run, nil)
 		fx.lock.Unlock()
 	})
 }
@@ -289,7 +302,7 @@ func TestService_AccountStopRemoveData(t *testing.T) {
 		// given: a start in flight
 		fx := newStartFixture(t)
 		fx.startMu.Lock()
-		fx.starting = &startRun{cancel: func() {}}
+		fx.starting = []*startRun{{cancel: func() {}}}
 		fx.startMu.Unlock()
 
 		// when
@@ -304,7 +317,7 @@ func TestService_AccountStopRemoveData(t *testing.T) {
 		// given: a start in flight and no app to remove data through
 		fx := newStartFixture(t)
 		fx.startMu.Lock()
-		fx.starting = &startRun{cancel: func() {}}
+		fx.starting = []*startRun{{cancel: func() {}}}
 		fx.startMu.Unlock()
 		require.Nil(t, fx.app)
 

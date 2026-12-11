@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/anyproto/any-sync/app"
 
@@ -29,20 +30,17 @@ import (
 // space service's tech-space load, the wait that blocks in local-only mode,
 // runs under it.
 //
-// Begin, cancel, retract. Every cancellable start — AccountSelect,
-// AccountCreate and the restart in AccountChangeNetworkConfigAndRestart —
-// publishes itself in s.starting with beginStart before it waits for s.lock,
-// so a stop has something to aim at from the first instruction, not only
-// during app.Start. There is one slot: a newer start supersedes, that is
-// cancels, the one published before it, which is how a newer select or create
-// wins over one still booting. AccountStop cancels the slot's start with
-// cancelStart and returns at once; from then on the start owns its cleanup.
-// startNewApp refuses to boot once the context is canceled, and end — run
-// under s.lock as the last thing a start does — retracts the run, unless a
-// newer one has replaced it (hence the identity check), and closes the app
-// the start published if the cancel came too late to prevent it. Because the
-// retraction happens under the lock, a stop that takes s.lock afterwards
-// never finds a start that has already finished.
+// Select and create publish their cancellation before waiting for s.lock.
+// Selects of the same account and canonical root never cancel each other:
+// they stay pending independently, and whichever takes s.lock first either
+// attaches to the running account or boots it. The others wait for s.lock
+// and attach to what it booted. If the boot fails, the selects that waited
+// for it return its error instead of booting again one by one; a boot that
+// ended because its own caller went away is not an answer for anybody else,
+// so the next select in line boots. A different target or a create
+// supersedes the whole set immediately, and so does an explicit stop. A
+// network restart waits for s.lock before publishing because it needs the
+// currently running app.
 //
 // What is not covered. any-sync's Init loop takes no context, so a cancel
 // fired during it is first seen by the Run loop; and a component that ignores
@@ -51,84 +49,147 @@ import (
 // (RecoverFromLegacy) boots its app without publishing itself and cannot be
 // canceled.
 
-// startRun is one in-flight start. ctx is the context it runs under; end
-// consults it to learn whether the start was told to stop.
 type startRun struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	// Nonempty only for a select: the account and canonical root it wants.
+	target string
+	// Set under startMu on a select that waited for a boot of its target
+	// which failed: the error it returns instead of booting again.
+	bootErr error
 }
 
-// beginStart publishes a start as the in-flight one, superseding any start
-// published before it, and returns the context it runs under and the end to
-// defer. end must run under s.lock: defer it after s.lock.Unlock.
-func (s *Service) beginStart(ctx context.Context) (context.Context, func()) {
+func (s *Service) beginStart(ctx context.Context, target string) *startRun {
 	ctx, cancel := context.WithCancel(ctx)
-	run := &startRun{ctx: ctx, cancel: cancel}
 	s.startMu.Lock()
-	prev := s.starting
-	s.starting = run
-	if prev != nil {
-		// canceled under startMu, together with losing its place: a stop
-		// that then cancels this start finds the previous one canceled
-		// already, so that one can't publish its telemetry identity after
-		// the stop cleared it (publishMetricsIdentity checks under startMu)
-		prev.cancel()
-	}
+	run, superseded := s.publishStartLocked(ctx, cancel, target)
 	s.startMu.Unlock()
 	// logged after the unlock: a stalled log sink must not hold up the
 	// starts and stops that wait for startMu
-	if prev != nil {
+	if superseded {
 		log.Info("canceled the account start in flight: superseded by a newer start")
 	}
-	end := func() {
-		s.startMu.Lock()
-		if s.starting == run {
-			s.starting = nil
-		}
-		s.startMu.Unlock()
-		if ctx.Err() != nil {
-			// told to stop — by AccountStop, by a newer start or by the
-			// caller — and the stop has already returned: nothing this start
-			// published may outlive it
-			if s.app != nil {
-				log.Info("closing the app of a canceled account start")
-				_ = s.stop()
-			}
-			return
-		}
-		if s.app == nil {
-			cancel()
-		}
-		// a running app keeps its context: any-sync handed it to every Run
-		// and objectgc holds it for the app's lifetime, so only the caller's
-		// context ends it — as it did before this protocol existed
-	}
-	return ctx, end
+	return run
 }
 
-// cancelStart cancels the in-flight start, if there is one, and takes it, so
-// a second caller finds nothing. It reports whether there was one: that is
-// how AccountStop tells "I stopped a pending start" from "nothing to stop".
+// A restart needs the currently running app. Check for an outstanding stop
+// in the same critical section that would supersede any queued selects:
+// a select published after the stop must survive the rejected restart.
+func (s *Service) beginRestart(ctx context.Context) *startRun {
+	ctx, cancel := context.WithCancel(ctx)
+	s.startMu.Lock()
+	if s.stopPending {
+		s.startMu.Unlock()
+		cancel()
+		return nil
+	}
+	run, superseded := s.publishStartLocked(ctx, cancel, "")
+	s.startMu.Unlock()
+	if superseded {
+		log.Info("canceled the account start in flight: superseded by a newer start")
+	}
+	return run
+}
+
+// publishStartLocked runs under startMu. The starts it supersedes are
+// canceled under startMu, together with losing their place: a stop that then
+// cancels the new start finds them canceled already, so none of them can
+// publish its telemetry identity after the stop cleared it
+// (publishMetricsIdentity checks under startMu). It reports whether it
+// superseded anything, for the caller to log after the unlock.
+func (s *Service) publishStartLocked(ctx context.Context, cancel context.CancelFunc, target string) (*startRun, bool) {
+	superseded := false
+	if n := len(s.starting); n > 0 && (target == "" || s.starting[n-1].target != target) {
+		s.cancelStartsLocked()
+		superseded = true
+	}
+	run := &startRun{ctx: ctx, cancel: cancel, target: target}
+	s.starting = append(s.starting, run)
+	return run, superseded
+}
+
+// shareBootFailure hands the error of a failed boot to the selects of the
+// same target that are waiting for s.lock behind it. Called under s.lock by
+// the select that booted.
+func (s *Service) shareBootFailure(run *startRun, err error) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	for _, waiting := range s.starting {
+		if waiting != run && waiting.target == run.target {
+			waiting.bootErr = err
+		}
+	}
+}
+
+// sharedBootFailure is the error of the boot this select waited for, nil if
+// it has to boot itself.
+func (s *Service) sharedBootFailure(run *startRun) error {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	return run.bootErr
+}
+
+// endStart runs under s.lock. Only a start that supplies the running app
+// keeps its context: any-sync handed it to every component's Run. Canceling
+// an ordinary attach ends just that request.
+func (s *Service) endStart(run *startRun, original *app.App) {
+	s.startMu.Lock()
+	s.starting = slices.DeleteFunc(s.starting, func(r *startRun) bool { return r == run })
+	s.startMu.Unlock()
+	s.finishPendingStop()
+	ownsApp := s.app != nil && s.app != original
+	if ownsApp && run.ctx.Err() != nil {
+		log.Info("closing the app of a canceled account start")
+		if err := s.stop(); err != nil {
+			log.Errorf("failed to stop the app after start cancellation: %v", err)
+		}
+	}
+	if !ownsApp || s.app == nil {
+		run.cancel()
+	}
+}
+
+func (s *Service) cancelStartsLocked() {
+	for _, run := range s.starting {
+		run.cancel()
+	}
+	s.starting = nil
+}
+
+// An explicit stop must close the running app even when all it interrupted
+// were attaches. The current lock holder fulfills it on exit, or a newer
+// start that wins the lock first fulfills it before using the app.
 //
-// It also clears the telemetry identity the start may have published: the
-// stop can return before that start unwinds to closeApp. The cancel and the
-// clear happen under startMu, where a start publishes its identity only while
-// its context is alive (publishMetricsIdentity), so a start either published
+// It also clears the telemetry identity a start may have published: the stop
+// can return before that start unwinds to closeApp. The cancel and the clear
+// happen under startMu, where a start publishes its identity only while its
+// context is alive (publishMetricsIdentity), so a start either published
 // before the clear or sees the cancel and publishes nothing.
 func (s *Service) cancelStart() bool {
 	s.startMu.Lock()
-	run := s.starting
-	s.starting = nil
-	if run == nil {
+	if len(s.starting) == 0 {
 		s.startMu.Unlock()
 		return false
 	}
-	run.cancel()
+	s.stopPending = true
+	s.cancelStartsLocked()
 	clearMetricsIdentity()
 	s.startMu.Unlock()
-	// logged after the unlock, like the superseded start in beginStart
+	// logged after the unlock, like a superseded start in beginStart
 	log.Info("canceled the account start in flight: stop requested")
 	return true
+}
+
+func (s *Service) finishPendingStop() {
+	s.startMu.Lock()
+	stop := s.stopPending
+	s.stopPending = false
+	s.startMu.Unlock()
+	if stop && s.app != nil {
+		if err := s.stop(); err != nil {
+			log.Errorf("failed to finish pending account stop: %v", err)
+		}
+	}
 }
 
 // startNewApp is where every start boots its app, the cancellable ones and

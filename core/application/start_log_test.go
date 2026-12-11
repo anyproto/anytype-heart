@@ -55,8 +55,8 @@ func TestStartLifecycle_LogsOutsideStartMu(t *testing.T) {
 	t.Cleanup(func() { log = original })
 
 	// when: start B supersedes start A, then a stop cancels B
-	_, endA := s.beginStart(context.Background())
-	_, endB := s.beginStart(context.Background())
+	runA := s.beginStart(context.Background(), "")
+	runB := s.beginStart(context.Background(), "")
 	stopped := s.cancelStart()
 
 	// then
@@ -65,7 +65,7 @@ func TestStartLifecycle_LogsOutsideStartMu(t *testing.T) {
 	assert.Empty(t, heldWhileLogging)
 	mu.Unlock()
 	s.lock.Lock()
-	endA()
-	endB()
+	s.endStart(runA, nil)
+	s.endStart(runB, nil)
 	s.lock.Unlock()
 }

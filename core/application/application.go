@@ -65,13 +65,11 @@ type Service struct {
 	traceRecorder    *traceRecorder
 	migrationManager *migrationManager
 
-	// starting is the in-flight account start, nil when there is none. It is
-	// published before the start waits for s.lock, so AccountStop can cancel
-	// it without the lock, and guarded by startMu — which is only ever taken
-	// alone or under s.lock (by a start retracting itself), never the other
-	// way round. See app_start.go.
-	startMu  sync.Mutex
-	starting *startRun
+	// startMu guards admission and cancellation independently of lock. It is
+	// never held while waiting for lock. See app_start.go.
+	startMu     sync.Mutex
+	starting    []*startRun
+	stopPending bool
 
 	// localAPISecret gates the unauthenticated bootstrap RPCs on the gRPC
 	// transport; see local_api_secret.go.
