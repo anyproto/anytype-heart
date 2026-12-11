@@ -103,6 +103,53 @@ func Test_processFiles(t *testing.T) {
 	})
 }
 
+func TestHandleSingleMark_CSVLink(t *testing.T) {
+	csvPath := filepath.Join("import", "data", "inventory.csv")
+	rowPath := filepath.Join("import", "data", "inventory", "apple.md")
+	// strayPath is in the folder named after the link by file name, which
+	// is not the folder of the CSV's rows.
+	strayPath := filepath.Join("import", "inventory", "pear.md")
+	indexPath := filepath.Join("import", "index.md")
+	for _, tc := range []struct {
+		name string
+		link string
+	}{
+		{name: "link by path", link: csvPath},
+		{name: "link by file name", link: filepath.Join("import", "inventory.csv")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			converter := newMDConverter(&MockTempDir{})
+			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
+			for _, path := range []string{indexPath, csvPath, rowPath, strayPath} {
+				files.setFile(path, &FileInfo{OriginalPath: path})
+			}
+			block := &model.Block{Content: &model.BlockContentOfText{Text: &model.BlockContentText{
+				Text: "inventory",
+				Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 0, To: 9}, Type: model.BlockContentTextMark_Link, Param: tc.link},
+				}},
+			}}}
+			wantContent := &model.BlockContentOfLink{Link: &model.BlockContentLink{
+				TargetBlockId: csvPath,
+				Style:         model.BlockContentLink_Page,
+			}}
+			wantInboundLinks := map[string]bool{indexPath: false, csvPath: true, rowPath: true, strayPath: false}
+
+			// when
+			converter.handleSingleMark(block, files, &testMockSource{}, true)
+
+			// then
+			gotInboundLinks := make(map[string]bool)
+			for path, file := range files.byPath {
+				gotInboundLinks[path] = file.HasInboundLinks
+			}
+			assert.Equal(t, wantContent, block.Content)
+			assert.Equal(t, wantInboundLinks, gotInboundLinks)
+		})
+	}
+}
+
 func TestCreateDirectoryPages_EmptyRootName(t *testing.T) {
 	// Test that empty root directory names fallback to rootCollectionName
 	converter := newMDConverter(&MockTempDir{})
@@ -113,10 +160,10 @@ func TestCreateDirectoryPages_EmptyRootName(t *testing.T) {
 			"doc1.md":        {OriginalPath: "doc1.md", Title: "Document 1"},
 			"subdir/doc2.md": {OriginalPath: "subdir/doc2.md", Title: "Document 2"},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Test with empty root path (simulating zip import)
@@ -133,10 +180,10 @@ func TestCreateDirectoryPages_EmptyRootName(t *testing.T) {
 		byPath: map[string]*FileInfo{
 			"doc1.md": {OriginalPath: "doc1.md", Title: "Document 1"},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files2.byPath {
-		files2.byName[filepath.Base(path)] = info
+	for path := range files2.byPath {
+		files2.byName[filepath.Base(path)] = path
 	}
 
 	converter.createDirectoryPages(".", files2)
@@ -159,10 +206,10 @@ func TestCreateDirectoryPages_SkipHiddenDirectories(t *testing.T) {
 			"visible/doc3.md":             {OriginalPath: "visible/doc3.md", Title: "Document 3"},
 			"visible/.obsidian/workspace": {OriginalPath: "visible/.obsidian/workspace", Title: "Obsidian Workspace"},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages
@@ -245,10 +292,10 @@ func TestCreateDirectoryPages_PathImport(t *testing.T) {
 				Title:        "Стейки",
 			},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages
@@ -314,10 +361,10 @@ func TestCreateDirectoryPages_ZipImport(t *testing.T) {
 				Title:        "Рецепты",
 			},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages
@@ -380,10 +427,10 @@ func TestCreateDirectoryPages_NestedDirectories(t *testing.T) {
 				Title:        "Settings",
 			},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages

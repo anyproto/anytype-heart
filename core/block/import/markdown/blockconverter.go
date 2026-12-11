@@ -90,19 +90,21 @@ func (m *mdConverter) processFiles(importPath string, allErrors *common.ConvertE
 }
 
 type fileContainer struct {
-	byName map[string]*FileInfo
+	// byName maps a file name to the file's key in byPath. When files in
+	// different folders share a name, it holds only one of them.
+	byName map[string]string
 	byPath map[string]*FileInfo
 }
 
 func (fc *fileContainer) setFile(path string, file *FileInfo) {
 	fc.byPath[path] = file
-	fc.byName[filepath.Base(path)] = file
-	fc.byName[filepath.Base(file.OriginalPath)] = file
+	fc.byName[filepath.Base(path)] = path
+	fc.byName[filepath.Base(file.OriginalPath)] = path
 }
 
 func (m *mdConverter) getFileInfo(importSource source.Source, allErrors *common.ConvertError) *fileContainer {
 	fileInfo := &fileContainer{
-		byName: make(map[string]*FileInfo),
+		byName: make(map[string]string),
 		byPath: make(map[string]*FileInfo),
 	}
 	if iterateErr := importSource.Iterate(func(fileName string, fileReader io.ReadCloser) (isContinue bool) {
@@ -118,8 +120,8 @@ func (m *mdConverter) getFileInfo(importSource source.Source, allErrors *common.
 	}
 
 	for path, info := range fileInfo.byPath {
-		fileInfo.byName[filepath.Base(info.OriginalPath)] = info
-		fileInfo.byName[filepath.Base(path)] = info
+		fileInfo.byName[filepath.Base(info.OriginalPath)] = path
+		fileInfo.byName[filepath.Base(path)] = path
 	}
 	return fileInfo
 }
@@ -262,20 +264,22 @@ func (m *mdConverter) handleSingleMark(block *model.Block, files *fileContainer,
 	}
 
 	link = m.getOriginalName(link, importSource)
-	if file := findFile(files, link); file != nil {
+	// path is the file's key in files.byPath. It differs from link when the
+	// file was found by its name, so use it instead of link from here on.
+	if path, file := findFile(files, link); file != nil {
 		switch {
 		case strings.EqualFold(ext, ".csv"):
 			mark.Type = model.BlockContentTextMark_Mention
-			mark.Param = link
-			m.processCSVFileLink(block, files, link, wholeLineLink)
+			mark.Param = path
+			m.processCSVFileLink(block, files, path, file, wholeLineLink)
 			return
 		case strings.EqualFold(ext, ".md"):
 			// only convert if this is the only link in the row
 			mark.Type = model.BlockContentTextMark_Mention
-			mark.Param = link
+			mark.Param = path
 			m.convertToAnytypeLinkBlock(block, wholeLineLink)
 		case replaceable:
-			block.Content = anymark.ConvertTextToFile(link)
+			block.Content = anymark.ConvertTextToFile(path)
 		}
 		file.HasInboundLinks = true
 	} else if wholeLineLink {
@@ -308,15 +312,15 @@ func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContai
 
 	link = m.getOriginalName(link, importSource)
 	ext = filepath.Ext(link)
-	if file := findFile(files, link); file != nil {
+	if path, file := findFile(files, link); file != nil {
 		file.HasInboundLinks = true
 		if strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".csv") {
 			mark.Type = model.BlockContentTextMark_Mention
-			mark.Param = link
+			mark.Param = path
 			return false
 		}
 		if isWholeLink {
-			block.Content = anymark.ConvertTextToFile(link)
+			block.Content = anymark.ConvertTextToFile(path)
 			return true
 		}
 	} else if isWholeLink {
@@ -353,8 +357,12 @@ func (m *mdConverter) convertToAnytypeLinkBlock(block *model.Block, wholeLineLin
 	}
 }
 
-func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContainer, link string, wholeLineLink bool) {
-	csvDir := strings.TrimSuffix(link, ".csv")
+// processCSVFileLink turns a block that links to the CSV file csvFile into a
+// link or mention of its collection and marks the CSV and the pages of its
+// rows as linked. csvPath is the key of csvFile in files.byPath; the rows are
+// the md files in the folder named after it.
+func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContainer, csvPath string, csvFile *FileInfo, wholeLineLink bool) {
+	csvDir := strings.TrimSuffix(csvPath, filepath.Ext(csvPath))
 	for name, file := range files.byPath {
 		// set HasInboundLinks for all CSV-origin md files
 		fileExt := filepath.Ext(name)
@@ -363,32 +371,37 @@ func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContaine
 		}
 	}
 	m.convertToAnytypeLinkBlock(block, wholeLineLink)
-	files.byPath[link].HasInboundLinks = true
+	csvFile.HasInboundLinks = true
 }
 
-func findFile(files *fileContainer, name string) *FileInfo {
+// findFile returns the file that name refers to and its key in files.byPath.
+// It looks the name up as a path first and then by file name, so the key may
+// differ from name. It returns a nil file when nothing matches.
+func findFile(files *fileContainer, name string) (string, *FileInfo) {
 	if name == "" {
-		return nil
+		return "", nil
 	}
 	// Check if the file exists in the map by its original path
 	if file, exists := files.byPath[name]; exists {
-		return file
+		return name, file
 	}
 	if strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://") {
 		// If it's a URL, we can't find it by path, so return nil
-		return nil
+		return "", nil
 	}
 	// If not found, try to find it by base name
 	return findPathByBaseName(files, name)
 }
 
-func findPathByBaseName(files *fileContainer, name string) *FileInfo {
+func findPathByBaseName(files *fileContainer, name string) (string, *FileInfo) {
 	name = filepath.Base(name)
-	if file, exists := files.byName[name]; exists {
-		return file
+	if path, exists := files.byName[name]; exists {
+		if file := files.byPath[path]; file != nil {
+			return path, file
+		}
 	}
 	log.Debugf("file %s not found in files map", name)
-	return nil
+	return "", nil
 }
 
 func (m *mdConverter) processFileBlock(block *model.Block, importedSource source.Source, importPath string, files *fileContainer) {
@@ -398,7 +411,7 @@ func (m *mdConverter) processFileBlock(block *model.Block, importedSource source
 		}
 		var err error
 		name := f.Name
-		if file := findFile(files, name); file != nil {
+		if _, file := findFile(files, name); file != nil {
 			name, _, err = common.ProvideFileName(file.OriginalPath, importedSource, importPath, m.tempDirProvider)
 			if err != nil {
 				log.Errorf("failed to update file block, %v", err)

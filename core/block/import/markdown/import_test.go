@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -901,6 +903,174 @@ func TestMarkdown_WholeLineLinkReplacesOnlyPlainParagraph(t *testing.T) {
 			assert.Equal(t, want, gotTexts)
 		})
 	}
+}
+
+// importCSVLinkFile imports a directory holding index.md with the given
+// content and a CSV file at each of csvPaths, relative to the directory. It
+// returns the blocks of index.md, its object id and the ids of the collections
+// made from the CSV files, by their relative path.
+func importCSVLinkFile(t *testing.T, md string, csvPaths ...string) (blocks []*model.Block, indexId string, collectionIds map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "index.md"), []byte(md), os.ModePerm))
+	for _, csvPath := range csvPaths {
+		path := filepath.Join(dir, csvPath)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), os.ModePerm))
+		require.NoError(t, os.WriteFile(path, []byte("name,qty\napple,3\n"), os.ModePerm))
+	}
+	h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+	h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+	sn, ce := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+		Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+			MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{dir}},
+		},
+		Type: model.Import_Markdown,
+		Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+	}, process.NewNoOp())
+	require.Nil(t, ce)
+
+	collectionIds = make(map[string]string)
+	for _, snapshot := range sn.Snapshots {
+		if snapshot.FileName == filepath.Join(dir, "index.md") {
+			blocks = snapshot.Snapshot.Data.Blocks
+			indexId = snapshot.Id
+		}
+		for _, csvPath := range csvPaths {
+			if snapshot.FileName == filepath.Join(dir, csvPath) {
+				collectionIds[csvPath] = snapshot.Id
+			}
+		}
+	}
+	require.NotEmpty(t, blocks)
+	return blocks, indexId, collectionIds
+}
+
+// csvLinkContent is what a block of index.md became: a link block to
+// LinkTarget, or a text block.
+type csvLinkContent struct {
+	LinkTarget string
+	Style      model.BlockContentTextStyle
+	Text       string
+	Marks      []*model.BlockContentTextMark
+}
+
+// csvLinkContents returns the link blocks and the non-empty text blocks of
+// index.md. It leaves out the link of index.md to itself, which the importer
+// adds to every page that nothing links to.
+func csvLinkContents(blocks []*model.Block, indexId string) []csvLinkContent {
+	var contents []csvLinkContent
+	for _, b := range blocks {
+		switch {
+		case b.GetLink() != nil && b.GetLink().TargetBlockId != indexId:
+			contents = append(contents, csvLinkContent{LinkTarget: b.GetLink().TargetBlockId})
+		case b.GetText() != nil && b.GetText().Text != "":
+			txt := b.GetText()
+			contents = append(contents, csvLinkContent{Style: txt.Style, Text: txt.Text, Marks: txt.GetMarks().GetMarks()})
+		}
+	}
+	return contents
+}
+
+func TestMarkdown_CSVLinkFoundByFileName(t *testing.T) {
+	link := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}
+	}
+	mention := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Mention, Param: param}
+	}
+	for _, tc := range []struct {
+		name string
+		// byPath links to data/inventory.csv by its path, and byName is the
+		// same link by the file name only. Both must import the same way.
+		byPath string
+		byName string
+		want   func(collectionId string) []csvLinkContent
+	}{
+		{
+			name:   "wiki link becomes a link block",
+			byPath: "[[data/inventory.csv]]",
+			byName: "[[inventory.csv]]",
+			want: func(collectionId string) []csvLinkContent {
+				return []csvLinkContent{{LinkTarget: collectionId}}
+			},
+		},
+		{
+			name:   "whole-line link becomes a link block",
+			byPath: "[inventory](data/inventory.csv)",
+			byName: "[inventory](inventory.csv)",
+			want: func(collectionId string) []csvLinkContent {
+				return []csvLinkContent{{LinkTarget: collectionId}}
+			},
+		},
+		{
+			name:   "link inside text becomes a mention",
+			byPath: "See [inventory](data/inventory.csv)",
+			byName: "See [inventory](inventory.csv)",
+			want: func(collectionId string) []csvLinkContent {
+				return []csvLinkContent{{Style: model.BlockContentText_Paragraph, Text: "See inventory",
+					Marks: []*model.BlockContentTextMark{mention(4, 13, collectionId)}}}
+			},
+		},
+		{
+			name:   "whole-line link in a checkbox becomes a mention",
+			byPath: "- [ ] [inventory](data/inventory.csv)",
+			byName: "- [ ] [inventory](inventory.csv)",
+			want: func(collectionId string) []csvLinkContent {
+				return []csvLinkContent{{Style: model.BlockContentText_Checkbox, Text: "inventory",
+					Marks: []*model.BlockContentTextMark{mention(0, 9, collectionId)}}}
+			},
+		},
+		{
+			name:   "link next to another link becomes a mention",
+			byPath: "See [inventory](data/inventory.csv) and [docs](https://x.io)",
+			byName: "See [inventory](inventory.csv) and [docs](https://x.io)",
+			want: func(collectionId string) []csvLinkContent {
+				return []csvLinkContent{{Style: model.BlockContentText_Paragraph, Text: "See inventory and docs",
+					Marks: []*model.BlockContentTextMark{mention(4, 13, collectionId), link(18, 22, "https://x.io")}}}
+			},
+		},
+	} {
+		for _, form := range []struct{ name, md string }{{"by path", tc.byPath}, {"by file name", tc.byName}} {
+			t.Run(tc.name+", "+form.name, func(t *testing.T) {
+				// given
+				md := form.md
+
+				// when
+				blocks, indexId, collectionIds := importCSVLinkFile(t, md, "data/inventory.csv")
+
+				// then
+				collectionId := collectionIds["data/inventory.csv"]
+				require.NotEmpty(t, collectionId)
+				want := tc.want(collectionId)
+				assert.Equal(t, want, csvLinkContents(blocks, indexId))
+			})
+		}
+	}
+}
+
+func TestMarkdown_CSVLinkFoundByFileNameSharedByTwoCSVs(t *testing.T) {
+	// given
+	md := "[[inventory.csv]]\n\nSee [inventory](inventory.csv)"
+
+	// when
+	blocks, indexId, collectionIds := importCSVLinkFile(t, md, "data/inventory.csv", "archive/inventory.csv")
+
+	// then
+	// The name lookup picks one of the two CSV files; both links lead to its
+	// collection.
+	got := csvLinkContents(blocks, indexId)
+	require.NotEmpty(t, got)
+	collectionId := got[0].LinkTarget
+	require.NotEmpty(t, collectionId)
+	assert.Contains(t, slices.Collect(maps.Values(collectionIds)), collectionId)
+	want := []csvLinkContent{
+		{LinkTarget: collectionId},
+		{Style: model.BlockContentText_Paragraph, Text: "See inventory", Marks: []*model.BlockContentTextMark{{
+			Range: &model.Range{From: 4, To: 13}, Type: model.BlockContentTextMark_Mention, Param: collectionId,
+		}}},
+	}
+	assert.Equal(t, want, got)
 }
 
 func TestMarkdown_YAMLFrontMatterImport(t *testing.T) {

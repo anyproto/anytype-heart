@@ -371,7 +371,7 @@ func (m *Markdown) processFieldBlockIfItIs(blocks []*model.Block, files *fileCon
 				}
 			}
 
-			file := findFile(files, shortPath)
+			_, file := findFile(files, shortPath)
 
 			if file == nil || len(file.PageID) == 0 {
 				text += potentialFileName
@@ -1059,7 +1059,7 @@ func (m *Markdown) addLinkToObjectBlocks(files *fileContainer, progress process.
 					target = link.TargetBlockId
 				}
 
-				if file := findFile(files, target); file != nil {
+				if _, file := findFile(files, target); file != nil {
 					link.TargetBlockId = file.PageID
 					file.HasInboundLinks = true
 				}
@@ -1073,7 +1073,7 @@ func (m *Markdown) addLinkToObjectBlocks(files *fileContainer, progress process.
 						continue
 					}
 
-					if targetFile := findFile(files, normalizePath(mark.Param)); targetFile != nil {
+					if _, targetFile := findFile(files, normalizePath(mark.Param)); targetFile != nil {
 						mark.Param = targetFile.PageID
 						targetFile.HasInboundLinks = true
 					}
@@ -1106,12 +1106,13 @@ func (m *Markdown) fillEmptyBlocks(files *fileContainer, progress process.Progre
 
 func (m *Markdown) setNewID(files *fileContainer, progress process.Progress, _ map[string]*domain.Details, allErrors *common.ConvertError) {
 	progress.SetProgressMessage("Start creating blocks")
-	for name, file := range files.byName {
+	for name, path := range files.byName {
 		if err := progress.TryStep(1); err != nil {
 			allErrors.Add(common.ErrCancel)
 			return
 		}
 
+		file := files.byPath[path]
 		// Assign PageID to markdown files, CSV files, and directory pages
 		ext := strings.ToLower(filepath.Ext(name))
 		if ext == ".md" || ext == ".csv" || ext == "" {
@@ -1248,8 +1249,8 @@ func (m *Markdown) findFileByPath(path string, files *fileContainer) *FileInfo {
 
 	// If not found, try to match by comparing paths
 	name := filepath.Base(path)
-	if file, exists := files.byName[name]; exists {
-		return file
+	if filePath, exists := files.byName[name]; exists {
+		return files.byPath[filePath]
 	}
 	return nil
 }
