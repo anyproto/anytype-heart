@@ -20,7 +20,7 @@ const (
 	inhouse anymetry.MetricsBackend = iota
 )
 
-const inHouseEndpoint = "https://telemetry.anytype.io/2/httpapi"
+const inHouseEndpoint = "https://amplitude.anytype.io/2/httpapi"
 
 type MetricsService interface {
 	InitWithKeys(inHouseKey string)
