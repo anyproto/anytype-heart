@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	html2md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/JohannesKaufmann/html-to-markdown/plugin"
@@ -292,8 +294,220 @@ func getCustomHTMLRules() []html2md.Rule {
 		},
 	}
 
+	spaceBetweenInlines := html2md.Rule{
+		Filter:      []string{"#text"},
+		Replacement: keepSpaceBetweenInlineElements,
+	}
+
 	return []html2md.Rule{span, del, underscore, br, anohref,
-		simpleText, blockquote, summary, details, italic, code, bdo, div, img, table}
+		simpleText, blockquote, summary, details, italic, code, bdo, div, img, table, spaceBetweenInlines}
+}
+
+// inlineTextElements are the inline elements whose text ends up in the same
+// paragraph as their siblings. bdi, acronym, data, nobr, output and ruby have no
+// rule and pass through as plain text.
+var inlineTextElements = map[string]bool{
+	"a": true, "abbr": true, "acronym": true, "b": true, "bdi": true, "big": true, "cite": true,
+	"code": true, "data": true, "del": true, "dfn": true, "em": true, "font": true, "i": true,
+	"ins": true, "kbd": true, "label": true, "mark": true, "nobr": true, "output": true,
+	"ruby": true, "s": true, "samp": true, "small": true, "span": true, "strike": true,
+	"strong": true, "sub": true, "sup": true, "time": true, "tt": true, "u": true, "var": true,
+}
+
+// droppedElements are removed by the converter together with their text.
+var droppedElements = map[string]bool{"script": true, "style": true, "textarea": true, "noscript": true}
+
+// edgeTrimmingElements are converted by rules that trim the whitespace at the
+// edges of their content: our custom del, u/ins/abbr and cite/dfn rules, and
+// the strikethrough plugin for s/strike.
+var edgeTrimmingElements = map[string]bool{
+	"del": true, "u": true, "ins": true, "abbr": true, "cite": true, "dfn": true, "s": true, "strike": true,
+}
+
+// keepSpaceBetweenInlineElements keeps a whitespace-only text node that sits
+// between two inline elements as a single space. The library's #text rule
+// drops such a node and expects the elements on both sides to add the space
+// back with AddSpaceIfNessesary. Only links, code/kbd/tt and s/strike do that
+// here: the strong/b/em/i rules of our fork and our custom rules do not, so
+// "<b>a</b> <i>b</i>" became "**a***b*", which goldmark reads as literal
+// asterisks. Returning nil falls back to the library's #text rule.
+func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2md.Options) *string {
+	if len(selec.Nodes) == 0 {
+		return nil
+	}
+	node := selec.Nodes[0]
+	// The same test the library uses to drop the node.
+	if node.Data == "" || strings.Trim(node.Data, "\t\v\f\r ") != "" {
+		return nil
+	}
+	prev, next := node.PrevSibling, node.NextSibling
+	if !isInlineTextElement(prev) || !isInlineTextElement(next) {
+		return nil
+	}
+	// The library decides from the raw text, dropped elements included, and
+	// looks past a neighbor without text: leave those cases to it.
+	if _, ok := edgeRune(prev, true, rawText, isNotSpace); !ok {
+		return nil
+	}
+	if _, ok := edgeRune(next, false, rawText, isNotSpace); !ok {
+		return nil
+	}
+	if libraryAddsSpaceBefore(next, prev) || libraryAddsSpaceAfter(prev, next) {
+		return nil
+	}
+	// What the neighbors render decides whether one of them already ends or
+	// starts with whitespace or a line break.
+	if _, ok := edgeRune(prev, true, renderedText, isNotSpace); !ok {
+		return nil
+	}
+	if _, ok := edgeRune(next, false, renderedText, isNotSpace); !ok {
+		return nil
+	}
+	lastPrev, _ := edgeRune(prev, true, renderedText, anyRune)
+	firstNext, _ := edgeRune(next, false, renderedText, anyRune)
+	if unicode.IsSpace(lastPrev) || unicode.IsSpace(firstNext) {
+		return nil
+	}
+	return html2md.String(" ")
+}
+
+// libraryAddsSpaceBefore reports whether the rule for next adds a space in
+// front of it: it does when prev's raw text, trimmed if the library treats prev
+// as trimmed, does not end with whitespace. prev has non-space text.
+func libraryAddsSpaceBefore(next, prev *html.Node) bool {
+	if !addsSpaceAround(next) {
+		return false
+	}
+	if isTrimmedByLibrary(prev) {
+		return true
+	}
+	last, _ := edgeRune(prev, true, rawText, anyRune)
+	return !unicode.IsSpace(last)
+}
+
+// libraryAddsSpaceAfter reports whether the rule for prev adds a space after
+// it: it does unless next is an element the library treats as trimmed (it then
+// expects next to add the space) or next's raw text starts with whitespace or
+// punctuation.
+func libraryAddsSpaceAfter(prev, next *html.Node) bool {
+	if !addsSpaceAround(prev) || isTrimmedByLibrary(next) {
+		return false
+	}
+	first, _ := edgeRune(next, false, rawText, anyRune)
+	return !unicode.IsSpace(first) && !unicode.IsPunct(first)
+}
+
+// textView says which text of a subtree edgeRune reads.
+type textView int
+
+const (
+	// rawText is what the library's CollectText returns: every text node,
+	// those of dropped elements included.
+	rawText textView = iota
+	// renderedText approximates what the converter emits: dropped elements
+	// give nothing, a <br> gives a line break, and elements whose rule trims
+	// its content lose their edge whitespace.
+	renderedText
+)
+
+func anyRune(rune) bool      { return true }
+func isNotSpace(r rune) bool { return !unicode.IsSpace(r) }
+
+// edgeRune returns the first rune, or the last one with fromEnd, of the view
+// of n's text that satisfies match. It walks in from that edge and stops at
+// the first match, so it does not build the subtree's text.
+func edgeRune(n *html.Node, fromEnd bool, view textView, match func(rune) bool) (rune, bool) {
+	switch n.Type {
+	case html.TextNode:
+		return edgeRuneInString(n.Data, fromEnd, match)
+	case html.ElementNode:
+	default:
+		if view == renderedText {
+			return 0, false
+		}
+	}
+	if view == renderedText {
+		switch {
+		case droppedElements[n.Data]:
+			return 0, false
+		case n.Data == "br":
+			if match('\n') {
+				return '\n', true
+			}
+			return 0, false
+		case edgeTrimmingElements[n.Data]:
+			// Trimming removes only the whitespace at the edges, so the edge of
+			// what is left is the first rune that is not a space.
+			match = isNotSpace
+		}
+	}
+	child := n.FirstChild
+	if fromEnd {
+		child = n.LastChild
+	}
+	for child != nil {
+		if r, ok := edgeRune(child, fromEnd, view, match); ok {
+			return r, true
+		}
+		if fromEnd {
+			child = child.PrevSibling
+		} else {
+			child = child.NextSibling
+		}
+	}
+	return 0, false
+}
+
+func edgeRuneInString(s string, fromEnd bool, match func(rune) bool) (rune, bool) {
+	if !fromEnd {
+		for _, r := range s {
+			if match(r) {
+				return r, true
+			}
+		}
+		return 0, false
+	}
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if match(r) {
+			return r, true
+		}
+		s = s[:len(s)-size]
+	}
+	return 0, false
+}
+
+func isInlineTextElement(n *html.Node) bool {
+	return n != nil && n.Type == html.ElementNode && inlineTextElements[n.Data]
+}
+
+// addsSpaceAround reports whether the rule that converts n calls
+// AddSpaceIfNessesary: library rules for links with a target, code/kbd/tt, and
+// s/strike from the strikethrough plugin. del, samp and the formatting tags are
+// handled by rules that do not.
+func addsSpaceAround(n *html.Node) bool {
+	switch n.Data {
+	case "code", "kbd", "tt", "s", "strike":
+		return true
+	case "a":
+		for _, attr := range n.Attr {
+			if attr.Key == "href" {
+				href := strings.TrimSpace(attr.Val)
+				return href != "" && href != "#"
+			}
+		}
+	}
+	return false
+}
+
+// isTrimmedByLibrary mirrors the element list the library's AddSpaceIfNessesary
+// treats as "adds its own space".
+func isTrimmedByLibrary(n *html.Node) bool {
+	switch n.Data {
+	case "a", "strong", "b", "i", "em", "del", "s", "strike", "code":
+		return true
+	}
+	return false
 }
 
 func extractImageSource(selec *goquery.Selection) string {

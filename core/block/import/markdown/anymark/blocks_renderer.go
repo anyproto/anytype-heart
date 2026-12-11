@@ -24,19 +24,24 @@ type textBlock struct {
 	textBuffer      string
 	marksBuffer     []*model.BlockContentTextMark
 	marksStartQueue []int
+	// rawUnderlineStarts holds the starts of raw <u> tags that are still open.
+	// They are kept apart from marksStartQueue so that a stray or crossing </u>
+	// cannot take the start of a markdown mark.
+	rawUnderlineStarts []int
 }
 
 type blocksRenderer struct {
 	baseFilepath      string
 	allFileShortPaths []string
 
-	textBuffer       string
-	marksBuffer      []*model.BlockContentTextMark
-	marksStartQueue  []int
-	openedTextBlocks []*textBlock
-	blocks           []*model.Block
-	rootBlockIDs     []string
-	curStyledBlock   model.BlockContentTextStyle
+	textBuffer         string
+	marksBuffer        []*model.BlockContentTextMark
+	marksStartQueue    []int
+	rawUnderlineStarts []int
+	openedTextBlocks   []*textBlock
+	blocks             []*model.Block
+	rootBlockIDs       []string
+	curStyledBlock     model.BlockContentTextStyle
 
 	inTable       bool
 	listParentID  string
@@ -94,7 +99,51 @@ func (r *blocksRenderer) GetMarkStart() int {
 	return 0
 }
 
+// AddMark stores a mark that ends at the current position and pops the start
+// pushed by the matching SetMarkStart. Callers read GetMarkStart before calling
+// AddMark, so the pop belongs here, whether or not the mark is kept: a start
+// left on the stack would be read as the start of the mark that encloses this
+// one.
 func (r *blocksRenderer) AddMark(mark model.BlockContentTextMark) {
+	if len(r.openedTextBlocks) > 0 {
+		last := r.openedTextBlocks[len(r.openedTextBlocks)-1]
+		last.marksStartQueue = popMarkStart(last.marksStartQueue)
+	} else {
+		r.marksStartQueue = popMarkStart(r.marksStartQueue)
+	}
+	r.storeMark(mark)
+}
+
+// OpenRawUnderline records where a raw <u> tag starts.
+func (r *blocksRenderer) OpenRawUnderline() {
+	if len(r.openedTextBlocks) > 0 {
+		last := r.openedTextBlocks[len(r.openedTextBlocks)-1]
+		last.rawUnderlineStarts = append(last.rawUnderlineStarts, text.UTF16RuneCountString(last.textBuffer))
+		return
+	}
+	r.rawUnderlineStarts = append(r.rawUnderlineStarts, text.UTF16RuneCountString(r.textBuffer))
+}
+
+// CloseRawUnderline stores an underline from the last open raw <u> tag of the
+// current block to the current position. A </u> without an open <u> in the
+// same block adds nothing.
+func (r *blocksRenderer) CloseRawUnderline() {
+	starts := &r.rawUnderlineStarts
+	if len(r.openedTextBlocks) > 0 {
+		starts = &r.openedTextBlocks[len(r.openedTextBlocks)-1].rawUnderlineStarts
+	}
+	if len(*starts) == 0 {
+		return
+	}
+	from := (*starts)[len(*starts)-1]
+	*starts = (*starts)[:len(*starts)-1]
+	r.storeMark(model.BlockContentTextMark{
+		Range: &model.Range{From: int32(from), To: int32(text.UTF16RuneCountString(r.GetText()))}, // nolint:gosec
+		Type:  model.BlockContentTextMark_Underscored,
+	})
+}
+
+func (r *blocksRenderer) storeMark(mark model.BlockContentTextMark) {
 	if len(r.openedTextBlocks) > 0 {
 		last := r.openedTextBlocks[len(r.openedTextBlocks)-1]
 
@@ -108,13 +157,14 @@ func (r *blocksRenderer) AddMark(mark model.BlockContentTextMark) {
 		}
 		return
 	}
-
-	s := r.marksStartQueue
-	if len(s) > 0 {
-		r.marksStartQueue = s[:len(s)-1]
-	}
-
 	r.marksBuffer = append(r.marksBuffer, &mark)
+}
+
+func popMarkStart(starts []int) []int {
+	if len(starts) == 0 {
+		return starts
+	}
+	return starts[:len(starts)-1]
 }
 
 func (r *blocksRenderer) OpenNewTextBlock(style model.BlockContentTextStyle, fields *types.Struct) {
@@ -331,6 +381,7 @@ func (r *blocksRenderer) AddImageBlock(source string) {
 
 func (r *blocksRenderer) AddDivider() {
 	r.marksStartQueue = []int{}
+	r.rawUnderlineStarts = nil
 	r.marksBuffer = []*model.BlockContentTextMark{}
 	r.textBuffer = ""
 
@@ -407,6 +458,7 @@ func (r *blocksRenderer) CloseTextBlock(content model.BlockContentTextStyle) {
 		r.textBuffer = ""
 		r.marksBuffer = []*model.BlockContentTextMark{}
 		r.marksStartQueue = []int{}
+		r.rawUnderlineStarts = nil
 	}
 
 	if style == r.curStyledBlock {
