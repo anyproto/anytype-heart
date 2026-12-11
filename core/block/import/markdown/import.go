@@ -1053,17 +1053,13 @@ func (m *Markdown) addLinkToObjectBlocks(files *fileContainer, progress process.
 
 		for _, block := range file.ParsedBlocks {
 			if link := block.GetLink(); link != nil {
-				target := normalizePath(link.TargetBlockId)
-				// Link handling puts the path of the file it found here. That
-				// path is used as it is: decoding it could turn it into the
-				// path of another file. Only a target that is not such a path
-				// may still be URL-encoded.
+				// Link handling and directory pages put a file's exact path
+				// here, so the target is tried as it is first: normalizing or
+				// URL-decoding it could turn it into the path of another file
+				// or of none. findFile then tries it decoded and by name.
+				target := link.TargetBlockId
 				if _, exists := files.byPath[target]; !exists {
-					if unescaped, err := url.PathUnescape(target); err != nil {
-						log.Warnf("error while url.PathUnescape: %s", err)
-					} else {
-						target = unescaped
-					}
+					target = normalizePath(target)
 				}
 
 				if _, file := findFile(files, target); file != nil {
