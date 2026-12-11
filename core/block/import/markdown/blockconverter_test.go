@@ -151,6 +151,47 @@ func TestHandleSingleMark_CSVLink(t *testing.T) {
 	}
 }
 
+func TestIsWebURL(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{path: "https://example.org/notes.md", want: true},
+		{path: "http://example.org/notes.md", want: true},
+		{path: "HTTPS://example.org/notes.md", want: true},
+		{path: "Http://example.org/notes.md", want: true},
+		{path: `C:\Users\me\notes.md`, want: false},
+		{path: "C:/Users/me/notes.md", want: false},
+		{path: "ftp://example.org/notes.md", want: false},
+		{path: "https.md", want: false},
+		{path: "import/https:/example.org/notes.md", want: false},
+		{path: "", want: false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			// when
+			got := isWebURL(tc.path)
+
+			// then
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestNormalizePath_KeepsWebURL(t *testing.T) {
+	for _, path := range []string{"https://example.org//a/../notes.md", "HTTPS://example.org//a/../notes.md"} {
+		t.Run(path, func(t *testing.T) {
+			// given
+			want := path
+
+			// when
+			got := normalizePath(path)
+
+			// then
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
 func TestProcessTextBlock_LinkFoundByFileName(t *testing.T) {
 	csvPath := filepath.Join("import", "data", "inventory.csv")
 	pdfPath := filepath.Join("import", "docs", "spec.pdf")

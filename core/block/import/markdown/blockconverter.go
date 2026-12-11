@@ -193,8 +193,18 @@ func tableCellIds(blocks []*model.Block) map[string]struct{} {
 	return cells
 }
 
+// isWebURL reports whether s is an http or https address. The scheme may be
+// in any letter case. A Windows path such as C:\notes.md is not an address.
+func isWebURL(s string) bool {
+	return hasPrefixFold(s, "http://") || hasPrefixFold(s, "https://")
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
 func normalizePath(path string) string {
-	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+	if isWebURL(path) {
 		// Return URLs as they are, no normalization needed
 		return path
 	}
@@ -385,7 +395,7 @@ func findFile(files *fileContainer, name string) (string, *FileInfo) {
 	if file, exists := files.byPath[name]; exists {
 		return name, file
 	}
-	if strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://") {
+	if isWebURL(name) {
 		// If it's a URL, we can't find it by path, so return nil
 		return "", nil
 	}

@@ -1077,6 +1077,56 @@ func TestMarkdown_LinkFoundByFileNameIsNotDecodedAgain(t *testing.T) {
 	assert.Equal(t, want, linkContents(snapshots["100%/index.md"]))
 }
 
+func TestMarkdown_WebLinkWithUpperCaseSchemeIsNotALocalFile(t *testing.T) {
+	link := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}
+	}
+	// A local file has the same name as the end of each address.
+	for _, tc := range []struct {
+		name string
+		md   string
+		want []linkContent
+	}{
+		{
+			name: "whole-line link to a CSV address becomes a bookmark",
+			md:   "[download](HTTPS://example.org/inventory.csv)",
+			want: []linkContent{{Bookmark: "HTTPS://example.org/inventory.csv"}},
+		},
+		{
+			name: "link to a CSV address inside text stays a link",
+			md:   "Get [download](HTTPS://example.org/inventory.csv) now",
+			want: []linkContent{{Style: model.BlockContentText_Paragraph, Text: "Get download now",
+				Marks: []*model.BlockContentTextMark{link(4, 12, "HTTPS://example.org/inventory.csv")}}},
+		},
+		{
+			name: "whole-line link to an md address becomes a bookmark",
+			md:   "[notes](Http://example.org/notes.md)",
+			want: []linkContent{{Bookmark: "Http://example.org/notes.md"}},
+		},
+		{
+			name: "link to an md address inside text stays a link",
+			md:   "Read [notes](HTTP://example.org/notes.md) first",
+			want: []linkContent{{Style: model.BlockContentText_Paragraph, Text: "Read notes first",
+				Marks: []*model.BlockContentTextMark{link(5, 10, "HTTP://example.org/notes.md")}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			files := map[string]string{
+				"index.md":           tc.md,
+				"data/inventory.csv": "name,qty\napple,3\n",
+				"data/notes.md":      "# notes",
+			}
+
+			// when
+			snapshots := importDir(t, files)
+
+			// then
+			assert.Equal(t, tc.want, linkContents(snapshots["index.md"]))
+		})
+	}
+}
+
 func TestMarkdown_UpperCaseCSVExtension(t *testing.T) {
 	for _, md := range []string{"[[data/Inventory.CSV]]", "[[Inventory.CSV]]", "See [inventory](data/Inventory.CSV)"} {
 		t.Run(md, func(t *testing.T) {
