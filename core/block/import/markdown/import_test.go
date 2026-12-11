@@ -1057,6 +1057,28 @@ func TestMarkdown_CSVLinkFoundByFileName(t *testing.T) {
 	}
 }
 
+func TestMarkdown_UpperCaseCSVExtension(t *testing.T) {
+	for _, md := range []string{"[[data/Inventory.CSV]]", "[[Inventory.CSV]]", "See [inventory](data/Inventory.CSV)"} {
+		t.Run(md, func(t *testing.T) {
+			// given
+			files := map[string]string{
+				"index.md":                md,
+				"data/Inventory.CSV":      "name,qty\napple,3\n",
+				"data/Inventory/apple.md": "# apple",
+			}
+
+			// when
+			snapshots := importDir(t, files)
+
+			// then
+			require.Contains(t, snapshots, "data/Inventory.CSV")
+			require.Contains(t, snapshots, "data/Inventory/apple.md")
+			wantObjects := []string{snapshots["data/Inventory/apple.md"].Id}
+			assert.Equal(t, wantObjects, collectionObjects(snapshots["data/Inventory.CSV"]))
+		})
+	}
+}
+
 func TestMarkdown_CSVLinkFoundByFileNameSharedByTwoCSVs(t *testing.T) {
 	// given
 	files := map[string]string{

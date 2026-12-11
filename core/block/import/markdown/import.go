@@ -809,7 +809,7 @@ func (m *Markdown) createSnapshots(
 			continue
 		}
 
-		if filepath.Ext(name) == ".csv" {
+		if strings.EqualFold(filepath.Ext(name), ".csv") {
 			var err error
 			snapshots, err = m.addCollectionSnapshot(name, file, snapshots)
 			if err != nil {
