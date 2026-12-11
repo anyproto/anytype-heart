@@ -630,6 +630,109 @@ func TestMarkdown_WholeLineLinkWithAstralCharacters(t *testing.T) {
 	}
 }
 
+func TestMarkdown_WholeLineLinkBecomesBookmarkOnlyInParagraph(t *testing.T) {
+	type wantText struct {
+		Style   model.BlockContentTextStyle
+		Checked bool
+		Text    string
+		Marks   []*model.BlockContentTextMark
+	}
+	linkMark := &model.BlockContentTextMark{Range: &model.Range{From: 0, To: 9}, Type: model.BlockContentTextMark_Link, Param: "https://x.io"}
+	for _, tc := range []struct {
+		name         string
+		md           string
+		wantBookmark string
+		wantText     *wantText
+	}{
+		{
+			name: "checked checkbox with a nested mark in the link",
+			md:   "- [x] [read *docs*](https://x.io)",
+			wantText: &wantText{
+				Style:   model.BlockContentText_Checkbox,
+				Checked: true,
+				Text:    "read docs",
+				Marks: []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 5, To: 9}, Type: model.BlockContentTextMark_Italic},
+					linkMark,
+				},
+			},
+		},
+		{
+			name: "checked checkbox",
+			md:   "- [x] [read docs](https://x.io)",
+			wantText: &wantText{
+				Style:   model.BlockContentText_Checkbox,
+				Checked: true,
+				Text:    "read docs",
+				Marks:   []*model.BlockContentTextMark{linkMark},
+			},
+		},
+		{
+			name: "bulleted list item",
+			md:   "- [read docs](https://x.io)",
+			wantText: &wantText{
+				Style: model.BlockContentText_Marked,
+				Text:  "read docs",
+				Marks: []*model.BlockContentTextMark{linkMark},
+			},
+		},
+		{
+			name: "quote",
+			md:   "> [read docs](https://x.io)",
+			wantText: &wantText{
+				Style: model.BlockContentText_Quote,
+				Text:  "read docs",
+				Marks: []*model.BlockContentTextMark{linkMark},
+			},
+		},
+		{
+			name:         "paragraph becomes a bookmark",
+			md:           "[read docs](https://x.io)",
+			wantBookmark: "https://x.io",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			testDirectory := t.TempDir()
+			mdPath := filepath.Join(testDirectory, "links.md")
+			require.NoError(t, os.WriteFile(mdPath, []byte(tc.md), os.ModePerm))
+			h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+			h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+			// when
+			sn, ce := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+				Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+					MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{testDirectory}},
+				},
+				Type: model.Import_Markdown,
+				Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+			}, process.NewNoOp())
+
+			// then
+			require.Nil(t, ce)
+			var blocks []*model.Block
+			for _, snapshot := range sn.Snapshots {
+				if snapshot.FileName == mdPath {
+					blocks = snapshot.Snapshot.Data.Blocks
+				}
+			}
+			require.NotEmpty(t, blocks)
+			var gotBookmark string
+			var gotText *wantText
+			for _, b := range blocks {
+				if bm := b.GetBookmark(); bm != nil {
+					gotBookmark = bm.Url
+				}
+				if txt := b.GetText(); txt != nil && txt.Text != "" {
+					gotText = &wantText{Style: txt.Style, Checked: txt.Checked, Text: txt.Text, Marks: txt.GetMarks().GetMarks()}
+				}
+			}
+			assert.Equal(t, tc.wantBookmark, gotBookmark)
+			assert.Equal(t, tc.wantText, gotText)
+		})
+	}
+}
+
 func TestMarkdown_YAMLFrontMatterImport(t *testing.T) {
 	t.Run("import markdown with YAML front matter creates properties and types", func(t *testing.T) {
 		// given

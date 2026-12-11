@@ -393,7 +393,14 @@ func (m *mdConverter) convertTextToPageLink(block *model.Block) {
 	}
 }
 
+// convertTextToBookmark turns a plain paragraph that is only a link into a
+// bookmark. Other text styles (checkbox, list item, heading, quote, toggle,
+// callout) keep the text with its link mark: a bookmark would drop the style,
+// the checked state and the label.
 func (m *mdConverter) convertTextToBookmark(url string, block *model.Block) {
+	if txt := block.GetText(); txt == nil || txt.Style != model.BlockContentText_Paragraph {
+		return
+	}
 	if !anymark.IsUrl(url) {
 		return
 	}
