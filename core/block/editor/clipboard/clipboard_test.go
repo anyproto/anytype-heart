@@ -2168,25 +2168,45 @@ func TestPasteKeepsMongolianSeparators(t *testing.T) {
 // French puts U+202F before ":;?!". It is Unicode whitespace, so the markdown
 // delimiters next to it must parse as they did when it became a regular space.
 func TestPasteKeepsNarrowNoBreakSpaceAroundMarks(t *testing.T) {
-	const wantText = "Attention\u202f: gras\u202f!"
-	wantMarks := []*model.BlockContentTextMark{
-		{Range: &model.Range{From: 12, To: 16}, Type: model.BlockContentTextMark_Bold},
-	}
 	for _, tc := range []struct {
-		name  string
-		paste func(t *testing.T, sb *smarttest.SmartTest)
+		name      string
+		paste     func(t *testing.T, sb *smarttest.SmartTest)
+		wantText  string
+		wantMarks []*model.BlockContentTextMark
 	}{
 		{
 			name: "html slot",
 			paste: func(t *testing.T, sb *smarttest.SmartTest) {
 				pasteHtml(t, sb, "", model.Range{}, []string{}, "<p>Attention\u202f: <b>gras</b>\u202f!</p>")
 			},
+			wantText:  "Attention\u202f: gras\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 12, To: 16}, Type: model.BlockContentTextMark_Bold}},
 		},
 		{
 			name: "text slot only",
 			paste: func(t *testing.T, sb *smarttest.SmartTest) {
 				pasteText(t, sb, "", model.Range{}, []string{}, "Attention\u202f: **gras**\u202f!")
 			},
+			wantText:  "Attention\u202f: gras\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 12, To: 16}, Type: model.BlockContentTextMark_Bold}},
+		},
+		// The closing delimiter follows a period, so it only closes because
+		// U+202F after it counts as whitespace.
+		{
+			name: "html slot, bold ending with punctuation",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteHtml(t, sb, "", model.Range{}, []string{}, "<p><b>Oui.</b>\u202f!</p>")
+			},
+			wantText:  "Oui.\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Bold}},
+		},
+		{
+			name: "text slot only, bold ending with punctuation",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteText(t, sb, "", model.Range{}, []string{}, "**Oui.**\u202f!")
+			},
+			wantText:  "Oui.\u202f!",
+			wantMarks: []*model.BlockContentTextMark{{Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Bold}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2200,8 +2220,8 @@ func TestPasteKeepsNarrowNoBreakSpaceAroundMarks(t *testing.T) {
 			ids := sb.Pick("test").Model().ChildrenIds
 			require.Len(t, ids, 1)
 			got := sb.Pick(ids[0]).Model().GetText()
-			assert.Equal(t, wantText, got.Text)
-			assert.Equal(t, wantMarks, got.GetMarks().GetMarks())
+			assert.Equal(t, tc.wantText, got.Text)
+			assert.Equal(t, tc.wantMarks, got.GetMarks().GetMarks())
 		})
 	}
 }
