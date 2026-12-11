@@ -1508,6 +1508,152 @@ func TestClipboard_PasteToTableCellKeepsFormatting(t *testing.T) {
 		}
 	})
 
+	t.Run("marks land on UTF-16 offsets across lines", func(t *testing.T) {
+		// given
+		sb := newCell()
+		emoji := givenTextBlockWithMarks("id1", "😀a", []*model.BlockContentTextMark{bold(2, 3)})
+		link := givenTextBlockWithMarks("id2", "bc", []*model.BlockContentTextMark{
+			{Range: &model.Range{From: 0, To: 2}, Type: model.BlockContentTextMark_Link, Param: "https://example.com"},
+		})
+		red := givenTextBlockWithMarks("id3", "d", nil)
+		red.GetText().Color = "red"
+		// "😀" takes two UTF-16 units, so the lines start at 0, 4 and 7
+		want := &model.BlockContentText{
+			Text: "😀a\nbc\nd",
+			Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
+				bold(2, 3),
+				{Range: &model.Range{From: 4, To: 6}, Type: model.BlockContentTextMark_Link, Param: "https://example.com"},
+				textColor(7, 8, "red"),
+			}},
+		}
+
+		// when
+		cb := newFixture(t, sb)
+		blockIds, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+			FocusedBlockId:    "2-2",
+			SelectedTextRange: rng(0, 0),
+			AnySlot:           []*model.Block{emoji, link, red},
+		}, "")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, sb.Doc.Pick("2-2").Model().GetText())
+		assert.Empty(t, blockIds, "the pasted paragraphs go into the cell, not next to it")
+		assert.Equal(t, []string{"2-2"}, sb.Doc.Pick("root").Model().ChildrenIds,
+			"the pasted paragraphs go into the cell, not next to it")
+	})
+
+	t.Run("a block color fills only the gaps between inline colors", func(t *testing.T) {
+		// given
+		sb := newCell()
+		// inline colors out of order, one of them inside another
+		pasted := givenTextBlockWithMarks("id1", "abcdef", []*model.BlockContentTextMark{
+			textColor(4, 5, "blue"),
+			textColor(1, 3, "green"),
+			textColor(1, 2, "yellow"),
+		})
+		pasted.GetText().Color = "red"
+		want := []*model.BlockContentTextMark{
+			textColor(0, 1, "red"),
+			textColor(1, 3, "green"),
+			textColor(1, 2, "yellow"),
+			textColor(3, 4, "red"),
+			textColor(4, 5, "blue"),
+			textColor(5, 6, "red"),
+		}
+
+		// when
+		cb := newFixture(t, sb)
+		_, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+			FocusedBlockId:    "2-2",
+			SelectedTextRange: rng(0, 0),
+			AnySlot:           []*model.Block{pasted},
+		}, "")
+
+		// then
+		require.NoError(t, err)
+		assert.ElementsMatch(t, want, sb.Doc.Pick("2-2").Model().GetText().Marks.Marks)
+	})
+
+	t.Run("replacing all of a cell's text keeps the cell's colors", func(t *testing.T) {
+		// given
+		sb := newCell()
+		cellBlock := sb.Doc.Pick("2-2").Model()
+		cellBlock.GetText().Text = "old"
+		cellBlock.GetText().Color = "blue"
+		cellBlock.GetText().Marks = &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{bold(0, 3)}}
+		cellBlock.BackgroundColor = "grey"
+		red := givenTextBlockWithMarks("id1", "new", nil)
+		red.GetText().Color = "red"
+		want := &model.BlockContentText{
+			Text:  "new",
+			Color: "blue",
+			Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{textColor(0, 3, "red")}},
+		}
+
+		// when
+		cb := newFixture(t, sb)
+		_, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+			FocusedBlockId:    "2-2",
+			SelectedTextRange: rng(0, 3),
+			AnySlot:           []*model.Block{red},
+		}, "")
+
+		// then
+		require.NoError(t, err)
+		got := sb.Doc.Pick("2-2").Model()
+		assert.Equal(t, want, got.GetText())
+		assert.Equal(t, "grey", got.BackgroundColor)
+	})
+
+	t.Run("an HTML paste keeps its marks", func(t *testing.T) {
+		// given
+		sb := newCell()
+		want := &model.BlockContentText{
+			Text:  "x y",
+			Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{bold(0, 1)}},
+		}
+
+		// when
+		cb := newFixture(t, sb)
+		_, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+			FocusedBlockId:    "2-2",
+			SelectedTextRange: rng(0, 0),
+			HtmlSlot:          "<p><strong>x</strong> y</p>",
+			TextSlot:          "x y",
+		}, "")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, sb.Doc.Pick("2-2").Model().GetText())
+	})
+
+	t.Run("a Code block whose id looks like a cell still pastes as code", func(t *testing.T) {
+		// given
+		sb := smarttest.New("text")
+		sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
+			blockbuilder.ID("root"),
+			blockbuilder.Children(
+				blockbuilder.Text("", blockbuilder.ID("code-1"), blockbuilder.TextStyle(model.BlockContentText_Code)),
+			)))
+		pasted := givenTextBlockWithMarks("id1", "x := 1", []*model.BlockContentTextMark{bold(0, 1)})
+		pasted.GetText().Color = "red"
+
+		// when
+		cb := newFixture(t, sb)
+		_, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+			FocusedBlockId:    "code-1",
+			SelectedTextRange: rng(0, 0),
+			AnySlot:           []*model.Block{pasted},
+		}, "")
+
+		// then
+		require.NoError(t, err)
+		code := sb.Doc.Pick("code-1").Model().GetText()
+		assert.Equal(t, "x := 1", code.Text)
+		assert.Empty(t, code.GetMarks().GetMarks(), "code takes plain text, whatever its id looks like")
+	})
+
 	t.Run("a highlighted block does not paint the cell", func(t *testing.T) {
 		// given
 		sb := newCell()

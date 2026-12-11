@@ -150,9 +150,11 @@ func (p *pasteCtrl) configure(req *pb.RpcBlockPasteRequest) (err error) {
 		p.mode.singleRange = true
 		req.IsPartOfBlock = true
 		if firstSelText := p.getFirstSelectedText(); firstSelText != nil {
-			p.mode.intoTableCell = table.IsTableCell(firstSelText.Model().Id)
-			p.mode.intoBlockMergeWithoutStyle = firstSelText.Model().GetText().Style == model.BlockContentText_Code ||
-				p.mode.intoTableCell
+			isCode := firstSelText.Model().GetText().Style == model.BlockContentText_Code
+			// IsTableCell only checks the shape of the id, so a Code block whose id happens to
+			// have that shape must still paste as code, without the cell's rich formatting.
+			p.mode.intoTableCell = !isCode && table.IsTableCell(firstSelText.Model().Id)
+			p.mode.intoBlockMergeWithoutStyle = isCode || p.mode.intoTableCell
 			if p.mode.intoBlockMergeWithoutStyle {
 				p.mode.textBuf = req.TextSlot
 				p.mode.removeSelection = false
