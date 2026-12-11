@@ -440,7 +440,9 @@ func (p *pasteCtrl) rehomeFirstPasteChildren(selText, firstPasteText text.Block)
 	if err := p.ps.InsertTo(firstPasteText.Model().Id, model.Block_Bottom, childIds...); err != nil {
 		return fmt.Errorf("re-attach children of the first pasted block: %w", err)
 	}
-	if text.CanHaveChildren(selText.Model().GetText().GetStyle()) {
+	// A header block never takes them, whatever its style: header blocks are told apart by
+	// id, and hiding the description unlinks it, which would take its children with it.
+	if text.CanHaveChildren(selText.Model().GetText().GetStyle()) && !state.IsRequiredBlockId(selText.Model().Id) {
 		p.adoptedChildIds = childIds
 		p.adoptParentId = selText.Model().Id
 	}

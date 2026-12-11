@@ -5545,3 +5545,59 @@ func TestPasteOverWholeTextWithDetailBoundFirstBlock(t *testing.T) {
 	assert.Equal(t, want, renderTreeWithIds(t, sb, known, blockIds))
 	assertReportedLiveInOrder(t, sb, blockIds)
 }
+
+// Header blocks are recognized by id, and a description stored with the Paragraph style is
+// still one. Its style would let it own children, so the children of the first pasted block
+// were nested under it, and hiding the description, which unlinks it, then took them out of
+// the document. Pasted children never go under a header block, whatever its style.
+func TestPasteIntoParagraphStyledDescriptionKeepsChildrenOut(t *testing.T) {
+	// given
+	sb := newHeaderPage(t, template.DescriptionBlockId, "")
+	s := sb.NewState()
+	s.Get(template.DescriptionBlockId).Model().GetText().Style = model.BlockContentText_Paragraph
+	_, _, err := state.ApplyState("", s, false)
+	require.NoError(t, err)
+	known := []string{template.HeaderLayoutId, template.TitleBlockId, template.DescriptionBlockId}
+	plan := textBlock("plan", "Plan", model.BlockContentText_Toggle)
+	plan.ChildrenIds = []string{"budget"}
+	budget := textBlock("budget", "Budget", model.BlockContentText_Paragraph)
+	budget.ChildrenIds = []string{"detail"}
+	cb := newFixture(t, sb)
+	pasted := reportedLines(
+		"new Paragraph Budget",
+		"  new Paragraph Detail",
+		"new Paragraph Next",
+	)
+	want := flatLines([]string{
+		"header *model.BlockContentOfLayout",
+		"  title Title ",
+		"  description Paragraph Plan",
+	}, pasted)
+	wantAfterHiding := flatLines([]string{
+		"header *model.BlockContentOfLayout",
+		"  title Title ",
+	}, pasted)
+
+	// when
+	blockIds, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    template.DescriptionBlockId,
+		SelectedTextRange: rng(0, 0),
+		AnySlot: []*model.Block{
+			plan, budget,
+			textBlock("detail", "Detail", model.BlockContentText_Paragraph),
+			textBlock("next", "Next", model.BlockContentText_Paragraph),
+		},
+	}, "")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, want, renderTreeWithIds(t, sb, known, blockIds))
+	assertReportedLiveInOrder(t, sb, blockIds)
+
+	// and the pasted subtree outlives the description
+	s = sb.NewState()
+	s.Unlink(template.DescriptionBlockId)
+	_, _, err = state.ApplyState("", s, false)
+	require.NoError(t, err)
+	assert.Equal(t, wantAfterHiding, renderTreeWithIds(t, sb, known, blockIds))
+}
