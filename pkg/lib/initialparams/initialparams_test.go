@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/anytype-heart/pb"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
 func TestInit(t *testing.T) {
@@ -87,4 +88,41 @@ func TestInit(t *testing.T) {
 func resetForTest(t *testing.T) {
 	t.Helper()
 	current.Store(nil)
+}
+
+func TestInit_DeviceFields(t *testing.T) {
+	t.Run("device model and kind from the client are kept", func(t *testing.T) {
+		// given
+		resetForTest(t)
+		req := &pb.RpcInitialSetParametersRequest{
+			Platform:    "iOS",
+			Version:     "1.2.3",
+			DeviceModel: "iPhone 17 Pro",
+			DeviceKind:  model.DeviceStatus_Phone,
+		}
+
+		// when
+		_, created, err := Init(req)
+		got := Get()
+
+		// then
+		require.NoError(t, err)
+		assert.True(t, created)
+		assert.Equal(t, "iPhone 17 Pro", got.DeviceModel)
+		assert.Equal(t, model.DeviceStatus_Phone, got.DeviceKind)
+	})
+	t.Run("retry with the same device fields is idempotent", func(t *testing.T) {
+		// given
+		resetForTest(t)
+		req := &pb.RpcInitialSetParametersRequest{Platform: "iOS", Version: "1.2.3", DeviceModel: "iPhone 17 Pro"}
+		_, _, err := Init(req)
+		require.NoError(t, err)
+
+		// when
+		_, created, err := Init(req)
+
+		// then
+		require.NoError(t, err)
+		assert.False(t, created)
+	})
 }

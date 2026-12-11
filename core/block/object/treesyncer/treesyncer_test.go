@@ -40,7 +40,9 @@ type fixture struct {
 	stateStorage       *mock_statestorage.MockStateStorage
 }
 
-func newFixture(t *testing.T, spaceId string) *fixture {
+// newFixture builds the tree syncer in an app. extra are registered in that
+// app before Init, which is how an optional observer reaches the syncer.
+func newFixture(t *testing.T, spaceId string, extra ...app.Component) *fixture {
 	ctrl := gomock.NewController(t)
 	treeManager := mock_treemanager.NewMockTreeManager(ctrl)
 	peerManager := mock_peermanager.NewMockPeerManager(ctrl)
@@ -67,6 +69,9 @@ func newFixture(t *testing.T, spaceId string) *fixture {
 		Register(testutil.PrepareMock(context.Background(), a, nodeConf)).
 		Register(testutil.PrepareMock(context.Background(), a, peerManager)).
 		Register(testutil.PrepareMock(context.Background(), a, syncDetailsUpdater))
+	for _, component := range extra {
+		a.Register(component)
+	}
 	syncer := NewTreeSyncer(spaceId)
 	err := syncer.Init(a)
 	require.NoError(t, err)
@@ -457,4 +462,65 @@ func TestTreeSyncer_ReleasesThePoolsOfPeersThatAreGone(t *testing.T) {
 	defer fx.Unlock()
 	assert.ElementsMatch(t, want, lo.Keys(fx.headPools))
 	assert.ElementsMatch(t, want, lo.Keys(fx.requestPools))
+}
+
+type roundCall struct {
+	spaceId, peerId   string
+	responsible       bool
+	existing, missing []string
+}
+
+type fakeRounds struct {
+	calls []roundCall
+}
+
+func (f *fakeRounds) Init(*app.App) error { return nil }
+func (f *fakeRounds) Name() string        { return "fakeRounds" }
+
+func (f *fakeRounds) RoundDone(spaceId, peerId string, responsible bool, existing, missing []string) {
+	f.calls = append(f.calls, roundCall{spaceId: spaceId, peerId: peerId, responsible: responsible, existing: existing, missing: missing})
+}
+
+func TestTreeSyncer_RoundObserver(t *testing.T) {
+	spaceId := "spaceId"
+	pr := rpctest.MockPeer{}
+
+	t.Run("a peer's comparison is forwarded with both lists", func(t *testing.T) {
+		// given
+		ctx := context.Background()
+		fake := &fakeRounds{}
+		// through the app, as the device service is found in production
+		fx := newFixture(t, spaceId, fake)
+		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{})
+		fx.syncStatus.EXPECT().RemoveAllExcept(pr.Id(), []string{"existing"}).Return()
+		want := []roundCall{{spaceId: spaceId, peerId: pr.Id(), existing: []string{"existing"}, missing: []string{"missing"}}}
+
+		// when
+		require.NoError(t, fx.SyncAll(ctx, pr, []string{"existing"}, []string{"missing"}))
+
+		// then
+		assert.Equal(t, want, fake.calls)
+		fx.Close(ctx)
+	})
+
+	t.Run("an equal comparison with a node is forwarded as responsible, with empty lists", func(t *testing.T) {
+		// given
+		ctx := context.Background()
+		fake := &fakeRounds{}
+		// through the app, as the device service is found in production
+		fx := newFixture(t, spaceId, fake)
+		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{pr.Id()})
+		fx.syncDetailsUpdater.EXPECT().UpdateSpaceDetails(mock.Anything, mock.Anything, spaceId)
+		fx.syncStatus.EXPECT().RemoveAllExcept(pr.Id(), mock.Anything).Return()
+
+		// when
+		require.NoError(t, fx.SyncAll(ctx, pr, nil, nil))
+
+		// then
+		require.Len(t, fake.calls, 1)
+		assert.True(t, fake.calls[0].responsible)
+		assert.Empty(t, fake.calls[0].existing)
+		assert.Empty(t, fake.calls[0].missing)
+		fx.Close(ctx)
+	})
 }

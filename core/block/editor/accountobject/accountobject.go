@@ -62,6 +62,10 @@ type AccountObject interface {
 	GetAnalyticsId() (string, error)
 	SetInboxOffset(offset string) (err error)
 	GetInboxOffset() (string, error)
+	SetDeviceName(ctx context.Context, peerId, name string) error
+	SetDeviceHidden(ctx context.Context, peerId string, hidden bool) error
+	DeviceSettings(ctx context.Context) (map[string]domain.DeviceSettings, error)
+	SetDevicesObserver(observer func())
 }
 
 type StoreDbProvider interface {
@@ -82,6 +86,8 @@ type accountObject struct {
 	relMapper   *relationsMapper
 	cfg         *config.Config
 	crdtDb      anystore.DB
+	// devicesObserver hears of every applied change of the store (devices.go)
+	devicesObserver func()
 }
 
 // required relations for spaceview beside the bundle.RequiredInternalRelations
@@ -137,6 +143,9 @@ func (a *accountObject) Init(ctx *smartblock.InitContext) error {
 	a.state = stateStore
 
 	a.AnystoreDebug = anystoredebug.New(a.SmartBlock)
+	// the close hook runs with the Object's lock held, as the observer's
+	// calls do: the observer is cleared there, not in Close
+	a.AddHook(a.onClose, smartblock.HookOnClose)
 	storeSource, ok := ctx.Source.(source.Store)
 	if !ok {
 		return fmt.Errorf("source is not a store")
@@ -293,6 +302,11 @@ func (a *accountObject) SetInboxOffset(offset string) error {
 }
 
 func (a *accountObject) onUpdate() {
+	if a.devicesObserver != nil {
+		// first: the profile rebuild below can fail, and the store has
+		// changed either way
+		a.devicesObserver()
+	}
 	st := a.NewState()
 	err := a.update(a.ctx, st)
 	if err != nil {

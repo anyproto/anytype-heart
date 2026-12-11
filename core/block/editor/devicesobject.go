@@ -8,15 +8,16 @@ import (
 // required relations for device beside the bundle.RequiredInternalRelations
 var deviceRequiredRelations = []domain.RelationKey{}
 
+// DevicesObject is the Object of the retired devices list. Nothing in this
+// version reads or writes it, but older clients still change it, and its
+// tree must keep loading and syncing: the editor stays for that.
 type DevicesObject struct {
 	smartblock.SmartBlock
-	deviceService deviceService
 }
 
-func NewDevicesObject(sb smartblock.SmartBlock, deviceService deviceService) *DevicesObject {
+func NewDevicesObject(sb smartblock.SmartBlock) *DevicesObject {
 	return &DevicesObject{
-		SmartBlock:    sb,
-		deviceService: deviceService,
+		SmartBlock: sb,
 	}
 }
 
@@ -25,6 +26,5 @@ func (d *DevicesObject) Init(ctx *smartblock.InitContext) (err error) {
 	if err = d.SmartBlock.Init(ctx); err != nil {
 		return
 	}
-	d.AddHook(d.deviceService.SaveDeviceInfo, smartblock.HookAfterApply)
 	return nil
 }

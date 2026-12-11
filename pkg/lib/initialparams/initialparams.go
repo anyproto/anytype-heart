@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/anyproto/anytype-heart/pb"
+	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
 // ErrAlreadyInitialized is returned by Init when the process-global Params
@@ -40,6 +41,11 @@ type Params struct {
 	SaveLogs      bool
 	SendTelemetry bool
 	Paths         Paths
+	// DeviceModel and DeviceKind are what the client knows about the device
+	// it runs on; both optional. Mobile clients set them, because the
+	// middleware cannot detect them there.
+	DeviceModel string
+	DeviceKind  model.DeviceStatusKind
 }
 
 var current atomic.Pointer[Params]
@@ -60,6 +66,8 @@ func Init(req *pb.RpcInitialSetParametersRequest) (params Params, created bool, 
 		SaveLogs:      !req.DoNotSaveLogs,
 		SendTelemetry: !req.DoNotSendTelemetry,
 		Paths:         paths(req.Workdir),
+		DeviceModel:   req.DeviceModel,
+		DeviceKind:    req.DeviceKind,
 	}
 	if current.CompareAndSwap(nil, &p) {
 		return p, true, nil

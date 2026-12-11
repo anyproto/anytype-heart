@@ -14,7 +14,7 @@ import (
 	"github.com/anyproto/anytype-heart/space/spacecore/localdiscovery"
 )
 
-// testLAN reports the two ephemeral TCP listeners through Heart's native
+// testLAN reports the devices' ephemeral TCP listeners through Heart's native
 // discovery bridge. All subsequent exchange, proof and sync use real yamux.
 type testLAN struct {
 	dir, role string
@@ -53,8 +53,9 @@ func (l *testLAN) announce() bool {
 	return os.WriteFile(tmp, data, 0600) == nil && os.Rename(tmp, addr) == nil
 }
 
-// discover looks for the other device on the test LAN and reports it to
-// Heart once, and again whenever its address changes.
+// discover looks for the other devices on the test LAN and reports each to
+// Heart once, and again whenever its address changes. Whoever announced
+// itself is found: the scenarios have two devices or three.
 func (l *testLAN) discover() {
 	ctx, cancel := context.WithCancel(context.Background())
 	l.mu.Lock()
@@ -64,29 +65,33 @@ func (l *testLAN) discover() {
 	l.stop = cancel
 	n := l.notifier
 	l.mu.Unlock()
-	other := "first"
-	if l.role == "first" {
-		other = "second"
-	}
+	own := l.role + ".lan"
 	go func() {
 		timer := time.NewTicker(150 * time.Millisecond)
 		defer timer.Stop()
-		var last serviceAddress
+		last := map[string]serviceAddress{}
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				b, e := os.ReadFile(filepath.Join(l.dir, other+".lan"))
-				if e != nil {
-					continue
+				announced, _ := filepath.Glob(filepath.Join(l.dir, "*.lan"))
+				for _, path := range announced {
+					name := filepath.Base(path)
+					if name == own {
+						continue
+					}
+					b, e := os.ReadFile(path)
+					if e != nil {
+						continue
+					}
+					var service serviceAddress
+					if json.Unmarshal(b, &service) != nil || service == last[name] {
+						continue
+					}
+					last[name] = service
+					n.PeerDiscovered(ctx, localdiscovery.DiscoveredPeer{PeerId: service.ID, Addrs: []string{fmt.Sprintf("127.0.0.1:%d", service.Port)}}, localdiscovery.OwnAddresses{})
 				}
-				var service serviceAddress
-				if json.Unmarshal(b, &service) != nil || service == last {
-					continue
-				}
-				last = service
-				n.PeerDiscovered(ctx, localdiscovery.DiscoveredPeer{PeerId: service.ID, Addrs: []string{fmt.Sprintf("127.0.0.1:%d", service.Port)}}, localdiscovery.OwnAddresses{})
 			}
 		}
 	}()

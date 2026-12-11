@@ -54,6 +54,14 @@ type Updater interface {
 	UpdateDetails(objectId string, status domain.ObjectSyncStatus, spaceId string)
 }
 
+// LocalChangeObserver hears of every change this device makes to a tree. It
+// is optional and resolved like the tree syncer's observers. TreeChanged runs
+// on the path of every local change, with the tree's lock held: it must only
+// touch memory.
+type LocalChangeObserver interface {
+	TreeChanged(spaceId, treeId string)
+}
+
 type syncStatusService struct {
 	sync.Mutex
 
@@ -68,6 +76,7 @@ type syncStatusService struct {
 	syncDetailsUpdater Updater
 	config             *config.Config
 	nodeConfService    nodeconf.Service
+	localChanges       LocalChangeObserver
 }
 
 func NewSyncStatusService() StatusService {
@@ -85,6 +94,10 @@ func (s *syncStatusService) Init(a *app.App) (err error) {
 	s.syncDetailsUpdater = app.MustComponent[Updater](a)
 	s.config = app.MustComponent[*config.Config](a)
 	s.nodeConfService = app.MustComponent[nodeconf.Service](a)
+	// optional: the device list tracks which own devices lack a local change
+	if observer, err := app.GetComponent[LocalChangeObserver](a); err == nil {
+		s.localChanges = observer
+	}
 	return
 }
 
@@ -100,6 +113,10 @@ func (s *syncStatusService) HeadsChange(treeId string, heads []string) {
 	s.Lock()
 	s.addTreeHead(treeId, heads, StatusNotSynced)
 	s.Unlock()
+
+	if s.localChanges != nil {
+		s.localChanges.TreeChanged(s.spaceId, treeId)
+	}
 
 	s.updateDetails(treeId, domain.ObjectSyncStatusSyncing)
 }

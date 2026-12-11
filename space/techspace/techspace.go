@@ -76,6 +76,10 @@ type AccountObject interface {
 	GetAnalyticsId() (string, error)
 	SetInboxOffset(offset string) (err error)
 	GetInboxOffset() (string, error)
+	SetDeviceName(ctx context.Context, peerId, name string) error
+	SetDeviceHidden(ctx context.Context, peerId string, hidden bool) error
+	DeviceSettings(ctx context.Context) (map[string]domain.DeviceSettings, error)
+	SetDevicesObserver(observer func())
 }
 
 type TechSpace interface {
@@ -423,6 +427,15 @@ func (s *techSpace) openAccountObject(ctx context.Context, objId string) error {
 	}
 	accountObject.Lock()
 	defer accountObject.Unlock()
+	return AccountObjectReady(accountObject)
+}
+
+// AccountObjectReady tells the account's real Object from a bare derived
+// root: nil when something was written to it, errEmptyAccountObject when
+// not. Whatever is written on top of a bare root is a parallel branch (see
+// waitAccountObject), so a writer outside the account start checks this
+// first. The Object's lock must be held.
+func AccountObjectReady(accountObject AccountObject) error {
 	// changes beyond the derived root: something was written to it
 	if tree := accountObject.Tree(); tree != nil {
 		if root, heads := tree.Root(), tree.Heads(); root != nil && !(len(heads) == 1 && heads[0] == root.Id) {

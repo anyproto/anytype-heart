@@ -72,10 +72,6 @@ type accountService interface {
 	Keys() *accountdata.AccountKeys
 }
 
-type deviceService interface {
-	SaveDeviceInfo(info smartblock.ApplyInfo) error
-}
-
 type ObjectFactory struct {
 	bookmarkService          bookmark.BookmarkService
 	layoutConverter          converter.LayoutConverter
@@ -93,7 +89,6 @@ type ObjectFactory struct {
 	fileUploaderService      fileuploader.Service
 	fileReconciler           reconciler.Reconciler
 	objectDeleter            ObjectDeleter
-	deviceService            deviceService
 	spaceIdResolver          idresolver.Resolver
 	commonFile               fileservice.FileService
 	dbProvider               anystoreprovider.Provider
@@ -120,7 +115,6 @@ func (f *ObjectFactory) Init(a *app.App) (err error) {
 	f.spaceService = app.MustComponent[spaceService](a)
 	f.sourceService = app.MustComponent[source.Service](a)
 	f.objectDeleter = app.MustComponent[ObjectDeleter](a)
-	f.deviceService = app.MustComponent[deviceService](a)
 	f.accountService = app.MustComponent[accountService](a)
 	f.fileReconciler = app.MustComponent[reconciler.Reconciler](a)
 	f.bookmarkService = app.MustComponent[bookmark.BookmarkService](a)
@@ -130,7 +124,6 @@ func (f *ObjectFactory) Init(a *app.App) (err error) {
 	f.fileUploaderService = app.MustComponent[fileuploader.Service](a)
 	f.objectDeleter = app.MustComponent[ObjectDeleter](a)
 	f.fileReconciler = app.MustComponent[reconciler.Reconciler](a)
-	f.deviceService = app.MustComponent[deviceService](a)
 	f.spaceIdResolver = app.MustComponent[idresolver.Resolver](a)
 	f.commonFile = app.MustComponent[fileservice.FileService](a)
 	f.dbProvider = app.MustComponent[anystoreprovider.Provider](a)
@@ -261,7 +254,7 @@ func (f *ObjectFactory) New(space smartblock.Space, sbType coresb.SmartBlockType
 	case coresb.SmartBlockTypeParticipant:
 		return f.newParticipant(sb, spaceIndex), nil
 	case coresb.SmartBlockTypeDevicesObject:
-		return NewDevicesObject(sb, f.deviceService), nil
+		return NewDevicesObject(sb), nil
 	case coresb.SmartBlockTypeChatDerivedObject:
 		crdtDb, err := f.dbProvider.GetCrdtDb(space.Id()).Wait()
 		if err != nil {
