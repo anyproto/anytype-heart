@@ -54,6 +54,110 @@ func link(from, to int32, url string) wantMark {
 	return wantMark{Type: model.BlockContentTextMark_Link, From: from, To: to, Param: url}
 }
 
+func underline(from, to int32) wantMark {
+	return wantMark{Type: model.BlockContentTextMark_Underscored, From: from, To: to}
+}
+
+// The renderer keeps a stack of mark starts; AddMark must pop the start whether
+// the mark is kept (paragraph, no open block) or dropped (heading), otherwise
+// the enclosing mark reads the start of the mark nested inside it.
+func TestBlocksRendererAddMarkPopsMarkStart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(r *blocksRenderer)
+	}{
+		{
+			name: "paragraph",
+			open: func(r *blocksRenderer) { r.OpenNewTextBlock(model.BlockContentText_Paragraph, nil) },
+		},
+		{
+			name: "heading, where the mark is dropped",
+			open: func(r *blocksRenderer) { r.OpenNewTextBlock(model.BlockContentText_Header1, nil) },
+		},
+		{
+			name: "no open block",
+			open: func(r *blocksRenderer) {},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			r := newBlocksRenderer("", nil, false)
+			tc.open(r)
+			r.AddTextToBuffer("a ")
+			r.SetMarkStart()
+			r.AddTextToBuffer("b ")
+			r.SetMarkStart()
+			r.AddTextToBuffer("c")
+
+			// when
+			r.AddMark(model.BlockContentTextMark{
+				Range: &model.Range{From: int32(r.GetMarkStart()), To: 5},
+				Type:  model.BlockContentTextMark_Italic,
+			})
+
+			// then
+			assert.Equal(t, 2, r.GetMarkStart())
+		})
+	}
+}
+
+func TestRawUnderlineMarks(t *testing.T) {
+	t.Run("markdown", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			md   string
+			want []wantTextBlock
+		}{
+			{
+				name: "closing tag without an opening one inside bold",
+				md:   "pre **a</u>b**",
+				want: paragraph("pre ab", bold(4, 6)),
+			},
+			{
+				name: "underline crossing bold",
+				md:   "p **a <u>b** c</u>",
+				want: paragraph("p a b c", bold(2, 5), underline(4, 7)),
+			},
+			{
+				name: "opening tag without a closing one inside bold",
+				md:   "**a <u>b** c",
+				want: paragraph("a b c", bold(0, 3)),
+			},
+			{
+				name: "underline inside bold",
+				md:   "**a <u>b</u> c**",
+				want: paragraph("a b c", underline(2, 3), bold(0, 5)),
+			},
+			{
+				name: "tags in different paragraphs",
+				md:   "<u>a\n\nb</u>",
+				want: []wantTextBlock{
+					{Style: model.BlockContentText_Paragraph, Text: "a"},
+					{Style: model.BlockContentText_Paragraph, Text: "b"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// when
+				blocks, _, err := MarkdownToBlocks([]byte(tc.md), "", nil)
+
+				// then
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, textBlocksOf(blocks))
+			})
+		}
+	})
+
+	t.Run("html underline inside bold", func(t *testing.T) {
+		// when
+		blocks, _, err := HTMLToBlocks([]byte(`<p><strong>a <u>b</u> c</strong></p>`), "")
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, paragraph("a b c", underline(2, 3), bold(0, 5)), textBlocksOf(blocks))
+	})
+}
+
 func TestNestedInlineMarkRanges(t *testing.T) {
 	strike := func(from, to int32) wantMark {
 		return wantMark{Type: model.BlockContentTextMark_Strikethrough, From: from, To: to}

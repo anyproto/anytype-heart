@@ -834,16 +834,11 @@ func (r *Renderer) renderRawHTML(_ util.BufWriter,
 		switch string(tag) {
 		case "<u>":
 			if !entering {
-				r.SetMarkStart()
+				r.OpenRawUnderline()
 			}
 		case "</u>":
 			if entering {
-				tag := model.BlockContentTextMark_Underscored
-				to := int32(text.UTF16RuneCountString(r.GetText()))
-				r.AddMark(model.BlockContentTextMark{
-					Range: &model.Range{From: int32(r.GetMarkStart()), To: to},
-					Type:  tag,
-				})
+				r.CloseRawUnderline()
 			}
 		case "<br>", "<br/>", "<br />":
 			if entering {
