@@ -1,6 +1,7 @@
 package anymark
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -460,4 +461,21 @@ func TestHTMLToBlocksKeepsSpaceBetweenInlineElements(t *testing.T) {
 			assert.Equal(t, tc.want, textBlocksOf(blocks))
 		})
 	}
+}
+
+// The space rule reads only the edges of its neighbours; a long run of text
+// inside nested spans must come out unchanged around each separator.
+func TestHTMLToBlocksKeepsSpacesAroundLongNestedRun(t *testing.T) {
+	// given
+	run := strings.Repeat("lorem ", 499) + "lorem"
+	html := "<p><span><span><span>" + run + "</span> <i>mid</i></span> <span><b>tail</b></span></span></p>"
+	runLen := int32(len(run))
+	want := paragraph(run+" mid tail", italic(runLen+1, runLen+4), bold(runLen+5, runLen+9))
+
+	// when
+	blocks, _, err := HTMLToBlocks([]byte(html), "")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, want, textBlocksOf(blocks))
 }

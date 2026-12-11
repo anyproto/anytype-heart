@@ -346,21 +346,25 @@ func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2
 	}
 	// The library decides from the raw text, dropped elements included, and
 	// looks past a neighbour without text: leave those cases to it.
-	rawPrev, rawNext := html2md.CollectText(prev), html2md.CollectText(next)
-	if strings.TrimSpace(rawPrev) == "" || strings.TrimSpace(rawNext) == "" {
+	if _, ok := edgeRune(prev, true, rawText, isNotSpace); !ok {
 		return nil
 	}
-	if libraryAddsSpaceBefore(next, prev, rawPrev) || libraryAddsSpaceAfter(prev, next, rawNext) {
+	if _, ok := edgeRune(next, false, rawText, isNotSpace); !ok {
+		return nil
+	}
+	if libraryAddsSpaceBefore(next, prev) || libraryAddsSpaceAfter(prev, next) {
 		return nil
 	}
 	// What the neighbours render decides whether one of them already ends or
 	// starts with whitespace or a line break.
-	renderedPrev, renderedNext := renderedText(prev), renderedText(next)
-	if strings.TrimSpace(renderedPrev) == "" || strings.TrimSpace(renderedNext) == "" {
+	if _, ok := edgeRune(prev, true, renderedText, isNotSpace); !ok {
 		return nil
 	}
-	lastPrev, _ := utf8.DecodeLastRuneInString(renderedPrev)
-	firstNext, _ := utf8.DecodeRuneInString(renderedNext)
+	if _, ok := edgeRune(next, false, renderedText, isNotSpace); !ok {
+		return nil
+	}
+	lastPrev, _ := edgeRune(prev, true, renderedText, anyRune)
+	firstNext, _ := edgeRune(next, false, renderedText, anyRune)
 	if unicode.IsSpace(lastPrev) || unicode.IsSpace(firstNext) {
 		return nil
 	}
@@ -368,51 +372,109 @@ func keepSpaceBetweenInlineElements(_ string, selec *goquery.Selection, _ *html2
 }
 
 // libraryAddsSpaceBefore reports whether the rule for next adds a space in
-// front of it: it does when prev's text, trimmed if the library treats prev as
-// trimmed, does not end with whitespace.
-func libraryAddsSpaceBefore(next, prev *html.Node, rawPrev string) bool {
+// front of it: it does when prev's raw text, trimmed if the library treats prev
+// as trimmed, does not end with whitespace. prev has non-space text.
+func libraryAddsSpaceBefore(next, prev *html.Node) bool {
 	if !addsSpaceAround(next) {
 		return false
 	}
 	if isTrimmedByLibrary(prev) {
-		rawPrev = strings.TrimSpace(rawPrev)
+		return true
 	}
-	last, _ := utf8.DecodeLastRuneInString(rawPrev)
+	last, _ := edgeRune(prev, true, rawText, anyRune)
 	return !unicode.IsSpace(last)
 }
 
 // libraryAddsSpaceAfter reports whether the rule for prev adds a space after
 // it: it does unless next is an element the library treats as trimmed (it then
-// expects next to add the space) or next's text starts with whitespace or
+// expects next to add the space) or next's raw text starts with whitespace or
 // punctuation.
-func libraryAddsSpaceAfter(prev, next *html.Node, rawNext string) bool {
+func libraryAddsSpaceAfter(prev, next *html.Node) bool {
 	if !addsSpaceAround(prev) || isTrimmedByLibrary(next) {
 		return false
 	}
-	first, _ := utf8.DecodeRuneInString(rawNext)
+	first, _ := edgeRune(next, false, rawText, anyRune)
 	return !unicode.IsSpace(first) && !unicode.IsPunct(first)
 }
 
-// renderedText approximates the text the converter emits for n: dropped
-// elements give nothing, a <br> gives a line break, and elements whose rule
-// trims its content lose their edge whitespace.
-func renderedText(n *html.Node) string {
-	switch {
-	case n.Type == html.TextNode:
-		return n.Data
-	case n.Type != html.ElementNode || droppedElements[n.Data]:
-		return ""
-	case n.Data == "br":
-		return "\n"
+// textView says which text of a subtree edgeRune reads.
+type textView int
+
+const (
+	// rawText is what the library's CollectText returns: every text node,
+	// those of dropped elements included.
+	rawText textView = iota
+	// renderedText approximates what the converter emits: dropped elements
+	// give nothing, a <br> gives a line break, and elements whose rule trims
+	// its content lose their edge whitespace.
+	renderedText
+)
+
+func anyRune(rune) bool      { return true }
+func isNotSpace(r rune) bool { return !unicode.IsSpace(r) }
+
+// edgeRune returns the first rune, or the last one with fromEnd, of the view
+// of n's text that satisfies match. It walks in from that edge and stops at
+// the first match, so it does not build the subtree's text.
+func edgeRune(n *html.Node, fromEnd bool, view textView, match func(rune) bool) (rune, bool) {
+	switch n.Type {
+	case html.TextNode:
+		return edgeRuneInString(n.Data, fromEnd, match)
+	case html.ElementNode:
+	default:
+		if view == renderedText {
+			return 0, false
+		}
 	}
-	var b strings.Builder
-	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		b.WriteString(renderedText(c))
+	if view == renderedText {
+		switch {
+		case droppedElements[n.Data]:
+			return 0, false
+		case n.Data == "br":
+			if match('\n') {
+				return '\n', true
+			}
+			return 0, false
+		case edgeTrimmingElements[n.Data]:
+			// Trimming removes only the whitespace at the edges, so the edge of
+			// what is left is the first rune that is not a space.
+			match = isNotSpace
+		}
 	}
-	if edgeTrimmingElements[n.Data] {
-		return strings.TrimSpace(b.String())
+	child := n.FirstChild
+	if fromEnd {
+		child = n.LastChild
 	}
-	return b.String()
+	for child != nil {
+		if r, ok := edgeRune(child, fromEnd, view, match); ok {
+			return r, true
+		}
+		if fromEnd {
+			child = child.PrevSibling
+		} else {
+			child = child.NextSibling
+		}
+	}
+	return 0, false
+}
+
+func edgeRuneInString(s string, fromEnd bool, match func(rune) bool) (rune, bool) {
+	if !fromEnd {
+		for _, r := range s {
+			if match(r) {
+				return r, true
+			}
+		}
+		return 0, false
+	}
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if match(r) {
+			return r, true
+		}
+		s = s[:len(s)-size]
+	}
+	return 0, false
 }
 
 func isInlineTextElement(n *html.Node) bool {
