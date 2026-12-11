@@ -283,14 +283,20 @@ func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContai
 // surrounding whitespace. Mark ranges count UTF-16 units, so the text is sliced
 // in the same units: counting runes made a link whose label holds an emoji and
 // that is followed by text look like a whole-line link, because the emoji is two
-// units but one rune.
-func (m *mdConverter) isWholeLineLink(text string, marks *model.BlockContentTextMark) bool {
-	units := textutil.StrToUTF16(text)
-	var from, to = int(marks.Range.From), int(marks.Range.To)
-	if from != 0 && (from >= len(units) || strings.TrimSpace(textutil.UTF16ToStr(units[:from])) != "") {
+// units but one rune. The range is clamped to the text, and an empty or reversed
+// range is not a link at all.
+func (m *mdConverter) isWholeLineLink(text string, mark *model.BlockContentTextMark) bool {
+	if mark.GetRange() == nil {
 		return false
 	}
-	return to >= len(units) || strings.TrimSpace(textutil.UTF16ToStr(units[to:])) == ""
+	units := textutil.StrToUTF16(text)
+	from := min(max(int(mark.Range.From), 0), len(units))
+	to := min(max(int(mark.Range.To), 0), len(units))
+	if from >= to {
+		return false
+	}
+	return strings.TrimSpace(textutil.UTF16ToStr(units[:from])) == "" &&
+		strings.TrimSpace(textutil.UTF16ToStr(units[to:])) == ""
 }
 
 func (m *mdConverter) convertToAnytypeLinkBlock(block *model.Block, wholeLineLink bool) {

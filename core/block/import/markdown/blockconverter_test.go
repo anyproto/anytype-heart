@@ -459,3 +459,37 @@ func TestFindCommonPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestMdConverter_isWholeLineLink(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		text     string
+		from, to int32
+		want     bool
+	}{
+		{name: "link is the whole text", text: "link", from: 0, to: 4, want: true},
+		{name: "only whitespace around the link", text: " link ", from: 1, to: 5, want: true},
+		{name: "text after the link", text: "linky", from: 0, to: 4, want: false},
+		{name: "text before the link", text: "a link", from: 2, to: 6, want: false},
+		{name: "emoji counts two units", text: "\U0001F600 x", from: 0, to: 4, want: true},
+		{name: "emoji counts two units, text after", text: "\U0001F600 xy", from: 0, to: 4, want: false},
+		{name: "negative start is clamped", text: "done", from: -1, to: 4, want: true},
+		{name: "negative end", text: "done", from: 0, to: -1, want: false},
+		{name: "reversed range", text: "done", from: 3, to: 1, want: false},
+		{name: "empty range", text: "done", from: 2, to: 2, want: false},
+		{name: "end past the text is clamped", text: "done", from: 0, to: 10, want: true},
+		{name: "start past the text", text: "done", from: 5, to: 10, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			m := newMDConverter(&MockTempDir{})
+			mark := &model.BlockContentTextMark{Range: &model.Range{From: tc.from, To: tc.to}, Type: model.BlockContentTextMark_Link}
+
+			// when
+			got := m.isWholeLineLink(tc.text, mark)
+
+			// then
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
