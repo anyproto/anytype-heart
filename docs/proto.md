@@ -749,6 +749,10 @@
     - [Rpc.Device.NetworkState.Set.Request](#anytype-Rpc-Device-NetworkState-Set-Request)
     - [Rpc.Device.NetworkState.Set.Response](#anytype-Rpc-Device-NetworkState-Set-Response)
     - [Rpc.Device.NetworkState.Set.Response.Error](#anytype-Rpc-Device-NetworkState-Set-Response-Error)
+    - [Rpc.Device.SetHidden](#anytype-Rpc-Device-SetHidden)
+    - [Rpc.Device.SetHidden.Request](#anytype-Rpc-Device-SetHidden-Request)
+    - [Rpc.Device.SetHidden.Response](#anytype-Rpc-Device-SetHidden-Response)
+    - [Rpc.Device.SetHidden.Response.Error](#anytype-Rpc-Device-SetHidden-Response-Error)
     - [Rpc.Device.SetName](#anytype-Rpc-Device-SetName)
     - [Rpc.Device.SetName.Request](#anytype-Rpc-Device-SetName-Request)
     - [Rpc.Device.SetName.Response](#anytype-Rpc-Device-SetName-Response)
@@ -1753,6 +1757,7 @@
     - [Rpc.Debug.TreeHeads.Response.Error.Code](#anytype-Rpc-Debug-TreeHeads-Response-Error-Code)
     - [Rpc.Device.List.Response.Error.Code](#anytype-Rpc-Device-List-Response-Error-Code)
     - [Rpc.Device.NetworkState.Set.Response.Error.Code](#anytype-Rpc-Device-NetworkState-Set-Response-Error-Code)
+    - [Rpc.Device.SetHidden.Response.Error.Code](#anytype-Rpc-Device-SetHidden-Response-Error-Code)
     - [Rpc.Device.SetName.Response.Error.Code](#anytype-Rpc-Device-SetName-Response-Error-Code)
     - [Rpc.File.AutoDownloadSetLimit.Response.Error.Code](#anytype-Rpc-File-AutoDownloadSetLimit-Response-Error-Code)
     - [Rpc.File.CacheCancelDownload.Response.Error.Code](#anytype-Rpc-File-CacheCancelDownload-Response-Error-Code)
@@ -2136,6 +2141,8 @@
     - [Event.Chat.UpdateState](#anytype-Event-Chat-UpdateState)
     - [Event.Debug](#anytype-Event-Debug)
     - [Event.Debug.ProfileCreated](#anytype-Event-Debug-ProfileCreated)
+    - [Event.Device](#anytype-Event-Device)
+    - [Event.Device.ListChanged](#anytype-Event-Device-ListChanged)
     - [Event.File](#anytype-Event-File)
     - [Event.File.LimitReached](#anytype-Event-File-LimitReached)
     - [Event.File.LimitUpdated](#anytype-Event-File-LimitUpdated)
@@ -2317,6 +2324,7 @@
     - [ChatState.UnreadState](#anytype-model-ChatState-UnreadState)
     - [Detail](#anytype-model-Detail)
     - [DeviceInfo](#anytype-model-DeviceInfo)
+    - [DeviceStatus](#anytype-model-DeviceStatus)
     - [Export](#anytype-model-Export)
     - [FileEncryptionKey](#anytype-model-FileEncryptionKey)
     - [FileInfo](#anytype-model-FileInfo)
@@ -2422,6 +2430,8 @@
     - [ChatMessage.Attachment.AttachmentType](#anytype-model-ChatMessage-Attachment-AttachmentType)
     - [ChatMessage.MessageBlockLink.LinkType](#anytype-model-ChatMessage-MessageBlockLink-LinkType)
     - [DeviceNetworkType](#anytype-model-DeviceNetworkType)
+    - [DeviceStatus.Kind](#anytype-model-DeviceStatus-Kind)
+    - [DeviceStatus.SyncMode](#anytype-model-DeviceStatus-SyncMode)
     - [Export.Format](#anytype-model-Export-Format)
     - [FileIndexingStatus](#anytype-model-FileIndexingStatus)
     - [ImageKind](#anytype-model-ImageKind)
@@ -2804,6 +2814,7 @@
 | BroadcastPayloadEvent | [Rpc.Broadcast.PayloadEvent.Request](#anytype-Rpc-Broadcast-PayloadEvent-Request) | [Rpc.Broadcast.PayloadEvent.Response](#anytype-Rpc-Broadcast-PayloadEvent-Response) |  |
 | DeviceSetName | [Rpc.Device.SetName.Request](#anytype-Rpc-Device-SetName-Request) | [Rpc.Device.SetName.Response](#anytype-Rpc-Device-SetName-Response) |  |
 | DeviceList | [Rpc.Device.List.Request](#anytype-Rpc-Device-List-Request) | [Rpc.Device.List.Response](#anytype-Rpc-Device-List-Response) |  |
+| DeviceSetHidden | [Rpc.Device.SetHidden.Request](#anytype-Rpc-Device-SetHidden-Request) | [Rpc.Device.SetHidden.Response](#anytype-Rpc-Device-SetHidden-Response) |  |
 | DeviceNetworkStateSet | [Rpc.Device.NetworkState.Set.Request](#anytype-Rpc-Device-NetworkState-Set-Request) | [Rpc.Device.NetworkState.Set.Response](#anytype-Rpc-Device-NetworkState-Set-Response) |  |
 | ChatAddMessage | [Rpc.Chat.AddMessage.Request](#anytype-Rpc-Chat-AddMessage-Request) | [Rpc.Chat.AddMessage.Response](#anytype-Rpc-Chat-AddMessage-Response) | Chats |
 | ChatEditMessageContent | [Rpc.Chat.EditMessageContent.Request](#anytype-Rpc-Chat-EditMessageContent-Request) | [Rpc.Chat.EditMessageContent.Response](#anytype-Rpc-Chat-EditMessageContent-Response) |  |
@@ -13650,7 +13661,9 @@ Get marks list in the selected range in text block.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | error | [Rpc.Device.List.Response.Error](#anytype-Rpc-Device-List-Response-Error) |  |  |
-| devices | [model.DeviceInfo](#anytype-model-DeviceInfo) | repeated |  |
+| devices | [model.DeviceInfo](#anytype-model-DeviceInfo) | repeated | **Deprecated.** deprecated: the old devices list is retired and this is always empty; use statuses |
+| statuses | [model.DeviceStatus](#anytype-model-DeviceStatus) | repeated |  |
+| syncMode | [model.DeviceStatus.SyncMode](#anytype-model-DeviceStatus-SyncMode) |  |  |
 
 
 
@@ -13733,6 +13746,63 @@ Get marks list in the selected range in text block.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | code | [Rpc.Device.NetworkState.Set.Response.Error.Code](#anytype-Rpc-Device-NetworkState-Set-Response-Error-Code) |  |  |
+| description | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="anytype-Rpc-Device-SetHidden"></a>
+
+### Rpc.Device.SetHidden
+
+
+
+
+
+
+
+<a name="anytype-Rpc-Device-SetHidden-Request"></a>
+
+### Rpc.Device.SetHidden.Request
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| deviceId | [string](#string) |  |  |
+| hidden | [bool](#bool) |  |  |
+
+
+
+
+
+
+<a name="anytype-Rpc-Device-SetHidden-Response"></a>
+
+### Rpc.Device.SetHidden.Response
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| error | [Rpc.Device.SetHidden.Response.Error](#anytype-Rpc-Device-SetHidden-Response-Error) |  |  |
+
+
+
+
+
+
+<a name="anytype-Rpc-Device-SetHidden-Response-Error"></a>
+
+### Rpc.Device.SetHidden.Response.Error
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| code | [Rpc.Device.SetHidden.Response.Error.Code](#anytype-Rpc-Device-SetHidden-Response-Error-Code) |  |  |
 | description | [string](#string) |  |  |
 
 
@@ -15149,6 +15219,8 @@ returns blockShow event for given version
 | doNotSendLogs | [bool](#bool) |  |  |
 | doNotSaveLogs | [bool](#bool) |  |  |
 | doNotSendTelemetry | [bool](#bool) |  |  |
+| deviceModel | [string](#string) |  | optional: the device model as the user knows it, e.g. &#34;iPhone 17 Pro&#34;. Mobile clients set it; desktop clients can leave it empty, the middleware detects it |
+| deviceKind | [model.DeviceStatus.Kind](#anytype-model-DeviceStatus-Kind) |  | optional: the kind of the device; Unknown lets the middleware decide |
 
 
 
@@ -28236,6 +28308,19 @@ Per-device preference for discovery and sync with this account&#39;s other devic
 
 
 
+<a name="anytype-Rpc-Device-SetHidden-Response-Error-Code"></a>
+
+### Rpc.Device.SetHidden.Response.Error.Code
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| NULL | 0 |  |
+| UNKNOWN_ERROR | 1 |  |
+| BAD_INPUT | 2 |  |
+
+
+
 <a name="anytype-Rpc-Device-SetName-Response-Error-Code"></a>
 
 ### Rpc.Device.SetName.Response.Error.Code
@@ -34109,6 +34194,28 @@ response already carries the path.
 
 
 
+<a name="anytype-Event-Device"></a>
+
+### Event.Device
+
+
+
+
+
+
+
+<a name="anytype-Event-Device-ListChanged"></a>
+
+### Event.Device.ListChanged
+ListChanged tells the client to call Rpc.Device.List again. It carries
+no device data on purpose: events reach every session, and the list is
+only for sessions that may call Rpc.Device.List.
+
+
+
+
+
+
 <a name="anytype-Event-File"></a>
 
 ### Event.File
@@ -34442,6 +34549,7 @@ received to update per-message mention read status (if needed |
 | membershipV2ProductsUpdate | [Event.MembershipV2.ProductsUpdate](#anytype-Event-MembershipV2-ProductsUpdate) |  |  |
 | importStatistic | [Event.Import.Statistic](#anytype-Event-Import-Statistic) |  |  |
 | pubsubMessage | [Event.Pubsub.Message](#anytype-Event-Pubsub-Message) |  |  |
+| deviceListChanged | [Event.Device.ListChanged](#anytype-Event-Device-ListChanged) |  |  |
 
 
 
@@ -37039,6 +37147,38 @@ Used to decode block meta only, without the content itself
 
 
 
+<a name="anytype-model-DeviceStatus"></a>
+
+### DeviceStatus
+DeviceStatus is one row of the device list: a device of this account that
+has written its report. Times are unix seconds; 0 means &#34;not known&#34;.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| id | [string](#string) |  | peer id of the device |
+| nickname | [string](#string) |  | set by the user on any device; empty when none |
+| model | [string](#string) |  | e.g. &#34;MacBook Air (M2, 2022)&#34;; best effort, may be empty |
+| chip | [string](#string) |  | e.g. &#34;Apple M2&#34;; desktop only |
+| kind | [DeviceStatus.Kind](#anytype-model-DeviceStatus-Kind) |  |  |
+| hostname | [string](#string) |  | fallback name when model is empty |
+| platform | [string](#string) |  |  |
+| osVersion | [string](#string) |  |  |
+| appVersion | [string](#string) |  |  |
+| isCurrent | [bool](#bool) |  | the device this response comes from |
+| online | [bool](#bool) |  | a live LAN or iroh connection to the device right now |
+| active | [bool](#bool) |  | evidence of the device within the last 90 days |
+| hidden | [bool](#bool) |  | hidden from the list by the user; never true for the current device |
+| lastCloudSyncAt | [int64](#int64) |  | the device&#39;s own last equal comparison with a node, as it reported it |
+| lastSyncedAt | [int64](#int64) |  | last equal direct comparison between the current device and this one |
+| syncing | [bool](#bool) |  | online, and the latest direct comparison still found differences |
+| pendingSince | [int64](#int64) |  | the device may lack changes made on the current device since this time; only in P2P mode |
+
+
+
+
+
+
 <a name="anytype-model-Export"></a>
 
 ### Export
@@ -38847,6 +38987,35 @@ authorization layers.
 | WIFI | 0 |  |
 | CELLULAR | 1 |  |
 | NOT_CONNECTED | 2 |  |
+
+
+
+<a name="anytype-model-DeviceStatus-Kind"></a>
+
+### DeviceStatus.Kind
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| Unknown | 0 |  |
+| Phone | 1 |  |
+| Tablet | 2 |  |
+| Laptop | 3 |  |
+| Desktop | 4 |  |
+| Server | 5 |  |
+
+
+
+<a name="anytype-model-DeviceStatus-SyncMode"></a>
+
+### DeviceStatus.SyncMode
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| ModeUnknown | 0 | an older middleware that does not report the mode |
+| Hosted | 1 | the account syncs through nodes |
+| P2P | 2 | devices sync only with each other |
 
 
 

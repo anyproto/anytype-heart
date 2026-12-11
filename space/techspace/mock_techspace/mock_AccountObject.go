@@ -3,17 +3,28 @@
 package mock_techspace
 
 import (
-	objecttree "github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
-	smartblock "github.com/anyproto/anytype-heart/core/block/editor/smartblock"
-	state "github.com/anyproto/anytype-heart/core/block/editor/state"
-	restriction "github.com/anyproto/anytype-heart/core/block/restriction"
-	simple "github.com/anyproto/anytype-heart/core/block/simple"
+	context "context"
+
 	domain "github.com/anyproto/anytype-heart/core/domain"
-	session "github.com/anyproto/anytype-heart/core/session"
-	pb "github.com/anyproto/anytype-heart/pb"
 	coresmartblock "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
-	model "github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+
 	mock "github.com/stretchr/testify/mock"
+
+	model "github.com/anyproto/anytype-heart/pkg/lib/pb/model"
+
+	objecttree "github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+
+	pb "github.com/anyproto/anytype-heart/pb"
+
+	restriction "github.com/anyproto/anytype-heart/core/block/restriction"
+
+	session "github.com/anyproto/anytype-heart/core/session"
+
+	simple "github.com/anyproto/anytype-heart/core/block/simple"
+
+	smartblock "github.com/anyproto/anytype-heart/core/block/editor/smartblock"
+
+	state "github.com/anyproto/anytype-heart/core/block/editor/state"
 
 	time "time"
 
@@ -650,6 +661,64 @@ func (_c *MockAccountObject_Details_Call) Return(_a0 *domain.GenericMap[domain.R
 }
 
 func (_c *MockAccountObject_Details_Call) RunAndReturn(run func() *domain.GenericMap[domain.RelationKey]) *MockAccountObject_Details_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeviceSettings provides a mock function with given fields: ctx
+func (_m *MockAccountObject) DeviceSettings(ctx context.Context) (map[string]domain.DeviceSettings, error) {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeviceSettings")
+	}
+
+	var r0 map[string]domain.DeviceSettings
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context) (map[string]domain.DeviceSettings, error)); ok {
+		return rf(ctx)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context) map[string]domain.DeviceSettings); ok {
+		r0 = rf(ctx)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(map[string]domain.DeviceSettings)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = rf(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockAccountObject_DeviceSettings_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeviceSettings'
+type MockAccountObject_DeviceSettings_Call struct {
+	*mock.Call
+}
+
+// DeviceSettings is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *MockAccountObject_Expecter) DeviceSettings(ctx interface{}) *MockAccountObject_DeviceSettings_Call {
+	return &MockAccountObject_DeviceSettings_Call{Call: _e.mock.On("DeviceSettings", ctx)}
+}
+
+func (_c *MockAccountObject_DeviceSettings_Call) Run(run func(ctx context.Context)) *MockAccountObject_DeviceSettings_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context))
+	})
+	return _c
+}
+
+func (_c *MockAccountObject_DeviceSettings_Call) Return(_a0 map[string]domain.DeviceSettings, _a1 error) *MockAccountObject_DeviceSettings_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAccountObject_DeviceSettings_Call) RunAndReturn(run func(context.Context) (map[string]domain.DeviceSettings, error)) *MockAccountObject_DeviceSettings_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2111,6 +2180,135 @@ func (_c *MockAccountObject_SetAnalyticsId_Call) Return(err error) *MockAccountO
 
 func (_c *MockAccountObject_SetAnalyticsId_Call) RunAndReturn(run func(string) error) *MockAccountObject_SetAnalyticsId_Call {
 	_c.Call.Return(run)
+	return _c
+}
+
+// SetDeviceHidden provides a mock function with given fields: ctx, peerId, hidden
+func (_m *MockAccountObject) SetDeviceHidden(ctx context.Context, peerId string, hidden bool) error {
+	ret := _m.Called(ctx, peerId, hidden)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SetDeviceHidden")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, bool) error); ok {
+		r0 = rf(ctx, peerId, hidden)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockAccountObject_SetDeviceHidden_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetDeviceHidden'
+type MockAccountObject_SetDeviceHidden_Call struct {
+	*mock.Call
+}
+
+// SetDeviceHidden is a helper method to define mock.On call
+//   - ctx context.Context
+//   - peerId string
+//   - hidden bool
+func (_e *MockAccountObject_Expecter) SetDeviceHidden(ctx interface{}, peerId interface{}, hidden interface{}) *MockAccountObject_SetDeviceHidden_Call {
+	return &MockAccountObject_SetDeviceHidden_Call{Call: _e.mock.On("SetDeviceHidden", ctx, peerId, hidden)}
+}
+
+func (_c *MockAccountObject_SetDeviceHidden_Call) Run(run func(ctx context.Context, peerId string, hidden bool)) *MockAccountObject_SetDeviceHidden_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(bool))
+	})
+	return _c
+}
+
+func (_c *MockAccountObject_SetDeviceHidden_Call) Return(_a0 error) *MockAccountObject_SetDeviceHidden_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockAccountObject_SetDeviceHidden_Call) RunAndReturn(run func(context.Context, string, bool) error) *MockAccountObject_SetDeviceHidden_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// SetDeviceName provides a mock function with given fields: ctx, peerId, name
+func (_m *MockAccountObject) SetDeviceName(ctx context.Context, peerId string, name string) error {
+	ret := _m.Called(ctx, peerId, name)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SetDeviceName")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) error); ok {
+		r0 = rf(ctx, peerId, name)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockAccountObject_SetDeviceName_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetDeviceName'
+type MockAccountObject_SetDeviceName_Call struct {
+	*mock.Call
+}
+
+// SetDeviceName is a helper method to define mock.On call
+//   - ctx context.Context
+//   - peerId string
+//   - name string
+func (_e *MockAccountObject_Expecter) SetDeviceName(ctx interface{}, peerId interface{}, name interface{}) *MockAccountObject_SetDeviceName_Call {
+	return &MockAccountObject_SetDeviceName_Call{Call: _e.mock.On("SetDeviceName", ctx, peerId, name)}
+}
+
+func (_c *MockAccountObject_SetDeviceName_Call) Run(run func(ctx context.Context, peerId string, name string)) *MockAccountObject_SetDeviceName_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string))
+	})
+	return _c
+}
+
+func (_c *MockAccountObject_SetDeviceName_Call) Return(_a0 error) *MockAccountObject_SetDeviceName_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockAccountObject_SetDeviceName_Call) RunAndReturn(run func(context.Context, string, string) error) *MockAccountObject_SetDeviceName_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// SetDevicesObserver provides a mock function with given fields: observer
+func (_m *MockAccountObject) SetDevicesObserver(observer func()) {
+	_m.Called(observer)
+}
+
+// MockAccountObject_SetDevicesObserver_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetDevicesObserver'
+type MockAccountObject_SetDevicesObserver_Call struct {
+	*mock.Call
+}
+
+// SetDevicesObserver is a helper method to define mock.On call
+//   - observer func()
+func (_e *MockAccountObject_Expecter) SetDevicesObserver(observer interface{}) *MockAccountObject_SetDevicesObserver_Call {
+	return &MockAccountObject_SetDevicesObserver_Call{Call: _e.mock.On("SetDevicesObserver", observer)}
+}
+
+func (_c *MockAccountObject_SetDevicesObserver_Call) Run(run func(observer func())) *MockAccountObject_SetDevicesObserver_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(func()))
+	})
+	return _c
+}
+
+func (_c *MockAccountObject_SetDevicesObserver_Call) Return() *MockAccountObject_SetDevicesObserver_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockAccountObject_SetDevicesObserver_Call) RunAndReturn(run func(func())) *MockAccountObject_SetDevicesObserver_Call {
+	_c.Run(run)
 	return _c
 }
 

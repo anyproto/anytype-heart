@@ -46,6 +46,12 @@ type Value struct {
 	Key            string
 	Data           []byte
 	TimestampMicro int64
+	// PeerId is the peer id of the device that wrote the row, and Identity the
+	// account that signed it. any-sync verifies both signatures on receipt but
+	// does not check write permission for a plain row, so a reader that cares
+	// who wrote it compares Identity itself.
+	PeerId   string
+	Identity string
 }
 
 type subscription struct {
@@ -116,7 +122,8 @@ func (s *service) initSpaceSalt() ([]byte, error) {
 
 	readKeys := s.spaceCore.Acl().AclState().Keys()
 	key, ok := readKeys[readKeyId]
-	if !ok {
+	if !ok || key.ReadKey == nil {
+		// the ACL can list a key this device cannot read yet
 		return nil, fmt.Errorf("read key not found")
 	}
 
@@ -158,6 +165,13 @@ func (s *service) observeChanges(decryptor keyvaluestorage.Decryptor, kvs []inne
 		}
 		s.lock.RUnlock()
 
+		// checked only for a key somebody listens to: the derived key of
+		// every other row would be computed and cached for nothing
+		if len(s.subscriptionBuf) > 0 && !s.storedUnderOwnKey(kv, value) {
+			log.Warn("key-value stored under another key", zap.String("keyPeerId", kv.KeyPeerId))
+			continue
+		}
+
 		for _, sub := range s.subscriptionBuf {
 			sub.observerFunc(value.Key, value)
 		}
@@ -178,7 +192,21 @@ func decodeKeyValue(decryptor keyvaluestorage.Decryptor, kv innerstorage.KeyValu
 		Key:            clientKey,
 		Data:           value,
 		TimestampMicro: kv.TimestampMicro,
+		PeerId:         kv.PeerId,
+		Identity:       kv.Identity,
 	}, nil
+}
+
+// storedUnderOwnKey reports whether the row sits under the derived key of the
+// client key it carries inside its value. A writer is free to put any client
+// key inside a value, so without the check a row could be read as another
+// key's.
+func (s *service) storedUnderOwnKey(kv innerstorage.KeyValue, value Value) bool {
+	derived, err := s.getDerivedKey(value.Key)
+	if err != nil {
+		return false
+	}
+	return kv.Key == string(derived)
 }
 
 func (s *service) Get(ctx context.Context, key string) ([]Value, error) {
@@ -192,7 +220,18 @@ func (s *service) Get(ctx context.Context, key string) ([]Value, error) {
 		for _, kv := range kvs {
 			value, err := decodeKeyValue(decryptor, kv)
 			if err != nil {
-				return fmt.Errorf("decode key-value pair: %w", err)
+				// one unreadable row must not hide the others: every
+				// writer has a row of its own under the same key
+				log.Warn("skip key-value", zap.String("keyPeerId", kv.KeyPeerId), zap.Error(err))
+				continue
+			}
+			// GetAll scans by prefix, so a row under a longer storage key
+			// comes back too; and a writer can put any client key inside a
+			// value. A row counts only under exactly this key's derived
+			// key, carrying this key: what the observer requires as well.
+			if kv.Key != string(derived) || value.Key != key {
+				log.Warn("skip key-value stored under another key", zap.String("keyPeerId", kv.KeyPeerId))
+				continue
 			}
 			result = append(result, value)
 		}

@@ -1712,6 +1712,43 @@ message DeviceInfo {
     bool isConnected = 5;
 }
 
+// DeviceStatus is one row of the device list: a device of this account that
+// has written its report. Times are unix seconds; 0 means "not known".
+message DeviceStatus {
+    string id = 1; // peer id of the device
+    string nickname = 2; // set by the user on any device; empty when none
+    string model = 3; // e.g. "MacBook Air (M2, 2022)"; best effort, may be empty
+    string chip = 4; // e.g. "Apple M2"; desktop only
+    Kind kind = 5;
+    string hostname = 6; // fallback name when model is empty
+    string platform = 7;
+    string osVersion = 8;
+    string appVersion = 9;
+    bool isCurrent = 10; // the device this response comes from
+    bool online = 11; // a live LAN or iroh connection to the device right now
+    bool active = 12; // evidence of the device within the last 90 days
+    bool hidden = 13; // hidden from the list by the user; never true for the current device
+    int64 lastCloudSyncAt = 14; // the device's own last equal comparison with a node, as it reported it
+    int64 lastSyncedAt = 15; // last equal direct comparison between the current device and this one
+    bool syncing = 16; // online, and the latest direct comparison still found differences
+    int64 pendingSince = 17; // the device may lack changes made on the current device since this time; only in P2P mode
+
+    enum Kind {
+        Unknown = 0;
+        Phone = 1;
+        Tablet = 2;
+        Laptop = 3;
+        Desktop = 4;
+        Server = 5;
+    }
+
+    enum SyncMode {
+        ModeUnknown = 0; // an older middleware that does not report the mode
+        Hosted = 1; // the account syncs through nodes
+        P2P = 2; // devices sync only with each other
+    }
+}
+
 message ChatState {
     message UnreadState {
         string oldestOrderId = 1; // oldest(in the lex sorting) unread message order id. Client should ALWAYS scroll through unread messages from the oldest to the newest

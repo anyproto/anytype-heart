@@ -282,3 +282,105 @@ func TestAnalyticsId(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "analyticsId", res)
 }
+
+func TestDeviceSettings(t *testing.T) {
+	t.Run("no device document on a new account", func(t *testing.T) {
+		// given
+		fx := newFixture(t, true, nil)
+
+		// when
+		got, err := fx.DeviceSettings(ctx)
+
+		// then
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+	t.Run("name and hidden flag are stored per device", func(t *testing.T) {
+		// given
+		fx := newFixture(t, true, nil)
+		want := map[string]domain.DeviceSettings{
+			"peer1": {Name: "Travel phone", Hidden: true},
+			"peer2": {Name: "Work laptop"},
+		}
+
+		// when
+		require.NoError(t, fx.SetDeviceName(ctx, "peer1", "Travel phone"))
+		require.NoError(t, fx.SetDeviceHidden(ctx, "peer1", true))
+		require.NoError(t, fx.SetDeviceName(ctx, "peer2", "Work laptop"))
+		got, err := fx.DeviceSettings(ctx)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+	t.Run("name with quotes and backslashes", func(t *testing.T) {
+		// given
+		fx := newFixture(t, true, nil)
+		name := `Sam's "work" phone \ C:\dev` + "\n\tend"
+		want := map[string]domain.DeviceSettings{"peer1": {Name: name}}
+
+		// when
+		require.NoError(t, fx.SetDeviceName(ctx, "peer1", name))
+		got, err := fx.DeviceSettings(ctx)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+	t.Run("empty name clears the nickname and hidden can be cleared", func(t *testing.T) {
+		// given
+		fx := newFixture(t, true, nil)
+		require.NoError(t, fx.SetDeviceName(ctx, "peer1", "Travel phone"))
+		require.NoError(t, fx.SetDeviceHidden(ctx, "peer1", true))
+		want := map[string]domain.DeviceSettings{"peer1": {}}
+
+		// when
+		require.NoError(t, fx.SetDeviceName(ctx, "peer1", ""))
+		require.NoError(t, fx.SetDeviceHidden(ctx, "peer1", false))
+		got, err := fx.DeviceSettings(ctx)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+	t.Run("device documents leave the account document alone", func(t *testing.T) {
+		// given
+		fx := newFixture(t, true, nil)
+		require.NoError(t, fx.SetAnalyticsId("analyticsId"))
+
+		// when
+		require.NoError(t, fx.SetDeviceName(ctx, "peer1", "Travel phone"))
+		got, err := fx.GetAnalyticsId()
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, "analyticsId", got)
+	})
+	t.Run("empty device id is refused", func(t *testing.T) {
+		// given
+		fx := newFixture(t, true, nil)
+
+		// when
+		err := fx.SetDeviceName(ctx, "", "name")
+
+		// then
+		require.ErrorIs(t, err, ErrEmptyDeviceId)
+	})
+	t.Run("observer hears of a change and is gone after the close hook", func(t *testing.T) {
+		// given
+		fx := newFixture(t, true, nil)
+		var calls int
+		fx.SetDevicesObserver(func() { calls++ })
+
+		// when
+		require.NoError(t, fx.SetDeviceName(ctx, "peer1", "Travel phone"))
+		afterSet := calls
+		// the close hook, which the Object runs under its lock
+		require.NoError(t, fx.onClose(smartblock.ApplyInfo{}))
+		fx.onUpdate()
+
+		// then
+		assert.Equal(t, 1, afterSet)
+		assert.Equal(t, 1, calls)
+	})
+}

@@ -191,7 +191,14 @@ func (it *Iterator[T]) All() iter.Seq2[string, T] {
 				return
 			}
 
-			yield(doc.Value().GetString("id"), val)
+			if !yield(doc.Value().GetString("id"), val) {
+				return
+			}
+		}
+		// Next also returns false when the scan broke off: without this a
+		// partial scan would pass as a complete one
+		if err := iter.Err(); err != nil {
+			it.err = fmt.Errorf("iterate: %w", err)
 		}
 	}
 }

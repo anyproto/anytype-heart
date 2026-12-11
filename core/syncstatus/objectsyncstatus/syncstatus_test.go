@@ -168,7 +168,9 @@ type fixture struct {
 	nodeStatus         nodestatus.NodeStatus
 }
 
-func newFixture(t *testing.T, spaceId string) *fixture {
+// newFixture builds the status service in an app. extra are registered in
+// that app before Init, which is how an optional observer reaches the service.
+func newFixture(t *testing.T, spaceId string, extra ...app.Component) *fixture {
 	ctrl := gomock.NewController(t)
 	service := mock_nodeconf.NewMockService(ctrl)
 	storage := mock_spacestorage.NewMockSpaceStorage(ctrl)
@@ -188,6 +190,9 @@ func newFixture(t *testing.T, spaceId string) *fixture {
 		Register(nodeStatus).
 		Register(config).
 		Register(spaceState)
+	for _, component := range extra {
+		a.Register(component)
+	}
 
 	err := nodeStatus.Init(a)
 	assert.Nil(t, err)
@@ -203,4 +208,49 @@ func newFixture(t *testing.T, spaceId string) *fixture {
 		syncDetailsUpdater: detailsUpdater,
 		nodeStatus:         nodeStatus,
 	}
+}
+
+type treeChange struct {
+	spaceId, treeId string
+}
+
+type fakeLocalChanges struct {
+	calls []treeChange
+}
+
+func (f *fakeLocalChanges) Init(*app.App) error { return nil }
+func (f *fakeLocalChanges) Name() string        { return "fakeLocalChanges" }
+
+func (f *fakeLocalChanges) TreeChanged(spaceId, treeId string) {
+	f.calls = append(f.calls, treeChange{spaceId: spaceId, treeId: treeId})
+}
+
+func TestSyncStatusService_LocalChangeObserver(t *testing.T) {
+	t.Run("a local change is forwarded with its space", func(t *testing.T) {
+		// given
+		fake := &fakeLocalChanges{}
+		// through the app, as the device service is found in production
+		fx := newFixture(t, "spaceId", fake)
+		fx.syncDetailsUpdater.EXPECT().UpdateDetails("id", domain.ObjectSyncStatusSyncing, "spaceId")
+		want := []treeChange{{spaceId: "spaceId", treeId: "id"}}
+
+		// when
+		fx.HeadsChange("id", []string{"head1"})
+
+		// then
+		assert.Equal(t, want, fake.calls)
+	})
+	t.Run("a change applied from a peer is not a local change", func(t *testing.T) {
+		// given
+		fake := &fakeLocalChanges{}
+		// through the app, as the device service is found in production
+		fx := newFixture(t, "spaceId", fake)
+		fx.nodeConfService.EXPECT().NodeIds("spaceId").Return([]string{"peerId1"})
+
+		// when
+		fx.HeadsApply("peerId", "id", []string{"head1"}, true)
+
+		// then
+		assert.Empty(t, fake.calls)
+	})
 }

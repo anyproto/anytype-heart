@@ -146,7 +146,15 @@ message Event {
 
       Import.Statistic importStatistic = 147;
       Pubsub.Message pubsubMessage = 148;
+      Device.ListChanged deviceListChanged = 149;
     }
+  }
+
+  message Device {
+    // ListChanged tells the client to call Rpc.Device.List again. It carries
+    // no device data on purpose: events reach every session, and the list is
+    // only for sessions that may call Rpc.Device.List.
+    message ListChanged {}
   }
 
   message Pubsub {

@@ -8296,6 +8296,11 @@ message Rpc {
                 bool doNotSendLogs = 5;
                 bool doNotSaveLogs = 6;
                 bool doNotSendTelemetry = 7;
+                // optional: the device model as the user knows it, e.g. "iPhone 17 Pro".
+                // Mobile clients set it; desktop clients can leave it empty, the middleware detects it
+                string deviceModel = 8;
+                // optional: the kind of the device; Unknown lets the middleware decide
+                anytype.model.DeviceStatus.Kind deviceKind = 9;
             }
 
             message Response {
@@ -9432,7 +9437,10 @@ message Rpc {
             message Request {}
             message Response {
                 Error error = 1;
-                repeated anytype.model.DeviceInfo devices = 2;
+                // deprecated: the old devices list is retired and this is always empty; use statuses
+                repeated anytype.model.DeviceInfo devices = 2 [deprecated = true];
+                repeated anytype.model.DeviceStatus statuses = 3;
+                anytype.model.DeviceStatus.SyncMode syncMode = 4;
 
                 message Error {
                     Code code = 1;
@@ -9446,6 +9454,26 @@ message Rpc {
                 }
             }
         }
+        message SetHidden {
+            message Request {
+                string deviceId = 1;
+                bool hidden = 2;
+            }
+            message Response {
+                Error error = 1;
+                message Error {
+                    Code code = 1;
+                    string description = 2;
+
+                    enum Code {
+                        NULL = 0;
+                        UNKNOWN_ERROR = 1;
+                        BAD_INPUT = 2;
+                    }
+                }
+            }
+        }
+
         message NetworkState {
             message Set {
                 message Request {

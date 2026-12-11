@@ -2,6 +2,7 @@ package keyvaluestore
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -91,4 +92,78 @@ func TestListAllValues(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.ElementsMatch(t, []string{"1", "2"}, got)
+}
+
+// brokenCollection is a collection whose scan breaks off after one document.
+type brokenCollection struct {
+	anystore.Collection
+	err error
+}
+
+func (c brokenCollection) Find(filter any) anystore.Query {
+	return brokenQuery{Query: c.Collection.Find(filter), err: c.err}
+}
+
+type brokenQuery struct {
+	anystore.Query
+	err error
+}
+
+func (q brokenQuery) Iter(ctx context.Context) (anystore.Iterator, error) {
+	iter, err := q.Query.Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &brokenIterator{Iterator: iter, err: q.err}, nil
+}
+
+type brokenIterator struct {
+	anystore.Iterator
+	err  error
+	read int
+}
+
+func (i *brokenIterator) Next() bool {
+	if i.read == 1 {
+		return false
+	}
+	i.read++
+	return i.Iterator.Next()
+}
+
+func (i *brokenIterator) Err() error {
+	if i.read == 1 {
+		return i.err
+	}
+	return i.Iterator.Err()
+}
+
+func TestIterator(t *testing.T) {
+	t.Run("a scan that breaks off after a document is an error, not a complete scan", func(t *testing.T) {
+		// given
+		db, err := anystore.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, db.Close())
+		})
+		coll, err := db.Collection(context.Background(), "test")
+		require.NoError(t, err)
+		wantErr := errors.New("page read failed")
+		kv := NewFromCollection(brokenCollection{Collection: coll, err: wantErr}, StringMarshal, StringUnmarshal)
+		require.NoError(t, kv.Set(context.Background(), "a1", "1"))
+		require.NoError(t, kv.Set(context.Background(), "a2", "2"))
+
+		// when
+		var got []string
+		it := kv.Iterator(context.Background())
+		for _, v := range it.All() {
+			got = append(got, v)
+		}
+		_, listErr := kv.ListAllValues(context.Background())
+
+		// then
+		assert.Len(t, got, 1)
+		require.ErrorIs(t, it.Err(), wantErr)
+		require.ErrorIs(t, listErr, wantErr)
+	})
 }

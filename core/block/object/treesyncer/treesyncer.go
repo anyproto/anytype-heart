@@ -90,6 +90,16 @@ type HeadSyncObserver interface {
 	OnHeadSync(spaceId, peerId string, missing []string, responsible bool)
 }
 
+// RoundObserver receives the result of every completed head-sync comparison,
+// with any peer: existing are the trees that differ or that the peer lacks,
+// missing the ones this device lacks. Both empty means the comparison found
+// the space's trees equal. Only the transfers are queued at that point, none
+// has happened. Optional, resolved like PriorityProvider. RoundDone must be
+// fast and must not keep the slices.
+type RoundObserver interface {
+	RoundDone(spaceId, peerId string, responsible bool, existing, missing []string)
+}
+
 type treeSyncer struct {
 	sync.Mutex
 	mainCtx         context.Context
@@ -112,6 +122,7 @@ type treeSyncer struct {
 	syncDetailsUpdater SyncDetailsUpdater
 	priority           PriorityProvider
 	headSync           HeadSyncObserver
+	rounds             RoundObserver
 }
 
 func NewTreeSyncer(spaceId string) treesyncer.TreeSyncer {
@@ -152,6 +163,10 @@ func (t *treeSyncer) Init(a *app.App) (err error) {
 	// optional: the recovery status tracker's tech-space completeness gate
 	if observer, err := app.GetComponent[HeadSyncObserver](a); err == nil {
 		t.headSync = observer
+	}
+	// optional: the device list's direct sync state
+	if observer, err := app.GetComponent[RoundObserver](a); err == nil {
+		t.rounds = observer
 	}
 	return nil
 }
@@ -237,6 +252,10 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 		// before the lock: the observer is fast and lock-free, and a status
 		// surface must never sit inside a head-sync round's critical section
 		t.headSync.OnHeadSync(t.spaceId, peerId, missing, isResponsible)
+	}
+	if t.rounds != nil {
+		// before the lock as well, for the same reason
+		t.rounds.RoundDone(t.spaceId, peerId, isResponsible, existing, missing)
 	}
 	t.Lock()
 	defer t.Unlock()
