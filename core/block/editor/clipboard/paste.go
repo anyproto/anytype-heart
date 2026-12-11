@@ -295,6 +295,12 @@ func (p *pasteCtrl) singleRange() (err error) {
 
 	targetId := selText.Model().Id
 	textLen := int32(textutil.UTF16RuneCountString(selText.GetText()))
+	// Checked before a branch is chosen: not every branch splits the block, which is where an
+	// out-of-range selection used to be rejected.
+	if p.selRange.From < 0 || p.selRange.From > p.selRange.To || p.selRange.To > textLen {
+		return fmt.Errorf("paste over %d..%d of a %d-unit text: %w",
+			p.selRange.From, p.selRange.To, textLen, text.ErrOutOfRange)
+	}
 	wasEmpty := textLen == 0
 	// A split that starts at offset 0 leaves the focused block without any text, and an empty
 	// block is dropped below, together with everything nested under it. Header blocks and

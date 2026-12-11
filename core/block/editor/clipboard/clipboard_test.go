@@ -4935,3 +4935,62 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 		})
 	}
 }
+
+// newParentPage builds a page with the focused block "p", which owns "c1" (with grandchild
+// "g1") and "c2", followed by its sibling "after".
+func newParentPage(style model.BlockContentTextStyle, txt string, marks []*model.BlockContentTextMark) *smarttest.SmartTest {
+	sb := smarttest.New("test")
+	sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
+		blockbuilder.ID("root"),
+		blockbuilder.Children(
+			blockbuilder.Text(txt,
+				blockbuilder.ID("p"),
+				blockbuilder.TextStyle(style),
+				blockbuilder.TextMarks(model.BlockContentTextMarks{Marks: marks}),
+				blockbuilder.Children(
+					blockbuilder.Text("child one", blockbuilder.ID("c1"), blockbuilder.Children(
+						blockbuilder.Text("grandchild", blockbuilder.ID("g1")),
+					)),
+					blockbuilder.Text("child two", blockbuilder.ID("c2")),
+				),
+			),
+			blockbuilder.Text("after", blockbuilder.ID("after")),
+		)))
+	return sb
+}
+
+// A range outside the focused block's text is rejected, whichever branch of singleRange it
+// would otherwise reach, and the document is left alone. GO-7647 made the caret-at-start
+// branch return before RangeSplit, which is what used to reject it.
+func TestPasteRejectsInvalidRange(t *testing.T) {
+	known := []string{"p", "c1", "g1", "c2", "after"}
+	for _, r := range []model.Range{
+		{From: 0, To: -1},
+		{From: -1, To: 0},
+		{From: -1, To: -1},
+		{From: 4, To: 2},
+		{From: 0, To: 7},
+		{From: 7, To: 7},
+	} {
+		t.Run(fmt.Sprintf("%d..%d", r.From, r.To), func(t *testing.T) {
+			// given
+			sb := newParentPage(model.BlockContentText_Toggle, "parent", nil)
+			want := renderTreeWithIds(t, sb, known)
+			cb := newFixture(t, sb)
+
+			// when
+			_, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+				FocusedBlockId:    "p",
+				SelectedTextRange: &r,
+				AnySlot: []*model.Block{
+					textBlock("a1", "one", model.BlockContentText_Paragraph),
+					textBlock("a2", "two", model.BlockContentText_Paragraph),
+				},
+			}, "")
+
+			// then
+			require.ErrorIs(t, err, text.ErrOutOfRange)
+			assert.Equal(t, want, renderTreeWithIds(t, sb, known), "a rejected paste must leave the document alone")
+		})
+	}
+}
