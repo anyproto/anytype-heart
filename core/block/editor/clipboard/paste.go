@@ -280,7 +280,8 @@ func (p *pasteCtrl) getLastPasteText() (tb text.Block) {
 //     block would take its children with it (GO-7647).
 //   - Originally empty blocks (wasEmpty), and blocks whose whole text the paste replaces:
 //     merge first paste text content and marks into the block instead of deleting it. This
-//     preserves the block's style (bullet, toggle, etc.) and children.
+//     preserves the block's style (bullet, toggle, etc.) and children. When the paste starts
+//     with a block that has no text, a block with children is kept, empty, below the paste.
 //   - Other blocks that became empty after split (whole text selected, nothing of their own
 //     to keep): mark for removal so the paste content replaces the block.
 func (p *pasteCtrl) singleRange() (err error) {
@@ -381,10 +382,11 @@ func (p *pasteCtrl) singleRange() (err error) {
 				// is reported ahead of the ids insertUnderSelection adds for the rest.
 				p.blockIds = append(p.blockIds, targetId)
 			}
-		case replacesWholeText && len(selText.Model().ChildrenIds) > 0:
+		case (wasEmpty || replacesWholeText) && len(selText.Model().ChildrenIds) > 0:
 			// The paste starts with a block that has no text to give this one (a file, a
-			// bookmark), so there is nothing to merge. Keep the emptied block below the paste
-			// instead of dropping it together with its children.
+			// bookmark), so there is nothing to merge. Keep the empty block below the paste
+			// instead of dropping it together with its children. Nothing is written into it,
+			// so an empty one is not forked either.
 			p.mode.removeSelection = false
 			p.pasteAbove = true
 		}

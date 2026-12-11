@@ -4743,9 +4743,11 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 	type testCase struct {
 		name  string
 		style model.BlockContentTextStyle
-		slot  slot
-		rng   *model.Range
-		want  want
+		// the focused block has no text, only its children
+		emptyParent bool
+		slot        slot
+		rng         *model.Range
+		want        want
 	}
 	var cases []testCase
 	for _, style := range []model.BlockContentTextStyle{
@@ -4832,7 +4834,8 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 	}
 
 	// A paste that starts with a block holding no text has nothing to write into the focused
-	// block. Over the whole text, a block with children is kept, emptied, below the paste.
+	// block. Over the whole text, or into a block with no text to begin with, a block with
+	// children is kept, empty, below the paste.
 	bookmarkFirst := slot{
 		name: "bookmark first",
 		apply: func(req *pb.RpcBlockPasteRequest) {
@@ -4842,45 +4845,52 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 			}
 		},
 	}
-	cases = append(cases,
-		testCase{
-			name: "caret at the start, " + bookmarkFirst.name, style: model.BlockContentText_Toggle,
-			slot: bookmarkFirst, rng: rng(0, 0),
-			want: want{
-				tree: append([]string{
-					"new *model.BlockContentOfBookmark",
-					"new Paragraph two",
-					"p Toggle parent",
-				}, append(children, "after Paragraph after")...),
-				reported:     []string{"new", "new"},
-				focusedMarks: bold(0, 3),
+	for _, style := range []model.BlockContentTextStyle{
+		model.BlockContentText_Toggle,
+		model.BlockContentText_Marked,
+		model.BlockContentText_Paragraph,
+	} {
+		above := func(focused string) []string {
+			return append([]string{
+				"new *model.BlockContentOfBookmark",
+				"new Paragraph two",
+				fmt.Sprintf("p %s %s", style, focused),
+			}, append(children, "after Paragraph after")...)
+		}
+		cases = append(cases,
+			testCase{
+				name: "caret at the start, " + bookmarkFirst.name, style: style,
+				slot: bookmarkFirst, rng: rng(0, 0),
+				want: want{tree: above("parent"), reported: []string{"new", "new"}, focusedMarks: bold(0, 3)},
 			},
-		},
-		testCase{
-			name: "whole text selected, " + bookmarkFirst.name, style: model.BlockContentText_Toggle,
-			slot: bookmarkFirst, rng: rng(0, 6),
-			want: want{
-				tree: append([]string{
-					"new *model.BlockContentOfBookmark",
-					"new Paragraph two",
-					"p Toggle ",
-				}, append(children, "after Paragraph after")...),
-				reported: []string{"new", "new"},
+			testCase{
+				name: "whole text selected, " + bookmarkFirst.name, style: style,
+				slot: bookmarkFirst, rng: rng(0, 6),
+				want: want{tree: above(""), reported: []string{"new", "new"}},
 			},
-		},
-	)
+			testCase{
+				name: "empty block, " + bookmarkFirst.name, style: style, emptyParent: true,
+				slot: bookmarkFirst, rng: rng(0, 0),
+				want: want{tree: above(""), reported: []string{"new", "new"}},
+			},
+		)
+	}
 
 	for _, tc := range cases {
 		t.Run(tc.style.String()+", "+tc.name, func(t *testing.T) {
 			// given
+			parentText, parentMarks := "parent", bold(0, 3)
+			if tc.emptyParent {
+				parentText, parentMarks = "", nil
+			}
 			sb := smarttest.New("test")
 			sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
 				blockbuilder.ID("root"),
 				blockbuilder.Children(
-					blockbuilder.Text("parent",
+					blockbuilder.Text(parentText,
 						blockbuilder.ID("p"),
 						blockbuilder.TextStyle(tc.style),
-						blockbuilder.TextMarks(model.BlockContentTextMarks{Marks: bold(0, 3)}),
+						blockbuilder.TextMarks(model.BlockContentTextMarks{Marks: parentMarks}),
 						blockbuilder.Children(
 							blockbuilder.Text("child one", blockbuilder.ID("c1"), blockbuilder.Children(
 								blockbuilder.Text("grandchild", blockbuilder.ID("g1")),
