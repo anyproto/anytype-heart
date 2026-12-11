@@ -4366,6 +4366,17 @@ func TestPasteCaretPositionWhenFocusedBlockIsReplaced(t *testing.T) {
 			want: want{caret: -1, focusedSurvives: true},
 		},
 		{
+			name:        "several blocks over the whole text of a styled block, which is reused",
+			targetStyle: model.BlockContentText_Toggle,
+			targetText:  "existing",
+			rng:         model.Range{From: 0, To: 8},
+			pasteBlocks: []*model.Block{
+				textBlock("p1", "first", model.BlockContentText_Paragraph),
+				textBlock("p2", "second", model.BlockContentText_Paragraph),
+			},
+			want: want{caret: -1, focusedSurvives: true},
+		},
+		{
 			// intoBlock, which has always reported -1 here for the same reason
 			name:        "one block into an empty paragraph, which is filled and forked",
 			targetStyle: model.BlockContentText_Paragraph,
@@ -4655,9 +4666,12 @@ func knownOrNew(id string, known []string) string {
 // GO-7647. A paste of two or more blocks at the very start of a block with text split the
 // block there, which moved all of its text onto a fresh block below the paste and left the
 // focused block empty. The empty block was then dropped, and everything nested under it went
-// with it.
+// with it. Selecting the block's whole text and pasting over it emptied and dropped it the
+// same way.
 //
-// The caret at the start now leaves the focused block alone and puts the paste above it.
+// The caret at the start now leaves the focused block alone and puts the paste above it. A
+// paste over the whole text writes the first pasted line into the block, the way a paste into
+// an empty block of the same shape does, so the block keeps its id, style and children.
 func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 	type slot struct {
 		name  string
@@ -4761,6 +4775,17 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 					},
 				},
 				testCase{
+					name: "whole text selected, " + sl.name, style: style, slot: sl, rng: rng(0, 6),
+					want: want{
+						tree: append(append([]string{line("p", style, first)}, children...),
+							line("new", pasteStyle, last),
+							line("after", model.BlockContentText_Paragraph, "after"),
+						),
+						reported:     []string{"p", "new"},
+						focusedMarks: sl.firstMarks,
+					},
+				},
+				testCase{
 					// unchanged: the block keeps the text before the caret and its children,
 					// and the text after the caret follows the paste
 					name: "caret later in the text, " + sl.name, style: style, slot: sl, rng: rng(3, 3),
@@ -4791,7 +4816,8 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 		}
 	}
 
-	// A paste that starts with a block holding no text goes above the focused block too.
+	// A paste that starts with a block holding no text has nothing to write into the focused
+	// block. Over the whole text, a block with children is kept, emptied, below the paste.
 	bookmarkFirst := slot{
 		name: "bookmark first",
 		apply: func(req *pb.RpcBlockPasteRequest) {
@@ -4813,6 +4839,18 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 				}, append(children, "after Paragraph after")...),
 				reported:     []string{"new", "new"},
 				focusedMarks: bold(0, 3),
+			},
+		},
+		testCase{
+			name: "whole text selected, " + bookmarkFirst.name, style: model.BlockContentText_Toggle,
+			slot: bookmarkFirst, rng: rng(0, 6),
+			want: want{
+				tree: append([]string{
+					"new *model.BlockContentOfBookmark",
+					"new Paragraph two",
+					"p Toggle ",
+				}, append(children, "after Paragraph after")...),
+				reported: []string{"new", "new"},
 			},
 		},
 	)

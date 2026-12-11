@@ -277,8 +277,9 @@ func (p *pasteCtrl) getLastPasteText() (tb text.Block) {
 //   - Caret at the very start of a block with text: the block is left as it is and the paste
 //     blocks go above it. Splitting there would empty the block, and dropping the emptied
 //     block would take its children with it (GO-7647).
-//   - Originally empty blocks (wasEmpty): merge first paste text content and marks into the
-//     block instead of deleting it. This preserves the block's style (bullet, toggle, etc.).
+//   - Originally empty blocks (wasEmpty), and blocks whose whole text the paste replaces:
+//     merge first paste text content and marks into the block instead of deleting it. This
+//     preserves the block's style (bullet, toggle, etc.) and children.
 //   - Other blocks that became empty after split (had text, selection from pos 0): mark for
 //     removal so the paste content replaces the block.
 func (p *pasteCtrl) singleRange() (err error) {
@@ -307,6 +308,7 @@ func (p *pasteCtrl) singleRange() (err error) {
 		p.caretPos = -1
 		return nil
 	}
+	replacesWholeText := fromStartOfText && p.selRange.To == textLen
 	if secondBlock, err = selText.RangeSplit(p.selRange.From, p.selRange.To, false); err != nil {
 		return
 	}
@@ -348,22 +350,41 @@ func (p *pasteCtrl) singleRange() (err error) {
 		//
 		// Anything the user did set keeps the old behaviour — in particular a style of
 		// its own, which is the GO-6615 "Keep target toggle block" intent.
-		if wasEmpty && firstPasteText != nil && !isDisposablePlaceholder(selText) {
+		//
+		// A paste over the block's whole text leaves it exactly as a paste into an empty
+		// block finds it, so it is treated the same way: selecting the text before pasting
+		// must not cost the block its children (GO-7647).
+		reusable := (wasEmpty || replacesWholeText) && !isDisposablePlaceholder(selText)
+		switch {
+		case reusable && firstPasteText != nil:
 			p.mode.removeSelection = false
 			selText.SetText(firstPasteText.GetText(), firstPasteText.Model().GetText().Marks)
 			if err = p.rehomeFirstPasteChildren(selText, firstPasteText); err != nil {
 				return
 			}
 			p.ps.Unlink(firstPasteText.Model().Id)
-			// an empty block's id is shared with peers — fork it (never a
-			// required block here: those returned earlier)
-			p.filledEmptyBlockId = targetId
+			if wasEmpty {
+				// an empty block's id is shared with peers — fork it (never a
+				// required block here: those returned earlier)
+				p.filledEmptyBlockId = targetId
+			} else {
+				// A block that had text is not the shared empty register the fork guards
+				// against, so it keeps its id. It stands in for the first pasted block, and
+				// is reported ahead of the ids insertUnderSelection adds for the rest.
+				p.blockIds = append(p.blockIds, targetId)
+			}
+		case replacesWholeText && len(selText.Model().ChildrenIds) > 0:
+			// The paste starts with a block that has no text to give this one (a file, a
+			// bookmark), so there is nothing to merge. Keep the emptied block below the paste
+			// instead of dropping it together with its children.
+			p.mode.removeSelection = false
+			p.pasteAbove = true
 		}
-		// Either way the focused block is gone by the end of Exec: dropped by
-		// removeSelection, or forked to a fresh id and unlinked. A position inside it
-		// addresses a block that is no longer there, and Android takes any caretPosition
-		// >= 0 in preference to blockIds, so it would pin the caret to the dead id.
-		// intoBlock reports the caret through blockIds the same way.
+		// The focused block is either gone by the end of Exec — dropped by removeSelection,
+		// or forked to a fresh id and unlinked — or it no longer holds the end of the paste,
+		// which is where the caret goes. A position inside it would put the caret in the
+		// wrong block or at a dead id: Android takes any caretPosition >= 0 in preference to
+		// blockIds. intoBlock reports the caret through blockIds the same way.
 		p.caretPos = -1
 	}
 	return
