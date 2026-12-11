@@ -1128,11 +1128,38 @@ func TestMarkdown_WebLinkWithUpperCaseSchemeIsNotALocalFile(t *testing.T) {
 }
 
 func TestMarkdown_UpperCaseCSVExtension(t *testing.T) {
-	for _, md := range []string{"[[data/Inventory.CSV]]", "[[Inventory.CSV]]", "See [inventory](data/Inventory.CSV)"} {
-		t.Run(md, func(t *testing.T) {
+	// Only a lower-case .csv becomes a collection. Inventory.CSV becomes a
+	// plain page that links to the page of its row, and links to it lead to
+	// that page.
+	for _, tc := range []struct {
+		md   string
+		want func(csvId string) []linkContent
+	}{
+		{
+			md: "[[data/Inventory.CSV]]",
+			want: func(csvId string) []linkContent {
+				return []linkContent{{LinkTarget: csvId}}
+			},
+		},
+		{
+			md: "[[Inventory.CSV]]",
+			want: func(csvId string) []linkContent {
+				return []linkContent{{LinkTarget: csvId}}
+			},
+		},
+		{
+			md: "See [inventory](data/Inventory.CSV)",
+			want: func(csvId string) []linkContent {
+				return []linkContent{{Style: model.BlockContentText_Paragraph, Text: "See inventory", Marks: []*model.BlockContentTextMark{{
+					Range: &model.Range{From: 4, To: 13}, Type: model.BlockContentTextMark_Mention, Param: csvId,
+				}}}}
+			},
+		},
+	} {
+		t.Run(tc.md, func(t *testing.T) {
 			// given
 			files := map[string]string{
-				"index.md":                md,
+				"index.md":                tc.md,
 				"data/Inventory.CSV":      "name,qty\napple,3\n",
 				"data/Inventory/apple.md": "# apple",
 			}
@@ -1143,8 +1170,12 @@ func TestMarkdown_UpperCaseCSVExtension(t *testing.T) {
 			// then
 			require.Contains(t, snapshots, "data/Inventory.CSV")
 			require.Contains(t, snapshots, "data/Inventory/apple.md")
-			wantObjects := []string{snapshots["data/Inventory/apple.md"].Id}
-			assert.Equal(t, wantObjects, collectionObjects(snapshots["data/Inventory.CSV"]))
+			csv := snapshots["data/Inventory.CSV"]
+			want := tc.want(csv.Id)
+			wantCSVContent := []linkContent{{LinkTarget: snapshots["data/Inventory/apple.md"].Id}}
+			assert.Equal(t, want, linkContents(snapshots["index.md"]))
+			assert.Nil(t, csv.Snapshot.Data.Collections)
+			assert.Equal(t, wantCSVContent, linkContents(csv))
 		})
 	}
 }

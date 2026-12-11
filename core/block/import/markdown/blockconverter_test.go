@@ -151,6 +151,52 @@ func TestHandleSingleMark_CSVLink(t *testing.T) {
 	}
 }
 
+func TestProcessBlocks_UpperCaseCSVLinksToItsRows(t *testing.T) {
+	// Inventory.CSV does not become a collection, so it must link to the page
+	// of its row itself, whether it is processed before or after the note
+	// that links to it.
+	indexPath := filepath.Join("import", "index.md")
+	csvPath := filepath.Join("import", "data", "Inventory.CSV")
+	rowPath := filepath.Join("import", "data", "Inventory", "apple.md")
+	for _, tc := range []struct {
+		name  string
+		order []string
+	}{
+		{name: "note first", order: []string{indexPath, csvPath, rowPath}},
+		{name: "CSV first", order: []string{csvPath, indexPath, rowPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			converter := newMDConverter(&MockTempDir{})
+			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
+			for _, path := range []string{indexPath, csvPath, rowPath} {
+				files.setFile(path, &FileInfo{OriginalPath: path})
+			}
+			files.byPath[indexPath].ParsedBlocks = []*model.Block{{Content: &model.BlockContentOfText{Text: &model.BlockContentText{
+				Text: "inventory",
+				Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 0, To: 9}, Type: model.BlockContentTextMark_Link, Param: csvPath},
+				}},
+			}}}}
+			want := []string{rowPath}
+
+			// when
+			for _, path := range tc.order {
+				converter.processBlocks(path, files.byPath[path], files, &testMockSource{})
+			}
+
+			// then
+			var got []string
+			for _, b := range files.byPath[csvPath].ParsedBlocks {
+				if link := b.GetLink(); link != nil {
+					got = append(got, link.TargetBlockId)
+				}
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
 func TestIsWebURL(t *testing.T) {
 	for _, tc := range []struct {
 		path string

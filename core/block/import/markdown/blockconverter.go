@@ -367,17 +367,27 @@ func (m *mdConverter) convertToAnytypeLinkBlock(block *model.Block, wholeLineLin
 	}
 }
 
+// isCollectionCSV reports whether the CSV file at path becomes a collection
+// of the pages of its rows. Only a lower-case .csv extension does; any other
+// CSV file becomes a plain page that links to the pages of its rows.
+func isCollectionCSV(path string) bool {
+	return filepath.Ext(path) == ".csv"
+}
+
 // processCSVFileLink turns a block that links to the CSV file csvFile into a
-// link or mention of its collection and marks the CSV and the pages of its
-// rows as linked. csvPath is the key of csvFile in files.byPath; the rows are
-// the md files in the folder named after it.
+// link or mention of it and marks the CSV as linked. csvPath is the key of
+// csvFile in files.byPath. When the CSV becomes a collection, the pages of
+// its rows, the md files in the folder named after it, are marked as linked
+// too. Otherwise they are left for processLinkBlock to link from the CSV.
 func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContainer, csvPath string, csvFile *FileInfo, wholeLineLink bool) {
-	csvDir := strings.TrimSuffix(csvPath, filepath.Ext(csvPath))
-	for name, file := range files.byPath {
-		// set HasInboundLinks for all CSV-origin md files
-		fileExt := filepath.Ext(name)
-		if filepath.Dir(name) == csvDir && strings.EqualFold(fileExt, ".md") {
-			file.HasInboundLinks = true
+	if isCollectionCSV(csvPath) {
+		csvDir := strings.TrimSuffix(csvPath, filepath.Ext(csvPath))
+		for name, file := range files.byPath {
+			// set HasInboundLinks for all CSV-origin md files
+			fileExt := filepath.Ext(name)
+			if filepath.Dir(name) == csvDir && strings.EqualFold(fileExt, ".md") {
+				file.HasInboundLinks = true
+			}
 		}
 	}
 	m.convertToAnytypeLinkBlock(block, wholeLineLink)
