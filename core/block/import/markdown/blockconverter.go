@@ -64,6 +64,10 @@ func (m *mdConverter) GetYAMLResolver() *YAMLPropertyResolver {
 
 func (m *mdConverter) markdownToBlocks(importPath string, importSource source.Source, allErrors *common.ConvertError, createDirectoryPages bool) *fileContainer {
 	files := m.processFiles(importPath, allErrors, importSource)
+	if files == nil {
+		// processFiles found no markdown files and recorded the error
+		return nil
+	}
 
 	// Create directory pages if requested
 	if createDirectoryPages {

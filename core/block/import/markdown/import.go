@@ -261,7 +261,9 @@ func (m *Markdown) getSnapshotsAndRootObjectsIdsWithFilter(
 
 	files := m.blockConverter.markdownToBlocks(path, importSource, allErrors, params.CreateDirectoryPages)
 	pathsCount := len(req.GetMarkdownParams().Path)
-	if allErrors.ShouldAbortImport(pathsCount, req.Type) {
+	// files is nil when the path holds no markdown files. That is recorded in
+	// allErrors, but other paths of the import may still have objects.
+	if files == nil || allErrors.ShouldAbortImport(pathsCount, req.Type) {
 		return nil, nil
 	}
 
