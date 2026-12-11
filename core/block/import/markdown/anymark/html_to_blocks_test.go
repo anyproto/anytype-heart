@@ -89,3 +89,45 @@ func TestConvertHTMLToBlocks(t *testing.T) {
 		})
 	}
 }
+
+func TestHTMLToBlocksKeepsZeroWidthNonJoiner(t *testing.T) {
+	const word = "می\u200cروم"
+	for _, tc := range []struct {
+		name      string
+		html      string
+		wantText  string
+		wantMarks []*model.BlockContentTextMark
+	}{
+		{
+			name:     "word in a paragraph",
+			html:     "<p>" + word + "</p>",
+			wantText: word,
+		},
+		{
+			name:     "bold word in a sentence",
+			html:     "<p>من <strong>" + word + "</strong></p>",
+			wantText: "من " + word,
+			wantMarks: []*model.BlockContentTextMark{
+				{Range: &model.Range{From: 3, To: 9}, Type: model.BlockContentTextMark_Bold},
+			},
+		},
+		{
+			name:     "Devanagari conjunct in a heading",
+			html:     "<h2>क्\u200cष</h2>",
+			wantText: "क्\u200cष",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// when
+			blocks, _, err := HTMLToBlocks([]byte(tc.html), "")
+
+			// then
+			require.NoError(t, err)
+			require.Len(t, blocks, 1)
+			got := blocks[0].GetText()
+			require.NotNil(t, got)
+			require.Equal(t, tc.wantText, got.Text)
+			require.Equal(t, tc.wantMarks, got.GetMarks().GetMarks())
+		})
+	}
+}

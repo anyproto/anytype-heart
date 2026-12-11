@@ -1,0 +1,54 @@
+package whitespace
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestWhitespaceNormalizeString(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "keeps zero width non-joiner in a Persian word",
+			in:   "می\u200cروم",
+			want: "می\u200cروم",
+		},
+		{
+			name: "keeps zero width non-joiner in a Devanagari conjunct",
+			in:   "क्\u200cष",
+			want: "क्\u200cष",
+		},
+		{
+			name: "keeps zero width non-joiner between words of a sentence",
+			in:   "من می\u200cروم\r\n",
+			want: "من می\u200cروم\n",
+		},
+		{
+			name: "ditches carriage return, zero width space, word joiner and BOM",
+			in:   "a\rb\u200bc\u2060d\ufeffe",
+			want: "abcde",
+		},
+		{
+			name: "replaces unicode spaces with a regular space",
+			in:   "a\u00a0b\u2003c\tד",
+			want: "a b c ד",
+		},
+		{
+			name: "translates form feed and line tabulation to a newline",
+			in:   "a\u000cb\u000bc",
+			want: "a\nb\nc",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// when
+			got := WhitespaceNormalizeString(tc.in)
+
+			// then
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

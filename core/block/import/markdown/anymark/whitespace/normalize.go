@@ -6,10 +6,13 @@ import (
 
 var (
 	// Unicode ditch table.
+	//
+	// U+200C (zero width non-joiner) must not be here: it is part of correct
+	// spelling in Persian, Urdu, Kurdish and Pashto and controls conjuncts in
+	// Indic scripts, so dropping it changes the text.
 	unicodeWhitespaceDitch = map[rune]struct{}{
 		'\r':     struct{}{},
 		'\u200B': struct{}{}, // Zero width space.
-		'\u200C': struct{}{}, // Zero width non-joiner.
 		'\u2060': struct{}{}, // Word joiner.
 		'\uFEFF': struct{}{}, // Zero width no-break.
 	}

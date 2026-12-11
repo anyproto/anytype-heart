@@ -2087,6 +2087,44 @@ func Test_PasteText(t *testing.T) {
 	})
 }
 
+func TestPasteKeepsZeroWidthNonJoiner(t *testing.T) {
+	// the Persian word "mi-ravam" ("I go") is misspelled without its zero width non-joiner
+	const word = "می\u200cروم"
+
+	t.Run("html slot", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteHtml(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "<p>"+word+"</p>")
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
+	})
+
+	t.Run("text slot only", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, word)
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
+	})
+
+	t.Run("text slot with two paragraphs", func(t *testing.T) {
+		// given
+		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+
+		// when
+		pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "من "+word+"\n\n"+word)
+
+		// then
+		checkBlockText(t, sb, []string{"11111", "ab", "من " + word, word, "e"})
+	})
+}
+
 func Test_CopyAndCutText(t *testing.T) {
 
 	t.Run("preserve style - when empty text copied", func(t *testing.T) {
