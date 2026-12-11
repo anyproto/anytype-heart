@@ -4666,12 +4666,13 @@ func knownOrNew(id string, known []string) string {
 // GO-7647. A paste of two or more blocks at the very start of a block with text split the
 // block there, which moved all of its text onto a fresh block below the paste and left the
 // focused block empty. The empty block was then dropped, and everything nested under it went
-// with it. Selecting the block's whole text and pasting over it emptied and dropped it the
-// same way.
+// with it. Selecting text from the start of the block, up to the middle or all of it, and
+// pasting over it emptied and dropped the block the same way.
 //
-// The caret at the start now leaves the focused block alone and puts the paste above it. A
-// paste over the whole text writes the first pasted line into the block, the way a paste into
-// an empty block of the same shape does, so the block keeps its id, style and children.
+// The caret at the start now leaves the focused block alone and puts the paste above it; a
+// selection that ends in the middle of the text is cut first. A paste over the whole text
+// writes the first pasted line into the block, the way a paste into an empty block of the
+// same shape does, so the block keeps its id, style and children.
 func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 	type slot struct {
 		name  string
@@ -4783,6 +4784,20 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 						),
 						reported:     []string{"p", "new"},
 						focusedMarks: sl.firstMarks,
+					},
+				},
+				testCase{
+					// the selected text is cut, and the block keeps the rest, its marks
+					// shifted along with it
+					name: "selection from the start to the middle, " + sl.name, style: style, slot: sl, rng: rng(0, 2),
+					want: want{
+						tree: append([]string{
+							line("new", pasteStyle, first),
+							line("new", pasteStyle, last),
+							line("p", style, "rent"),
+						}, append(children, line("after", model.BlockContentText_Paragraph, "after"))...),
+						reported:     []string{"new", "new"},
+						focusedMarks: bold(0, 1),
 					},
 				},
 				testCase{

@@ -274,14 +274,15 @@ func (p *pasteCtrl) getLastPasteText() (tb text.Block) {
 //
 // Special cases:
 //   - Header blocks (title/description): merge first paste text into the header, return early.
-//   - Caret at the very start of a block with text: the block is left as it is and the paste
+//   - Caret at the very start of a block with text, or a selection from there to the middle
+//     of the text: the selected text, if any, is cut, the block keeps the rest, and the paste
 //     blocks go above it. Splitting there would empty the block, and dropping the emptied
 //     block would take its children with it (GO-7647).
 //   - Originally empty blocks (wasEmpty), and blocks whose whole text the paste replaces:
 //     merge first paste text content and marks into the block instead of deleting it. This
 //     preserves the block's style (bullet, toggle, etc.) and children.
-//   - Other blocks that became empty after split (had text, selection from pos 0): mark for
-//     removal so the paste content replaces the block.
+//   - Other blocks that became empty after split (whole text selected, nothing of their own
+//     to keep): mark for removal so the paste content replaces the block.
 func (p *pasteCtrl) singleRange() (err error) {
 	var (
 		selText     = p.getFirstSelectedText()
@@ -299,11 +300,18 @@ func (p *pasteCtrl) singleRange() (err error) {
 	// table cells take a paste their own way and are left to it.
 	fromStartOfText := !wasEmpty && p.selRange.From == 0 &&
 		!state.IsRequiredBlockId(targetId) && resolvePasteTarget(selText) == nil
-	if fromStartOfText && p.selRange.To == 0 {
-		// Nothing of the block is replaced, so nothing of it has to change: its id, which
-		// peers and links address, its text, marks, style and children all stay. The caret
-		// goes to the end of the paste, which is in another block, so it is reported
-		// through blockIds rather than as a position in this one.
+	if fromStartOfText && p.selRange.To < textLen {
+		// Text is left after the selection, so the block stays: its id, which peers and
+		// links address, the rest of its text and marks, its style and its children. Only
+		// the selected text, if any, goes. The caret goes to the end of the paste, which is
+		// in another block, so it is reported through blockIds rather than as a position in
+		// this one.
+		if p.selRange.To > 0 {
+			// the top block holds the selected text, which the paste replaces
+			if _, err = selText.RangeSplit(0, p.selRange.To, true); err != nil {
+				return fmt.Errorf("cut the selected text: %w", err)
+			}
+		}
 		p.pasteAbove = true
 		p.caretPos = -1
 		return nil
