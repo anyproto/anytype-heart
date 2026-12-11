@@ -33,6 +33,16 @@ func TestWhitespaceNormalizeString(t *testing.T) {
 			want: "ᠬᠠᠷ\u180eᠠ",
 		},
 		{
+			name: "keeps the narrow no-break space before a Mongolian suffix",
+			in:   "ᠰᠠᠷ\u180eᠠ\u202fᠶᠢᠨ",
+			want: "ᠰᠠᠷ\u180eᠠ\u202fᠶᠢᠨ",
+		},
+		{
+			name: "keeps the narrow no-break space before French punctuation",
+			in:   "Attention\u202f: oui\u202f!",
+			want: "Attention\u202f: oui\u202f!",
+		},
+		{
 			name: "ditches carriage return, zero width space, word joiner and BOM",
 			in:   "a\rb\u200bc\u2060d\ufeffe",
 			want: "abcde",

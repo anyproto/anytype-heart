@@ -22,6 +22,11 @@ var (
 	// U+180E (Mongolian vowel separator) must not be here: it has not been
 	// whitespace since Unicode 6.3, and it selects the final form of the vowel
 	// after it, so replacing it with a space splits the word.
+	//
+	// U+202F (narrow no-break space) must not be here either: in Mongolian it
+	// joins a stem to its suffix and affects shaping, and French puts it before
+	// ":;?!". It is Unicode whitespace, so markdown emphasis next to it parses
+	// as it does next to a regular space.
 	unicodeWhitespaceRepl = map[rune]struct{}{
 		'\u0009': struct{}{}, // Character tabulation (HT.)
 		'\u00A0': struct{}{}, // No-break space.
@@ -38,7 +43,6 @@ var (
 		'\u200A': struct{}{}, // Hair space.
 		'\u2028': struct{}{}, // Line separator.
 		'\u2029': struct{}{}, // Paragraph separator.
-		'\u202F': struct{}{}, // Narrow no-break space.
 		'\u205F': struct{}{}, // Medium mathemtical space.
 		'\u3000': struct{}{}, // Ideographic space.
 	}

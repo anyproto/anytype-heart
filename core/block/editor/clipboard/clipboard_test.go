@@ -2125,31 +2125,85 @@ func TestPasteKeepsZeroWidthNonJoiner(t *testing.T) {
 	})
 }
 
-func TestPasteKeepsMongolianVowelSeparator(t *testing.T) {
-	// U+180E selects the final form of the vowel after it; a space in its place splits the word
-	const word = "ᠬᠠᠷ\u180eᠠ"
+func TestPasteKeepsMongolianSeparators(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		word string
+	}{
+		{
+			// U+180E selects the final form of the vowel after it
+			name: "vowel separator",
+			word: "ᠬᠠᠷ\u180eᠠ",
+		},
+		{
+			// U+202F joins the stem to its suffix and affects shaping
+			name: "vowel separator and narrow no-break space before a suffix",
+			word: "ᠰᠠᠷ\u180eᠠ\u202fᠶᠢᠨ",
+		},
+	} {
+		t.Run(tc.name+", html slot", func(t *testing.T) {
+			// given
+			sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
 
-	t.Run("html slot", func(t *testing.T) {
-		// given
-		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+			// when
+			pasteHtml(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "<p>"+tc.word+"</p>")
 
-		// when
-		pasteHtml(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, "<p>"+word+"</p>")
+			// then
+			checkBlockText(t, sb, []string{"11111", "ab" + tc.word + "e"})
+		})
 
-		// then
-		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
-	})
+		t.Run(tc.name+", text slot only", func(t *testing.T) {
+			// given
+			sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
 
-	t.Run("text slot only", func(t *testing.T) {
-		// given
-		sb := createPage(t, createBlocks([]string{}, []string{"11111", "abcde"}, emptyMarks))
+			// when
+			pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, tc.word)
 
-		// when
-		pasteText(t, sb, "2", model.Range{From: 2, To: 4}, []string{}, word)
+			// then
+			checkBlockText(t, sb, []string{"11111", "ab" + tc.word + "e"})
+		})
+	}
+}
 
-		// then
-		checkBlockText(t, sb, []string{"11111", "ab" + word + "e"})
-	})
+// French puts U+202F before ":;?!". It is Unicode whitespace, so the markdown
+// delimiters next to it must parse as they did when it became a regular space.
+func TestPasteKeepsNarrowNoBreakSpaceAroundMarks(t *testing.T) {
+	const wantText = "Attention\u202f: gras\u202f!"
+	wantMarks := []*model.BlockContentTextMark{
+		{Range: &model.Range{From: 12, To: 16}, Type: model.BlockContentTextMark_Bold},
+	}
+	for _, tc := range []struct {
+		name  string
+		paste func(t *testing.T, sb *smarttest.SmartTest)
+	}{
+		{
+			name: "html slot",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteHtml(t, sb, "", model.Range{}, []string{}, "<p>Attention\u202f: <b>gras</b>\u202f!</p>")
+			},
+		},
+		{
+			name: "text slot only",
+			paste: func(t *testing.T, sb *smarttest.SmartTest) {
+				pasteText(t, sb, "", model.Range{}, []string{}, "Attention\u202f: **gras**\u202f!")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			sb := createPage(t, createBlocks([]string{}, []string{}, emptyMarks))
+
+			// when
+			tc.paste(t, sb)
+
+			// then
+			ids := sb.Pick("test").Model().ChildrenIds
+			require.Len(t, ids, 1)
+			got := sb.Pick(ids[0]).Model().GetText()
+			assert.Equal(t, wantText, got.Text)
+			assert.Equal(t, wantMarks, got.GetMarks().GetMarks())
+		})
+	}
 }
 
 func Test_CopyAndCutText(t *testing.T) {
