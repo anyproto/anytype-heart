@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/samber/lo"
@@ -580,7 +581,7 @@ func (p *pasteCtrl) intoTableCell() (err error) {
 		return
 	}
 
-	tb := p.cellPasteContent(selText.Model().BackgroundColor)
+	tb := p.cellPasteContent(selText.Model())
 	if tb.GetText().Text == "" && p.mode.textBuf != "" {
 		tb.GetText().Text = p.mode.textBuf
 	}
@@ -601,14 +602,14 @@ func (p *pasteCtrl) intoTableCell() (err error) {
 
 // cellPasteContent decides what the paste is flattened into before it lands in a cell.
 //
-// cellBg is the background of the cell being pasted into, and the block returned here carries
-// it instead of the background of whatever was copied. A cell's fill belongs to the cell — it
-// is what makes a header row look like a header, or a column look painted — while the copy
-// carries the source cell's fill like any other block color. RangeTextPaste adopts the pasted
-// block's background unconditionally when it fills an empty cell, so naming the cell's own
-// fill makes that assignment a no-op: pasting never paints a plain cell with the source's
-// color, and never blanks the grey of a header cell. Text colors are unaffected: they are
-// what the paste is about, and they still travel onto the cell.
+// The block returned here carries the background and text color of the cell being pasted
+// into, not those of whatever was copied. Both belong to the cell — a fill is what makes a
+// header row look like a header, and a row or column can be colored as a whole — while a copy
+// carries its source block's colors like any other block. RangeTextPaste adopts the pasted
+// block's colors unconditionally when it fills an empty cell or replaces all of its text, so
+// naming the cell's own makes that assignment a no-op: pasting never repaints a cell, never
+// blanks the grey of a header cell, and never clears a column's text color. The copied text
+// colors still arrive, as marks over their own lines; see flattenForCell.
 //
 // Paragraph text flattens losslessly: a cell is a paragraph text block itself, so the marks
 // and colors of what was copied transfer straight onto it (anytype-ts#2321). No other shape does.
@@ -616,19 +617,20 @@ func (p *pasteCtrl) intoTableCell() (err error) {
 // text, and the markdown text slot renders that structure while a raw line join throws it
 // away — so anything but plain paragraph text keeps pasting from the text slot, as it did
 // before cells got a mode of their own.
-func (p *pasteCtrl) cellPasteContent(cellBg string) *model.Block {
+func (p *pasteCtrl) cellPasteContent(cell *model.Block) *model.Block {
 	if !p.pastesParagraphTextOnly() && p.mode.textBuf != "" {
 		return &model.Block{
 			Content: &model.BlockContentOfText{
 				Text: &model.BlockContentText{
 					Text:  p.mode.textBuf,
+					Color: cell.GetText().GetColor(),
 					Marks: &model.BlockContentTextMarks{},
 				},
 			},
-			BackgroundColor: cellBg,
+			BackgroundColor: cell.GetBackgroundColor(),
 		}
 	}
-	return p.flattenForCell(cellBg)
+	return p.flattenForCell(cell)
 }
 
 // pastesParagraphTextOnly reports whether the paste is made up entirely of paragraph text
@@ -666,19 +668,19 @@ func (p *pasteCtrl) pastesParagraphTextOnly() bool {
 
 // flattenForCell joins every pasted text block into one line-separated string and shifts
 // each block's marks to their new positions, so that pasting into a table cell keeps the
-// inline formatting (bold, links, ...) and the first block's text color. A cell can hold only
-// a single text block, which is why the content is flattened at all.
+// inline formatting (bold, links, ...) and each block's text color. A cell can hold only a
+// single text block, which is why the content is flattened at all.
 //
-// The block background comes from cellBg, the cell being pasted into, and not from the first
-// copied block: a fill is the cell's own, and adopting a copied one would repaint or blank it
+// A copied block's own text color becomes TextColor marks over its line. The cell has a
+// single block color for all its lines, so carrying the first block's there would paint every
+// line with it and lose the color of the others. The block colors come from the cell itself
 // (see cellPasteContent).
-func (p *pasteCtrl) flattenForCell(cellBg string) *model.Block {
+func (p *pasteCtrl) flattenForCell(cell *model.Block) *model.Block {
 	var (
 		bld    strings.Builder
 		marks  []*model.BlockContentTextMark
 		offset int32
 		first  = true
-		color  string
 	)
 	p.ps.Iterate(func(b simple.Block) (isContinue bool) {
 		tb, ok := b.(text.Block)
@@ -693,10 +695,7 @@ func (p *pasteCtrl) flattenForCell(cellBg string) *model.Block {
 			bld.WriteString("\n")
 			offset++
 		}
-		if first {
-			color = txt.Color
-			first = false
-		}
+		first = false
 		for _, m := range txt.GetMarks().GetMarks() {
 			if m.GetRange() == nil {
 				continue
@@ -710,8 +709,10 @@ func (p *pasteCtrl) flattenForCell(cellBg string) *model.Block {
 				Param: m.Param,
 			})
 		}
+		lineLen := int32(textutil.UTF16RuneCountString(txt.Text))
+		marks = append(marks, lineColorMarks(txt, offset, lineLen)...)
 		bld.WriteString(txt.Text)
-		offset += int32(textutil.UTF16RuneCountString(txt.Text))
+		offset += lineLen
 		return true
 	})
 	return &model.Block{
@@ -719,12 +720,50 @@ func (p *pasteCtrl) flattenForCell(cellBg string) *model.Block {
 			Text: &model.BlockContentText{
 				Text:  bld.String(),
 				Style: model.BlockContentText_Paragraph,
-				Color: color,
+				Color: cell.GetText().GetColor(),
 				Marks: &model.BlockContentTextMarks{Marks: marks},
 			},
 		},
-		BackgroundColor: cellBg,
+		BackgroundColor: cell.GetBackgroundColor(),
 	}
+}
+
+// lineColorMarks turns a copied block's own text color into TextColor marks over its line,
+// which starts at offset in the flattened text. Spans that an inline TextColor mark already
+// colors are left out: the inline color is the one shown there, and a block-wide mark over it
+// would put two colors on the same text.
+func lineColorMarks(txt *model.BlockContentText, offset, lineLen int32) []*model.BlockContentTextMark {
+	if txt.GetColor() == "" || lineLen == 0 {
+		return nil
+	}
+	var inline []*model.Range
+	for _, m := range txt.GetMarks().GetMarks() {
+		if m.GetType() == model.BlockContentTextMark_TextColor && m.GetRange() != nil {
+			inline = append(inline, m.Range)
+		}
+	}
+	sort.Slice(inline, func(i, j int) bool { return inline[i].From < inline[j].From })
+
+	var (
+		marks []*model.BlockContentTextMark
+		pos   int32
+	)
+	colorUpTo := func(to int32) {
+		to = min(to, lineLen)
+		if pos < to {
+			marks = append(marks, &model.BlockContentTextMark{
+				Range: &model.Range{From: pos + offset, To: to + offset},
+				Type:  model.BlockContentTextMark_TextColor,
+				Param: txt.GetColor(),
+			})
+		}
+	}
+	for _, r := range inline {
+		colorUpTo(r.From)
+		pos = max(pos, r.To)
+	}
+	colorUpTo(lineLen)
+	return marks
 }
 
 // intoCodeBlock handles pasting into a Code block. All paste text blocks are joined with
