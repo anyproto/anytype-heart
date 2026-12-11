@@ -4635,6 +4635,10 @@ func TestPasteIconFollowsTheStyle(t *testing.T) {
 // held that block before the paste, and by "new" when the paste created it. Texts alone pass
 // when a block is re-created under a fresh id with the same text, which is how GO-7647 lost
 // children: the text moved on to a new block and the children went with the old one.
+//
+// Each line also spells out the block's marks, or a bookmark's URL, so that expected values
+// are written down independently of the request: comparing against the marks the request was
+// built from would pass even if the paste rewrote them in place.
 func renderTreeWithIds(t *testing.T, sb *smarttest.SmartTest, known []string) []string {
 	t.Helper()
 	st := sb.NewState()
@@ -4644,15 +4648,36 @@ func renderTreeWithIds(t *testing.T, sb *smarttest.SmartTest, known []string) []
 		for _, id := range ids {
 			b := st.Pick(id)
 			require.NotNil(t, b, "block %s is referenced but not in the document", id)
-			content := fmt.Sprintf("%T", b.Model().Content)
-			if txt := b.Model().GetText(); txt != nil {
-				content = fmt.Sprintf("%s %s", txt.GetStyle(), txt.GetText())
-			}
-			out = append(out, fmt.Sprintf("%s%s %s", strings.Repeat("  ", depth), knownOrNew(id, known), content))
+			out = append(out, fmt.Sprintf("%s%s %s", strings.Repeat("  ", depth), knownOrNew(id, known), describeBlock(b.Model())))
 			walk(b.Model().ChildrenIds, depth+1)
 		}
 	}
 	walk(st.Pick(st.RootId()).Model().ChildrenIds, 0)
+	return out
+}
+
+// describeBlock renders a text block's style, text and marks, a bookmark's URL, and the
+// content type of anything else.
+func describeBlock(m *model.Block) string {
+	if bookmark := m.GetBookmark(); bookmark != nil {
+		return "Bookmark " + bookmark.Url
+	}
+	txt := m.GetText()
+	if txt == nil {
+		return fmt.Sprintf("%T", m.Content)
+	}
+	out := fmt.Sprintf("%s %s", txt.GetStyle(), txt.GetText())
+	var marks []string
+	for _, mark := range txt.GetMarks().GetMarks() {
+		s := fmt.Sprintf("%s %d..%d", mark.Type, mark.Range.GetFrom(), mark.Range.GetTo())
+		if mark.Param != "" {
+			s += " " + mark.Param
+		}
+		marks = append(marks, s)
+	}
+	if len(marks) > 0 {
+		out += " [" + strings.Join(marks, ", ") + "]"
+	}
 	return out
 }
 
@@ -4661,6 +4686,38 @@ func knownOrNew(id string, known []string) string {
 		return id
 	}
 	return "new"
+}
+
+// reportedIds shows each returned block id as its id when the document held that block before
+// the paste, and as "new" otherwise.
+func reportedIds(blockIds, known []string) []string {
+	var out []string
+	for _, id := range blockIds {
+		out = append(out, knownOrNew(id, known))
+	}
+	return out
+}
+
+// assertReportedLiveInOrder checks that the returned block ids are live, each once, in the
+// order a reader meets them.
+func assertReportedLiveInOrder(t *testing.T, sb *smarttest.SmartTest, blockIds []string) {
+	t.Helper()
+	var liveReported []string
+	for _, id := range liveIds(t, sb) {
+		if lo.Contains(blockIds, id) {
+			liveReported = append(liveReported, id)
+		}
+	}
+	assert.Equal(t, liveReported, blockIds)
+}
+
+// flatLines joins groups of tree lines into one tree.
+func flatLines(groups ...[]string) []string {
+	var out []string
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
 }
 
 // GO-7647. A paste of two or more blocks at the very start of a block with text split the
@@ -4679,12 +4736,11 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 		apply func(req *pb.RpcBlockPasteRequest)
 		// the pasted lines, in order
 		lines []string
-		// the marks the first pasted line arrives with
-		firstMarks []*model.BlockContentTextMark
+		// the first pasted line's marks, as describeBlock renders them
+		firstMarks string
 		// GO-250: plain paragraphs pasted as HTML take the style of the focused block
 		takesFocusedStyle bool
 	}
-	italic := []*model.BlockContentTextMark{{Range: &model.Range{From: 0, To: 2}, Type: model.BlockContentTextMark_Italic}}
 	// a line over the renderer's soft limit makes the line break after it start a new block
 	longLine := strings.Repeat("a", anymark.TextBlockLengthSoftLimit+1)
 	multiBlock := []slot{
@@ -4703,11 +4759,13 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 			name: "blocks",
 			apply: func(req *pb.RpcBlockPasteRequest) {
 				first := textBlock("a1", "one", model.BlockContentText_Paragraph)
-				first.GetText().Marks.Marks = italic
+				first.GetText().Marks.Marks = []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 0, To: 2}, Type: model.BlockContentTextMark_Italic},
+				}
 				req.AnySlot = []*model.Block{first, textBlock("a2", "two", model.BlockContentText_Paragraph)}
 			},
 			lines:      []string{"one", "two"},
-			firstMarks: italic,
+			firstMarks: " [Italic 0..2]",
 		},
 		{
 			name:  "text with a line over the soft limit",
@@ -4722,23 +4780,19 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 			req.AnySlot = []*model.Block{textBlock("a1", "one", model.BlockContentText_Paragraph)}
 		}},
 	}
-	bold := func(from, to int32) []*model.BlockContentTextMark {
-		return []*model.BlockContentTextMark{{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Bold}}
-	}
 	known := []string{"p", "c1", "g1", "c2", "after"}
 	children := []string{
 		"  c1 Paragraph child one",
 		"    g1 Paragraph grandchild",
 		"  c2 Paragraph child two",
 	}
+	after := []string{"after Paragraph after"}
 
 	type want struct {
 		tree []string
-		// the returned blockIds, each shown as its id when the document held it before the
-		// paste and as "new" otherwise
+		// the returned blockIds, see reportedIds
 		reported []string
-		// the marks of the focused block, nil when it is no longer in the document
-		focusedMarks []*model.BlockContentTextMark
+		caret    int32
 	}
 	type testCase struct {
 		name  string
@@ -4755,8 +4809,11 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 		model.BlockContentText_Marked,
 		model.BlockContentText_Paragraph,
 	} {
-		line := func(id string, style model.BlockContentTextStyle, text string) string {
-			return fmt.Sprintf("%s %s %s", id, style, text)
+		line := func(id string, style model.BlockContentTextStyle, text, marks string) string {
+			return fmt.Sprintf("%s %s %s%s", id, style, text, marks)
+		}
+		focused := func(text, marks string) []string {
+			return append([]string{line("p", style, text, marks)}, children...)
 		}
 		for _, sl := range multiBlock {
 			pasteStyle := model.BlockContentText_Paragraph
@@ -4764,28 +4821,14 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 				pasteStyle = style
 			}
 			first, last := sl.lines[0], sl.lines[len(sl.lines)-1]
+			pasted := []string{line("new", pasteStyle, first, sl.firstMarks), line("new", pasteStyle, last, "")}
 			cases = append(cases,
 				testCase{
 					name: "caret at the start, " + sl.name, style: style, slot: sl, rng: rng(0, 0),
 					want: want{
-						tree: append([]string{
-							line("new", pasteStyle, first),
-							line("new", pasteStyle, last),
-							line("p", style, "parent"),
-						}, append(children, line("after", model.BlockContentText_Paragraph, "after"))...),
-						reported:     []string{"new", "new"},
-						focusedMarks: bold(0, 3),
-					},
-				},
-				testCase{
-					name: "whole text selected, " + sl.name, style: style, slot: sl, rng: rng(0, 6),
-					want: want{
-						tree: append(append([]string{line("p", style, first)}, children...),
-							line("new", pasteStyle, last),
-							line("after", model.BlockContentText_Paragraph, "after"),
-						),
-						reported:     []string{"p", "new"},
-						focusedMarks: sl.firstMarks,
+						tree:     flatLines(pasted, focused("parent", " [Bold 0..3]"), after),
+						reported: []string{"new", "new"},
+						caret:    -1,
 					},
 				},
 				testCase{
@@ -4793,28 +4836,29 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 					// shifted along with it
 					name: "selection from the start to the middle, " + sl.name, style: style, slot: sl, rng: rng(0, 2),
 					want: want{
-						tree: append([]string{
-							line("new", pasteStyle, first),
-							line("new", pasteStyle, last),
-							line("p", style, "rent"),
-						}, append(children, line("after", model.BlockContentText_Paragraph, "after"))...),
-						reported:     []string{"new", "new"},
-						focusedMarks: bold(0, 1),
+						tree:     flatLines(pasted, focused("rent", " [Bold 0..1]"), after),
+						reported: []string{"new", "new"},
+						caret:    -1,
+					},
+				},
+				testCase{
+					name: "whole text selected, " + sl.name, style: style, slot: sl, rng: rng(0, 6),
+					want: want{
+						tree:     flatLines(focused(first, sl.firstMarks), pasted[1:], after),
+						reported: []string{"p", "new"},
+						caret:    -1,
 					},
 				},
 				testCase{
 					// unchanged: the block keeps the text before the caret and its children,
-					// and the text after the caret follows the paste
+					// and the text after the caret follows the paste. The caret is the zero
+					// value singleRange has always left for a block it keeps.
 					name: "caret later in the text, " + sl.name, style: style, slot: sl, rng: rng(3, 3),
 					want: want{
-						tree: append(append([]string{line("p", style, "par")}, children...),
-							line("new", pasteStyle, first),
-							line("new", pasteStyle, last),
-							line("new", style, "ent"),
-							line("after", model.BlockContentText_Paragraph, "after"),
-						),
-						reported:     []string{"new", "new"},
-						focusedMarks: bold(0, 3),
+						tree: flatLines(focused("par", " [Bold 0..3]"), pasted,
+							[]string{line("new", style, "ent", "")}, after),
+						reported: []string{"new", "new"},
+						caret:    0,
 					},
 				},
 			)
@@ -4824,10 +4868,8 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 			cases = append(cases, testCase{
 				name: "caret at the start, " + sl.name, style: style, slot: sl, rng: rng(0, 0),
 				want: want{
-					tree: append(append([]string{line("p", style, "oneparent")}, children...),
-						line("after", model.BlockContentText_Paragraph, "after"),
-					),
-					focusedMarks: bold(3, 6),
+					tree:  flatLines(focused("oneparent", " [Bold 3..6]"), after),
+					caret: 3,
 				},
 			})
 		}
@@ -4840,7 +4882,7 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 		name: "bookmark first",
 		apply: func(req *pb.RpcBlockPasteRequest) {
 			req.AnySlot = []*model.Block{
-				blockbuilder.Bookmark("https://example.com").Block(),
+				blockbuilder.Bookmark("https://example.com/first").Block(),
 				textBlock("a2", "two", model.BlockContentText_Paragraph),
 			}
 		},
@@ -4850,88 +4892,104 @@ func TestPasteKeepsChildrenOfFocusedBlock(t *testing.T) {
 		model.BlockContentText_Marked,
 		model.BlockContentText_Paragraph,
 	} {
-		above := func(focused string) []string {
-			return append([]string{
-				"new *model.BlockContentOfBookmark",
+		above := func(focusedLine string) []string {
+			return flatLines([]string{
+				"new Bookmark https://example.com/first",
 				"new Paragraph two",
-				fmt.Sprintf("p %s %s", style, focused),
-			}, append(children, "after Paragraph after")...)
+				fmt.Sprintf("p %s %s", style, focusedLine),
+			}, children, after)
 		}
 		cases = append(cases,
 			testCase{
 				name: "caret at the start, " + bookmarkFirst.name, style: style,
 				slot: bookmarkFirst, rng: rng(0, 0),
-				want: want{tree: above("parent"), reported: []string{"new", "new"}, focusedMarks: bold(0, 3)},
+				want: want{tree: above("parent [Bold 0..3]"), reported: []string{"new", "new"}, caret: -1},
 			},
 			testCase{
 				name: "whole text selected, " + bookmarkFirst.name, style: style,
 				slot: bookmarkFirst, rng: rng(0, 6),
-				want: want{tree: above(""), reported: []string{"new", "new"}},
+				want: want{tree: above(""), reported: []string{"new", "new"}, caret: -1},
 			},
 			testCase{
 				name: "empty block, " + bookmarkFirst.name, style: style, emptyParent: true,
 				slot: bookmarkFirst, rng: rng(0, 0),
-				want: want{tree: above(""), reported: []string{"new", "new"}},
+				want: want{tree: above(""), reported: []string{"new", "new"}, caret: -1},
 			},
 		)
 	}
 
+	// A first pasted block with a subtree of its own, over the whole text of a block that has
+	// children too. As for an empty block (GO-7518), the pasted subtree goes in front of the
+	// block's own children: the selection sat in the block's text, above everything nested
+	// under it. A heading cannot own children, so there the pasted subtree follows the block.
+	nested := slot{
+		name: "nested blocks",
+		apply: func(req *pb.RpcBlockPasteRequest) {
+			head := textBlock("a1", "head", model.BlockContentText_Toggle)
+			head.ChildrenIds = []string{"a2"}
+			child := textBlock("a2", "nested child", model.BlockContentText_Paragraph)
+			child.ChildrenIds = []string{"a3"}
+			req.AnySlot = []*model.Block{
+				head, child,
+				textBlock("a3", "nested grandchild", model.BlockContentText_Paragraph),
+				textBlock("a4", "body", model.BlockContentText_Paragraph),
+			}
+		},
+	}
+	cases = append(cases,
+		testCase{
+			name: "whole text selected, " + nested.name, style: model.BlockContentText_Toggle,
+			slot: nested, rng: rng(0, 6),
+			want: want{
+				tree: flatLines([]string{
+					"p Toggle head",
+					"  new Paragraph nested child",
+					"    new Paragraph nested grandchild",
+				}, children, []string{"new Paragraph body"}, after),
+				reported: []string{"p", "new", "new", "new"},
+				caret:    -1,
+			},
+		},
+		testCase{
+			name: "whole text selected, " + nested.name, style: model.BlockContentText_Header1,
+			slot: nested, rng: rng(0, 6),
+			want: want{
+				tree: flatLines([]string{"p Header1 head"}, children, []string{
+					"new Paragraph nested child",
+					"  new Paragraph nested grandchild",
+					"new Paragraph body",
+				}, after),
+				reported: []string{"p", "new", "new", "new"},
+				caret:    -1,
+			},
+		},
+	)
+
 	for _, tc := range cases {
 		t.Run(tc.style.String()+", "+tc.name, func(t *testing.T) {
 			// given
-			parentText, parentMarks := "parent", bold(0, 3)
+			sb := newParentPage(tc.style, "parent", []*model.BlockContentTextMark{
+				{Range: &model.Range{From: 0, To: 3}, Type: model.BlockContentTextMark_Bold},
+			})
 			if tc.emptyParent {
-				parentText, parentMarks = "", nil
+				sb = newParentPage(tc.style, "", nil)
 			}
-			sb := smarttest.New("test")
-			sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
-				blockbuilder.ID("root"),
-				blockbuilder.Children(
-					blockbuilder.Text(parentText,
-						blockbuilder.ID("p"),
-						blockbuilder.TextStyle(tc.style),
-						blockbuilder.TextMarks(model.BlockContentTextMarks{Marks: parentMarks}),
-						blockbuilder.Children(
-							blockbuilder.Text("child one", blockbuilder.ID("c1"), blockbuilder.Children(
-								blockbuilder.Text("grandchild", blockbuilder.ID("g1")),
-							)),
-							blockbuilder.Text("child two", blockbuilder.ID("c2")),
-						),
-					),
-					blockbuilder.Text("after", blockbuilder.ID("after")),
-				)))
 			cb := newFixture(t, sb)
 			req := &pb.RpcBlockPasteRequest{FocusedBlockId: "p", SelectedTextRange: tc.rng}
 			tc.slot.apply(req)
 
 			// when
-			blockIds, _, _, _, err := cb.Paste(nil, req, "")
+			blockIds, _, caret, _, err := cb.Paste(nil, req, "")
 
 			// then
 			require.NoError(t, err)
-			var reported []string
-			for _, id := range blockIds {
-				reported = append(reported, knownOrNew(id, known))
-			}
-			// an unlinked block can still be picked, so only a live one counts
-			var focusedMarks []*model.BlockContentTextMark
-			if lo.Contains(liveIds(t, sb), "p") {
-				focusedMarks = sb.NewState().Pick("p").Model().GetText().GetMarks().GetMarks()
-			}
 			got := want{
-				tree:         renderTreeWithIds(t, sb, known),
-				reported:     reported,
-				focusedMarks: focusedMarks,
+				tree:     renderTreeWithIds(t, sb, known),
+				reported: reportedIds(blockIds, known),
+				caret:    caret,
 			}
 			assert.Equal(t, tc.want, got)
-			// the reported ids must be live, each once, in the order a reader meets them
-			var liveReported []string
-			for _, id := range liveIds(t, sb) {
-				if lo.Contains(blockIds, id) {
-					liveReported = append(liveReported, id)
-				}
-			}
-			assert.Equal(t, liveReported, blockIds)
+			assertReportedLiveInOrder(t, sb, blockIds)
 		})
 	}
 }
@@ -5071,20 +5129,245 @@ func TestPasteIntoTitleKeepsChildrenOfFirstPastedBlock(t *testing.T) {
 
 			// then
 			require.NoError(t, err)
-			var reported []string
-			for _, id := range blockIds {
-				reported = append(reported, knownOrNew(id, known))
-			}
-			got := want{tree: renderTreeWithIds(t, sb, known), reported: reported}
+			got := want{tree: renderTreeWithIds(t, sb, known), reported: reportedIds(blockIds, known)}
 			assert.Equal(t, tc.want, got)
-			// the reported ids must be live, each once, in the order a reader meets them
-			var liveReported []string
-			for _, id := range liveIds(t, sb) {
-				if lo.Contains(blockIds, id) {
-					liveReported = append(liveReported, id)
-				}
-			}
-			assert.Equal(t, liveReported, blockIds)
+			assertReportedLiveInOrder(t, sb, blockIds)
 		})
 	}
+}
+
+// GO-7647 treats a paste over a block's whole text like a paste into an empty block of the
+// same shape. A block that has a style, a checked state, a color or a field of its own is
+// kept under its id and takes the first pasted line; only a plain paragraph with nothing set
+// is replaced by the pasted blocks, as before.
+func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
+	type want struct {
+		tree     []string
+		reported []string
+		caret    int32
+		// the settings of the block that holds the first pasted line
+		checked bool
+		bgColor string
+		lang    string
+	}
+	withBoldExisting := func(b *model.Block) *model.Block {
+		b.GetText().Marks.Marks = []*model.BlockContentTextMark{
+			{Range: &model.Range{From: 0, To: 3}, Type: model.BlockContentTextMark_Bold},
+		}
+		return b
+	}
+	for _, tc := range []struct {
+		name   string
+		target func() *model.Block
+		want   want
+	}{
+		{
+			name:   "toggle",
+			target: func() *model.Block { return textBlock("target", "existing", model.BlockContentText_Toggle) },
+			want: want{
+				tree:     []string{"target Toggle first", "new Paragraph second", "after Paragraph after"},
+				reported: []string{"target", "new"},
+				caret:    -1,
+			},
+		},
+		{
+			name: "checked checkbox",
+			target: func() *model.Block {
+				b := textBlock("target", "existing", model.BlockContentText_Checkbox)
+				b.GetText().Checked = true
+				return b
+			},
+			want: want{
+				tree:     []string{"target Checkbox first", "new Paragraph second", "after Paragraph after"},
+				reported: []string{"target", "new"},
+				caret:    -1,
+				checked:  true,
+			},
+		},
+		{
+			name: "paragraph with a background color",
+			target: func() *model.Block {
+				b := textBlock("target", "existing", model.BlockContentText_Paragraph)
+				b.BackgroundColor = "blue"
+				return b
+			},
+			want: want{
+				tree:     []string{"target Paragraph first", "new Paragraph second", "after Paragraph after"},
+				reported: []string{"target", "new"},
+				caret:    -1,
+				bgColor:  "blue",
+			},
+		},
+		{
+			name: "paragraph with a field",
+			target: func() *model.Block {
+				b := textBlock("target", "existing", model.BlockContentText_Paragraph)
+				b.Fields = &types.Struct{Fields: map[string]*types.Value{"lang": pbtypes.String("go")}}
+				return b
+			},
+			want: want{
+				tree:     []string{"target Paragraph first", "new Paragraph second", "after Paragraph after"},
+				reported: []string{"target", "new"},
+				caret:    -1,
+				lang:     "go",
+			},
+		},
+		{
+			name:   "plain paragraph, which is replaced",
+			target: func() *model.Block { return textBlock("target", "existing", model.BlockContentText_Paragraph) },
+			want: want{
+				tree:     []string{"new Paragraph first", "new Paragraph second", "after Paragraph after"},
+				reported: []string{"new", "new"},
+				caret:    -1,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			sb := smarttest.New("test")
+			sb.AddBlock(simple.New(&model.Block{Id: "test", ChildrenIds: []string{"target", "after"}}))
+			sb.AddBlock(simple.New(withBoldExisting(tc.target())))
+			sb.AddBlock(simple.New(textBlock("after", "after", model.BlockContentText_Paragraph)))
+			known := []string{"target", "after"}
+			cb := newFixture(t, sb)
+
+			// when
+			blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+				FocusedBlockId:    "target",
+				SelectedTextRange: rng(0, 8),
+				AnySlot: []*model.Block{
+					textBlock("a1", "first", model.BlockContentText_Paragraph),
+					textBlock("a2", "second", model.BlockContentText_Paragraph),
+				},
+			}, "")
+
+			// then
+			require.NoError(t, err)
+			st := sb.NewState()
+			first := st.Pick(st.Pick(st.RootId()).Model().ChildrenIds[0]).Model()
+			got := want{
+				tree:     renderTreeWithIds(t, sb, known),
+				reported: reportedIds(blockIds, known),
+				caret:    caret,
+				checked:  first.GetText().GetChecked(),
+				bgColor:  first.BackgroundColor,
+				lang:     pbtypes.GetString(first.Fields, "lang"),
+			}
+			assert.Equal(t, tc.want, got)
+			assertReportedLiveInOrder(t, sb, blockIds)
+		})
+	}
+}
+
+// Ranges count UTF-16 units, as the clients send them: the emoji below is two units long, so
+// the text is three. A selection up to the end of the emoji cuts it and leaves "a" on the
+// focused block; a selection of all three units is the whole-text case. One mark crosses the
+// cut and one follows it, and both must end up on "a".
+func TestPasteFromStartCountsUTF16Units(t *testing.T) {
+	known := []string{"p", "c1", "g1", "c2", "after"}
+	children := []string{
+		"  c1 Paragraph child one",
+		"    g1 Paragraph grandchild",
+		"  c2 Paragraph child two",
+	}
+	type want struct {
+		tree     []string
+		reported []string
+		caret    int32
+	}
+	for _, tc := range []struct {
+		name string
+		rng  *model.Range
+		want want
+	}{
+		{
+			name: "selection up to the end of the emoji",
+			rng:  rng(0, 2),
+			want: want{
+				tree: flatLines([]string{
+					"new Paragraph one",
+					"new Paragraph two",
+					"p Toggle a [Italic 0..1, Bold 0..1]",
+				}, children, []string{"after Paragraph after"}),
+				reported: []string{"new", "new"},
+				caret:    -1,
+			},
+		},
+		{
+			name: "selection over the whole text",
+			rng:  rng(0, 3),
+			want: want{
+				tree:     flatLines([]string{"p Toggle one"}, children, []string{"new Paragraph two", "after Paragraph after"}),
+				reported: []string{"p", "new"},
+				caret:    -1,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			sb := newParentPage(model.BlockContentText_Toggle, "\U0001F600a", []*model.BlockContentTextMark{
+				{Range: &model.Range{From: 0, To: 3}, Type: model.BlockContentTextMark_Bold},
+				{Range: &model.Range{From: 2, To: 3}, Type: model.BlockContentTextMark_Italic},
+			})
+			cb := newFixture(t, sb)
+
+			// when
+			blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+				FocusedBlockId:    "p",
+				SelectedTextRange: tc.rng,
+				AnySlot: []*model.Block{
+					textBlock("a1", "one", model.BlockContentText_Paragraph),
+					textBlock("a2", "two", model.BlockContentText_Paragraph),
+				},
+			}, "")
+
+			// then
+			require.NoError(t, err)
+			got := want{
+				tree:     renderTreeWithIds(t, sb, known),
+				reported: reportedIds(blockIds, known),
+				caret:    caret,
+			}
+			assert.Equal(t, tc.want, got)
+			assertReportedLiveInOrder(t, sb, blockIds)
+		})
+	}
+}
+
+// The description is a header block, which GO-7647 leaves out: a selection from its start to
+// the middle of its text still goes the header way. The description takes the first pasted
+// line, and the rest of the paste and of its own text follow the header.
+func TestPasteIntoDescriptionFromStartIsUnchanged(t *testing.T) {
+	// given
+	sb := smarttest.New("test")
+	s := sb.NewState()
+	template.InitTemplate(s, template.WithTitle, template.WithForcedDescription)
+	s.Get(template.DescriptionBlockId).(text.Block).SetText("parent", nil)
+	_, _, err := state.ApplyState("", s, false)
+	require.NoError(t, err)
+	known := []string{template.HeaderLayoutId, template.TitleBlockId, template.DescriptionBlockId}
+	cb := newFixture(t, sb)
+	want := []string{
+		"header *model.BlockContentOfLayout",
+		"  title Title ",
+		"  description Description first",
+		"new Paragraph second",
+		"new Description rent",
+	}
+
+	// when
+	blockIds, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    template.DescriptionBlockId,
+		SelectedTextRange: rng(0, 2),
+		AnySlot: []*model.Block{
+			textBlock("a1", "first", model.BlockContentText_Paragraph),
+			textBlock("a2", "second", model.BlockContentText_Paragraph),
+		},
+	}, "")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, want, renderTreeWithIds(t, sb, known))
+	assert.Equal(t, []string{"new"}, reportedIds(blockIds, known))
+	assertReportedLiveInOrder(t, sb, blockIds)
 }
