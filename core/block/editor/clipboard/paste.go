@@ -295,26 +295,27 @@ func (p *pasteCtrl) singleRange() (err error) {
 	}
 
 	targetId := selText.Model().Id
-	textLen := int32(textutil.UTF16RuneCountString(selText.GetText()))
+	// the length in UTF-16 units, compared with the range widened rather than narrowed
+	textLen := textutil.UTF16RuneCountString(selText.GetText())
+	from, to := int(p.selRange.From), int(p.selRange.To)
 	// Checked before a branch is chosen: not every branch splits the block, which is where an
 	// out-of-range selection used to be rejected.
-	if p.selRange.From < 0 || p.selRange.From > p.selRange.To || p.selRange.To > textLen {
-		return fmt.Errorf("paste over %d..%d of a %d-unit text: %w",
-			p.selRange.From, p.selRange.To, textLen, text.ErrOutOfRange)
+	if from < 0 || from > to || to > textLen {
+		return fmt.Errorf("paste over %d..%d of a %d-unit text: %w", from, to, textLen, text.ErrOutOfRange)
 	}
 	wasEmpty := textLen == 0
 	// A split that starts at offset 0 leaves the focused block without any text, and an empty
 	// block is dropped below, together with everything nested under it. Header blocks and
 	// table cells take a paste their own way and are left to it.
-	fromStartOfText := !wasEmpty && p.selRange.From == 0 &&
+	fromStartOfText := !wasEmpty && from == 0 &&
 		!state.IsRequiredBlockId(targetId) && resolvePasteTarget(selText) == nil
-	if fromStartOfText && p.selRange.To < textLen {
+	if fromStartOfText && to < textLen {
 		// Text is left after the selection, so the block stays: its id, which peers and
 		// links address, the rest of its text and marks, its style and its children. Only
 		// the selected text, if any, goes. The caret goes to the end of the paste, which is
 		// in another block, so it is reported through blockIds rather than as a position in
 		// this one.
-		if p.selRange.To > 0 {
+		if to > 0 {
 			// the top block holds the selected text, which the paste replaces
 			if _, err = selText.RangeSplit(0, p.selRange.To, true); err != nil {
 				return fmt.Errorf("cut the selected text: %w", err)
@@ -324,7 +325,7 @@ func (p *pasteCtrl) singleRange() (err error) {
 		p.caretPos = -1
 		return nil
 	}
-	replacesWholeText := fromStartOfText && p.selRange.To == textLen
+	replacesWholeText := fromStartOfText && to == textLen
 	if secondBlock, err = selText.RangeSplit(p.selRange.From, p.selRange.To, false); err != nil {
 		return
 	}
