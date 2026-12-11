@@ -4994,3 +4994,97 @@ func TestPasteRejectsInvalidRange(t *testing.T) {
 		})
 	}
 }
+
+// A title or description takes the text of the first pasted block, and the block itself is
+// unlinked from the paste. State.Unlink leaves its children unreachable, so a copied toggle
+// with anything nested under it lost all of it. A title cannot own children, so they land
+// below the header, in their order, ahead of the rest of the paste.
+func TestPasteIntoTitleKeepsChildrenOfFirstPastedBlock(t *testing.T) {
+	pasteBlocks := func() []*model.Block {
+		plan := textBlock("plan", "Plan", model.BlockContentText_Toggle)
+		plan.ChildrenIds = []string{"budget"}
+		budget := textBlock("budget", "Budget", model.BlockContentText_Paragraph)
+		budget.ChildrenIds = []string{"detail"}
+		return []*model.Block{
+			plan, budget,
+			textBlock("detail", "Detail", model.BlockContentText_Paragraph),
+			textBlock("next", "Next", model.BlockContentText_Paragraph),
+		}
+	}
+	type want struct {
+		tree     []string
+		reported []string
+	}
+	for _, tc := range []struct {
+		name  string
+		title string
+		want  want
+	}{
+		{
+			name:  "empty title",
+			title: "",
+			want: want{
+				tree: []string{
+					"header *model.BlockContentOfLayout",
+					"  title Title Plan",
+					"new Paragraph Budget",
+					"  new Paragraph Detail",
+					"new Paragraph Next",
+				},
+				reported: []string{"new", "new", "new"},
+			},
+		},
+		{
+			// the title's own text moves to a block of its own below the paste, as before
+			name:  "title with text, caret at the start",
+			title: "Draft",
+			want: want{
+				tree: []string{
+					"header *model.BlockContentOfLayout",
+					"  title Title Plan",
+					"new Paragraph Budget",
+					"  new Paragraph Detail",
+					"new Paragraph Next",
+					"new Title Draft",
+				},
+				reported: []string{"new", "new", "new"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			sb := smarttest.New("test")
+			s := sb.NewState()
+			template.InitTemplate(s, template.WithTitle)
+			s.Get(template.TitleBlockId).(text.Block).SetText(tc.title, nil)
+			_, _, err := state.ApplyState("", s, false)
+			require.NoError(t, err)
+			known := []string{template.HeaderLayoutId, template.TitleBlockId}
+			cb := newFixture(t, sb)
+
+			// when
+			blockIds, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+				FocusedBlockId:    template.TitleBlockId,
+				SelectedTextRange: rng(0, 0),
+				AnySlot:           pasteBlocks(),
+			}, "")
+
+			// then
+			require.NoError(t, err)
+			var reported []string
+			for _, id := range blockIds {
+				reported = append(reported, knownOrNew(id, known))
+			}
+			got := want{tree: renderTreeWithIds(t, sb, known), reported: reported}
+			assert.Equal(t, tc.want, got)
+			// the reported ids must be live, each once, in the order a reader meets them
+			var liveReported []string
+			for _, id := range liveIds(t, sb) {
+				if lo.Contains(blockIds, id) {
+					liveReported = append(liveReported, id)
+				}
+			}
+			assert.Equal(t, liveReported, blockIds)
+		})
+	}
+}

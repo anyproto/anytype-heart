@@ -349,6 +349,11 @@ func (p *pasteCtrl) singleRange() (err error) {
 	if isPasteToHeader && selText.GetText() == "" {
 		if firstPasteText != nil {
 			selText.SetText(firstPasteText.GetText(), nil)
+			// the pasted block is dropped, not its subtree: a header block cannot own
+			// children, so they follow the header in the block's place
+			if err = p.rehomeFirstPasteChildren(selText, firstPasteText); err != nil {
+				return fmt.Errorf("paste into a header block: %w", err)
+			}
 			p.ps.Unlink(firstPasteText.Model().Id)
 			return
 		}
