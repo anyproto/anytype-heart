@@ -549,6 +549,87 @@ func buildExpectedTree(fileNameToObjectId map[string]string, provider *MockTempD
 	return want
 }
 
+func TestMarkdown_WholeLineLinkWithAstralCharacters(t *testing.T) {
+	// mark ranges count UTF-16 units: the emoji is two units but one rune
+	type wantText struct {
+		Text  string
+		Marks []*model.BlockContentTextMark
+	}
+	for _, tc := range []struct {
+		name         string
+		md           string
+		wantBookmark string
+		wantText     *wantText
+	}{
+		{
+			name: "link with an emoji and a nested mark followed by text stays text",
+			md:   "[\U0001F600 *x*](https://x.io)y",
+			wantText: &wantText{
+				Text: "\U0001F600 xy",
+				Marks: []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 3, To: 4}, Type: model.BlockContentTextMark_Italic},
+					{Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Link, Param: "https://x.io"},
+				},
+			},
+		},
+		{
+			name: "link with an emoji followed by text stays text",
+			md:   "[\U0001F600 x](https://x.io)y",
+			wantText: &wantText{
+				Text: "\U0001F600 xy",
+				Marks: []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Link, Param: "https://x.io"},
+				},
+			},
+		},
+		{
+			name:         "link with an emoji on its own line becomes a bookmark",
+			md:           "[\U0001F600 x](https://x.io)",
+			wantBookmark: "https://x.io",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			testDirectory := t.TempDir()
+			mdPath := filepath.Join(testDirectory, "links.md")
+			require.NoError(t, os.WriteFile(mdPath, []byte(tc.md), os.ModePerm))
+			h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+			h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+			// when
+			sn, ce := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+				Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+					MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{testDirectory}},
+				},
+				Type: model.Import_Markdown,
+				Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+			}, process.NewNoOp())
+
+			// then
+			require.Nil(t, ce)
+			var blocks []*model.Block
+			for _, snapshot := range sn.Snapshots {
+				if snapshot.FileName == mdPath {
+					blocks = snapshot.Snapshot.Data.Blocks
+				}
+			}
+			require.NotEmpty(t, blocks)
+			var gotBookmark string
+			var gotText *wantText
+			for _, b := range blocks {
+				if bm := b.GetBookmark(); bm != nil {
+					gotBookmark = bm.Url
+				}
+				if txt := b.GetText(); txt != nil && txt.Text != "" {
+					gotText = &wantText{Text: txt.Text, Marks: txt.GetMarks().GetMarks()}
+				}
+			}
+			assert.Equal(t, tc.wantBookmark, gotBookmark)
+			assert.Equal(t, tc.wantText, gotText)
+		})
+	}
+}
+
 func TestMarkdown_YAMLFrontMatterImport(t *testing.T) {
 	t.Run("import markdown with YAML front matter creates properties and types", func(t *testing.T) {
 		// given

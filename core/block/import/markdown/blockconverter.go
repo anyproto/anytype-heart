@@ -19,6 +19,7 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/core"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/pkg/lib/schema/yaml"
+	textutil "github.com/anyproto/anytype-heart/util/text"
 )
 
 type mdConverter struct {
@@ -278,16 +279,18 @@ func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContai
 	return false
 }
 
+// isWholeLineLink reports whether the link mark covers the whole text apart from
+// surrounding whitespace. Mark ranges count UTF-16 units, so the text is sliced
+// in the same units: counting runes made a link whose label holds an emoji and
+// that is followed by text look like a whole-line link, because the emoji is two
+// units but one rune.
 func (m *mdConverter) isWholeLineLink(text string, marks *model.BlockContentTextMark) bool {
-	var wholeLineLink bool
-	textRunes := []rune(text)
+	units := textutil.StrToUTF16(text)
 	var from, to = int(marks.Range.From), int(marks.Range.To)
-	if from == 0 || (from < len(textRunes) && len(strings.TrimSpace(string(textRunes[0:from]))) == 0) {
-		if to >= len(textRunes) || len(strings.TrimSpace(string(textRunes[to:]))) == 0 {
-			wholeLineLink = true
-		}
+	if from != 0 && (from >= len(units) || strings.TrimSpace(textutil.UTF16ToStr(units[:from])) != "") {
+		return false
 	}
-	return wholeLineLink
+	return to >= len(units) || strings.TrimSpace(textutil.UTF16ToStr(units[to:])) == ""
 }
 
 func (m *mdConverter) convertToAnytypeLinkBlock(block *model.Block, wholeLineLink bool) {
