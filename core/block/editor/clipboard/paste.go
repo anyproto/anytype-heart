@@ -43,6 +43,9 @@ type pasteCtrl struct {
 	// block that took its place once they are in the document (see adoptPastedChildren)
 	adoptedChildIds []string
 	adoptParentId   string
+
+	// the paste goes above the focused block rather than below it (see singleRange)
+	pasteAbove bool
 }
 
 type pasteMode struct {
@@ -271,10 +274,13 @@ func (p *pasteCtrl) getLastPasteText() (tb text.Block) {
 //
 // Special cases:
 //   - Header blocks (title/description): merge first paste text into the header, return early.
+//   - Caret at the very start of a block with text: the block is left as it is and the paste
+//     blocks go above it. Splitting there would empty the block, and dropping the emptied
+//     block would take its children with it (GO-7647).
 //   - Originally empty blocks (wasEmpty): merge first paste text content and marks into the
 //     block instead of deleting it. This preserves the block's style (bullet, toggle, etc.).
-//   - Blocks that became empty after split (had text, cursor at pos 0): mark for removal
-//     so the paste content replaces the block.
+//   - Other blocks that became empty after split (had text, selection from pos 0): mark for
+//     removal so the paste content replaces the block.
 func (p *pasteCtrl) singleRange() (err error) {
 	var (
 		selText     = p.getFirstSelectedText()
@@ -285,7 +291,22 @@ func (p *pasteCtrl) singleRange() (err error) {
 	}
 
 	targetId := selText.Model().Id
-	wasEmpty := selText.GetText() == ""
+	textLen := int32(textutil.UTF16RuneCountString(selText.GetText()))
+	wasEmpty := textLen == 0
+	// A split that starts at offset 0 leaves the focused block without any text, and an empty
+	// block is dropped below, together with everything nested under it. Header blocks and
+	// table cells take a paste their own way and are left to it.
+	fromStartOfText := !wasEmpty && p.selRange.From == 0 &&
+		!state.IsRequiredBlockId(targetId) && resolvePasteTarget(selText) == nil
+	if fromStartOfText && p.selRange.To == 0 {
+		// Nothing of the block is replaced, so nothing of it has to change: its id, which
+		// peers and links address, its text, marks, style and children all stay. The caret
+		// goes to the end of the paste, which is in another block, so it is reported
+		// through blockIds rather than as a position in this one.
+		p.pasteAbove = true
+		p.caretPos = -1
+		return nil
+	}
 	if secondBlock, err = selText.RangeSplit(p.selRange.From, p.selRange.To, false); err != nil {
 		return
 	}
@@ -483,7 +504,8 @@ func (p *pasteCtrl) multiRange() (err error) {
 
 // insertUnderSelection moves all remaining blocks from the paste state into the document.
 // Non-root paste blocks are added to the doc state and their IDs collected in blockIds.
-// The paste root's children are inserted right after the first selected block (Block_Bottom).
+// The paste root's children are inserted right after the first selected block (Block_Bottom),
+// or right before it when singleRange keeps that block below the paste (Block_Top).
 func (p *pasteCtrl) insertUnderSelection() (err error) {
 	var (
 		targetId  string
@@ -495,6 +517,9 @@ func (p *pasteCtrl) insertUnderSelection() (err error) {
 			targetId = template.HeaderLayoutId
 		}
 		targetPos = model.Block_Bottom
+		if p.pasteAbove {
+			targetPos = model.Block_Top
+		}
 	}
 
 	return p.ps.Iterate(func(b simple.Block) (isContinue bool) {
