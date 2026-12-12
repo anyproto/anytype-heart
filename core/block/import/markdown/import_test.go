@@ -1116,63 +1116,24 @@ func TestMarkdown_CSVLinkFoundByFileName(t *testing.T) {
 	}
 }
 
-func TestMarkdown_URLEncodedLinkTarget(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		note  string
-		files map[string]string
-		want  string // path of the file the note must link to
-	}{
-		{
-			// Wiki links are not URL-decoded. The decoded path names a file
-			// in the linked folder, which wins over a file found by name.
-			name: "encoded wiki link to a file in the named folder",
-			note: "index.md",
-			files: map[string]string{
-				"index.md":         "[[reports/Q%20A.md]]",
-				"reports/Q A.md":   "# report",
-				"archive/Q%20A.md": "# archived",
-			},
-			want: "reports/Q A.md",
-		},
-		{
-			// The link is decoded once, to Q%20A.md, and found by that name.
-			// The found path must not be decoded again, to Q A.md, which is
-			// another file.
-			name: "link decoded once and found by name, from a folder with a percent sign",
-			note: "100%/index.md",
-			files: map[string]string{
-				"100%/index.md": "[report](Q%2520A.md)",
-				"data/Q%20A.md": "# encoded",
-				"data/Q A.md":   "# decoded",
-			},
-			want: "data/Q%20A.md",
-		},
-		{
-			name: "link decoded once and found by name",
-			note: "notes/index.md",
-			files: map[string]string{
-				"notes/index.md": "[report](Q%2520A.md)",
-				"data/Q%20A.md":  "# encoded",
-				"data/Q A.md":    "# decoded",
-			},
-			want: "data/Q%20A.md",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// given
-			files := tc.files
-
-			// when
-			snapshots := importDir(t, files)
-
-			// then
-			require.Contains(t, snapshots, tc.note)
-			require.Contains(t, snapshots, tc.want)
-			want := []linkContent{{LinkTarget: snapshots[tc.want].Id}}
-			assert.Equal(t, want, linkContents(snapshots[tc.note]))
-		})
+func TestMarkdown_LinkFoundByFileNameIsNotDecodedAgain(t *testing.T) {
+	// given
+	// The link is decoded once, to Q%20A.md, and found by that name. The
+	// found path must not be decoded again, to Q A.md, which is another file.
+	files := map[string]string{
+		"100%/index.md": "[report](Q%2520A.md)",
+		"data/Q%20A.md": "# encoded",
+		"data/Q A.md":   "# decoded",
 	}
+
+	// when
+	snapshots := importDir(t, files)
+
+	// then
+	require.Contains(t, snapshots, "100%/index.md")
+	require.Contains(t, snapshots, "data/Q%20A.md")
+	want := []linkContent{{LinkTarget: snapshots["data/Q%20A.md"].Id}}
+	assert.Equal(t, want, linkContents(snapshots["100%/index.md"]))
 }
 
 func TestMarkdown_WebLinkWithUpperCaseSchemeIsNotALocalFile(t *testing.T) {

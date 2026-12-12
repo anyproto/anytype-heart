@@ -2,7 +2,6 @@ package markdown
 
 import (
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -400,9 +399,8 @@ func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContaine
 }
 
 // findFile returns the file that name refers to and its key in files.byPath.
-// It looks the name up as a path, then as a URL-encoded path, and then by
-// file name, so the key may differ from name. It returns a nil file when
-// nothing matches.
+// It looks the name up as a path first and then by file name, so the key may
+// differ from name. It returns a nil file when nothing matches.
 func findFile(files *fileContainer, name string) (string, *FileInfo) {
 	if name == "" {
 		return "", nil
@@ -414,14 +412,6 @@ func findFile(files *fileContainer, name string) (string, *FileInfo) {
 	if isWebURL(name) {
 		// If it's a URL, we can't find it by path, so return nil
 		return "", nil
-	}
-	// Wiki links are not URL-decoded, so a path in one may still be encoded.
-	// A file at the decoded path wins over a file found by name only.
-	if decoded, err := url.PathUnescape(name); err == nil {
-		decoded = normalizePath(decoded)
-		if file, exists := files.byPath[decoded]; exists {
-			return decoded, file
-		}
 	}
 	// If not found, try to find it by base name
 	return findPathByBaseName(files, name)
