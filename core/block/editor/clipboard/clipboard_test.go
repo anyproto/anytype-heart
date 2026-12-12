@@ -5648,3 +5648,70 @@ func TestPasteRetryAfterHtmlFailureStartsFromText(t *testing.T) {
 	require.ErrorIs(t, err, state.ErrRestricted)
 	assert.Equal(t, want, renderTreeWithIds(t, sb, known, nil), "a rejected paste must leave the document alone")
 }
+
+// A copied toggle with only a child, and nothing after it, pasted into an empty title: the
+// title takes the toggle's text, and the child, the whole rest of the paste, lands below the
+// header and is reported under its live id.
+func TestPasteIntoTitleKeepsOnlyChildOfFirstPastedBlock(t *testing.T) {
+	// given
+	sb := newHeaderPage(t, template.TitleBlockId, "")
+	known := []string{template.HeaderLayoutId, template.TitleBlockId}
+	plan := textBlock("plan", "Plan", model.BlockContentText_Toggle)
+	plan.ChildrenIds = []string{"budget"}
+	cb := newFixture(t, sb)
+	want := flatLines([]string{
+		"header *model.BlockContentOfLayout",
+		"  title Title Plan",
+	}, reportedLines("new Paragraph Budget"))
+
+	// when
+	blockIds, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    template.TitleBlockId,
+		SelectedTextRange: rng(0, 0),
+		AnySlot:           []*model.Block{plan, textBlock("budget", "Budget", model.BlockContentText_Paragraph)},
+	}, "")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, want, renderTreeWithIds(t, sb, known, blockIds))
+	rootChildren := sb.NewState().Pick(sb.RootId()).Model().ChildrenIds
+	require.Len(t, rootChildren, 2)
+	assert.Equal(t, []string{rootChildren[1]}, blockIds, "the live id of Budget must be returned")
+}
+
+// A selection from the start to the middle of a plain paragraph without children: the
+// selected text is cut, the paragraph keeps its id and the rest of its text, and the three
+// pasted paragraphs go above it, each reported once, in order.
+func TestPasteOverStartOfChildlessParagraph(t *testing.T) {
+	// given
+	sb := smarttest.New("test")
+	sb.AddBlock(simple.New(&model.Block{Id: "test", ChildrenIds: []string{"p", "after"}}))
+	sb.AddBlock(simple.New(textBlock("p", "parent", model.BlockContentText_Paragraph)))
+	sb.AddBlock(simple.New(textBlock("after", "after", model.BlockContentText_Paragraph)))
+	known := []string{"p", "after"}
+	cb := newFixture(t, sb)
+	want := flatLines(
+		reportedLines("new Paragraph one", "new Paragraph two", "new Paragraph three"),
+		[]string{"p Paragraph rent", "after Paragraph after"},
+	)
+
+	// when
+	blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    "p",
+		SelectedTextRange: rng(0, 2),
+		AnySlot: []*model.Block{
+			textBlock("a1", "one", model.BlockContentText_Paragraph),
+			textBlock("a2", "two", model.BlockContentText_Paragraph),
+			textBlock("a3", "three", model.BlockContentText_Paragraph),
+		},
+	}, "")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, want, renderTreeWithIds(t, sb, known, blockIds))
+	assert.EqualValues(t, -1, caret)
+	rootChildren := sb.NewState().Pick(sb.RootId()).Model().ChildrenIds
+	require.Len(t, rootChildren, 5)
+	assert.Equal(t, rootChildren[:3], blockIds, "the three pasted ids, in order")
+	assert.Equal(t, "p", rootChildren[3], "the paragraph keeps its id")
+}
