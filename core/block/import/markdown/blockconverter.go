@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -80,7 +81,7 @@ func (m *mdConverter) markdownToBlocks(importPath string, importSource source.So
 
 func (m *mdConverter) processFiles(importPath string, allErrors *common.ConvertError, importSource source.Source) *fileContainer {
 	if importSource.CountFilesWithGivenExtensions([]string{".md"}) == 0 {
-		allErrors.Add(common.ErrorBySourceType(importSource))
+		allErrors.Add(noMarkdownFilesError(importSource))
 		return nil
 	}
 	fileInfo := m.getFileInfo(importSource, allErrors)
@@ -91,6 +92,18 @@ func (m *mdConverter) processFiles(importPath string, allErrors *common.ConvertE
 		}
 	}
 	return fileInfo
+}
+
+// noMarkdownFilesError returns the error for an import source that holds no
+// markdown files. A directory or ZIP archive has its own error. A selected
+// file, such as a single CSV, has none, so it is reported like a directory
+// without markdown files: that is also what selecting several CSV files from
+// one folder reports.
+func noMarkdownFilesError(importSource source.Source) error {
+	if err := common.ErrorBySourceType(importSource); err != nil {
+		return err
+	}
+	return fmt.Errorf("selected file is not markdown: %w", common.ErrFileImportNoObjectsInDirectory)
 }
 
 type fileContainer struct {

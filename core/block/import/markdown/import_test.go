@@ -197,6 +197,61 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 		}
 		assert.Contains(t, gotFiles, filepath.Join(notesDirectory, "note.md"))
 	})
+	t.Run("selected CSV file next to a selected note in another folder", func(t *testing.T) {
+		// given
+		// The files have different parents, so each is imported on its own,
+		// and the CSV file is a file source rather than a directory.
+		notePath := filepath.Join(t.TempDir(), "notes", "note.md")
+		csvPath := filepath.Join(t.TempDir(), "tables", "inventory.csv")
+		require.NoError(t, os.MkdirAll(filepath.Dir(notePath), os.ModePerm))
+		require.NoError(t, os.MkdirAll(filepath.Dir(csvPath), os.ModePerm))
+		require.NoError(t, os.WriteFile(notePath, []byte("# note"), os.ModePerm))
+		require.NoError(t, os.WriteFile(csvPath, []byte("name,qty\napple,3\n"), os.ModePerm))
+		h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+		h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+		// when
+		sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+			Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+				MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{notePath, csvPath}},
+			},
+			Type: model.Import_Markdown,
+			Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+		}, process.NewNoOp())
+
+		// then
+		require.NotNil(t, err)
+		assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+		require.NotNil(t, sn)
+		var gotFiles []string
+		for _, snapshot := range sn.Snapshots {
+			if snapshot.FileName != "" {
+				gotFiles = append(gotFiles, snapshot.FileName)
+			}
+		}
+		assert.Contains(t, gotFiles, notePath)
+	})
+	t.Run("only a CSV file selected", func(t *testing.T) {
+		// given
+		csvPath := filepath.Join(t.TempDir(), "inventory.csv")
+		require.NoError(t, os.WriteFile(csvPath, []byte("name,qty\napple,3\n"), os.ModePerm))
+		h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+		h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+		// when
+		sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+			Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+				MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{csvPath}},
+			},
+			Type: model.Import_Markdown,
+			Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+		}, process.NewNoOp())
+
+		// then
+		assert.Nil(t, sn)
+		require.NotNil(t, err)
+		assert.True(t, err.IsNoObjectToImportError(1))
+	})
 	t.Run("import file with links", func(t *testing.T) {
 		// given
 		tempDirProvider := &MockTempDir{}
