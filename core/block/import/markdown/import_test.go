@@ -66,6 +66,30 @@ func (m *testMockSource) GetFileReaders(string, []string) (map[string]io.ReadClo
 func (m *testMockSource) Close()                 {}
 func (m *testMockSource) IsRootFile(string) bool { return false }
 
+// importMarkdownPaths imports the given paths, ignoring errors.
+func importMarkdownPaths(paths ...string) (*common.Response, *common.ConvertError) {
+	h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+	h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+	return h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+		Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+			MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: paths},
+		},
+		Type: model.Import_Markdown,
+		Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+	}, process.NewNoOp())
+}
+
+// snapshotFileNames returns the file names of the snapshots that have one.
+func snapshotFileNames(sn *common.Response) []string {
+	var names []string
+	for _, snapshot := range sn.Snapshots {
+		if snapshot.FileName != "" {
+			names = append(names, snapshot.FileName)
+		}
+	}
+	return names
+}
+
 func TestMarkdown_GetSnapshots(t *testing.T) {
 	t.Run("get snapshots of root collection, csv collection and object", func(t *testing.T) {
 		// given
@@ -174,29 +198,20 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 		require.NoError(t, os.MkdirAll(csvDirectory, os.ModePerm))
 		require.NoError(t, os.WriteFile(filepath.Join(notesDirectory, "note.md"), []byte("# note"), os.ModePerm))
 		require.NoError(t, os.WriteFile(filepath.Join(csvDirectory, "inventory.csv"), []byte("name,qty\napple,3\n"), os.ModePerm))
-		h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
-		h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+		wantFile := filepath.Join(notesDirectory, "note.md")
 
-		// when
-		sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
-			Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
-				MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{notesDirectory, csvDirectory}},
-			},
-			Type: model.Import_Markdown,
-			Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
-		}, process.NewNoOp())
+		for _, paths := range [][]string{{notesDirectory, csvDirectory}, {csvDirectory, notesDirectory}} {
+			t.Run(filepath.Base(paths[0])+" first", func(t *testing.T) {
+				// when
+				sn, err := importMarkdownPaths(paths...)
 
-		// then
-		require.NotNil(t, err)
-		assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
-		require.NotNil(t, sn)
-		var gotFiles []string
-		for _, snapshot := range sn.Snapshots {
-			if snapshot.FileName != "" {
-				gotFiles = append(gotFiles, snapshot.FileName)
-			}
+				// then
+				require.NotNil(t, err)
+				assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+				require.NotNil(t, sn)
+				assert.Contains(t, snapshotFileNames(sn), wantFile)
+			})
 		}
-		assert.Contains(t, gotFiles, filepath.Join(notesDirectory, "note.md"))
 	})
 	t.Run("selected CSV file next to a selected note in another folder", func(t *testing.T) {
 		// given
@@ -208,29 +223,19 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(csvPath), os.ModePerm))
 		require.NoError(t, os.WriteFile(notePath, []byte("# note"), os.ModePerm))
 		require.NoError(t, os.WriteFile(csvPath, []byte("name,qty\napple,3\n"), os.ModePerm))
-		h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
-		h.blockConverter.SetSchemaImporter(NewSchemaImporter())
 
-		// when
-		sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
-			Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
-				MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{notePath, csvPath}},
-			},
-			Type: model.Import_Markdown,
-			Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
-		}, process.NewNoOp())
+		for _, paths := range [][]string{{notePath, csvPath}, {csvPath, notePath}} {
+			t.Run(filepath.Base(paths[0])+" first", func(t *testing.T) {
+				// when
+				sn, err := importMarkdownPaths(paths...)
 
-		// then
-		require.NotNil(t, err)
-		assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
-		require.NotNil(t, sn)
-		var gotFiles []string
-		for _, snapshot := range sn.Snapshots {
-			if snapshot.FileName != "" {
-				gotFiles = append(gotFiles, snapshot.FileName)
-			}
+				// then
+				require.NotNil(t, err)
+				assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+				require.NotNil(t, sn)
+				assert.Contains(t, snapshotFileNames(sn), notePath)
+			})
 		}
-		assert.Contains(t, gotFiles, notePath)
 	})
 	t.Run("only a CSV file selected", func(t *testing.T) {
 		// given

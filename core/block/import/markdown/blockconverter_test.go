@@ -212,6 +212,97 @@ func TestProcessBlocks_UpperCaseCSVLinksToItsRows(t *testing.T) {
 	}
 }
 
+func TestProcessTextBlock_NoteLinkKeepsTargetAsWritten(t *testing.T) {
+	// The link names the note by file name only, so it is found in another
+	// folder. The block keeps the link as written; it is resolved to the
+	// note's object id at the end, like every other link.
+	indexPath := filepath.Join("import", "index.md")
+	notePath := filepath.Join("import", "notes", "plan.md")
+	written := filepath.Join("import", "plan.md")
+	text := func(text string, marks ...*model.BlockContentTextMark) *model.BlockContentOfText {
+		return &model.BlockContentOfText{Text: &model.BlockContentText{Text: text, Marks: &model.BlockContentTextMarks{Marks: marks}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		content *model.BlockContentOfText
+		want    model.IsBlockContent
+	}{
+		{
+			name: "whole-line link becomes a link block",
+			content: text("plan", &model.BlockContentTextMark{
+				Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Link, Param: written,
+			}),
+			want: &model.BlockContentOfLink{Link: &model.BlockContentLink{
+				TargetBlockId: written,
+				Style:         model.BlockContentLink_Page,
+			}},
+		},
+		{
+			name: "link inside text becomes a mention",
+			content: text("See plan", &model.BlockContentTextMark{
+				Range: &model.Range{From: 4, To: 8}, Type: model.BlockContentTextMark_Link, Param: written,
+			}),
+			want: text("See plan", &model.BlockContentTextMark{
+				Range: &model.Range{From: 4, To: 8}, Type: model.BlockContentTextMark_Mention, Param: written,
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			converter := newMDConverter(&MockTempDir{})
+			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
+			for _, path := range []string{indexPath, notePath} {
+				files.setFile(path, &FileInfo{OriginalPath: path})
+			}
+			block := &model.Block{Content: tc.content}
+
+			// when
+			converter.processTextBlock(block, files, &testMockSource{}, true)
+
+			// then
+			assert.Equal(t, tc.want, block.Content)
+			assert.True(t, files.byPath[notePath].HasInboundLinks)
+		})
+	}
+}
+
+func TestNoMarkdownFilesError(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		source      source.Source
+		wantErr     error
+		wantMessage string
+	}{
+		{
+			name:        "selected file",
+			source:      source.NewFile(),
+			wantErr:     common.ErrFileImportNoObjectsInDirectory,
+			wantMessage: "selected file is not markdown: no objects in directory",
+		},
+		{
+			name:        "directory",
+			source:      source.NewDirectory(),
+			wantErr:     common.ErrFileImportNoObjectsInDirectory,
+			wantMessage: "no objects in directory",
+		},
+		{
+			name:        "zip archive",
+			source:      source.NewZip(),
+			wantErr:     common.ErrFileImportNoObjectsInZipArchive,
+			wantMessage: "no objects in zip archive",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// when
+			err := noMarkdownFilesError(tc.source)
+
+			// then
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.EqualError(t, err, tc.wantMessage)
+		})
+	}
+}
+
 func TestIsWebURL(t *testing.T) {
 	for _, tc := range []struct {
 		path string
@@ -226,6 +317,8 @@ func TestIsWebURL(t *testing.T) {
 		{path: "ftp://example.org/notes.md", want: false},
 		{path: "https.md", want: false},
 		{path: "import/https:/example.org/notes.md", want: false},
+		{path: "HtTp:server/notes.md", want: false},
+		{path: "https:notes.md", want: false},
 		{path: "", want: false},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
