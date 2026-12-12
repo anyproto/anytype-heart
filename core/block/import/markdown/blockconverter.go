@@ -198,11 +198,10 @@ func tableCellIds(blocks []*model.Block) map[string]struct{} {
 	return cells
 }
 
-// isWebURL reports whether s is an http or https address, such as
-// https://example.org or http:server/notes.md. The scheme may be in any
-// letter case. A Windows path such as C:\notes.md is not an address.
+// isWebURL reports whether s is an http or https address. The scheme may be
+// in any letter case. A Windows path such as C:\notes.md is not an address.
 func isWebURL(s string) bool {
-	return hasPrefixFold(s, "http:") || hasPrefixFold(s, "https:")
+	return hasPrefixFold(s, "http://") || hasPrefixFold(s, "https://")
 }
 
 func hasPrefixFold(s, prefix string) bool {

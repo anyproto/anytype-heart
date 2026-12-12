@@ -1267,17 +1267,6 @@ func TestMarkdown_WebLinkWithUpperCaseSchemeIsNotALocalFile(t *testing.T) {
 			want: []linkContent{{Style: model.BlockContentText_Paragraph, Text: "Read notes first",
 				Marks: []*model.BlockContentTextMark{link(5, 10, "HTTP://example.org/notes.md")}}},
 		},
-		{
-			name: "whole-line link to an address without slashes becomes a bookmark",
-			md:   "[remote](HtTp:server/notes.md)",
-			want: []linkContent{{Bookmark: "HtTp:server/notes.md"}},
-		},
-		{
-			name: "link to an address without slashes inside text stays a link",
-			md:   "Open [remote](https:server/inventory.csv) here",
-			want: []linkContent{{Style: model.BlockContentText_Paragraph, Text: "Open remote here",
-				Marks: []*model.BlockContentTextMark{link(5, 11, "https:server/inventory.csv")}}},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given

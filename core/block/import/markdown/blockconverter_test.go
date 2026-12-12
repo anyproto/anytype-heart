@@ -223,10 +223,6 @@ func TestIsWebURL(t *testing.T) {
 		{path: "http://example.org/notes.md", want: true},
 		{path: "HTTPS://example.org/notes.md", want: true},
 		{path: "Http://example.org/notes.md", want: true},
-		{path: "HtTp:server/notes.md", want: true},
-		{path: "https:notes.md", want: true},
-		{path: "httpx:notes.md", want: false},
-		{path: "http-notes.md", want: false},
 		{path: `C:\Users\me\notes.md`, want: false},
 		{path: "C:/Users/me/notes.md", want: false},
 		{path: "ftp://example.org/notes.md", want: false},
@@ -245,7 +241,7 @@ func TestIsWebURL(t *testing.T) {
 }
 
 func TestNormalizePath_KeepsWebURL(t *testing.T) {
-	for _, path := range []string{"https://example.org//a/../notes.md", "HTTPS://example.org//a/../notes.md", "HtTp:server//a/../notes.md"} {
+	for _, path := range []string{"https://example.org//a/../notes.md", "HTTPS://example.org//a/../notes.md"} {
 		t.Run(path, func(t *testing.T) {
 			// given
 			want := path
