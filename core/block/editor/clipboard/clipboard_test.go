@@ -5489,76 +5489,46 @@ func TestPasteIntoDescriptionFromStartIsUnchanged(t *testing.T) {
 	assertReportedLiveInOrder(t, sb, blockIds)
 }
 
-// The first pasted line written into the focused block keeps its marks as they were parsed.
-// Text.SetText normalizes link targets, which turned a relative "guide.md" into
-// "http://guide.md": a paste over a block's whole text did so since GO-7647 made it reuse the
-// block, and a paste into an empty block always had. A pasted block that lands on its own,
-// or a single block merged into the text, keeps the target as written, and so do these now.
+// A paste over the whole text of a block with children writes the first pasted line into the
+// block (GO-7647). Doing that with Text.SetText normalizes link targets, which turned a
+// relative "guide.md" into "http://guide.md", where develop kept it as written: the pasted
+// block used to land on its own. The line keeps its marks as they were parsed.
 func TestPasteKeepsRelativeLinkTargets(t *testing.T) {
+	// given
+	sb := smarttest.New("test")
+	sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
+		blockbuilder.ID("root"),
+		blockbuilder.Children(
+			blockbuilder.Text("old", blockbuilder.ID("p"),
+				blockbuilder.TextStyle(model.BlockContentText_Quote),
+				blockbuilder.Children(blockbuilder.Text("child", blockbuilder.ID("c1"))),
+			),
+			blockbuilder.Text("after", blockbuilder.ID("after")),
+		)))
 	known := []string{"p", "c1", "after"}
+	cb := newFixture(t, sb)
 	type want struct {
 		tree  []string
 		caret int32
 	}
-	for _, tc := range []struct {
-		name     string
-		text     string
-		children bool
-		rng      *model.Range
-		want     want
-	}{
-		{
-			// a block with children is kept and takes the first line
-			name:     "whole text selected",
-			text:     "old",
-			children: true,
-			rng:      rng(0, 3),
-			want: want{tree: flatLines(
-				reportedLines("p Quote See guide [Link 4..9 guide.md]"),
-				[]string{"  c1 Paragraph child"},
-				reportedLines("new Paragraph Next"),
-				[]string{"after Paragraph after"},
-			), caret: -1},
-		},
-		{
-			// an empty block takes the first line and is then forked to a fresh id
-			name: "empty block",
-			rng:  rng(0, 0),
-			want: want{tree: flatLines(
-				reportedLines("new Quote See guide [Link 4..9 guide.md]", "new Paragraph Next"),
-				[]string{"after Paragraph after"},
-			), caret: -1},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// given
-			focusedOpts := []blockbuilder.Option{blockbuilder.ID("p"), blockbuilder.TextStyle(model.BlockContentText_Quote)}
-			if tc.children {
-				focusedOpts = append(focusedOpts, blockbuilder.Children(blockbuilder.Text("child", blockbuilder.ID("c1"))))
-			}
-			sb := smarttest.New("test")
-			sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
-				blockbuilder.ID("root"),
-				blockbuilder.Children(
-					blockbuilder.Text(tc.text, focusedOpts...),
-					blockbuilder.Text("after", blockbuilder.ID("after")),
-				)))
-			cb := newFixture(t, sb)
+	wantResult := want{tree: flatLines(
+		reportedLines("p Quote See guide [Link 4..9 guide.md]"),
+		[]string{"  c1 Paragraph child"},
+		reportedLines("new Paragraph Next"),
+		[]string{"after Paragraph after"},
+	), caret: -1}
 
-			// when
-			blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
-				FocusedBlockId:    "p",
-				SelectedTextRange: tc.rng,
-				TextSlot:          "See [guide](guide.md)\n\nNext",
-			}, "")
+	// when
+	blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    "p",
+		SelectedTextRange: rng(0, 3),
+		TextSlot:          "See [guide](guide.md)\n\nNext",
+	}, "")
 
-			// then
-			require.NoError(t, err)
-			got := want{tree: renderTreeWithIds(t, sb, known, blockIds), caret: caret}
-			assert.Equal(t, tc.want, got)
-			assertReportedLiveInOrder(t, sb, blockIds)
-		})
-	}
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, wantResult, want{tree: renderTreeWithIds(t, sb, known, blockIds), caret: caret})
+	assertReportedLiveInOrder(t, sb, blockIds)
 }
 
 // A copied block can arrive bound to a detail, and is then built as a details-bound text

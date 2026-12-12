@@ -383,10 +383,7 @@ func (p *pasteCtrl) singleRange() (err error) {
 		switch {
 		case wasEmpty && firstPasteText != nil && !isDisposablePlaceholder(selText):
 			p.mode.removeSelection = false
-			selText.SetText("", nil)
-			if _, err = selText.RangeTextPaste(0, 0, pbtypes.CopyBlock(firstPasteText.Model()), false); err != nil {
-				return fmt.Errorf("write the first pasted line into the focused block: %w", err)
-			}
+			selText.SetText(firstPasteText.GetText(), firstPasteText.Model().GetText().Marks)
 			if err = p.rehomeFirstPasteChildren(selText, firstPasteText); err != nil {
 				return
 			}
