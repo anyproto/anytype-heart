@@ -279,12 +279,14 @@ func (p *pasteCtrl) getLastPasteText() (tb text.Block) {
 //     of the text: the selected text, if any, is cut, the block keeps the rest, and the paste
 //     blocks go above it. Splitting there would empty the block, and dropping the emptied
 //     block would take its children with it (GO-7647).
-//   - Originally empty blocks (wasEmpty), and blocks whose whole text the paste replaces:
-//     merge first paste text content and marks into the block instead of deleting it. This
-//     preserves the block's style (bullet, toggle, etc.) and children. When the paste starts
-//     with a block that has no text, a block with children is kept, empty, below the paste.
-//   - Other blocks that became empty after split (whole text selected, nothing of their own
-//     to keep): mark for removal so the paste content replaces the block.
+//   - Originally empty blocks (wasEmpty), and blocks with children whose whole text the paste
+//     replaces: merge first paste text content and marks into the block instead of deleting
+//     it. This preserves the block's style (bullet, toggle, etc.) and children. When the
+//     paste starts with a block that has no text, a block with children is kept, empty,
+//     below the paste.
+//   - Other blocks that became empty after split (an empty block with nothing of its own to
+//     keep, or a block without children whose whole text is selected): mark for removal so
+//     the paste content replaces the block.
 func (p *pasteCtrl) singleRange() (err error) {
 	var (
 		selText     = p.getFirstSelectedText()
@@ -373,12 +375,26 @@ func (p *pasteCtrl) singleRange() (err error) {
 		// Anything the user did set keeps the old behaviour — in particular a style of
 		// its own, which is the GO-6615 "Keep target toggle block" intent.
 		//
-		// A paste over the block's whole text leaves it exactly as a paste into an empty
-		// block finds it, so it is treated the same way: selecting the text before pasting
-		// must not cost the block its children (GO-7647).
-		reusable := (wasEmpty || replacesWholeText) && !isDisposablePlaceholder(selText)
+		// A paste over the whole text of a block that has children keeps the block too,
+		// with its id, style and children, and writes the first pasted line into it
+		// (GO-7647); dropping it would take the children along. A block without children
+		// is replaced by the pasted blocks, which then keep their own style and state.
+		hasChildren := len(selText.Model().ChildrenIds) > 0
 		switch {
-		case reusable && firstPasteText != nil:
+		case wasEmpty && firstPasteText != nil && !isDisposablePlaceholder(selText):
+			p.mode.removeSelection = false
+			selText.SetText("", nil)
+			if _, err = selText.RangeTextPaste(0, 0, pbtypes.CopyBlock(firstPasteText.Model()), false); err != nil {
+				return fmt.Errorf("write the first pasted line into the focused block: %w", err)
+			}
+			if err = p.rehomeFirstPasteChildren(selText, firstPasteText); err != nil {
+				return
+			}
+			p.ps.Unlink(firstPasteText.Model().Id)
+			// an empty block's id is shared with peers — fork it (never a
+			// required block here: those returned earlier)
+			p.filledEmptyBlockId = targetId
+		case replacesWholeText && hasChildren && firstPasteText != nil:
 			p.mode.removeSelection = false
 			// Not SetText with the pasted marks: it normalizes link targets, which would
 			// turn a relative "guide.md" into "http://guide.md". RangeTextPaste moves the
@@ -392,17 +408,11 @@ func (p *pasteCtrl) singleRange() (err error) {
 				return
 			}
 			p.ps.Unlink(firstPasteText.Model().Id)
-			if wasEmpty {
-				// an empty block's id is shared with peers — fork it (never a
-				// required block here: those returned earlier)
-				p.filledEmptyBlockId = targetId
-			} else {
-				// A block that had text is not the shared empty register the fork guards
-				// against, so it keeps its id. It stands in for the first pasted block, and
-				// is reported ahead of the ids insertUnderSelection adds for the rest.
-				p.blockIds = append(p.blockIds, targetId)
-			}
-		case (wasEmpty || replacesWholeText) && len(selText.Model().ChildrenIds) > 0:
+			// A block that had text is not the shared empty register the fork guards
+			// against, so it keeps its id. It stands in for the first pasted block, and is
+			// reported ahead of the ids insertUnderSelection adds for the rest.
+			p.blockIds = append(p.blockIds, targetId)
+		case (wasEmpty || replacesWholeText) && hasChildren:
 			// The paste starts with a block that has no text to give this one (a file, a
 			// bookmark), so there is nothing to merge. Keep the empty block below the paste
 			// instead of dropping it together with its children. Nothing is written into it,

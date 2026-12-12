@@ -4366,7 +4366,7 @@ func TestPasteCaretPositionWhenFocusedBlockIsReplaced(t *testing.T) {
 			want: want{caret: -1, focusedSurvives: true},
 		},
 		{
-			name:        "several blocks over the whole text of a styled block, which is reused",
+			name:        "several blocks over the whole text of a styled block without children, which is replaced",
 			targetStyle: model.BlockContentText_Toggle,
 			targetText:  "existing",
 			rng:         model.Range{From: 0, To: 8},
@@ -4374,7 +4374,7 @@ func TestPasteCaretPositionWhenFocusedBlockIsReplaced(t *testing.T) {
 				textBlock("p1", "first", model.BlockContentText_Paragraph),
 				textBlock("p2", "second", model.BlockContentText_Paragraph),
 			},
-			want: want{caret: -1, focusedSurvives: true},
+			want: want{caret: -1},
 		},
 		{
 			// intoBlock, which has always reported -1 here for the same reason
@@ -5053,11 +5053,12 @@ func TestPasteFromStartOfNestedBlock(t *testing.T) {
 			), caret: -1},
 		},
 		{
+			// the item has no children, so the pasted blocks replace it, as on develop
 			name: "whole text selected",
 			rng:  rng(0, 8),
 			want: want{tree: flatLines(
 				[]string{"list Toggle list", "  i1 Marked item one"},
-				reportedLines("  i2 Marked one", "  new Paragraph two"),
+				reportedLines("  new Paragraph one", "  new Paragraph two"),
 				[]string{"  i3 Marked item three", "after Paragraph after"},
 			), caret: -1},
 		},
@@ -5243,10 +5244,10 @@ func TestPasteIntoHeaderKeepsChildrenOfFirstPastedBlock(t *testing.T) {
 	}
 }
 
-// GO-7647 treats a paste over a block's whole text like a paste into an empty block of the
-// same shape. A block that has a style, a checked state, a color, a field or a restriction of
-// its own is kept under its id and takes the first pasted line; only a plain paragraph with
-// nothing set is replaced by the pasted blocks, as before.
+// A paste over the whole text of a block without children replaces the block with the pasted
+// blocks, exactly as develop does: there are no children to keep, and the pasted blocks keep
+// their own style and state. Only a block with children is kept and takes the first line
+// (see TestPasteKeepsChildrenOfFocusedBlock).
 func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
 	type want struct {
 		tree  []string
@@ -5257,20 +5258,26 @@ func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
 		lang         string
 		restrictions model.BlockRestrictions
 	}
-	reused := func(style model.BlockContentTextStyle) []string {
-		return flatLines(
-			reportedLines(fmt.Sprintf("target %s first", style), "new Paragraph second"),
-			[]string{"after Paragraph after"})
+	twoParagraphs := func() []*model.Block {
+		return []*model.Block{
+			textBlock("a1", "first", model.BlockContentText_Paragraph),
+			textBlock("a2", "second", model.BlockContentText_Paragraph),
+		}
 	}
+	replaced := flatLines(
+		reportedLines("new Paragraph first", "new Paragraph second"),
+		[]string{"after Paragraph after"})
 	for _, tc := range []struct {
 		name   string
 		target func() *model.Block
+		paste  func() []*model.Block
 		want   want
 	}{
 		{
 			name:   "toggle",
 			target: func() *model.Block { return textBlock("target", "existing", model.BlockContentText_Toggle) },
-			want:   want{tree: reused(model.BlockContentText_Toggle), caret: -1},
+			paste:  twoParagraphs,
+			want:   want{tree: replaced, caret: -1},
 		},
 		{
 			name: "checked checkbox",
@@ -5279,7 +5286,8 @@ func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
 				b.GetText().Checked = true
 				return b
 			},
-			want: want{tree: reused(model.BlockContentText_Checkbox), caret: -1, checked: true},
+			paste: twoParagraphs,
+			want:  want{tree: replaced, caret: -1},
 		},
 		{
 			name: "paragraph with a background color",
@@ -5288,7 +5296,29 @@ func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
 				b.BackgroundColor = "blue"
 				return b
 			},
-			want: want{tree: reused(model.BlockContentText_Paragraph), caret: -1, bgColor: "blue"},
+			paste: twoParagraphs,
+			want:  want{tree: replaced, caret: -1},
+		},
+		{
+			// the pasted todo lands as it was copied, style and checked state included
+			name: "paragraph with a background color, replaced by a checked todo",
+			target: func() *model.Block {
+				b := textBlock("target", "existing", model.BlockContentText_Paragraph)
+				b.BackgroundColor = "blue"
+				return b
+			},
+			paste: func() []*model.Block {
+				todo := textBlock("a1", "done", model.BlockContentText_Checkbox)
+				todo.GetText().Checked = true
+				return []*model.Block{todo, textBlock("a2", "second", model.BlockContentText_Paragraph)}
+			},
+			want: want{
+				tree: flatLines(
+					reportedLines("new Checkbox done", "new Paragraph second"),
+					[]string{"after Paragraph after"}),
+				caret:   -1,
+				checked: true,
+			},
 		},
 		{
 			name: "paragraph with a field",
@@ -5297,7 +5327,8 @@ func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
 				b.Fields = &types.Struct{Fields: map[string]*types.Value{"lang": pbtypes.String("go")}}
 				return b
 			},
-			want: want{tree: reused(model.BlockContentText_Paragraph), caret: -1, lang: "go"},
+			paste: twoParagraphs,
+			want:  want{tree: replaced, caret: -1},
 		},
 		{
 			name: "paragraph with a restriction",
@@ -5306,20 +5337,14 @@ func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
 				b.Restrictions = &model.BlockRestrictions{Drag: true}
 				return b
 			},
-			want: want{
-				tree:         reused(model.BlockContentText_Paragraph),
-				caret:        -1,
-				restrictions: model.BlockRestrictions{Drag: true},
-			},
+			paste: twoParagraphs,
+			want:  want{tree: replaced, caret: -1},
 		},
 		{
-			name:   "plain paragraph, which is replaced",
+			name:   "plain paragraph",
 			target: func() *model.Block { return textBlock("target", "existing", model.BlockContentText_Paragraph) },
-			want: want{
-				tree: flatLines(reportedLines("new Paragraph first", "new Paragraph second"),
-					[]string{"after Paragraph after"}),
-				caret: -1,
-			},
+			paste:  twoParagraphs,
+			want:   want{tree: replaced, caret: -1},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5339,10 +5364,7 @@ func TestPasteOverWholeTextOfChildlessBlock(t *testing.T) {
 			blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
 				FocusedBlockId:    "target",
 				SelectedTextRange: rng(0, 8),
-				AnySlot: []*model.Block{
-					textBlock("a1", "first", model.BlockContentText_Paragraph),
-					textBlock("a2", "second", model.BlockContentText_Paragraph),
-				},
+				AnySlot:           tc.paste(),
 			}, "")
 
 			// then
@@ -5473,23 +5495,28 @@ func TestPasteIntoDescriptionFromStartIsUnchanged(t *testing.T) {
 // block, and a paste into an empty block always had. A pasted block that lands on its own,
 // or a single block merged into the text, keeps the target as written, and so do these now.
 func TestPasteKeepsRelativeLinkTargets(t *testing.T) {
-	known := []string{"p", "after"}
+	known := []string{"p", "c1", "after"}
 	type want struct {
 		tree  []string
 		caret int32
 	}
 	for _, tc := range []struct {
-		name string
-		text string
-		rng  *model.Range
-		want want
+		name     string
+		text     string
+		children bool
+		rng      *model.Range
+		want     want
 	}{
 		{
-			name: "whole text selected",
-			text: "old",
-			rng:  rng(0, 3),
+			// a block with children is kept and takes the first line
+			name:     "whole text selected",
+			text:     "old",
+			children: true,
+			rng:      rng(0, 3),
 			want: want{tree: flatLines(
-				reportedLines("p Quote See guide [Link 4..9 guide.md]", "new Paragraph Next"),
+				reportedLines("p Quote See guide [Link 4..9 guide.md]"),
+				[]string{"  c1 Paragraph child"},
+				reportedLines("new Paragraph Next"),
 				[]string{"after Paragraph after"},
 			), caret: -1},
 		},
@@ -5505,11 +5532,15 @@ func TestPasteKeepsRelativeLinkTargets(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
+			focusedOpts := []blockbuilder.Option{blockbuilder.ID("p"), blockbuilder.TextStyle(model.BlockContentText_Quote)}
+			if tc.children {
+				focusedOpts = append(focusedOpts, blockbuilder.Children(blockbuilder.Text("child", blockbuilder.ID("c1"))))
+			}
 			sb := smarttest.New("test")
 			sb.Doc = testutil.BuildStateFromAST(blockbuilder.Root(
 				blockbuilder.ID("root"),
 				blockbuilder.Children(
-					blockbuilder.Text(tc.text, blockbuilder.ID("p"), blockbuilder.TextStyle(model.BlockContentText_Quote)),
+					blockbuilder.Text(tc.text, focusedOpts...),
 					blockbuilder.Text("after", blockbuilder.ID("after")),
 				)))
 			cb := newFixture(t, sb)
@@ -5531,8 +5562,9 @@ func TestPasteKeepsRelativeLinkTargets(t *testing.T) {
 }
 
 // A copied block can arrive bound to a detail, and is then built as a details-bound text
-// block. Writing its line into the focused block must work from its model like any other
-// pasted block's: Text.Merge, for one, refuses anything but a plain text block.
+// block. Writing its line into a focused block that has children, which keeps the block, must
+// work from its model like any other pasted block's: Text.Merge, for one, refuses anything
+// but a plain text block.
 func TestPasteOverWholeTextWithDetailBoundFirstBlock(t *testing.T) {
 	// given
 	sb := newParentPage(model.BlockContentText_Toggle, "parent", nil)
