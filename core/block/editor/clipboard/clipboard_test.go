@@ -5618,3 +5618,33 @@ func TestPasteIntoParagraphStyledDescriptionKeepsChildrenOut(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, wantAfterHiding, renderTreeWithIds(t, sb, known, blockIds))
 }
+
+// An HTML paste that fails is retried from the text slot. pasteHtml had already put the HTML
+// blocks into AnySlot, and pasteText adds its own to whatever AnySlot holds, so the retry
+// pasted both. At the start of an edit-restricted block the inline HTML paste is rejected,
+// while the retry, two blocks now, went above the block untouched and succeeded with the line
+// in twice. The retry starts from the text slot alone.
+func TestPasteRetryAfterHtmlFailureStartsFromText(t *testing.T) {
+	// given
+	target := textBlock("target", "existing", model.BlockContentText_Paragraph)
+	target.Restrictions = &model.BlockRestrictions{Edit: true}
+	sb := smarttest.New("test")
+	sb.AddBlock(simple.New(&model.Block{Id: "test", ChildrenIds: []string{"target", "after"}}))
+	sb.AddBlock(simple.New(target))
+	sb.AddBlock(simple.New(textBlock("after", "after", model.BlockContentText_Paragraph)))
+	known := []string{"target", "after"}
+	want := renderTreeWithIds(t, sb, known, nil)
+	cb := newFixture(t, sb)
+
+	// when
+	_, _, _, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    "target",
+		SelectedTextRange: rng(0, 0),
+		HtmlSlot:          "<p>one</p>",
+		TextSlot:          "one",
+	}, "")
+
+	// then
+	require.ErrorIs(t, err, state.ErrRestricted)
+	assert.Equal(t, want, renderTreeWithIds(t, sb, known, nil), "a rejected paste must leave the document alone")
+}

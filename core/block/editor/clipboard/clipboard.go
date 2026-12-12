@@ -97,6 +97,9 @@ func (cb *clipboard) Paste(ctx session.Context, req *pb.RpcBlockPasteRequest, gr
 		// text slot could only fail the same way, or, with nothing in the text slot, do
 		// nothing and report success.
 		if err != nil && !errors.Is(err, text.ErrOutOfRange) {
+			// pasteHtml left its blocks in AnySlot, and pasteText adds to what is there:
+			// without this the retry would paste the content twice
+			req.AnySlot = nil
 			blockIds, uploadArr, caretPosition, isSameBlockCaret, err = cb.pasteText(ctx, req, groupId)
 		}
 
