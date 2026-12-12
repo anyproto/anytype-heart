@@ -5715,3 +5715,42 @@ func TestPasteOverStartOfChildlessParagraph(t *testing.T) {
 	assert.Equal(t, rootChildren[:3], blockIds, "the three pasted ids, in order")
 	assert.Equal(t, "p", rootChildren[3], "the paragraph keeps its id")
 }
+
+// A paste into an empty block that holds a style of its own writes the first pasted line into
+// it with SetText, as develop does, and SetText keeps a zero-width mark: an empty line that
+// was bold when copied is still bold, so typing into it continues in bold. Writing the line
+// with RangeTextPaste instead, as the whole-text path does, would drop that mark.
+func TestPasteIntoEmptyBlockKeepsZeroWidthMarkOfFirstLine(t *testing.T) {
+	// given
+	sb := smarttest.New("test")
+	sb.AddBlock(simple.New(&model.Block{Id: "test", ChildrenIds: []string{"p", "after"}}))
+	sb.AddBlock(simple.New(textBlock("p", "", model.BlockContentText_Toggle)))
+	sb.AddBlock(simple.New(textBlock("after", "after", model.BlockContentText_Paragraph)))
+	known := []string{"p", "after"}
+	first := textBlock("a1", "", model.BlockContentText_Paragraph)
+	first.GetText().Marks.Marks = []*model.BlockContentTextMark{
+		{Range: &model.Range{From: 0, To: 0}, Type: model.BlockContentTextMark_Bold},
+	}
+	cb := newFixture(t, sb)
+	type want struct {
+		tree  []string
+		caret int32
+	}
+	// the empty block takes the line and is then forked to a fresh id
+	wantResult := want{tree: flatLines(
+		reportedLines("new Toggle  [Bold 0..0]", "new Paragraph two"),
+		[]string{"after Paragraph after"},
+	), caret: -1}
+
+	// when
+	blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    "p",
+		SelectedTextRange: rng(0, 0),
+		AnySlot:           []*model.Block{first, textBlock("a2", "two", model.BlockContentText_Paragraph)},
+	}, "")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, wantResult, want{tree: renderTreeWithIds(t, sb, known, blockIds), caret: caret})
+	assertReportedLiveInOrder(t, sb, blockIds)
+}
