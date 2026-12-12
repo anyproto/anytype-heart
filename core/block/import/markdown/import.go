@@ -85,6 +85,12 @@ func (m *Markdown) GetSnapshots(ctx context.Context, req *pb.RpcObjectImportRequ
 	if allErrors.ShouldAbortImport(len(params.Path), req.Type) {
 		return nil, allErrors
 	}
+	if len(allSnapshots) == 0 {
+		// No path had anything to import, for example several CSV files
+		// selected from one folder: return the errors, not an empty root
+		// collection.
+		return nil, allErrors.ErrorOrNil()
+	}
 	var (
 		rootObjectID string
 		err          error

@@ -252,6 +252,34 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 		require.NotNil(t, err)
 		assert.True(t, err.IsNoObjectToImportError(1))
 	})
+	t.Run("several CSV files selected from one folder", func(t *testing.T) {
+		// given
+		// The files share a parent, so the folder is imported once with only
+		// them selected. It has no notes, which is one error for two paths.
+		testDirectory := t.TempDir()
+		var paths []string
+		for _, name := range []string{"a.csv", "b.csv"} {
+			path := filepath.Join(testDirectory, name)
+			require.NoError(t, os.WriteFile(path, []byte("name,qty\napple,3\n"), os.ModePerm))
+			paths = append(paths, path)
+		}
+		h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+		h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+		// when
+		sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+			Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+				MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: paths},
+			},
+			Type: model.Import_Markdown,
+			Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+		}, process.NewNoOp())
+
+		// then
+		assert.Nil(t, sn)
+		require.NotNil(t, err)
+		assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+	})
 	t.Run("import file with links", func(t *testing.T) {
 		// given
 		tempDirProvider := &MockTempDir{}
