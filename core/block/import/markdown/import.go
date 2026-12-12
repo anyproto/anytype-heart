@@ -253,6 +253,13 @@ func (m *Markdown) getSnapshotsAndRootObjectsIdsWithFilter(
 			return nil, nil
 		}
 	}
+	// A path without markdown files has nothing to import. Stop before its
+	// schemas are loaded and the request's parameters are changed: both are
+	// shared by the other paths of the import.
+	if importSource.CountFilesWithGivenExtensions([]string{".md"}) == 0 {
+		allErrors.Add(noMarkdownFilesError(importSource))
+		return nil, nil
+	}
 	// Load schemas if available
 	if err := m.blockConverter.schemaImporter.LoadSchemas(importSource, allErrors); err != nil {
 		log.Warnf("failed to load schemas: %v", err)

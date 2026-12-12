@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -279,6 +280,62 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 		assert.Nil(t, sn)
 		require.NotNil(t, err)
 		assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+	})
+	t.Run("schema file without notes does not change how a folder of notes imports", func(t *testing.T) {
+		// given
+		// The paths have different parents, so each is imported on its own.
+		schemaPath := filepath.Join(t.TempDir(), "a", "task.json")
+		notesDirectory := filepath.Join(t.TempDir(), "b", "notes")
+		require.NoError(t, os.MkdirAll(filepath.Dir(schemaPath), os.ModePerm))
+		require.NoError(t, os.MkdirAll(notesDirectory, os.ModePerm))
+		require.NoError(t, os.WriteFile(schemaPath, []byte(`{
+			"$schema": "http://json-schema.org/draft-07/schema#",
+			"type": "object",
+			"title": "Task",
+			"x-app": "Anytype",
+			"x-type-key": "task",
+			"properties": {
+				"title": {"type": "string", "x-key": "title", "x-format": "shorttext", "x-order": 0}
+			}
+		}`), os.ModePerm))
+		require.NoError(t, os.WriteFile(filepath.Join(notesDirectory, "note.md"), []byte("# note"), os.ModePerm))
+		importPaths := func(paths ...string) (*common.Response, *common.ConvertError, *pb.RpcObjectImportRequestMarkdownParams) {
+			h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+			params := &pb.RpcObjectImportRequestMarkdownParams{Path: paths, CreateDirectoryPages: true}
+			sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+				Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{MarkdownParams: params},
+				Type:   model.Import_Markdown,
+				Mode:   pb.RpcObjectImportRequest_IGNORE_ERRORS,
+			}, process.NewNoOp())
+			return sn, err, params
+		}
+		// kinds returns the kinds of the snapshots, sorted, and the root widget.
+		kinds := func(sn *common.Response) ([]string, model.BlockContentWidgetLayout) {
+			var got []string
+			for _, snapshot := range sn.Snapshots {
+				got = append(got, snapshot.Snapshot.SbType.String())
+			}
+			slices.Sort(got)
+			return got, sn.RootObjectWidgetType
+		}
+		alone, aloneErr, _ := importPaths(notesDirectory)
+		require.Nil(t, aloneErr)
+		require.NotNil(t, alone)
+		wantKinds, wantWidget := kinds(alone)
+
+		for _, paths := range [][]string{{schemaPath, notesDirectory}, {notesDirectory, schemaPath}} {
+			// when
+			sn, err, params := importPaths(paths...)
+
+			// then
+			require.NotNil(t, err)
+			assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+			require.NotNil(t, sn)
+			gotKinds, gotWidget := kinds(sn)
+			assert.Equal(t, wantKinds, gotKinds)
+			assert.Equal(t, wantWidget, gotWidget)
+			assert.True(t, params.CreateDirectoryPages)
+		}
 	})
 	t.Run("import file with links", func(t *testing.T) {
 		// given
