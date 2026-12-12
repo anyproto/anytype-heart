@@ -103,6 +103,249 @@ func Test_processFiles(t *testing.T) {
 	})
 }
 
+func TestHandleSingleMark_CSVLink(t *testing.T) {
+	dataCSV := filepath.Join("import", "data", "inventory.csv")
+	dataRow := filepath.Join("import", "data", "inventory", "apple.md")
+	archiveCSV := filepath.Join("import", "archive", "inventory.csv")
+	archiveRow := filepath.Join("import", "archive", "inventory", "pear.md")
+	// stray is in the folder named after the link by file name, which is not
+	// the folder of any CSV's rows.
+	stray := filepath.Join("import", "inventory", "plum.md")
+	index := filepath.Join("import", "index.md")
+	// The link keeps its target as written; it is resolved with the others at
+	// the end. The CSV it was found as decides which pages are marked.
+	for _, tc := range []struct {
+		name             string
+		link             string
+		wantInboundLinks map[string]bool
+	}{
+		{
+			name: "link by path wins over the file the name leads to",
+			link: dataCSV,
+			wantInboundLinks: map[string]bool{index: false, stray: false,
+				dataCSV: true, dataRow: true, archiveCSV: false, archiveRow: false},
+		},
+		{
+			name: "link by file name",
+			link: filepath.Join("import", "inventory.csv"),
+			wantInboundLinks: map[string]bool{index: false, stray: false,
+				dataCSV: false, dataRow: false, archiveCSV: true, archiveRow: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			converter := newMDConverter(&MockTempDir{})
+			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
+			for _, path := range []string{index, dataCSV, dataRow, archiveCSV, archiveRow, stray} {
+				files.setFile(path, &FileInfo{OriginalPath: path})
+			}
+			// The name of both CSV files leads to the archived one.
+			files.byName["inventory.csv"] = archiveCSV
+			block := &model.Block{Content: &model.BlockContentOfText{Text: &model.BlockContentText{
+				Text: "inventory",
+				Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 0, To: 9}, Type: model.BlockContentTextMark_Link, Param: tc.link},
+				}},
+			}}}
+			wantContent := &model.BlockContentOfLink{Link: &model.BlockContentLink{
+				TargetBlockId: tc.link,
+				Style:         model.BlockContentLink_Page,
+			}}
+
+			// when
+			converter.handleSingleMark(block, files, &testMockSource{}, true)
+
+			// then
+			gotInboundLinks := make(map[string]bool)
+			for path, file := range files.byPath {
+				gotInboundLinks[path] = file.HasInboundLinks
+			}
+			assert.Equal(t, wantContent, block.Content)
+			assert.Equal(t, tc.wantInboundLinks, gotInboundLinks)
+		})
+	}
+}
+
+func TestProcessBlocks_UpperCaseCSVLinksToItsRows(t *testing.T) {
+	// Inventory.CSV does not become a collection, so it must link to the page
+	// of its row itself, whether it is processed before or after the note
+	// that links to it.
+	indexPath := filepath.Join("import", "index.md")
+	csvPath := filepath.Join("import", "data", "Inventory.CSV")
+	rowPath := filepath.Join("import", "data", "Inventory", "apple.md")
+	for _, tc := range []struct {
+		name  string
+		order []string
+	}{
+		{name: "note first", order: []string{indexPath, csvPath, rowPath}},
+		{name: "CSV first", order: []string{csvPath, indexPath, rowPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			converter := newMDConverter(&MockTempDir{})
+			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
+			for _, path := range []string{indexPath, csvPath, rowPath} {
+				files.setFile(path, &FileInfo{OriginalPath: path})
+			}
+			files.byPath[indexPath].ParsedBlocks = []*model.Block{{Content: &model.BlockContentOfText{Text: &model.BlockContentText{
+				Text: "inventory",
+				Marks: &model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
+					{Range: &model.Range{From: 0, To: 9}, Type: model.BlockContentTextMark_Link, Param: csvPath},
+				}},
+			}}}}
+			want := []string{rowPath}
+
+			// when
+			for _, path := range tc.order {
+				converter.processBlocks(path, files.byPath[path], files, &testMockSource{})
+			}
+
+			// then
+			var got []string
+			for _, b := range files.byPath[csvPath].ParsedBlocks {
+				if link := b.GetLink(); link != nil {
+					got = append(got, link.TargetBlockId)
+				}
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestProcessTextBlock_NoteLinkKeepsTargetAsWritten(t *testing.T) {
+	// The link names the note by file name only, so it is found in another
+	// folder. The block keeps the link as written; it is resolved to the
+	// note's object id at the end, like every other link.
+	indexPath := filepath.Join("import", "index.md")
+	notePath := filepath.Join("import", "notes", "plan.md")
+	written := filepath.Join("import", "plan.md")
+	text := func(text string, marks ...*model.BlockContentTextMark) *model.BlockContentOfText {
+		return &model.BlockContentOfText{Text: &model.BlockContentText{Text: text, Marks: &model.BlockContentTextMarks{Marks: marks}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		content *model.BlockContentOfText
+		want    model.IsBlockContent
+	}{
+		{
+			name: "whole-line link becomes a link block",
+			content: text("plan", &model.BlockContentTextMark{
+				Range: &model.Range{From: 0, To: 4}, Type: model.BlockContentTextMark_Link, Param: written,
+			}),
+			want: &model.BlockContentOfLink{Link: &model.BlockContentLink{
+				TargetBlockId: written,
+				Style:         model.BlockContentLink_Page,
+			}},
+		},
+		{
+			name: "link inside text becomes a mention",
+			content: text("See plan", &model.BlockContentTextMark{
+				Range: &model.Range{From: 4, To: 8}, Type: model.BlockContentTextMark_Link, Param: written,
+			}),
+			want: text("See plan", &model.BlockContentTextMark{
+				Range: &model.Range{From: 4, To: 8}, Type: model.BlockContentTextMark_Mention, Param: written,
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			converter := newMDConverter(&MockTempDir{})
+			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
+			for _, path := range []string{indexPath, notePath} {
+				files.setFile(path, &FileInfo{OriginalPath: path})
+			}
+			block := &model.Block{Content: tc.content}
+
+			// when
+			converter.processTextBlock(block, files, &testMockSource{}, true)
+
+			// then
+			assert.Equal(t, tc.want, block.Content)
+			assert.True(t, files.byPath[notePath].HasInboundLinks)
+		})
+	}
+}
+
+func TestNoMarkdownFilesError(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		source      source.Source
+		wantErr     error
+		wantMessage string
+	}{
+		{
+			name:        "selected file",
+			source:      source.NewFile(),
+			wantErr:     common.ErrFileImportNoObjectsInDirectory,
+			wantMessage: "selected file is not markdown: no objects in directory",
+		},
+		{
+			name:        "directory",
+			source:      source.NewDirectory(),
+			wantErr:     common.ErrFileImportNoObjectsInDirectory,
+			wantMessage: "no objects in directory",
+		},
+		{
+			name:        "zip archive",
+			source:      source.NewZip(),
+			wantErr:     common.ErrFileImportNoObjectsInZipArchive,
+			wantMessage: "no objects in zip archive",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// when
+			err := noMarkdownFilesError(tc.source)
+
+			// then
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.EqualError(t, err, tc.wantMessage)
+		})
+	}
+}
+
+func TestIsWebURL(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{path: "https://example.org/notes.md", want: true},
+		{path: "http://example.org/notes.md", want: true},
+		{path: "HTTPS://example.org/notes.md", want: true},
+		{path: "Http://example.org/notes.md", want: true},
+		{path: `C:\Users\me\notes.md`, want: false},
+		{path: "C:/Users/me/notes.md", want: false},
+		{path: "ftp://example.org/notes.md", want: false},
+		{path: "https.md", want: false},
+		{path: "import/https:/example.org/notes.md", want: false},
+		{path: "HtTp:server/notes.md", want: false},
+		{path: "https:notes.md", want: false},
+		{path: "", want: false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			// when
+			got := isWebURL(tc.path)
+
+			// then
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestNormalizePath_KeepsWebURL(t *testing.T) {
+	for _, path := range []string{"https://example.org//a/../notes.md", "HTTPS://example.org//a/../notes.md"} {
+		t.Run(path, func(t *testing.T) {
+			// given
+			want := path
+
+			// when
+			got := normalizePath(path)
+
+			// then
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
 func TestCreateDirectoryPages_EmptyRootName(t *testing.T) {
 	// Test that empty root directory names fallback to rootCollectionName
 	converter := newMDConverter(&MockTempDir{})
@@ -113,10 +356,10 @@ func TestCreateDirectoryPages_EmptyRootName(t *testing.T) {
 			"doc1.md":        {OriginalPath: "doc1.md", Title: "Document 1"},
 			"subdir/doc2.md": {OriginalPath: "subdir/doc2.md", Title: "Document 2"},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Test with empty root path (simulating zip import)
@@ -133,10 +376,10 @@ func TestCreateDirectoryPages_EmptyRootName(t *testing.T) {
 		byPath: map[string]*FileInfo{
 			"doc1.md": {OriginalPath: "doc1.md", Title: "Document 1"},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files2.byPath {
-		files2.byName[filepath.Base(path)] = info
+	for path := range files2.byPath {
+		files2.byName[filepath.Base(path)] = path
 	}
 
 	converter.createDirectoryPages(".", files2)
@@ -159,10 +402,10 @@ func TestCreateDirectoryPages_SkipHiddenDirectories(t *testing.T) {
 			"visible/doc3.md":             {OriginalPath: "visible/doc3.md", Title: "Document 3"},
 			"visible/.obsidian/workspace": {OriginalPath: "visible/.obsidian/workspace", Title: "Obsidian Workspace"},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages
@@ -245,10 +488,10 @@ func TestCreateDirectoryPages_PathImport(t *testing.T) {
 				Title:        "Стейки",
 			},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages
@@ -314,10 +557,10 @@ func TestCreateDirectoryPages_ZipImport(t *testing.T) {
 				Title:        "Рецепты",
 			},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages
@@ -380,10 +623,10 @@ func TestCreateDirectoryPages_NestedDirectories(t *testing.T) {
 				Title:        "Settings",
 			},
 		},
-		byName: map[string]*FileInfo{},
+		byName: map[string]string{},
 	}
-	for path, info := range files.byPath {
-		files.byName[filepath.Base(path)] = info
+	for path := range files.byPath {
+		files.byName[filepath.Base(path)] = path
 	}
 
 	// Create directory pages

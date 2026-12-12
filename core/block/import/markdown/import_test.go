@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,6 +65,30 @@ func (m *testMockSource) GetFileReaders(string, []string) (map[string]io.ReadClo
 
 func (m *testMockSource) Close()                 {}
 func (m *testMockSource) IsRootFile(string) bool { return false }
+
+// importMarkdownPaths imports the given paths, ignoring errors.
+func importMarkdownPaths(paths ...string) (*common.Response, *common.ConvertError) {
+	h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+	h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+	return h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+		Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+			MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: paths},
+		},
+		Type: model.Import_Markdown,
+		Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+	}, process.NewNoOp())
+}
+
+// snapshotFileNames returns the file names of the snapshots that have one.
+func snapshotFileNames(sn *common.Response) []string {
+	var names []string
+	for _, snapshot := range sn.Snapshots {
+		if snapshot.FileName != "" {
+			names = append(names, snapshot.FileName)
+		}
+	}
+	return names
+}
 
 func TestMarkdown_GetSnapshots(t *testing.T) {
 	t.Run("get snapshots of root collection, csv collection and object", func(t *testing.T) {
@@ -137,6 +162,185 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 		assert.NotNil(t, err)
 		assert.Nil(t, sn)
 		assert.True(t, err.IsNoObjectToImportError(1))
+	})
+	t.Run("directory with only a CSV file is an error, with or without directory pages", func(t *testing.T) {
+		for _, createDirectoryPages := range []bool{false, true} {
+			// given
+			testDirectory := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(testDirectory, "inventory.csv"), []byte("name,qty\napple,3\n"), os.ModePerm))
+			h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+			h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+			// when
+			sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+				Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+					MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{
+						Path:                 []string{testDirectory},
+						CreateDirectoryPages: createDirectoryPages,
+					},
+				},
+				Type: model.Import_Markdown,
+				Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+			}, process.NewNoOp())
+
+			// then
+			assert.Nil(t, sn)
+			require.NotNil(t, err)
+			assert.True(t, err.IsNoObjectToImportError(1))
+		}
+	})
+	t.Run("folder with only a CSV file next to a folder with notes", func(t *testing.T) {
+		// given
+		// The folders have different parents, so each is imported on its own.
+		notesDirectory := filepath.Join(t.TempDir(), "notes")
+		csvDirectory := filepath.Join(t.TempDir(), "tables")
+		require.NoError(t, os.MkdirAll(notesDirectory, os.ModePerm))
+		require.NoError(t, os.MkdirAll(csvDirectory, os.ModePerm))
+		require.NoError(t, os.WriteFile(filepath.Join(notesDirectory, "note.md"), []byte("# note"), os.ModePerm))
+		require.NoError(t, os.WriteFile(filepath.Join(csvDirectory, "inventory.csv"), []byte("name,qty\napple,3\n"), os.ModePerm))
+		wantFile := filepath.Join(notesDirectory, "note.md")
+
+		for _, paths := range [][]string{{notesDirectory, csvDirectory}, {csvDirectory, notesDirectory}} {
+			t.Run(filepath.Base(paths[0])+" first", func(t *testing.T) {
+				// when
+				sn, err := importMarkdownPaths(paths...)
+
+				// then
+				require.NotNil(t, err)
+				assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+				require.NotNil(t, sn)
+				assert.Contains(t, snapshotFileNames(sn), wantFile)
+			})
+		}
+	})
+	t.Run("selected CSV file next to a selected note in another folder", func(t *testing.T) {
+		// given
+		// The files have different parents, so each is imported on its own,
+		// and the CSV file is a file source rather than a directory.
+		notePath := filepath.Join(t.TempDir(), "notes", "note.md")
+		csvPath := filepath.Join(t.TempDir(), "tables", "inventory.csv")
+		require.NoError(t, os.MkdirAll(filepath.Dir(notePath), os.ModePerm))
+		require.NoError(t, os.MkdirAll(filepath.Dir(csvPath), os.ModePerm))
+		require.NoError(t, os.WriteFile(notePath, []byte("# note"), os.ModePerm))
+		require.NoError(t, os.WriteFile(csvPath, []byte("name,qty\napple,3\n"), os.ModePerm))
+
+		for _, paths := range [][]string{{notePath, csvPath}, {csvPath, notePath}} {
+			t.Run(filepath.Base(paths[0])+" first", func(t *testing.T) {
+				// when
+				sn, err := importMarkdownPaths(paths...)
+
+				// then
+				require.NotNil(t, err)
+				assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+				require.NotNil(t, sn)
+				assert.Contains(t, snapshotFileNames(sn), notePath)
+			})
+		}
+	})
+	t.Run("only a CSV file selected", func(t *testing.T) {
+		// given
+		csvPath := filepath.Join(t.TempDir(), "inventory.csv")
+		require.NoError(t, os.WriteFile(csvPath, []byte("name,qty\napple,3\n"), os.ModePerm))
+		h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+		h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+		// when
+		sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+			Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+				MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{csvPath}},
+			},
+			Type: model.Import_Markdown,
+			Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+		}, process.NewNoOp())
+
+		// then
+		assert.Nil(t, sn)
+		require.NotNil(t, err)
+		assert.True(t, err.IsNoObjectToImportError(1))
+	})
+	t.Run("several CSV files selected from one folder", func(t *testing.T) {
+		// given
+		// The files share a parent, so the folder is imported once with only
+		// them selected. It has no notes, which is one error for two paths.
+		testDirectory := t.TempDir()
+		var paths []string
+		for _, name := range []string{"a.csv", "b.csv"} {
+			path := filepath.Join(testDirectory, name)
+			require.NoError(t, os.WriteFile(path, []byte("name,qty\napple,3\n"), os.ModePerm))
+			paths = append(paths, path)
+		}
+		h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+		h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+		// when
+		sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+			Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+				MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: paths},
+			},
+			Type: model.Import_Markdown,
+			Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+		}, process.NewNoOp())
+
+		// then
+		assert.Nil(t, sn)
+		require.NotNil(t, err)
+		assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+	})
+	t.Run("schema file without notes does not change how a folder of notes imports", func(t *testing.T) {
+		// given
+		// The paths have different parents, so each is imported on its own.
+		schemaPath := filepath.Join(t.TempDir(), "a", "task.json")
+		notesDirectory := filepath.Join(t.TempDir(), "b", "notes")
+		require.NoError(t, os.MkdirAll(filepath.Dir(schemaPath), os.ModePerm))
+		require.NoError(t, os.MkdirAll(notesDirectory, os.ModePerm))
+		require.NoError(t, os.WriteFile(schemaPath, []byte(`{
+			"$schema": "http://json-schema.org/draft-07/schema#",
+			"type": "object",
+			"title": "Task",
+			"x-app": "Anytype",
+			"x-type-key": "task",
+			"properties": {
+				"title": {"type": "string", "x-key": "title", "x-format": "shorttext", "x-order": 0}
+			}
+		}`), os.ModePerm))
+		require.NoError(t, os.WriteFile(filepath.Join(notesDirectory, "note.md"), []byte("# note"), os.ModePerm))
+		importPaths := func(paths ...string) (*common.Response, *common.ConvertError, *pb.RpcObjectImportRequestMarkdownParams) {
+			h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+			params := &pb.RpcObjectImportRequestMarkdownParams{Path: paths, CreateDirectoryPages: true}
+			sn, err := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+				Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{MarkdownParams: params},
+				Type:   model.Import_Markdown,
+				Mode:   pb.RpcObjectImportRequest_IGNORE_ERRORS,
+			}, process.NewNoOp())
+			return sn, err, params
+		}
+		// kinds returns the kinds of the snapshots, sorted, and the root widget.
+		kinds := func(sn *common.Response) ([]string, model.BlockContentWidgetLayout) {
+			var got []string
+			for _, snapshot := range sn.Snapshots {
+				got = append(got, snapshot.Snapshot.SbType.String())
+			}
+			slices.Sort(got)
+			return got, sn.RootObjectWidgetType
+		}
+		alone, aloneErr, _ := importPaths(notesDirectory)
+		require.Nil(t, aloneErr)
+		require.NotNil(t, alone)
+		wantKinds, wantWidget := kinds(alone)
+
+		for _, paths := range [][]string{{schemaPath, notesDirectory}, {notesDirectory, schemaPath}} {
+			// when
+			sn, err, params := importPaths(paths...)
+
+			// then
+			require.NotNil(t, err)
+			assert.ErrorIs(t, err.GetResultError(model.Import_Markdown), common.ErrFileImportNoObjectsInDirectory)
+			require.NotNil(t, sn)
+			gotKinds, gotWidget := kinds(sn)
+			assert.Equal(t, wantKinds, gotKinds)
+			assert.Equal(t, wantWidget, gotWidget)
+			assert.True(t, params.CreateDirectoryPages)
+		}
 	})
 	t.Run("import file with links", func(t *testing.T) {
 		// given
@@ -900,6 +1104,378 @@ func TestMarkdown_WholeLineLinkReplacesOnlyPlainParagraph(t *testing.T) {
 			assert.Equal(t, tc.wantReplaced, gotReplaced)
 			assert.Equal(t, want, gotTexts)
 		})
+	}
+}
+
+// importDir writes files, given by slash-separated paths relative to a new
+// directory, imports the directory and returns the snapshots of the files by
+// their path.
+func importDir(t *testing.T, files map[string]string) map[string]*common.Snapshot {
+	t.Helper()
+	dir := t.TempDir()
+	for name, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), os.ModePerm))
+		require.NoError(t, os.WriteFile(path, []byte(content), os.ModePerm))
+	}
+	h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
+	h.blockConverter.SetSchemaImporter(NewSchemaImporter())
+
+	sn, ce := h.GetSnapshots(context.Background(), &pb.RpcObjectImportRequest{
+		Params: &pb.RpcObjectImportRequestParamsOfMarkdownParams{
+			MarkdownParams: &pb.RpcObjectImportRequestMarkdownParams{Path: []string{dir}},
+		},
+		Type: model.Import_Markdown,
+		Mode: pb.RpcObjectImportRequest_IGNORE_ERRORS,
+	}, process.NewNoOp())
+	require.Nil(t, ce)
+
+	snapshots := make(map[string]*common.Snapshot)
+	for _, snapshot := range sn.Snapshots {
+		if name, found := strings.CutPrefix(snapshot.FileName, dir+string(filepath.Separator)); found {
+			snapshots[filepath.ToSlash(name)] = snapshot
+		}
+	}
+	return snapshots
+}
+
+// collectionObjects returns the ids of the objects in the collection made
+// from a CSV file, or nil when the file did not become a collection.
+func collectionObjects(snapshot *common.Snapshot) []string {
+	if snapshot == nil {
+		return nil
+	}
+	return pbtypes.GetStringList(snapshot.Snapshot.Data.Collections, template.CollectionStoreKey)
+}
+
+// linkContent is what a block became: a link block to LinkTarget, a
+// bookmark of Bookmark, or a text block.
+type linkContent struct {
+	LinkTarget string
+	Bookmark   string
+	Style      model.BlockContentTextStyle
+	Text       string
+	Marks      []*model.BlockContentTextMark
+}
+
+// linkContents returns the link blocks, the bookmarks and the non-empty text
+// blocks of a page. It leaves out the link of the page to itself, which the
+// importer adds to every page that nothing links to.
+func linkContents(page *common.Snapshot) []linkContent {
+	var contents []linkContent
+	for _, b := range page.Snapshot.Data.Blocks {
+		switch {
+		case b.GetLink() != nil && b.GetLink().TargetBlockId != page.Id:
+			contents = append(contents, linkContent{LinkTarget: b.GetLink().TargetBlockId})
+		case b.GetBookmark() != nil:
+			contents = append(contents, linkContent{Bookmark: b.GetBookmark().Url})
+		case b.GetText() != nil && b.GetText().Text != "":
+			txt := b.GetText()
+			contents = append(contents, linkContent{Style: txt.Style, Text: txt.Text, Marks: txt.GetMarks().GetMarks()})
+		}
+	}
+	return contents
+}
+
+func TestMarkdown_NoteLink(t *testing.T) {
+	// A link to a note, not a CSV, resolves as on develop: to the note found
+	// by its path, or by its file name when the path does not match.
+	mention := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Mention, Param: param}
+	}
+	for _, tc := range []struct {
+		name string
+		md   string
+		want func(planId string) []linkContent
+	}{
+		{
+			name: "whole-line relative link becomes a link block",
+			md:   "[plan](notes/plan.md)",
+			want: func(planId string) []linkContent { return []linkContent{{LinkTarget: planId}} },
+		},
+		{
+			name: "relative wiki link without extension becomes a link block",
+			md:   "[[notes/plan]]",
+			want: func(planId string) []linkContent { return []linkContent{{LinkTarget: planId}} },
+		},
+		{
+			name: "relative link inside text becomes a mention",
+			md:   "See [plan](notes/plan.md)",
+			want: func(planId string) []linkContent {
+				return []linkContent{{Style: model.BlockContentText_Paragraph, Text: "See plan",
+					Marks: []*model.BlockContentTextMark{mention(4, 8, planId)}}}
+			},
+		},
+		{
+			name: "link by file name becomes a link block",
+			md:   "[plan](plan.md)",
+			want: func(planId string) []linkContent { return []linkContent{{LinkTarget: planId}} },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			files := map[string]string{
+				"index.md":      tc.md,
+				"notes/plan.md": "# plan",
+			}
+
+			// when
+			snapshots := importDir(t, files)
+
+			// then
+			require.Contains(t, snapshots, "notes/plan.md")
+			want := tc.want(snapshots["notes/plan.md"].Id)
+			assert.Equal(t, want, linkContents(snapshots["index.md"]))
+		})
+	}
+}
+
+func TestMarkdown_CSVLinkFoundByFileName(t *testing.T) {
+	link := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}
+	}
+	mention := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Mention, Param: param}
+	}
+	for _, tc := range []struct {
+		name string
+		// byPath links to data/inventory.csv by its path, and byName is the
+		// same link by the file name only. Both must import the same way.
+		byPath string
+		byName string
+		want   func(collectionId string) []linkContent
+	}{
+		{
+			name:   "wiki link becomes a link block",
+			byPath: "[[data/inventory.csv]]",
+			byName: "[[inventory.csv]]",
+			want: func(collectionId string) []linkContent {
+				return []linkContent{{LinkTarget: collectionId}}
+			},
+		},
+		{
+			name:   "whole-line link becomes a link block",
+			byPath: "[inventory](data/inventory.csv)",
+			byName: "[inventory](inventory.csv)",
+			want: func(collectionId string) []linkContent {
+				return []linkContent{{LinkTarget: collectionId}}
+			},
+		},
+		{
+			name:   "link inside text becomes a mention",
+			byPath: "See [inventory](data/inventory.csv)",
+			byName: "See [inventory](inventory.csv)",
+			want: func(collectionId string) []linkContent {
+				return []linkContent{{Style: model.BlockContentText_Paragraph, Text: "See inventory",
+					Marks: []*model.BlockContentTextMark{mention(4, 13, collectionId)}}}
+			},
+		},
+		{
+			name:   "whole-line link in a checkbox becomes a mention",
+			byPath: "- [ ] [inventory](data/inventory.csv)",
+			byName: "- [ ] [inventory](inventory.csv)",
+			want: func(collectionId string) []linkContent {
+				return []linkContent{{Style: model.BlockContentText_Checkbox, Text: "inventory",
+					Marks: []*model.BlockContentTextMark{mention(0, 9, collectionId)}}}
+			},
+		},
+		{
+			name:   "link next to another link becomes a mention",
+			byPath: "See [inventory](data/inventory.csv) and [docs](https://x.io)",
+			byName: "See [inventory](inventory.csv) and [docs](https://x.io)",
+			want: func(collectionId string) []linkContent {
+				return []linkContent{{Style: model.BlockContentText_Paragraph, Text: "See inventory and docs",
+					Marks: []*model.BlockContentTextMark{mention(4, 13, collectionId), link(18, 22, "https://x.io")}}}
+			},
+		},
+	} {
+		for _, form := range []struct{ name, md string }{{"by path", tc.byPath}, {"by file name", tc.byName}} {
+			t.Run(tc.name+", "+form.name, func(t *testing.T) {
+				// given
+				files := map[string]string{
+					"index.md":                form.md,
+					"data/inventory.csv":      "name,qty\napple,3\n",
+					"data/inventory/apple.md": "# apple",
+				}
+
+				// when
+				snapshots := importDir(t, files)
+
+				// then
+				require.Contains(t, snapshots, "data/inventory.csv")
+				require.Contains(t, snapshots, "data/inventory/apple.md")
+				collectionId := snapshots["data/inventory.csv"].Id
+				want := tc.want(collectionId)
+				wantObjects := []string{snapshots["data/inventory/apple.md"].Id}
+				assert.Equal(t, want, linkContents(snapshots["index.md"]))
+				assert.Equal(t, wantObjects, collectionObjects(snapshots["data/inventory.csv"]))
+			})
+		}
+	}
+}
+
+func TestMarkdown_WebLinkWithUpperCaseSchemeIsNotALocalFile(t *testing.T) {
+	link := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}
+	}
+	// A local file has the same name as the end of each address.
+	for _, tc := range []struct {
+		name string
+		md   string
+		want []linkContent
+	}{
+		{
+			name: "whole-line link to a CSV address becomes a bookmark",
+			md:   "[download](HTTPS://example.org/inventory.csv)",
+			want: []linkContent{{Bookmark: "HTTPS://example.org/inventory.csv"}},
+		},
+		{
+			name: "link to a CSV address inside text stays a link",
+			md:   "Get [download](HTTPS://example.org/inventory.csv) now",
+			want: []linkContent{{Style: model.BlockContentText_Paragraph, Text: "Get download now",
+				Marks: []*model.BlockContentTextMark{link(4, 12, "HTTPS://example.org/inventory.csv")}}},
+		},
+		{
+			name: "whole-line link to an md address becomes a bookmark",
+			md:   "[notes](Http://example.org/notes.md)",
+			want: []linkContent{{Bookmark: "Http://example.org/notes.md"}},
+		},
+		{
+			name: "link to an md address inside text stays a link",
+			md:   "Read [notes](HTTP://example.org/notes.md) first",
+			want: []linkContent{{Style: model.BlockContentText_Paragraph, Text: "Read notes first",
+				Marks: []*model.BlockContentTextMark{link(5, 10, "HTTP://example.org/notes.md")}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			files := map[string]string{
+				"index.md":           tc.md,
+				"data/inventory.csv": "name,qty\napple,3\n",
+				"data/notes.md":      "# notes",
+			}
+
+			// when
+			snapshots := importDir(t, files)
+
+			// then
+			assert.Equal(t, tc.want, linkContents(snapshots["index.md"]))
+		})
+	}
+}
+
+func TestMarkdown_UpperCaseCSVExtension(t *testing.T) {
+	// Only a lower-case .csv becomes a collection. Inventory.CSV becomes a
+	// plain page that links to the page of its row, and links to it lead to
+	// that page.
+	for _, tc := range []struct {
+		md   string
+		want func(csvId string) []linkContent
+	}{
+		{
+			md: "[[data/Inventory.CSV]]",
+			want: func(csvId string) []linkContent {
+				return []linkContent{{LinkTarget: csvId}}
+			},
+		},
+		{
+			md: "[[Inventory.CSV]]",
+			want: func(csvId string) []linkContent {
+				return []linkContent{{LinkTarget: csvId}}
+			},
+		},
+		{
+			md: "See [inventory](data/Inventory.CSV)",
+			want: func(csvId string) []linkContent {
+				return []linkContent{{Style: model.BlockContentText_Paragraph, Text: "See inventory", Marks: []*model.BlockContentTextMark{{
+					Range: &model.Range{From: 4, To: 13}, Type: model.BlockContentTextMark_Mention, Param: csvId,
+				}}}}
+			},
+		},
+	} {
+		t.Run(tc.md, func(t *testing.T) {
+			// given
+			files := map[string]string{
+				"index.md":                tc.md,
+				"data/Inventory.CSV":      "name,qty\napple,3\n",
+				"data/Inventory/apple.md": "# apple",
+			}
+
+			// when
+			snapshots := importDir(t, files)
+
+			// then
+			require.Contains(t, snapshots, "data/Inventory.CSV")
+			require.Contains(t, snapshots, "data/Inventory/apple.md")
+			csv := snapshots["data/Inventory.CSV"]
+			want := tc.want(csv.Id)
+			wantCSVContent := []linkContent{{LinkTarget: snapshots["data/Inventory/apple.md"].Id}}
+			assert.Equal(t, want, linkContents(snapshots["index.md"]))
+			assert.Nil(t, csv.Snapshot.Data.Collections)
+			assert.Equal(t, wantCSVContent, linkContents(csv))
+		})
+	}
+}
+
+func TestMarkdown_CSVFileBlockLinksToCollection(t *testing.T) {
+	// given
+	files := map[string]string{
+		"index.md":                "![inventory](data/inventory.csv)",
+		"data/inventory.csv":      "name,qty\napple,3\n",
+		"data/inventory/apple.md": "# apple",
+	}
+
+	// when
+	snapshots := importDir(t, files)
+
+	// then
+	require.Contains(t, snapshots, "data/inventory.csv")
+	require.Contains(t, snapshots, "data/inventory/apple.md")
+	want := []linkContent{{LinkTarget: snapshots["data/inventory.csv"].Id}}
+	wantObjects := []string{snapshots["data/inventory/apple.md"].Id}
+	assert.Equal(t, want, linkContents(snapshots["index.md"]))
+	assert.Equal(t, wantObjects, collectionObjects(snapshots["data/inventory.csv"]))
+}
+
+func TestMarkdown_CSVLinkFoundByFileNameSharedByTwoCSVs(t *testing.T) {
+	// given
+	files := map[string]string{
+		"index.md":                  "[[inventory.csv]]\n\nSee [inventory](inventory.csv)",
+		"data/inventory.csv":        "name,qty\napple,3\n",
+		"data/inventory/apple.md":   "# apple",
+		"archive/inventory.csv":     "name,qty\npear,1\n",
+		"archive/inventory/pear.md": "# pear",
+	}
+
+	// when
+	snapshots := importDir(t, files)
+
+	// then
+	// The name lookup picks one of the two CSV files; both links lead to its
+	// collection, which holds that file's row.
+	got := linkContents(snapshots["index.md"])
+	require.NotEmpty(t, got)
+	collectionId := got[0].LinkTarget
+	require.NotEmpty(t, collectionId)
+	rowByCollection := make(map[string]string)
+	for csvPath, rowPath := range map[string]string{"data/inventory.csv": "data/inventory/apple.md", "archive/inventory.csv": "archive/inventory/pear.md"} {
+		if csv, row := snapshots[csvPath], snapshots[rowPath]; csv != nil && row != nil {
+			rowByCollection[csv.Id] = row.Id
+		}
+	}
+	require.Contains(t, rowByCollection, collectionId)
+	want := []linkContent{
+		{LinkTarget: collectionId},
+		{Style: model.BlockContentText_Paragraph, Text: "See inventory", Marks: []*model.BlockContentTextMark{{
+			Range: &model.Range{From: 4, To: 13}, Type: model.BlockContentTextMark_Mention, Param: collectionId,
+		}}},
+	}
+	wantObjects := []string{rowByCollection[collectionId]}
+	assert.Equal(t, want, got)
+	for _, snapshot := range snapshots {
+		if snapshot.Id == collectionId {
+			assert.Equal(t, wantObjects, collectionObjects(snapshot))
+		}
 	}
 }
 

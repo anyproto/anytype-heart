@@ -85,6 +85,12 @@ func (m *Markdown) GetSnapshots(ctx context.Context, req *pb.RpcObjectImportRequ
 	if allErrors.ShouldAbortImport(len(params.Path), req.Type) {
 		return nil, allErrors
 	}
+	if len(allSnapshots) == 0 {
+		// No path had anything to import, for example several CSV files
+		// selected from one folder: return the errors, not an empty root
+		// collection.
+		return nil, allErrors.ErrorOrNil()
+	}
 	var (
 		rootObjectID string
 		err          error
@@ -247,6 +253,13 @@ func (m *Markdown) getSnapshotsAndRootObjectsIdsWithFilter(
 			return nil, nil
 		}
 	}
+	// A path without markdown files has nothing to import. Stop before its
+	// schemas are loaded and the request's parameters are changed: both are
+	// shared by the other paths of the import.
+	if importSource.CountFilesWithGivenExtensions([]string{".md"}) == 0 {
+		allErrors.Add(noMarkdownFilesError(importSource))
+		return nil, nil
+	}
 	// Load schemas if available
 	if err := m.blockConverter.schemaImporter.LoadSchemas(importSource, allErrors); err != nil {
 		log.Warnf("failed to load schemas: %v", err)
@@ -261,7 +274,9 @@ func (m *Markdown) getSnapshotsAndRootObjectsIdsWithFilter(
 
 	files := m.blockConverter.markdownToBlocks(path, importSource, allErrors, params.CreateDirectoryPages)
 	pathsCount := len(req.GetMarkdownParams().Path)
-	if allErrors.ShouldAbortImport(pathsCount, req.Type) {
+	// files is nil when the path holds no markdown files. That is recorded in
+	// allErrors, but other paths of the import may still have objects.
+	if files == nil || allErrors.ShouldAbortImport(pathsCount, req.Type) {
 		return nil, nil
 	}
 
@@ -371,7 +386,7 @@ func (m *Markdown) processFieldBlockIfItIs(blocks []*model.Block, files *fileCon
 				}
 			}
 
-			file := findFile(files, shortPath)
+			_, file := findFile(files, shortPath)
 
 			if file == nil || len(file.PageID) == 0 {
 				text += potentialFileName
@@ -464,7 +479,7 @@ func (m *Markdown) linkPagesWithRootFile(files *fileContainer, progress process.
 				csvFile.HasInboundLinks = true
 				csvFile.CollectionsObjectsIds = m.retrieveCollectionObjectsIds(f.Name, files)
 
-				blocks = append(blocks, m.getLinkBlock(file))
+				blocks = append(blocks, m.getLinkBlock(csvFile))
 			} else {
 				blocks = append(blocks, file.ParsedBlocks[i])
 			}
@@ -1059,7 +1074,7 @@ func (m *Markdown) addLinkToObjectBlocks(files *fileContainer, progress process.
 					target = link.TargetBlockId
 				}
 
-				if file := findFile(files, target); file != nil {
+				if _, file := findFile(files, target); file != nil {
 					link.TargetBlockId = file.PageID
 					file.HasInboundLinks = true
 				}
@@ -1073,7 +1088,7 @@ func (m *Markdown) addLinkToObjectBlocks(files *fileContainer, progress process.
 						continue
 					}
 
-					if targetFile := findFile(files, normalizePath(mark.Param)); targetFile != nil {
+					if _, targetFile := findFile(files, normalizePath(mark.Param)); targetFile != nil {
 						mark.Param = targetFile.PageID
 						targetFile.HasInboundLinks = true
 					}
@@ -1106,12 +1121,13 @@ func (m *Markdown) fillEmptyBlocks(files *fileContainer, progress process.Progre
 
 func (m *Markdown) setNewID(files *fileContainer, progress process.Progress, _ map[string]*domain.Details, allErrors *common.ConvertError) {
 	progress.SetProgressMessage("Start creating blocks")
-	for name, file := range files.byName {
+	for name, path := range files.byName {
 		if err := progress.TryStep(1); err != nil {
 			allErrors.Add(common.ErrCancel)
 			return
 		}
 
+		file := files.byPath[path]
 		// Assign PageID to markdown files, CSV files, and directory pages
 		ext := strings.ToLower(filepath.Ext(name))
 		if ext == ".md" || ext == ".csv" || ext == "" {
@@ -1248,8 +1264,8 @@ func (m *Markdown) findFileByPath(path string, files *fileContainer) *FileInfo {
 
 	// If not found, try to match by comparing paths
 	name := filepath.Base(path)
-	if file, exists := files.byName[name]; exists {
-		return file
+	if filePath, exists := files.byName[name]; exists {
+		return files.byPath[filePath]
 	}
 	return nil
 }

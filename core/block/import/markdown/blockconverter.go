@@ -1,6 +1,7 @@
 package markdown
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -63,6 +64,10 @@ func (m *mdConverter) GetYAMLResolver() *YAMLPropertyResolver {
 
 func (m *mdConverter) markdownToBlocks(importPath string, importSource source.Source, allErrors *common.ConvertError, createDirectoryPages bool) *fileContainer {
 	files := m.processFiles(importPath, allErrors, importSource)
+	if files == nil {
+		// processFiles found no markdown files and recorded the error
+		return nil
+	}
 
 	// Create directory pages if requested
 	if createDirectoryPages {
@@ -76,7 +81,7 @@ func (m *mdConverter) markdownToBlocks(importPath string, importSource source.So
 
 func (m *mdConverter) processFiles(importPath string, allErrors *common.ConvertError, importSource source.Source) *fileContainer {
 	if importSource.CountFilesWithGivenExtensions([]string{".md"}) == 0 {
-		allErrors.Add(common.ErrorBySourceType(importSource))
+		allErrors.Add(noMarkdownFilesError(importSource))
 		return nil
 	}
 	fileInfo := m.getFileInfo(importSource, allErrors)
@@ -89,20 +94,34 @@ func (m *mdConverter) processFiles(importPath string, allErrors *common.ConvertE
 	return fileInfo
 }
 
+// noMarkdownFilesError returns the error for an import source that holds no
+// markdown files. A directory or ZIP archive has its own error. A selected
+// file, such as a single CSV, has none, so it is reported like a directory
+// without markdown files: that is also what selecting several CSV files from
+// one folder reports.
+func noMarkdownFilesError(importSource source.Source) error {
+	if err := common.ErrorBySourceType(importSource); err != nil {
+		return err
+	}
+	return fmt.Errorf("selected file is not markdown: %w", common.ErrFileImportNoObjectsInDirectory)
+}
+
 type fileContainer struct {
-	byName map[string]*FileInfo
+	// byName maps a file name to the file's key in byPath. When files in
+	// different folders share a name, it holds only one of them.
+	byName map[string]string
 	byPath map[string]*FileInfo
 }
 
 func (fc *fileContainer) setFile(path string, file *FileInfo) {
 	fc.byPath[path] = file
-	fc.byName[filepath.Base(path)] = file
-	fc.byName[filepath.Base(file.OriginalPath)] = file
+	fc.byName[filepath.Base(path)] = path
+	fc.byName[filepath.Base(file.OriginalPath)] = path
 }
 
 func (m *mdConverter) getFileInfo(importSource source.Source, allErrors *common.ConvertError) *fileContainer {
 	fileInfo := &fileContainer{
-		byName: make(map[string]*FileInfo),
+		byName: make(map[string]string),
 		byPath: make(map[string]*FileInfo),
 	}
 	if iterateErr := importSource.Iterate(func(fileName string, fileReader io.ReadCloser) (isContinue bool) {
@@ -118,8 +137,8 @@ func (m *mdConverter) getFileInfo(importSource source.Source, allErrors *common.
 	}
 
 	for path, info := range fileInfo.byPath {
-		fileInfo.byName[filepath.Base(info.OriginalPath)] = info
-		fileInfo.byName[filepath.Base(path)] = info
+		fileInfo.byName[filepath.Base(info.OriginalPath)] = path
+		fileInfo.byName[filepath.Base(path)] = path
 	}
 	return fileInfo
 }
@@ -191,8 +210,18 @@ func tableCellIds(blocks []*model.Block) map[string]struct{} {
 	return cells
 }
 
+// isWebURL reports whether s is an http or https address. The scheme may be
+// in any letter case. A Windows path such as C:\notes.md is not an address.
+func isWebURL(s string) bool {
+	return hasPrefixFold(s, "http://") || hasPrefixFold(s, "https://")
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
 func normalizePath(path string) string {
-	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+	if isWebURL(path) {
 		// Return URLs as they are, no normalization needed
 		return path
 	}
@@ -262,12 +291,14 @@ func (m *mdConverter) handleSingleMark(block *model.Block, files *fileContainer,
 	}
 
 	link = m.getOriginalName(link, importSource)
-	if file := findFile(files, link); file != nil {
+	if path, file := findFile(files, link); file != nil {
 		switch {
 		case strings.EqualFold(ext, ".csv"):
 			mark.Type = model.BlockContentTextMark_Mention
 			mark.Param = link
-			m.processCSVFileLink(block, files, link, wholeLineLink)
+			// path is where the CSV was found; it differs from link when the
+			// CSV was found by its file name.
+			m.processCSVFileLink(block, files, path, file, wholeLineLink)
 			return
 		case strings.EqualFold(ext, ".md"):
 			// only convert if this is the only link in the row
@@ -308,7 +339,7 @@ func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContai
 
 	link = m.getOriginalName(link, importSource)
 	ext = filepath.Ext(link)
-	if file := findFile(files, link); file != nil {
+	if _, file := findFile(files, link); file != nil {
 		file.HasInboundLinks = true
 		if strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".csv") {
 			mark.Type = model.BlockContentTextMark_Mention
@@ -353,8 +384,14 @@ func (m *mdConverter) convertToAnytypeLinkBlock(block *model.Block, wholeLineLin
 	}
 }
 
-func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContainer, link string, wholeLineLink bool) {
-	csvDir := strings.TrimSuffix(link, ".csv")
+// processCSVFileLink turns a block that links to a CSV file into a link or
+// mention of it and marks the CSV and the pages of its rows as linked.
+// csvPath and csvFile are the CSV the link was resolved to, which may have
+// been found by its file name; the rows are the md files in the folder named
+// after csvPath. Only a lower-case .csv is trimmed: any other CSV stays a
+// page that links to its rows itself (processLinkBlock).
+func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContainer, csvPath string, csvFile *FileInfo, wholeLineLink bool) {
+	csvDir := strings.TrimSuffix(csvPath, ".csv")
 	for name, file := range files.byPath {
 		// set HasInboundLinks for all CSV-origin md files
 		fileExt := filepath.Ext(name)
@@ -363,32 +400,37 @@ func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContaine
 		}
 	}
 	m.convertToAnytypeLinkBlock(block, wholeLineLink)
-	files.byPath[link].HasInboundLinks = true
+	csvFile.HasInboundLinks = true
 }
 
-func findFile(files *fileContainer, name string) *FileInfo {
+// findFile returns the file that name refers to and its key in files.byPath.
+// It looks the name up as a path first and then by file name, so the key may
+// differ from name. It returns a nil file when nothing matches.
+func findFile(files *fileContainer, name string) (string, *FileInfo) {
 	if name == "" {
-		return nil
+		return "", nil
 	}
 	// Check if the file exists in the map by its original path
 	if file, exists := files.byPath[name]; exists {
-		return file
+		return name, file
 	}
-	if strings.HasPrefix(name, "http://") || strings.HasPrefix(name, "https://") {
+	if isWebURL(name) {
 		// If it's a URL, we can't find it by path, so return nil
-		return nil
+		return "", nil
 	}
 	// If not found, try to find it by base name
 	return findPathByBaseName(files, name)
 }
 
-func findPathByBaseName(files *fileContainer, name string) *FileInfo {
+func findPathByBaseName(files *fileContainer, name string) (string, *FileInfo) {
 	name = filepath.Base(name)
-	if file, exists := files.byName[name]; exists {
-		return file
+	if path, exists := files.byName[name]; exists {
+		if file := files.byPath[path]; file != nil {
+			return path, file
+		}
 	}
 	log.Debugf("file %s not found in files map", name)
-	return nil
+	return "", nil
 }
 
 func (m *mdConverter) processFileBlock(block *model.Block, importedSource source.Source, importPath string, files *fileContainer) {
@@ -398,7 +440,7 @@ func (m *mdConverter) processFileBlock(block *model.Block, importedSource source
 		}
 		var err error
 		name := f.Name
-		if file := findFile(files, name); file != nil {
+		if _, file := findFile(files, name); file != nil {
 			name, _, err = common.ProvideFileName(file.OriginalPath, importedSource, importPath, m.tempDirProvider)
 			if err != nil {
 				log.Errorf("failed to update file block, %v", err)
