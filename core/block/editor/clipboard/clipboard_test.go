@@ -5754,3 +5754,122 @@ func TestPasteIntoEmptyBlockKeepsZeroWidthMarkOfFirstLine(t *testing.T) {
 	assert.Equal(t, wantResult, want{tree: renderTreeWithIds(t, sb, known, blockIds), caret: caret})
 	assertReportedLiveInOrder(t, sb, blockIds)
 }
+
+// Over the whole text of a block with children, the first pasted line is written into the
+// block without taking the pasted block's style: a paragraph with children that takes the
+// line of a checked todo stays an unchecked paragraph, with its id and children.
+func TestPasteOverWholeTextOfParagraphWithChildrenKeepsItsStyle(t *testing.T) {
+	// given
+	sb := newParentPage(model.BlockContentText_Paragraph, "parent", nil)
+	known := []string{"p", "c1", "g1", "c2", "after"}
+	todo := textBlock("a1", "done", model.BlockContentText_Checkbox)
+	todo.GetText().Checked = true
+	cb := newFixture(t, sb)
+	type want struct {
+		tree    []string
+		caret   int32
+		checked bool
+	}
+	wantResult := want{tree: flatLines(
+		reportedLines("p Paragraph done"),
+		[]string{
+			"  c1 Paragraph child one",
+			"    g1 Paragraph grandchild",
+			"  c2 Paragraph child two",
+		},
+		reportedLines("new Paragraph second"),
+		[]string{"after Paragraph after"},
+	), caret: -1}
+
+	// when
+	blockIds, _, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+		FocusedBlockId:    "p",
+		SelectedTextRange: rng(0, 6),
+		AnySlot:           []*model.Block{todo, textBlock("a2", "second", model.BlockContentText_Paragraph)},
+	}, "")
+
+	// then
+	require.NoError(t, err)
+	got := want{
+		tree:    renderTreeWithIds(t, sb, known, blockIds),
+		caret:   caret,
+		checked: sb.NewState().Pick("p").Model().GetText().GetChecked(),
+	}
+	assert.Equal(t, wantResult, got)
+	assertReportedLiveInOrder(t, sb, blockIds)
+}
+
+// A paste of a single block that holds no text, into an empty block with children, has
+// nothing to write into the block, so the block is kept with its children and the pasted
+// block goes above it. This holds for any block without text, not only a bookmark.
+func TestPasteSingleNonTextBlockIntoEmptyBlockWithChildren(t *testing.T) {
+	const fileURL = "https://example.com/picture.png"
+	known := []string{"p", "c1", "g1", "c2", "after"}
+	type want struct {
+		tree    []string
+		caret   int32
+		uploads []pb.RpcBlockUploadRequest
+	}
+	for _, tc := range []struct {
+		name  string
+		block func() *model.Block
+		// the line describeBlock renders for the pasted block
+		line string
+		// whether the pasted block asks for an upload of fileURL
+		uploads bool
+	}{
+		{
+			name: "divider",
+			block: func() *model.Block {
+				return &model.Block{Content: &model.BlockContentOfDiv{Div: &model.BlockContentDiv{}}}
+			},
+			line: "new *model.BlockContentOfDiv",
+		},
+		{
+			name: "file with a URL",
+			block: func() *model.Block {
+				return &model.Block{Content: &model.BlockContentOfFile{File: &model.BlockContentFile{
+					Name:  fileURL,
+					State: model.BlockContentFile_Empty,
+					Type:  model.BlockContentFile_Image,
+				}}}
+			},
+			line:    "new *model.BlockContentOfFile",
+			uploads: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			sb := newParentPage(model.BlockContentText_Toggle, "", nil)
+			cb := newFixture(t, sb)
+
+			// when
+			blockIds, uploads, caret, _, err := cb.Paste(nil, &pb.RpcBlockPasteRequest{
+				FocusedBlockId:    "p",
+				SelectedTextRange: rng(0, 0),
+				AnySlot:           []*model.Block{tc.block()},
+			}, "")
+
+			// then
+			require.NoError(t, err)
+			require.Len(t, blockIds, 1)
+			wantResult := want{tree: flatLines(reportedLines(tc.line), []string{
+				"p Toggle ",
+				"  c1 Paragraph child one",
+				"    g1 Paragraph grandchild",
+				"  c2 Paragraph child two",
+				"after Paragraph after",
+			}), caret: -1}
+			if tc.uploads {
+				wantResult.uploads = []pb.RpcBlockUploadRequest{{
+					ContextId: sb.NewState().RootId(),
+					BlockId:   blockIds[0],
+					Url:       fileURL,
+				}}
+			}
+			got := want{tree: renderTreeWithIds(t, sb, known, blockIds), caret: caret, uploads: uploads}
+			assert.Equal(t, wantResult, got)
+			assertReportedLiveInOrder(t, sb, blockIds)
+		})
+	}
+}
