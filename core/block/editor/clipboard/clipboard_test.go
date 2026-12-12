@@ -4305,8 +4305,10 @@ func TestPasteSingleBlockKeepsStyleProperties(t *testing.T) {
 // blockIds, so it pinned the caret to an id that no longer exists; -1 sends it to blockIds,
 // which is how intoBlock already reports the same situation.
 //
-// A focused block that survives a multi-block paste (GO-7647) gets -1 too: the caret goes to
-// the end of the paste, which is in another block, and a position would pin it to this one.
+// A focused block that survives a multi-block paste at the start of its text, or over the
+// whole text of a block with children (GO-7647), gets -1 too: the caret goes to the end of the
+// paste, which is in another block, and a position would pin it to this one. A paste later in
+// the text still reports the zero value, see TestPasteKeepsChildrenOfFocusedBlock.
 func TestPasteCaretPositionWhenFocusedBlockIsReplaced(t *testing.T) {
 	type want struct {
 		caret int32
