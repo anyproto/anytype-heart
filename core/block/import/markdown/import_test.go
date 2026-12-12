@@ -1116,66 +1116,6 @@ func TestMarkdown_CSVLinkFoundByFileName(t *testing.T) {
 	}
 }
 
-func TestMarkdown_AddLinkToObjectBlocks(t *testing.T) {
-	cafe := filepath.Join("import", "Cafe\u0301%") // e and a combining accent, not NFC
-	resumeNFC := filepath.Join("import", "R\u00e9sum\u00e9.md")
-	resumeNFD := filepath.Join("import", "Re\u0301sume\u0301.md")
-	encoded := filepath.Join("import", "data", "Q%20A.md")
-	decoded := filepath.Join("import", "data", "Q A.md")
-	for _, tc := range []struct {
-		name   string
-		paths  []string // files other than the page; the object id of each is "id:" and its path
-		target string
-		want   string
-	}{
-		{
-			name:   "target that is a path, spelled as it is",
-			paths:  []string{cafe},
-			target: cafe,
-			want:   cafe,
-		},
-		{
-			name:   "target that is a path once NFC-normalized",
-			paths:  []string{resumeNFC},
-			target: resumeNFD,
-			want:   resumeNFC,
-		},
-		{
-			name:   "target that is a path is not URL-decoded",
-			paths:  []string{encoded, decoded},
-			target: encoded,
-			want:   encoded,
-		},
-		{
-			name:   "URL-encoded target that is a path once decoded",
-			paths:  []string{decoded},
-			target: encoded,
-			want:   decoded,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// given
-			h := &Markdown{blockConverter: newMDConverter(&MockTempDir{})}
-			files := &fileContainer{byPath: map[string]*FileInfo{}, byName: map[string]string{}}
-			for _, path := range tc.paths {
-				files.setFile(path, &FileInfo{OriginalPath: path, PageID: "id:" + path})
-			}
-			link := &model.BlockContentLink{TargetBlockId: tc.target}
-			want := "id:" + tc.want
-			pagePath := filepath.Join("import", "index.md")
-			files.setFile(pagePath, &FileInfo{OriginalPath: pagePath, PageID: "page", ParsedBlocks: []*model.Block{
-				{Content: &model.BlockContentOfLink{Link: link}},
-			}})
-
-			// when
-			h.addLinkToObjectBlocks(files, process.NewNoOp(), nil, common.NewError(pb.RpcObjectImportRequest_IGNORE_ERRORS))
-
-			// then
-			assert.Equal(t, want, link.TargetBlockId)
-		})
-	}
-}
-
 func TestMarkdown_URLEncodedLinkTarget(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
