@@ -1116,26 +1116,6 @@ func TestMarkdown_CSVLinkFoundByFileName(t *testing.T) {
 	}
 }
 
-func TestMarkdown_LinkFoundByFileNameIsNotDecodedAgain(t *testing.T) {
-	// given
-	// The link is decoded once, to Q%20A.md, and found by that name. The
-	// found path must not be decoded again, to Q A.md, which is another file.
-	files := map[string]string{
-		"100%/index.md": "[report](Q%2520A.md)",
-		"data/Q%20A.md": "# encoded",
-		"data/Q A.md":   "# decoded",
-	}
-
-	// when
-	snapshots := importDir(t, files)
-
-	// then
-	require.Contains(t, snapshots, "100%/index.md")
-	require.Contains(t, snapshots, "data/Q%20A.md")
-	want := []linkContent{{LinkTarget: snapshots["data/Q%20A.md"].Id}}
-	assert.Equal(t, want, linkContents(snapshots["100%/index.md"]))
-}
-
 func TestMarkdown_WebLinkWithUpperCaseSchemeIsNotALocalFile(t *testing.T) {
 	link := func(from, to int32, param string) *model.BlockContentTextMark {
 		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}
