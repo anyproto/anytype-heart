@@ -1032,6 +1032,59 @@ func linkContents(page *common.Snapshot) []linkContent {
 	return contents
 }
 
+func TestMarkdown_NoteLink(t *testing.T) {
+	// A link to a note, not a CSV, resolves as on develop: to the note found
+	// by its path, or by its file name when the path does not match.
+	mention := func(from, to int32, param string) *model.BlockContentTextMark {
+		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Mention, Param: param}
+	}
+	for _, tc := range []struct {
+		name string
+		md   string
+		want func(planId string) []linkContent
+	}{
+		{
+			name: "whole-line relative link becomes a link block",
+			md:   "[plan](notes/plan.md)",
+			want: func(planId string) []linkContent { return []linkContent{{LinkTarget: planId}} },
+		},
+		{
+			name: "relative wiki link without extension becomes a link block",
+			md:   "[[notes/plan]]",
+			want: func(planId string) []linkContent { return []linkContent{{LinkTarget: planId}} },
+		},
+		{
+			name: "relative link inside text becomes a mention",
+			md:   "See [plan](notes/plan.md)",
+			want: func(planId string) []linkContent {
+				return []linkContent{{Style: model.BlockContentText_Paragraph, Text: "See plan",
+					Marks: []*model.BlockContentTextMark{mention(4, 8, planId)}}}
+			},
+		},
+		{
+			name: "link by file name becomes a link block",
+			md:   "[plan](plan.md)",
+			want: func(planId string) []linkContent { return []linkContent{{LinkTarget: planId}} },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			files := map[string]string{
+				"index.md":      tc.md,
+				"notes/plan.md": "# plan",
+			}
+
+			// when
+			snapshots := importDir(t, files)
+
+			// then
+			require.Contains(t, snapshots, "notes/plan.md")
+			want := tc.want(snapshots["notes/plan.md"].Id)
+			assert.Equal(t, want, linkContents(snapshots["index.md"]))
+		})
+	}
+}
+
 func TestMarkdown_CSVLinkFoundByFileName(t *testing.T) {
 	link := func(from, to int32, param string) *model.BlockContentTextMark {
 		return &model.BlockContentTextMark{Range: &model.Range{From: from, To: to}, Type: model.BlockContentTextMark_Link, Param: param}

@@ -278,22 +278,22 @@ func (m *mdConverter) handleSingleMark(block *model.Block, files *fileContainer,
 	}
 
 	link = m.getOriginalName(link, importSource)
-	// path is the file's key in files.byPath. It differs from link when the
-	// file was found by its name, so use it instead of link from here on.
 	if path, file := findFile(files, link); file != nil {
 		switch {
 		case strings.EqualFold(ext, ".csv"):
 			mark.Type = model.BlockContentTextMark_Mention
-			mark.Param = path
+			mark.Param = link
+			// path is where the CSV was found; it differs from link when the
+			// CSV was found by its file name.
 			m.processCSVFileLink(block, files, path, file, wholeLineLink)
 			return
 		case strings.EqualFold(ext, ".md"):
 			// only convert if this is the only link in the row
 			mark.Type = model.BlockContentTextMark_Mention
-			mark.Param = path
+			mark.Param = link
 			m.convertToAnytypeLinkBlock(block, wholeLineLink)
 		case replaceable:
-			block.Content = anymark.ConvertTextToFile(path)
+			block.Content = anymark.ConvertTextToFile(link)
 		}
 		file.HasInboundLinks = true
 	} else if wholeLineLink {
@@ -326,15 +326,15 @@ func (m *mdConverter) handleSingleLinkMark(block *model.Block, files *fileContai
 
 	link = m.getOriginalName(link, importSource)
 	ext = filepath.Ext(link)
-	if path, file := findFile(files, link); file != nil {
+	if _, file := findFile(files, link); file != nil {
 		file.HasInboundLinks = true
 		if strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".csv") {
 			mark.Type = model.BlockContentTextMark_Mention
-			mark.Param = path
+			mark.Param = link
 			return false
 		}
 		if isWholeLink {
-			block.Content = anymark.ConvertTextToFile(path)
+			block.Content = anymark.ConvertTextToFile(link)
 			return true
 		}
 	} else if isWholeLink {
@@ -371,27 +371,19 @@ func (m *mdConverter) convertToAnytypeLinkBlock(block *model.Block, wholeLineLin
 	}
 }
 
-// isCollectionCSV reports whether the CSV file at path becomes a collection
-// of the pages of its rows. Only a lower-case .csv extension does; any other
-// CSV file becomes a plain page that links to the pages of its rows.
-func isCollectionCSV(path string) bool {
-	return filepath.Ext(path) == ".csv"
-}
-
-// processCSVFileLink turns a block that links to the CSV file csvFile into a
-// link or mention of it and marks the CSV as linked. csvPath is the key of
-// csvFile in files.byPath. When the CSV becomes a collection, the pages of
-// its rows, the md files in the folder named after it, are marked as linked
-// too. Otherwise they are left for processLinkBlock to link from the CSV.
+// processCSVFileLink turns a block that links to a CSV file into a link or
+// mention of it and marks the CSV and the pages of its rows as linked.
+// csvPath and csvFile are the CSV the link was resolved to, which may have
+// been found by its file name; the rows are the md files in the folder named
+// after csvPath. Only a lower-case .csv is trimmed: any other CSV stays a
+// page that links to its rows itself (processLinkBlock).
 func (m *mdConverter) processCSVFileLink(block *model.Block, files *fileContainer, csvPath string, csvFile *FileInfo, wholeLineLink bool) {
-	if isCollectionCSV(csvPath) {
-		csvDir := strings.TrimSuffix(csvPath, filepath.Ext(csvPath))
-		for name, file := range files.byPath {
-			// set HasInboundLinks for all CSV-origin md files
-			fileExt := filepath.Ext(name)
-			if filepath.Dir(name) == csvDir && strings.EqualFold(fileExt, ".md") {
-				file.HasInboundLinks = true
-			}
+	csvDir := strings.TrimSuffix(csvPath, ".csv")
+	for name, file := range files.byPath {
+		// set HasInboundLinks for all CSV-origin md files
+		fileExt := filepath.Ext(name)
+		if filepath.Dir(name) == csvDir && strings.EqualFold(fileExt, ".md") {
+			file.HasInboundLinks = true
 		}
 	}
 	m.convertToAnytypeLinkBlock(block, wholeLineLink)
