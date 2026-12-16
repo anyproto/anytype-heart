@@ -89,11 +89,12 @@ func useCaseArchive(useCase pb.RpcObjectImportUseCaseRequestUseCase) ([]byte, bo
 }
 
 // opensHomepage reports whether the import of a use case starts on the space
-// homepage (Welcome) instead of the first pinned widget. Only the desktop
-// onboarding does
+// homepage (Welcome) instead of the first pinned widget. Only the onboarding
+// does
 func opensHomepage(useCase pb.RpcObjectImportUseCaseRequestUseCase) bool {
 	switch useCase {
-	case pb.RpcObjectImportUseCaseRequest_GET_STARTED_TEAM,
+	case pb.RpcObjectImportUseCaseRequest_GET_STARTED_MOBILE,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_TEAM,
 		pb.RpcObjectImportUseCaseRequest_GET_STARTED_FRIENDS,
 		pb.RpcObjectImportUseCaseRequest_GET_STARTED_COMMUNITY,
 		pb.RpcObjectImportUseCaseRequest_GET_STARTED_PRIVATE:
@@ -458,7 +459,7 @@ func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []b
 	// TODO: GO-2627 Home page handling should be moved to importer
 	homepage := b.setWorkspaceSettings(profile, spaceId, true)
 
-	// Desktop onboarding opens the welcome page independently of the pin order.
+	// The onboarding opens the welcome page whatever the pin order.
 	if preferHomepage && homepage != "" && !domain.IsHomepageConstant(homepage) {
 		startingPageId = homepage
 	} else if len(widgets) > 0 {
