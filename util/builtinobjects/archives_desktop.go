@@ -9,7 +9,8 @@ import (
 )
 
 // The desktop onboarding comes in one archive per first channel choice.
-// Mobile builds leave all four out (see archives_mobile.go).
+// Desktop builds leave the mobile onboarding out, so a GET_STARTED_MOBILE
+// request is answered with BAD_INPUT (see archives_mobile.go).
 
 //go:embed data/get_started_team.zip
 var getStartedTeamZip []byte

@@ -62,23 +62,19 @@ var startGuideZip []byte
 //go:embed data/migration_dashboard.zip
 var migrationDashboardZip []byte
 
-//go:embed data/get_started_mobile.zip
-var getStartedMobileZip []byte
-
 //go:embed data/chat_space.zip
 var chatSpaceZip []byte
 
 var (
 	log = logging.Logger("anytype-mw-builtinobjects")
 
-	// archives every build carries. The desktop onboarding archives are in
-	// platformArchives, which mobile builds leave empty
+	// archives every build carries. The onboarding archives differ by
+	// platform and are in platformArchives
 	archives = map[pb.RpcObjectImportUseCaseRequestUseCase][]byte{
-		pb.RpcObjectImportUseCaseRequest_DATA_SPACE:         chatSpaceZip,
-		pb.RpcObjectImportUseCaseRequest_GUIDE_ONLY:         startGuideZip,
-		pb.RpcObjectImportUseCaseRequest_GET_STARTED_MOBILE: getStartedMobileZip,
-		pb.RpcObjectImportUseCaseRequest_CHAT_SPACE:         chatSpaceZip,
-		pb.RpcObjectImportUseCaseRequest_DATA_SPACE_MOBILE:  chatSpaceZip,
+		pb.RpcObjectImportUseCaseRequest_DATA_SPACE:        chatSpaceZip,
+		pb.RpcObjectImportUseCaseRequest_GUIDE_ONLY:        startGuideZip,
+		pb.RpcObjectImportUseCaseRequest_CHAT_SPACE:        chatSpaceZip,
+		pb.RpcObjectImportUseCaseRequest_DATA_SPACE_MOBILE: chatSpaceZip,
 	}
 )
 
@@ -90,6 +86,20 @@ func useCaseArchive(useCase pb.RpcObjectImportUseCaseRequestUseCase) ([]byte, bo
 	}
 	archive, ok := archives[useCase]
 	return archive, ok
+}
+
+// opensHomepage reports whether the import of a use case starts on the space
+// homepage (Welcome) instead of the first pinned widget. Only the desktop
+// onboarding does
+func opensHomepage(useCase pb.RpcObjectImportUseCaseRequestUseCase) bool {
+	switch useCase {
+	case pb.RpcObjectImportUseCaseRequest_GET_STARTED_TEAM,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_FRIENDS,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_COMMUNITY,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_PRIVATE:
+		return true
+	}
+	return false
 }
 
 type BuiltinObjects interface {
@@ -148,8 +158,7 @@ func (b *builtinObjects) CreateObjectsForUseCase(
 			fmt.Errorf("failed to import builtinObjects: use case %v is not available in this build", useCase)
 	}
 
-	_, desktopOnboarding := platformArchives[useCase]
-	if dashboardId, err = b.inject(ctx, spaceId, archive, desktopOnboarding); err != nil {
+	if dashboardId, err = b.inject(ctx, spaceId, archive, opensHomepage(useCase)); err != nil {
 		return "", pb.RpcObjectImportUseCaseResponseError_UNKNOWN_ERROR,
 			fmt.Errorf("failed to import builtinObjects for Use Case %s: %w",
 				pb.RpcObjectImportUseCaseRequestUseCase_name[int32(useCase)], err)
