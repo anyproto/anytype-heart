@@ -17,7 +17,7 @@ import (
 
 func TestFiles(t *testing.T) {
 	ctx := context.Background()
-	app := createAccountAndStartApp(t, pb.RpcObjectImportUseCaseRequest_GET_STARTED)
+	app := createAccountAndStartApp(t, pb.RpcObjectImportUseCaseRequest_GET_STARTED_PRIVATE)
 
 	t.Run("upload image", func(t *testing.T) {
 		blockService := getService[*block.Service](app)

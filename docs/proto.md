@@ -29664,12 +29664,15 @@ Per-device preference for discovery and sync with this account&#39;s other devic
 | Name | Number | Description |
 | ---- | ------ | ----------- |
 | NONE | 0 |  |
-| GET_STARTED | 1 |  |
 | DATA_SPACE | 2 |  |
 | GUIDE_ONLY | 3 | only the guide without other tables |
 | GET_STARTED_MOBILE | 4 |  |
 | CHAT_SPACE | 5 |  |
 | DATA_SPACE_MOBILE | 6 |  |
+| GET_STARTED_TEAM | 7 | desktop only, channel choice &#34;Team&#34; |
+| GET_STARTED_FRIENDS | 8 | desktop only, channel choice &#34;Friends or Family&#34; |
+| GET_STARTED_COMMUNITY | 9 | desktop only, channel choice &#34;Community&#34; |
+| GET_STARTED_PRIVATE | 10 | desktop only, channel choice &#34;Just me&#34; |
 
 
 

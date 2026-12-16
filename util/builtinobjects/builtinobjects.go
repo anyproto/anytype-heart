@@ -59,14 +59,8 @@ const (
 //go:embed data/start_guide.zip
 var startGuideZip []byte
 
-//go:embed data/get_started.zip
-var getStartedZip []byte
-
 //go:embed data/migration_dashboard.zip
 var migrationDashboardZip []byte
-
-//go:embed data/get_started_mobile.zip
-var getStartedMobileZip []byte
 
 //go:embed data/chat_space.zip
 var chatSpaceZip []byte
@@ -74,15 +68,40 @@ var chatSpaceZip []byte
 var (
 	log = logging.Logger("anytype-mw-builtinobjects")
 
+	// archives every build carries. The onboarding archives differ by
+	// platform and are in platformArchives
 	archives = map[pb.RpcObjectImportUseCaseRequestUseCase][]byte{
-		pb.RpcObjectImportUseCaseRequest_GET_STARTED:        getStartedZip,
-		pb.RpcObjectImportUseCaseRequest_DATA_SPACE:         chatSpaceZip,
-		pb.RpcObjectImportUseCaseRequest_GUIDE_ONLY:         startGuideZip,
-		pb.RpcObjectImportUseCaseRequest_GET_STARTED_MOBILE: getStartedMobileZip,
-		pb.RpcObjectImportUseCaseRequest_CHAT_SPACE:         chatSpaceZip,
-		pb.RpcObjectImportUseCaseRequest_DATA_SPACE_MOBILE:  chatSpaceZip,
+		pb.RpcObjectImportUseCaseRequest_DATA_SPACE:        chatSpaceZip,
+		pb.RpcObjectImportUseCaseRequest_GUIDE_ONLY:        startGuideZip,
+		pb.RpcObjectImportUseCaseRequest_CHAT_SPACE:        chatSpaceZip,
+		pb.RpcObjectImportUseCaseRequest_DATA_SPACE_MOBILE: chatSpaceZip,
 	}
 )
+
+// useCaseArchive returns the archive of a use case, false when this build does
+// not carry it
+func useCaseArchive(useCase pb.RpcObjectImportUseCaseRequestUseCase) ([]byte, bool) {
+	if archive, ok := platformArchives[useCase]; ok {
+		return archive, true
+	}
+	archive, ok := archives[useCase]
+	return archive, ok
+}
+
+// opensHomepage reports whether the import of a use case starts on the space
+// homepage (Welcome) instead of the first pinned widget. Only the onboarding
+// does
+func opensHomepage(useCase pb.RpcObjectImportUseCaseRequestUseCase) bool {
+	switch useCase {
+	case pb.RpcObjectImportUseCaseRequest_GET_STARTED_MOBILE,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_TEAM,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_FRIENDS,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_COMMUNITY,
+		pb.RpcObjectImportUseCaseRequest_GET_STARTED_PRIVATE:
+		return true
+	}
+	return false
+}
 
 type BuiltinObjects interface {
 	app.Component
@@ -134,13 +153,13 @@ func (b *builtinObjects) CreateObjectsForUseCase(
 
 	start := time.Now()
 
-	archive, found := archives[useCase]
+	archive, found := useCaseArchive(useCase)
 	if !found {
 		return "", pb.RpcObjectImportUseCaseResponseError_BAD_INPUT,
-			fmt.Errorf("failed to import builtinObjects: invalid Use Case value: %v", useCase)
+			fmt.Errorf("failed to import builtinObjects: use case %v is not available in this build", useCase)
 	}
 
-	if dashboardId, err = b.inject(ctx, spaceId, archive); err != nil {
+	if dashboardId, err = b.inject(ctx, spaceId, archive, opensHomepage(useCase)); err != nil {
 		return "", pb.RpcObjectImportUseCaseResponseError_UNKNOWN_ERROR,
 			fmt.Errorf("failed to import builtinObjects for Use Case %s: %w",
 				pb.RpcObjectImportUseCaseRequestUseCase_name[int32(useCase)], err)
@@ -413,11 +432,11 @@ func (b *builtinObjects) provideNotification(spaceId string, progress process.Pr
 }
 
 func (b *builtinObjects) InjectMigrationDashboard(spaceId string) error {
-	_, err := b.inject(nil, spaceId, migrationDashboardZip)
+	_, err := b.inject(nil, spaceId, migrationDashboardZip, false)
 	return err
 }
 
-func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []byte) (startingPageId string, err error) {
+func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []byte, preferHomepage bool) (startingPageId string, err error) {
 	path := filepath.Join(b.tempDirService.TempDir(), time.Now().Format("tmp.20060102.150405.99")+".zip")
 	if err = os.WriteFile(path, archive, 0644); err != nil {
 		return "", fmt.Errorf("failed to save use case archive to temporary file: %w", err)
@@ -437,12 +456,15 @@ func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []b
 		log.Warnf("failed to get profile object: %v", err)
 	}
 	widgets := b.getWidgets(profile, spaceId)
-	if len(widgets) > 0 {
+	// TODO: GO-2627 Home page handling should be moved to importer
+	homepage := b.setWorkspaceSettings(profile, spaceId, true)
+
+	// The onboarding opens the welcome page whatever the pin order.
+	if preferHomepage && homepage != "" && !domain.IsHomepageConstant(homepage) {
+		startingPageId = homepage
+	} else if len(widgets) > 0 {
 		startingPageId = widgets[0].TargetObjectId
 	}
-
-	// TODO: GO-2627 Home page handling should be moved to importer
-	_ = b.setWorkspaceSettings(profile, spaceId, true)
 
 	// TODO: GO-2627 Widgets creation should be moved to importer
 	b.createWidgets(ctx, spaceId, widgets)
