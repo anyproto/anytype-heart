@@ -3745,13 +3745,21 @@ message Rpc {
                 UseCase useCase = 1;
 
                 enum UseCase {
+                    // GET_STARTED was the single desktop onboarding, replaced by
+                    // the four GET_STARTED_* values below
+                    reserved 1;
+                    reserved "GET_STARTED";
+
                     NONE = 0;
-                    GET_STARTED = 1;
                     DATA_SPACE = 2;
                     GUIDE_ONLY = 3; // only the guide without other tables
                     GET_STARTED_MOBILE = 4;
                     CHAT_SPACE = 5;
                     DATA_SPACE_MOBILE = 6;
+                    GET_STARTED_TEAM = 7; // desktop only, channel choice "Team"
+                    GET_STARTED_FRIENDS = 8; // desktop only, channel choice "Friends or Family"
+                    GET_STARTED_COMMUNITY = 9; // desktop only, channel choice "Community"
+                    GET_STARTED_PRIVATE = 10; // desktop only, channel choice "Just me"
                 }
             }
 

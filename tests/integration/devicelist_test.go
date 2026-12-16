@@ -25,7 +25,7 @@ import (
 // covered here.
 func TestDeviceList(t *testing.T) {
 	ctx := context.Background()
-	app := createAccountAndStartApp(t, pb.RpcObjectImportUseCaseRequest_GET_STARTED)
+	app := createAccountAndStartApp(t, pb.RpcObjectImportUseCaseRequest_GET_STARTED_PRIVATE)
 	devices := getService[device.Service](app)
 
 	// ownRow is this device's row, nil when the list is not the one row

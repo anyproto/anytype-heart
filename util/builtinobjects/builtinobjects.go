@@ -59,9 +59,6 @@ const (
 //go:embed data/start_guide.zip
 var startGuideZip []byte
 
-//go:embed data/get_started.zip
-var getStartedZip []byte
-
 //go:embed data/migration_dashboard.zip
 var migrationDashboardZip []byte
 
@@ -74,8 +71,9 @@ var chatSpaceZip []byte
 var (
 	log = logging.Logger("anytype-mw-builtinobjects")
 
+	// archives every build carries. The desktop onboarding archives are in
+	// platformArchives, which mobile builds leave empty
 	archives = map[pb.RpcObjectImportUseCaseRequestUseCase][]byte{
-		pb.RpcObjectImportUseCaseRequest_GET_STARTED:        getStartedZip,
 		pb.RpcObjectImportUseCaseRequest_DATA_SPACE:         chatSpaceZip,
 		pb.RpcObjectImportUseCaseRequest_GUIDE_ONLY:         startGuideZip,
 		pb.RpcObjectImportUseCaseRequest_GET_STARTED_MOBILE: getStartedMobileZip,
@@ -83,6 +81,16 @@ var (
 		pb.RpcObjectImportUseCaseRequest_DATA_SPACE_MOBILE:  chatSpaceZip,
 	}
 )
+
+// useCaseArchive returns the archive of a use case, false when this build does
+// not carry it
+func useCaseArchive(useCase pb.RpcObjectImportUseCaseRequestUseCase) ([]byte, bool) {
+	if archive, ok := platformArchives[useCase]; ok {
+		return archive, true
+	}
+	archive, ok := archives[useCase]
+	return archive, ok
+}
 
 type BuiltinObjects interface {
 	app.Component
@@ -134,10 +142,10 @@ func (b *builtinObjects) CreateObjectsForUseCase(
 
 	start := time.Now()
 
-	archive, found := archives[useCase]
+	archive, found := useCaseArchive(useCase)
 	if !found {
 		return "", pb.RpcObjectImportUseCaseResponseError_BAD_INPUT,
-			fmt.Errorf("failed to import builtinObjects: invalid Use Case value: %v", useCase)
+			fmt.Errorf("failed to import builtinObjects: use case %v is not available in this build", useCase)
 	}
 
 	if dashboardId, err = b.inject(ctx, spaceId, archive); err != nil {
