@@ -148,7 +148,8 @@ func (b *builtinObjects) CreateObjectsForUseCase(
 			fmt.Errorf("failed to import builtinObjects: use case %v is not available in this build", useCase)
 	}
 
-	if dashboardId, err = b.inject(ctx, spaceId, archive); err != nil {
+	_, desktopOnboarding := platformArchives[useCase]
+	if dashboardId, err = b.inject(ctx, spaceId, archive, desktopOnboarding); err != nil {
 		return "", pb.RpcObjectImportUseCaseResponseError_UNKNOWN_ERROR,
 			fmt.Errorf("failed to import builtinObjects for Use Case %s: %w",
 				pb.RpcObjectImportUseCaseRequestUseCase_name[int32(useCase)], err)
@@ -421,11 +422,11 @@ func (b *builtinObjects) provideNotification(spaceId string, progress process.Pr
 }
 
 func (b *builtinObjects) InjectMigrationDashboard(spaceId string) error {
-	_, err := b.inject(nil, spaceId, migrationDashboardZip)
+	_, err := b.inject(nil, spaceId, migrationDashboardZip, false)
 	return err
 }
 
-func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []byte) (startingPageId string, err error) {
+func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []byte, preferHomepage bool) (startingPageId string, err error) {
 	path := filepath.Join(b.tempDirService.TempDir(), time.Now().Format("tmp.20060102.150405.99")+".zip")
 	if err = os.WriteFile(path, archive, 0644); err != nil {
 		return "", fmt.Errorf("failed to save use case archive to temporary file: %w", err)
@@ -445,12 +446,15 @@ func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []b
 		log.Warnf("failed to get profile object: %v", err)
 	}
 	widgets := b.getWidgets(profile, spaceId)
-	if len(widgets) > 0 {
+	// TODO: GO-2627 Home page handling should be moved to importer
+	homepage := b.setWorkspaceSettings(profile, spaceId, true)
+
+	// Desktop onboarding opens the welcome page independently of the pin order.
+	if preferHomepage && homepage != "" && !domain.IsHomepageConstant(homepage) {
+		startingPageId = homepage
+	} else if len(widgets) > 0 {
 		startingPageId = widgets[0].TargetObjectId
 	}
-
-	// TODO: GO-2627 Home page handling should be moved to importer
-	_ = b.setWorkspaceSettings(profile, spaceId, true)
 
 	// TODO: GO-2627 Widgets creation should be moved to importer
 	b.createWidgets(ctx, spaceId, widgets)
