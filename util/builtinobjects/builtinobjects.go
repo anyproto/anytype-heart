@@ -27,6 +27,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/editor/widget"
 	importer "github.com/anyproto/anytype-heart/core/block/import"
 	"github.com/anyproto/anytype-heart/core/block/import/common"
+	pbc "github.com/anyproto/anytype-heart/core/block/import/pb"
 	"github.com/anyproto/anytype-heart/core/block/process"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/domain/objectorigin"
@@ -243,17 +244,20 @@ func (b *builtinObjects) CreateObjectsForExperience(ctx context.Context, spaceId
 	}
 
 	if isNewSpace && importFormat == model.Import_Pb {
-		profile, err := b.getProfile(path)
-		if err != nil {
-			log.Warnf("failed to get profile object: %v", err)
+		// v2 bundles have no profile file; the importer already applied their space settings
+		if !isAnyBlockArchive(path) {
+			profile, err := b.getProfile(path)
+			if err != nil {
+				log.Warnf("failed to get profile object: %v", err)
+			}
+			// isBundle: true — this branch only runs for isNewSpace, so the
+			// profile's name and icon are this space's own identity, not an
+			// overwrite of one the user already chose (setWorkspaceSettings skips
+			// both under isBundle=false, which is why an experience-installed
+			// space always lost its avatar; see AnyBlock v2 §2c)
+			// TODO: GO-2627 Home page handling should be moved to importer
+			b.setWorkspaceSettings(profile, spaceId, true)
 		}
-		// isBundle: true — this branch only runs for isNewSpace, so the
-		// profile's name and icon are this space's own identity, not an
-		// overwrite of one the user already chose (setWorkspaceSettings skips
-		// both under isBundle=false, which is why an experience-installed
-		// space always lost its avatar; see AnyBlock v2 §2c)
-		// TODO: GO-2627 Home page handling should be moved to importer
-		b.setWorkspaceSettings(profile, spaceId, true)
 		removeFunc()
 	} else if importFormat == model.Import_Markdown {
 		// try to read manifest.json from archive
@@ -451,6 +455,11 @@ func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []b
 		return "", err
 	}
 
+	if isAnyBlockArchive(path) {
+		// see CreateObjectsForExperience
+		return "", nil
+	}
+
 	profile, err := b.getProfile(path)
 	if err != nil {
 		log.Warnf("failed to get profile object: %v", err)
@@ -595,6 +604,18 @@ func (b *builtinObjects) setWorkspaceSettings(profile *pb.Profile, spaceId strin
 		log.Errorf("failed to set space info to workspace: %v", err)
 	}
 	return homepage
+}
+
+// isAnyBlockArchive reports whether the zip at path is an AnyBlock v2
+// bundle, by the importer's own test.
+func isAnyBlockArchive(path string) bool {
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer archive.Close()
+	_, found, err := pbc.FindAnyBlockRoot(&archive.Reader)
+	return err == nil && found
 }
 
 func (b *builtinObjects) getProfile(path string) (profile *pb.Profile, err error) {

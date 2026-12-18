@@ -59,7 +59,7 @@ func (p *Pb) anyBlockBundle(ctx context.Context, input string) (source.Source, b
 			_ = closeSource()
 		}
 	}()
-	fsys, found, err := findAnyBlockRoot(fsys)
+	fsys, found, err := FindAnyBlockRoot(fsys)
 	if err != nil || !found {
 		return nil, found, err
 	}
@@ -84,8 +84,10 @@ func (p *Pb) anyBlockBundle(ctx context.Context, input string) (source.Source, b
 	return &snapshotSource{entries: result.Entries, files: result.Files, fsys: fsys, close: closeSource, unresolved: result.Unresolved}, true, nil
 }
 
-// Archives created by file managers often wrap the bundle in one directory.
-func findAnyBlockRoot(fsys fs.FS) (fs.FS, bool, error) {
+// FindAnyBlockRoot finds the folder of fsys that holds an AnyBlock v2
+// bundle's index.json; found is false when fsys is not a bundle. Archives
+// created by file managers often wrap the bundle in one directory.
+func FindAnyBlockRoot(fsys fs.FS) (fs.FS, bool, error) {
 	for {
 		_, err := fs.Stat(fsys, anyblockjson.IndexFileName)
 		if err == nil {
