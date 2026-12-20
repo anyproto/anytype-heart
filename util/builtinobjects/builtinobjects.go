@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/cache"
 	"github.com/anyproto/anytype-heart/core/block/detailservice"
 	"github.com/anyproto/anytype-heart/core/block/editor/dataview"
+	"github.com/anyproto/anytype-heart/core/block/editor/smartblock"
 	"github.com/anyproto/anytype-heart/core/block/editor/state"
 	"github.com/anyproto/anytype-heart/core/block/editor/template"
 	"github.com/anyproto/anytype-heart/core/block/editor/widget"
@@ -244,8 +245,10 @@ func (b *builtinObjects) CreateObjectsForExperience(ctx context.Context, spaceId
 	}
 
 	if isNewSpace && importFormat == model.Import_Pb {
-		// v2 bundles have no profile file; the importer already applied their space settings
-		if !isAnyBlockArchive(path) {
+		if isAnyBlockArchive(path) {
+			// v2 bundles have no profile file; the importer already applied their space settings
+			b.setDefaultHomepage(spaceId)
+		} else {
 			profile, err := b.getProfile(path)
 			if err != nil {
 				log.Warnf("failed to get profile object: %v", err)
@@ -606,9 +609,38 @@ func (b *builtinObjects) setWorkspaceSettings(profile *pb.Profile, spaceId strin
 	return homepage
 }
 
-// isAnyBlockArchive reports whether the zip at path is an AnyBlock v2
+// setDefaultHomepage sets the home page to widgets when the import left it empty.
+func (b *builtinObjects) setDefaultHomepage(spaceId string) {
+	spc, err := b.spaceService.Get(context.Background(), spaceId)
+	if err != nil {
+		log.Errorf("failed to get space: %v", err)
+		return
+	}
+	var homepage string
+	if err = cache.Do(b.objectGetter, spc.DerivedIDs().Workspace, func(sb smartblock.SmartBlock) error {
+		homepage = sb.Details().GetString(bundle.RelationKeyHomepage)
+		return nil
+	}); err != nil {
+		log.Errorf("failed to read workspace home page: %v", err)
+		return
+	}
+	if homepage != "" {
+		return
+	}
+	if err = b.detailsService.SetSpaceInfo(context.Background(), spaceId, domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+		bundle.RelationKeyHomepage: domain.String(domain.HomepageWidgets),
+	})); err != nil {
+		log.Errorf("failed to set default home page: %v", err)
+	}
+}
+
+// isAnyBlockArchive reports whether path, a zip or a folder, is an AnyBlock v2
 // bundle, by the importer's own test.
 func isAnyBlockArchive(path string) bool {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		_, found, err := pbc.FindAnyBlockRoot(os.DirFS(path))
+		return err == nil && found
+	}
 	archive, err := zip.OpenReader(path)
 	if err != nil {
 		return false
