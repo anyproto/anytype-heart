@@ -37,6 +37,9 @@ type SyncSubscription interface {
 	GetObjectSubscription() *objectsubscription.ObjectSubscription[struct{}]
 	LimitedFilesCount() int
 	SyncingObjectsCount(missing []string) int
+	// PendingObjectsCount is the count once the nodes take the account's writes, the
+	// withheld objects included; ok is false while it cannot be read
+	PendingObjectsCount(missing []string) (count int, ok bool)
 	UploadingFilesCount() int
 	// WithheldIds returns the objects whose status says that a write grant is required
 	WithheldIds() []string

@@ -1504,7 +1504,7 @@
             "uniqueItems": false
           },
           "pending_object_count": {
-            "description": "App count of objects out of sync with the backup node. Includes objects not yet downloaded, which `objects` omits. Leaves out objects waiting for a write grant, which `objects` lists with error grant_required.",
+            "description": "App count of objects out of sync with the backup node. Includes objects not yet downloaded, which `objects` omits. Leaves out objects waiting for a write grant, which `objects` lists with error grant_required, while the grant is missing; once the nodes take the account's writes they count until a round has pushed them.",
             "type": "integer"
           },
           "space_id": {

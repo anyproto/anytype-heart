@@ -176,6 +176,8 @@ type store struct {
 
 	mu           sync.Mutex
 	reservedConn drpc.Conn
+	// reservedPeer is the peer reservedConn was acquired from
+	reservedPeer peer.Peer
 
 	bannedMu       sync.Mutex
 	bannedLocalMap map[string]localPeerBan
@@ -340,6 +342,15 @@ func (s *store) doNodeReserved(ctx context.Context, do func(ctx context.Context,
 	defer cancel()
 	err := do(callCtx, fileproto.NewDRPCFileClient(s.reservedConn))
 	if err != nil {
+		if rpcerr.Code(err) != 0 {
+			// the node answered with an error: the connection works and goes back to its
+			// peer, so the next call picks a file node again, and reuses it from that
+			// peer's pool if it is the same. A dropped one stays active in its peer, which
+			// slows down every later dial
+			s.reservedPeer.ReleaseDrpcConn(ctx, s.reservedConn)
+			s.resetReservedConnLocked()
+			return err
+		}
 		// Connection may be broken (or stuck past the deadline); reset for reconnect on next call.
 		// Distinguish a deadline-induced reset from a real RPC error so we can spot it in logs:
 		// the deadline only fires when callCtx expired but the parent ctx did not.
@@ -357,7 +368,7 @@ func (s *store) ensureReservedConn(ctx context.Context) error {
 	if s.reservedConn != nil {
 		select {
 		case <-s.reservedConn.Closed():
-			s.reservedConn = nil
+			s.resetReservedConnLocked()
 
 		default:
 			return nil
@@ -371,12 +382,12 @@ func (s *store) ensureReservedConn(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("acquire reserved conn: %w", err)
 	}
-	s.reservedConn = conn
+	s.reservedConn, s.reservedPeer = conn, p
 	return nil
 }
 
 func (s *store) resetReservedConnLocked() {
-	s.reservedConn = nil
+	s.reservedConn, s.reservedPeer = nil, nil
 }
 
 // Get retrieves a block, trying local peers first then falling back to the node peer.

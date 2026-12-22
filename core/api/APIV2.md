@@ -2297,8 +2297,9 @@ GET   /v2/spaces/{space_id}/sync # the app's sync status + the storage quota
     Objects not downloaded yet are counted, not listed: an agent can neither
     read nor name them. An object whose changes wait for a write grant is listed
     as `error` with `error: grant_required` (a file object too, before its
-    `not_backed_up`), and `pending_object_count` leaves it out, as the app's
-    count does.
+    `not_backed_up`), and `pending_object_count` leaves it out while the grant
+    is missing, as the app's count does; once the nodes take the account's
+    writes, it counts until a round has pushed it.
   - **`storage` is the quota the uploader itself checks for the space**:
     the limit of whoever pays, the usage the node last reported plus the
     uploads it confirmed since (a confirmed file still reading waiting in the

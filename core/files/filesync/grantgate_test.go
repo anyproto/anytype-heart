@@ -2,6 +2,7 @@ package filesync
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
+	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/assert"
@@ -268,6 +270,79 @@ func assertDueIn(t *testing.T, it FileInfo, delay time.Duration) {
 }
 
 const testGateFileId = domain.FileId("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi")
+
+func TestGrantGate_SpaceMissingOnNode(t *testing.T) {
+	dueIn := func(t *testing.T, it FileInfo, delay time.Duration) {
+		assert.InDelta(t, float64(delay), float64(time.Until(it.ScheduledAt)), float64(2*time.Second))
+	}
+	waitMisses := func(t *testing.T, fx *gateFixture, misses int) FileInfo {
+		require.Eventually(t, func() bool {
+			it, ok := fx.peek("obj1")
+			return ok && it.SpaceMissingRetries == misses
+		}, gateWait, time.Millisecond, "the item does not count %d misses of its space", misses)
+		return fx.mustItem(t, "obj1")
+	}
+
+	t.Run("the grant comes before the space reaches the node: 5 s, then 10 s, and a check that passes starts over", func(t *testing.T) {
+		// given: the node does not know the space yet
+		fx := newGateFixture(t)
+		fx.refuse()
+		fx.start(t)
+		fx.waitAtGate(t)
+		fx.store.answer(func(call, spaceId string) (bool, error) {
+			if call == callCheckAvailability {
+				return true, fmt.Errorf("blocks check: %w", consensuserr.ErrLogNotFound)
+			}
+			return false, nil
+		})
+		fx.add(t, "obj1", "space1", fx.localFile(t))
+
+		// when
+		fx.allow(t)
+
+		// then
+		it := waitMisses(t, fx, 1)
+		assert.Equal(t, FileStatePendingUpload, it.State)
+		dueIn(t, it, 5*time.Second)
+
+		// when: it is due again, and the space is still missing
+		it.ScheduledAt = time.Now()
+		fx.put(t, it)
+
+		// then
+		dueIn(t, waitMisses(t, fx, 2), 10*time.Second)
+
+		// when: the space has reached the node
+		fx.store.answer(nil)
+		it = fx.mustItem(t, "obj1")
+		it.ScheduledAt = time.Now()
+		fx.put(t, it)
+
+		// then
+		assert.Zero(t, fx.waitState(t, "obj1", FileStateDone).SpaceMissingRetries)
+	})
+	t.Run("a reopened parked file keeps the count of misses of its space", func(t *testing.T) {
+		// given
+		fx := newGateFixture(t)
+		fx.refuse()
+		fx.start(t)
+		fx.waitAtGate(t)
+		fileId := fx.localFile(t)
+		fx.put(t, FileInfo{
+			ObjectId: "obj1", SpaceId: "space1", FileId: fileId, State: FileStateMissingBlocks,
+			ScheduledAt: time.Now().Add(time.Hour), MissingBlocksRetries: 2, SpaceMissingRetries: 3,
+		})
+
+		// when
+		fx.add(t, "obj1", "space1", fileId)
+
+		// then
+		it := fx.mustItem(t, "obj1")
+		assert.Equal(t, FileStatePendingUpload, it.State)
+		assert.Equal(t, 2, it.MissingBlocksRetries)
+		assert.Equal(t, 3, it.SpaceMissingRetries)
+	})
+}
 
 func TestGrantGate_NotEnforced(t *testing.T) {
 	t.Run("a file is uploaded as before, and no loop ever waits at the gate", func(t *testing.T) {

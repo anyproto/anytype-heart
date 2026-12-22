@@ -10,6 +10,7 @@ import (
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	blocks "github.com/ipfs/go-block-format"
@@ -54,10 +55,13 @@ func (s *fileSync) AddFile(req AddFileRequest) error {
 		// explicit AddFile means the file was re-added or its object was
 		// opened, so its blocks may have just become available locally. The
 		// retry counter is kept, so a still-broken file returns to its long
-		// backoff after one attempt.
-		var missingBlocksRetries int
+		// backoff after one attempt; so is the count of misses of its space.
+		var missingBlocksRetries, spaceMissingRetries int
 		if exists {
 			missingBlocksRetries = info.MissingBlocksRetries
+			if info.SpaceId == req.FileId.SpaceId {
+				spaceMissingRetries = info.SpaceMissingRetries
+			}
 		}
 		info = FileInfo{
 			FileId:               req.FileId.FileId,
@@ -71,6 +75,7 @@ func (s *fileSync) AddFile(req AddFileRequest) error {
 			CidsToUpload:         map[cid.Cid]struct{}{},
 			CidsToBind:           map[cid.Cid]struct{}{},
 			MissingBlocksRetries: missingBlocksRetries,
+			SpaceMissingRetries:  spaceMissingRetries,
 		}
 		return info, true, nil
 	})
@@ -231,6 +236,9 @@ func (s *fileSync) processFilePendingUpload(ctx context.Context, it FileInfo) (F
 	if it.State == FileStateMissingBlocks {
 		it.State = FileStatePendingUpload
 		it.MissingBlocksRetries = 0
+	}
+	if blocksAvailability.nodeChecked {
+		it.SpaceMissingRetries = 0
 	}
 
 	// The last look before the first write: the node was asked meanwhile, and the
@@ -438,8 +446,16 @@ func (s *fileSync) parkMissingBlocks(it FileInfo, err error) FileInfo {
 // in MissingBlocks keep their long backoff instead of the 1-minute retry, and
 // connectivity failures (device offline, node unreachable) get a longer delay
 // than other transient errors — so an offline device doesn't churn its whole
-// queue with dial attempts every minute.
+// queue with dial attempts every minute. A space the file node does not know yet
+// is usually being pushed (a new space, a grant): its retry starts short, also for
+// a parked item, whose blocks were found locally to get this far.
 func rescheduleTransient(it FileInfo, err error) FileInfo {
+	if errors.Is(err, consensuserr.ErrLogNotFound) {
+		retries := max(it.SpaceMissingRetries, 0)
+		it.ScheduledAt = time.Now().Add(spaceMissingRetryDelay(retries))
+		it.SpaceMissingRetries = retries + 1
+		return it
+	}
 	if it.State == FileStateMissingBlocks {
 		it.ScheduledAt = time.Now().Add(missingBlocksRetryDelay(it.MissingBlocksRetries))
 		return it
@@ -453,6 +469,11 @@ func rescheduleTransient(it FileInfo, err error) FileInfo {
 
 func isConnectivityError(err error) bool {
 	return errors.Is(err, rpcstore2.ErrNoConnectionToAnyFileClient) || errors.Is(err, net.ErrUnableToConnect)
+}
+
+// spaceMissingRetryDelay doubles from 5 seconds up to the 1-minute retry.
+func spaceMissingRetryDelay(retries int) time.Duration {
+	return min(5*time.Second<<min(max(retries, 0), 4), time.Minute)
 }
 
 func missingBlocksRetryDelay(retries int) time.Duration {
@@ -515,6 +536,8 @@ type blocksAvailabilityResponse struct {
 	// order holds the enumeration order of the whole DAG (small variants
 	// first); empty for a plan restored from a persisted queue item
 	order []cid.Cid
+	// nodeChecked tells that the node answered for the blocks now, not a plan restored
+	nodeChecked bool
 }
 
 // orderedCids returns the members of the set in enumeration order when it is
@@ -572,6 +595,7 @@ func (s *fileSync) checkBlocksAvailability(ctx context.Context, info FileInfo) (
 		if err != nil {
 			return nil, fmt.Errorf("check availability: %w", err)
 		}
+		response.nodeChecked = true
 		statusByCid := make(map[cid.Cid]fileproto.AvailabilityStatus, len(availabilities))
 		for _, availability := range availabilities {
 			blockCid, err := cid.Cast(availability.Cid)

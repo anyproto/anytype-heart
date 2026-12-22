@@ -103,6 +103,36 @@ func TestWithheldObjects(t *testing.T) {
 			return len(subscribedIds(sub)) == 0 && slices.Equal(sub.WithheldIds(), []string{"object1"})
 		}, 5*time.Second, 10*time.Millisecond)
 	})
+	t.Run("the pending objects are the syncing and the withheld ones, each with its rule for archived ones", func(t *testing.T) {
+		// given
+		archivedSyncing := statusObject("archivedSyncing", domain.ObjectSyncStatusSyncing, domain.SyncErrorNull)
+		archivedSyncing[bundle.RelationKeyIsArchived] = domain.Bool(true)
+		_, sub := newSubscription(t, append(slices.Clone(objects), archivedSyncing)...)
+
+		// when
+		count, ok := sub.PendingObjectsCount([]string{"withheld", "notDownloaded"})
+
+		// then: failed, queued, syncing, both withheld, and the missing one not among them
+		require.True(t, ok)
+		assert.Equal(t, 6, count)
+	})
+	t.Run("an object that turns from withheld to syncing stays pending", func(t *testing.T) {
+		// given
+		fx, sub := newSubscription(t, statusObject("object1", domain.ObjectSyncStatusError, domain.SyncErrorGrantRequired))
+		count, ok := sub.PendingObjectsCount(nil)
+		require.True(t, ok)
+		require.Equal(t, 1, count)
+
+		// when
+		fx.subService.AddObjects(t, testSpaceId, []objectstore.TestObject{
+			statusObject("object1", domain.ObjectSyncStatusSyncing, domain.SyncErrorNull),
+		})
+
+		// then
+		require.Eventually(t, func() bool { return len(subscribedIds(sub)) == 1 }, 5*time.Second, 10*time.Millisecond)
+		count, _ = sub.PendingObjectsCount(nil)
+		assert.Equal(t, 1, count)
+	})
 	t.Run("the filters of the syncing objects leave out both kinds of permanent error", func(t *testing.T) {
 		// given
 		want := domain.Int64List([]int64{int64(domain.SyncErrorOversized), int64(domain.SyncErrorGrantRequired)})
@@ -215,6 +245,55 @@ func TestWithheldObjects_SubscriptionFailure(t *testing.T) {
 		// then
 		require.NoError(t, err)
 		assert.Len(t, service.SubscriptionIDs(), 4)
+	})
+	t.Run("a pending subscription that cannot start is reported, and tried again", func(t *testing.T) {
+		// given
+		fx := newFixture(t)
+		failing := &failingSearch{Service: fx.subService, prefix: "spacestatus.pending."}
+		failing.failures.Store(1)
+		fx.SyncSubscriptions.(*syncSubscriptions).subscriptionService = failing
+		fx.subService.AddObjects(t, testSpaceId, []objectstore.TestObject{
+			statusObject("withheld", domain.ObjectSyncStatusError, domain.SyncErrorGrantRequired),
+		})
+		require.NoError(t, fx.Run(fx.ctx))
+		t.Cleanup(func() { fx.closeAll(t) })
+		sub, err := fx.GetSubscription(testSpaceId)
+		require.NoError(t, err)
+
+		// when
+		_, first := sub.PendingObjectsCount(nil)
+		count, second := sub.PendingObjectsCount(nil)
+
+		// then: a failed read is no count of zero
+		assert.False(t, first)
+		assert.True(t, second)
+		assert.Equal(t, 1, count)
+	})
+	t.Run("the pending objects get a subscription once one is withheld, and not before", func(t *testing.T) {
+		// given
+		service := subscription.NewInternalTestService(t)
+		t.Cleanup(func() { require.NoError(t, service.Service.Close(context.Background())) })
+		objects := newSyncingObjects(testSpaceId, service, testParticipantId)
+		t.Cleanup(objects.Close)
+		require.NoError(t, objects.Run())
+
+		// when: nothing is withheld
+		count, ok := objects.PendingObjectsCount(nil)
+
+		// then: the syncing objects are counted, and no subscription is added
+		require.True(t, ok)
+		assert.Zero(t, count)
+		assert.Len(t, service.SubscriptionIDs(), 4)
+
+		// when: an object is withheld, and the refused space is counted
+		service.AddObjects(t, testSpaceId, []objectstore.TestObject{
+			statusObject("withheld", domain.ObjectSyncStatusError, domain.SyncErrorGrantRequired),
+		})
+		require.Eventually(t, func() bool { return len(objects.WithheldIds()) == 1 }, 5*time.Second, 10*time.Millisecond)
+		objects.SyncingObjectsCount(nil)
+
+		// then: its subscription runs by the grant
+		assert.Len(t, service.SubscriptionIDs(), 5)
 	})
 	t.Run("a closed subscription does not start the withheld one", func(t *testing.T) {
 		// given

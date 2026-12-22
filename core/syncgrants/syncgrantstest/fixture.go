@@ -44,6 +44,8 @@ type Fixture struct {
 	writable map[string]bool
 	refused  map[string]bool
 	observe  func(authclient.State)
+	// afterCanWrite runs once, after the next answer of CanWrite
+	afterCanWrite func()
 }
 
 // New returns a service that answers at once: it needs no Init. Its loop runs after
@@ -70,8 +72,13 @@ func New(t *testing.T) *Fixture {
 	}).AnyTimes()
 	fx.Client.EXPECT().CanWrite(gomock.Any(), gomock.Any()).DoAndReturn(func(perm authproto.Permission, spaceId string) bool {
 		fx.mu.Lock()
-		defer fx.mu.Unlock()
 		ok, set := fx.writable[writeKey(perm, spaceId)]
+		after := fx.afterCanWrite
+		fx.afterCanWrite = nil
+		fx.mu.Unlock()
+		if after != nil {
+			after()
+		}
 		return ok || !set
 	}).AnyTimes()
 	fx.Client.EXPECT().Refused(gomock.Any(), gomock.Any()).DoAndReturn(func(perm authproto.Permission, spaceId string) bool {
@@ -101,6 +108,14 @@ func (fx *Fixture) SetWritable(perm authproto.Permission, spaceId string, writab
 	fx.mu.Lock()
 	defer fx.mu.Unlock()
 	fx.writable[writeKey(perm, spaceId)] = writable
+}
+
+// AfterNextCanWrite runs fn once, after the next question to CanWrite was answered and
+// before the answer is returned: what the asker reads next sees what fn changed.
+func (fx *Fixture) AfterNextCanWrite(fn func()) {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	fx.afterCanWrite = fn
 }
 
 // SetRefused sets the answer of Refused for the permission and the space; "" is the

@@ -298,8 +298,9 @@ func TestTreeSyncer_GatedHeadSyncObserver(t *testing.T) {
 func TestTreeSyncer_SyncAllWhileRefused(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("a node's SyncAll while the space is refused queues the reads and sets no status", func(t *testing.T) {
-		// given: no UpdateSpaceDetails and no RemoveAllExcept are expected
+	t.Run("a node's SyncAll while the space is refused only downloads and sets no status", func(t *testing.T) {
+		// given: no UpdateSpaceDetails and no RemoveAllExcept are expected. The head sync of
+		// existing1 would offer the node its heads, and the node would ask for its changes
 		fx := newGatedFixture(t)
 		fx.refuse()
 		rounds, headSync := &fakeRounds{}, &fakeGatedHeadSync{}
@@ -313,7 +314,7 @@ func TestTreeSyncer_SyncAllWhileRefused(t *testing.T) {
 		assert.Equal(t, want, rounds.calls)
 		assert.Empty(t, headSync.calls)
 		assert.Empty(t, headSync.gated)
-		assert.ElementsMatch(t, []string{"existing1", "missing1"}, fx.readIds(t))
+		assert.Equal(t, []string{"missing1"}, fx.readIds(t))
 	})
 	t.Run("a node's SyncAll while writable: as before", func(t *testing.T) {
 		// given

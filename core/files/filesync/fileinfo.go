@@ -49,6 +49,9 @@ type FileInfo struct {
 	// MissingBlocksRetries counts how many times the file was found in
 	// MissingBlocks state; used to grow the retry backoff
 	MissingBlocksRetries int
+	// SpaceMissingRetries counts the checks in a row the file node did not know the
+	// space; used to grow its short retry
+	SpaceMissingRetries int
 }
 
 func (i FileInfo) FullFileId() domain.FullFileId {
@@ -84,6 +87,7 @@ func marshalFileInfo(arena *anyenc.Arena, info FileInfo) *anyenc.Value {
 	obj.Set("imported", newBool(arena, info.Imported))
 	obj.Set("bytesToUploadOrBind", arena.NewNumberInt(info.BytesToUploadOrBind))
 	obj.Set("missingBlocksRetries", arena.NewNumberInt(info.MissingBlocksRetries))
+	obj.Set("spaceMissingRetries", arena.NewNumberInt(info.SpaceMissingRetries))
 
 	cidsToUpload := arena.NewArray()
 	var i int
@@ -149,5 +153,6 @@ func unmarshalFileInfo(doc *anyenc.Value) (FileInfo, error) {
 		CidsToBind:           cidsToBind,
 		CidsToUpload:         cidsToUpload,
 		MissingBlocksRetries: doc.GetInt("missingBlocksRetries"),
+		SpaceMissingRetries:  doc.GetInt("spaceMissingRetries"),
 	}, nil
 }

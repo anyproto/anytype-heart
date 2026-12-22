@@ -52,5 +52,6 @@ func givenFileInfo() FileInfo {
 			testCid3:                           {},
 		},
 		MissingBlocksRetries: 2,
+		SpaceMissingRetries:  3,
 	}
 }

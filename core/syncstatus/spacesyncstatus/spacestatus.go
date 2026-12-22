@@ -128,6 +128,9 @@ type spaceSyncStatus struct {
 	readOnly map[string]bool
 	// grantsGeneration counts the passes of the grants; under mx
 	grantsGeneration uint64
+	// writable is what each space's writes were at the last pass of the grants; only that
+	// pass uses it
+	writable map[string]bool
 	// sendMx is held across the dedup of a broadcast and its send, and across the last
 	// check and the sends of the hook of a new session: a session never gets an older
 	// status after a newer one. No status is computed under it. Taken before mx
@@ -294,10 +297,12 @@ func (s *spaceSyncStatus) lastSent(spaceId string) (pb.EventSpaceSyncStatusUpdat
 }
 
 // onGrantsChange queues a refresh of every space whose status the grants may have changed:
-// one that is refused now, and one that everybody was told is. It runs on the goroutine
-// of the grants and does not compute a status. While nothing is refused it queues nothing.
-// A status that is being computed now may have read the grants before the change: the new
-// generation makes its broadcast queue the space again instead (broadcast).
+// one that is refused now, one that everybody was told is, and one whose writes changed
+// since the last pass, which changes its count also where another status hides the
+// refusal. It runs on the goroutine of the grants and does not compute a status. While
+// nothing is refused it queues nothing. A status that is being computed now may have read
+// the grants before the change: the new generation makes its broadcast queue the space
+// again instead (broadcast).
 func (s *spaceSyncStatus) onGrantsChange(syncgrants.Change) {
 	if s.isLocal {
 		return
@@ -305,12 +310,17 @@ func (s *spaceSyncStatus) onGrantsChange(syncgrants.Change) {
 	s.mx.Lock()
 	s.grantsGeneration++
 	s.mx.Unlock()
-	for _, spaceId := range append(s.spaceIdGetter.AllLoadedSpaceIds(), s.spaceIdGetter.TechSpaceId()) {
+	spaceIds := append(s.spaceIdGetter.AllLoadedSpaceIds(), s.spaceIdGetter.TechSpaceId())
+	writable := make(map[string]bool, len(spaceIds))
+	for _, spaceId := range spaceIds {
 		last, _ := s.lastSent(spaceId)
-		if last.Status == pb.EventSpace_GrantRequired || !s.canWrite(spaceId) {
+		writable[spaceId] = s.canWrite(spaceId)
+		was, known := s.writable[spaceId]
+		if last.Status == pb.EventSpace_GrantRequired || !writable[spaceId] || (known && was != writable[spaceId]) {
 			s.Refresh(spaceId)
 		}
 	}
+	s.writable = writable
 }
 
 func (s *spaceSyncStatus) canWrite(spaceId string) bool {
@@ -319,10 +329,10 @@ func (s *spaceSyncStatus) canWrite(spaceId string) bool {
 }
 
 // grantRequired reports whether the status of the space is GrantRequired: the nodes take
-// no sync writes or no uploads of the account to it, and the account's role could write.
-// The role lookup runs with no lock held.
-func (s *spaceSyncStatus) grantRequired(spaceId string) bool {
-	if s.canWrite(spaceId) {
+// no sync writes or no uploads of the account to it (writable is false), and the
+// account's role could write. The role lookup runs with no lock held.
+func (s *spaceSyncStatus) grantRequired(spaceId string, writable bool) bool {
+	if writable {
 		return false
 	}
 	readOnly, removed, err := s.spaceIdGetter.IsSpaceReadOnly(spaceId)
@@ -358,11 +368,13 @@ func (s *spaceSyncStatus) SpaceStatus(spaceId string) (*pb.EventSpaceSyncStatusU
 // from the store at one moment, and no storage warning: its input reads as
 // all of the storage left.
 func (s *spaceSyncStatus) storeParams(spaceId string) (syncParams, error) {
-	index := s.objectStore.SpaceIndex(spaceId)
-	pendingIds, _, err := index.QueryObjectIds(database.Query{Filters: syncsubscriptions.SyncingObjectsFilters()})
+	// one look at the grants for the count and the status
+	writable := s.canWrite(spaceId)
+	pendingIds, err := s.storePendingIds(spaceId, writable)
 	if err != nil {
-		return syncParams{}, fmt.Errorf("query objects not in sync: %w", err)
+		return syncParams{}, err
 	}
+	index := s.objectStore.SpaceIndex(spaceId)
 	_, refused, err := index.QueryObjectIds(database.Query{Filters: syncsubscriptions.LimitedFilesFilters()})
 	if err != nil {
 		return syncParams{}, fmt.Errorf("query files refused for the limit: %w", err)
@@ -376,7 +388,7 @@ func (s *spaceSyncStatus) storeParams(spaceId string) (syncParams, error) {
 		bytesLeftPercentage: 1,
 		connectionStatus:    s.nodeStatus.GetNodeStatus(spaceId),
 		compatibility:       s.nodeConf.NetworkCompatibilityStatus(),
-		grantRequired:       s.grantRequired(spaceId),
+		grantRequired:       s.grantRequired(spaceId, writable),
 		objectsSyncingCount: syncsubscriptions.SyncingObjectsCount(pendingIds, s.getMissingIds(spaceId)),
 		notSyncedFilesCount: refused,
 		uploadingFilesCount: uploading,
@@ -394,12 +406,14 @@ func (s *spaceSyncStatus) appStatus(spaceId string) *pb.EventSpaceSyncStatusUpda
 // currentParams reads the inputs of the space's status from their sources, but the
 // storage left, which can wait for the file node and is read before.
 func (s *spaceSyncStatus) currentParams(spaceId string, bytesLeftPercentage float64) syncParams {
+	// one look at the grants for the count and the status
+	writable := s.canWrite(spaceId)
 	return syncParams{
 		bytesLeftPercentage: bytesLeftPercentage,
 		connectionStatus:    s.nodeStatus.GetNodeStatus(spaceId),
 		compatibility:       s.nodeConf.NetworkCompatibilityStatus(),
-		grantRequired:       s.grantRequired(spaceId),
-		objectsSyncingCount: s.getObjectSyncingObjectsCount(spaceId, s.getMissingIds(spaceId)),
+		grantRequired:       s.grantRequired(spaceId, writable),
+		objectsSyncingCount: s.getObjectSyncingObjectsCount(spaceId, s.getMissingIds(spaceId), writable),
 		notSyncedFilesCount: s.getNotSyncedFilesCount(spaceId),
 		uploadingFilesCount: s.getUploadingFilesCount(spaceId),
 	}
@@ -463,13 +477,42 @@ func (s *spaceSyncStatus) Refresh(spaceId string) {
 	s.curStatuses[spaceId] = struct{}{}
 }
 
-func (s *spaceSyncStatus) getObjectSyncingObjectsCount(spaceId string, missingObjects []string) int {
+// getObjectSyncingObjectsCount counts the objects not in sync. Once the nodes take the
+// account's writes (writable), a withheld object is one not pushed yet: it counts until
+// the first round after the grant has turned it Syncing or confirmed it.
+func (s *spaceSyncStatus) getObjectSyncingObjectsCount(spaceId string, missingObjects []string, writable bool) int {
 	curSub, err := s.subs.GetSubscription(spaceId)
 	if err != nil {
 		log.Errorf("failed to get subscription: %v", err)
 		return 0
 	}
-	return curSub.SyncingObjectsCount(missingObjects)
+	if !writable {
+		return curSub.SyncingObjectsCount(missingObjects)
+	}
+	if count, ok := curSub.PendingObjectsCount(missingObjects); ok {
+		return count
+	}
+	// its subscription cannot start: the store is read, so that the withheld objects still count
+	pendingIds, err := s.storePendingIds(spaceId, true)
+	if err != nil {
+		log.Errorf("count the objects not in sync: %v", err)
+		return curSub.SyncingObjectsCount(missingObjects)
+	}
+	return syncsubscriptions.SyncingObjectsCount(pendingIds, missingObjects)
+}
+
+// storePendingIds reads the objects not in sync from the store, the withheld ones too
+// when writable.
+func (s *spaceSyncStatus) storePendingIds(spaceId string, writable bool) ([]string, error) {
+	filters := syncsubscriptions.SyncingObjectsFilters()
+	if writable {
+		filters = syncsubscriptions.PendingObjectsFilters()
+	}
+	ids, _, err := s.objectStore.SpaceIndex(spaceId).QueryObjectIds(database.Query{Filters: filters})
+	if err != nil {
+		return nil, fmt.Errorf("query objects not in sync: %w", err)
+	}
+	return ids, nil
 }
 
 func (s *spaceSyncStatus) getNotSyncedFilesCount(spaceId string) int {

@@ -116,10 +116,11 @@ func (b *blockingSubscription) Close() {}
 func (b *blockingSubscription) GetObjectSubscription() *objectsubscription.ObjectSubscription[struct{}] {
 	return nil
 }
-func (b *blockingSubscription) LimitedFilesCount() int           { return 0 }
-func (b *blockingSubscription) SyncingObjectsCount([]string) int { return 0 }
-func (b *blockingSubscription) UploadingFilesCount() int         { return 0 }
-func (b *blockingSubscription) WithheldIds() []string            { return nil }
+func (b *blockingSubscription) LimitedFilesCount() int                   { return 0 }
+func (b *blockingSubscription) SyncingObjectsCount([]string) int         { return 0 }
+func (b *blockingSubscription) PendingObjectsCount([]string) (int, bool) { return 0, true }
+func (b *blockingSubscription) UploadingFilesCount() int                 { return 0 }
+func (b *blockingSubscription) WithheldIds() []string                    { return nil }
 
 func TestSyncSubscriptionsBuildOneSpaceAtATime(t *testing.T) {
 	// given: building space A's subscription hangs until released; B's does not

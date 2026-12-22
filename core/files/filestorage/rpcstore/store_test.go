@@ -16,6 +16,7 @@ import (
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -26,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
@@ -173,6 +175,54 @@ func TestStore_doNodeReserved_TimeoutUnblocksMutex(t *testing.T) {
 			t.Fatal("doNodeReserved still wedged after timeout fix")
 		}
 	}
+}
+
+// countingPeer counts the reserved connections taken from a peer and given back.
+type countingPeer struct {
+	peer.Peer
+	acquired, released atomic.Int32
+}
+
+func (p *countingPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
+	p.acquired.Add(1)
+	return p.Peer.AcquireDrpcConn(ctx)
+}
+
+func (p *countingPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
+	p.released.Add(1)
+	p.Peer.ReleaseDrpcConn(ctx, conn)
+}
+
+func TestStore_doNodeReserved_NodeErrorGivesConnBack(t *testing.T) {
+	// given: the node answers every space info with an error of its own
+	fx := newFixture(t)
+	defer fx.Finish(t)
+	fx.serv.setSpaceInfoHook(func(ctx context.Context) error { return consensuserr.ErrLogNotFound })
+	addPeer := func(id string) *countingPeer {
+		p, err := fx.rserv.Dial(id)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = p.Close() })
+		counting := &countingPeer{Peer: p}
+		require.NoError(t, fx.store.pool.AddPeer(ctx, counting))
+		return counting
+	}
+	nodeA := addPeer(fx.filePeers[5])
+
+	// when
+	_, err := fx.SpaceInfo(ctx, "spaceA")
+
+	// then: the working connection is back in its peer, not left active there
+	require.ErrorIs(t, err, consensuserr.ErrLogNotFound)
+	assert.Equal(t, int32(1), nodeA.released.Load())
+
+	// when: another file node comes first now (GetOneOf takes the first one known)
+	nodeB := addPeer(fx.filePeers[0])
+	_, err = fx.SpaceInfo(ctx, "spaceA")
+
+	// then: the next call picked the file node again
+	require.ErrorIs(t, err, consensuserr.ErrLogNotFound)
+	assert.Equal(t, int32(1), nodeB.acquired.Load())
+	assert.Equal(t, int32(1), nodeA.acquired.Load())
 }
 
 // TestStore_LocalPeerStallOverRealDrpc runs the local peer path over a real

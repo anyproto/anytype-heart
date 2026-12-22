@@ -18,9 +18,10 @@ type syncingObjects struct {
 	objectSubscription         *objectsubscription.ObjectSubscription[struct{}]
 	limitedFilesSubscription   *objectsubscription.ObjectSubscription[struct{}]
 	uploadingFilesSubscription *objectsubscription.ObjectSubscription[struct{}]
-	// withheldSubscription is started on its own and may be nil; withheldMu
-	// guards it and closed
+	// withheldSubscription and pendingSubscription are started on their own and
+	// may be nil; withheldMu guards them and closed
 	withheldSubscription *objectsubscription.ObjectSubscription[struct{}]
+	pendingSubscription  *objectsubscription.ObjectSubscription[struct{}]
 	withheldMu           sync.Mutex
 	closed               bool
 	subscriptionService  subscription.Service
@@ -82,6 +83,25 @@ func WithheldObjectsFilters() []database.FilterRequest {
 			Condition:   model.BlockContentDataviewFilter_None,
 		},
 	}
+}
+
+// PendingObjectsFilters selects the objects not in sync once the nodes take the
+// account's writes: the ones of SyncingObjectsFilters and the withheld ones, each with
+// its own rule for archived objects. One filter, so that an object that turns from
+// withheld to syncing is not missed between two reads.
+func PendingObjectsFilters() []database.FilterRequest {
+	syncing := append(SyncingObjectsFilters(), database.FilterRequest{
+		RelationKey: bundle.RelationKeyIsArchived,
+		Condition:   model.BlockContentDataviewFilter_NotEqual,
+		Value:       domain.Bool(true),
+	})
+	return []database.FilterRequest{{
+		Operator: model.BlockContentDataviewFilter_Or,
+		NestedFilters: []database.FilterRequest{
+			{Operator: model.BlockContentDataviewFilter_And, NestedFilters: syncing},
+			{Operator: model.BlockContentDataviewFilter_And, NestedFilters: WithheldObjectsFilters()},
+		},
+	}}
 }
 
 // LimitedFilesFilters selects the files the uploader refused for the
@@ -193,20 +213,26 @@ func (s *syncingObjects) subscriptionId(subId string) string {
 // startWithheld starts the subscription of the withheld objects unless it runs
 // or the owner is closed, and returns it; nil if it could not start.
 func (s *syncingObjects) startWithheld() *objectsubscription.ObjectSubscription[struct{}] {
+	return s.startOptional(&s.withheldSubscription, "spacestatus.withheld", WithheldObjectsFilters())
+}
+
+// startOptional starts a subscription kept in sub unless it runs or the owner is
+// closed, and returns it; nil if it could not start.
+func (s *syncingObjects) startOptional(sub **objectsubscription.ObjectSubscription[struct{}], subId string, filters []database.FilterRequest) *objectsubscription.ObjectSubscription[struct{}] {
 	s.withheldMu.Lock()
 	defer s.withheldMu.Unlock()
-	if s.withheldSubscription != nil || s.closed {
-		return s.withheldSubscription
+	if *sub != nil || s.closed {
+		return *sub
 	}
-	sub := s.newIdSubscription("spacestatus.withheld", WithheldObjectsFilters())
-	if err := sub.Run(); err != nil {
+	started := s.newIdSubscription(subId, filters)
+	if err := started.Run(); err != nil {
 		// a subscription whose Run failed holds nothing; Close settles its state
-		sub.Close()
-		log.Warnf("run withheld objects sub of space %s: %s", s.spaceId, err)
+		started.Close()
+		log.Warnf("run %s sub of space %s: %s", subId, s.spaceId, err)
 		return nil
 	}
-	s.withheldSubscription = sub
-	return sub
+	*sub = started
+	return started
 }
 
 func (s *syncingObjects) Close() {
@@ -216,9 +242,11 @@ func (s *syncingObjects) Close() {
 	s.withheldMu.Lock()
 	defer s.withheldMu.Unlock()
 	s.closed = true
-	if s.withheldSubscription != nil {
-		s.withheldSubscription.Close()
-		s.withheldSubscription = nil
+	for _, sub := range []**objectsubscription.ObjectSubscription[struct{}]{&s.withheldSubscription, &s.pendingSubscription} {
+		if *sub != nil {
+			(*sub).Close()
+			*sub = nil
+		}
 	}
 }
 
@@ -250,10 +278,51 @@ func (s *syncingObjects) UploadingFilesCount() int {
 }
 
 func (s *syncingObjects) SyncingObjectsCount(missing []string) int {
-	ids := make([]string, 0, s.objectSubscription.Len())
-	s.objectSubscription.Iterate(func(id string, _ struct{}) bool {
+	// while refused: the subscription of the pending objects is running by the grant
+	s.watchPending()
+	return SyncingObjectsCount(idsOf(s.objectSubscription), missing)
+}
+
+// PendingObjectsCount is the count once the nodes take the account's writes: that of
+// PendingObjectsFilters, with the missing objects. ok is false while it cannot be read.
+func (s *syncingObjects) PendingObjectsCount(missing []string) (count int, ok bool) {
+	sub, ok := s.watchPending()
+	if !ok {
+		return 0, false
+	}
+	if sub == nil {
+		// no object was withheld: the syncing ones are all
+		return SyncingObjectsCount(idsOf(s.objectSubscription), missing), true
+	}
+	return SyncingObjectsCount(idsOf(sub), missing), true
+}
+
+// watchPending returns the subscription of the pending objects, started once an object
+// of the space is withheld; nil before that. An account that was never refused pays
+// nothing for it. ok is false while it, or the one of the withheld objects, cannot start.
+func (s *syncingObjects) watchPending() (sub *objectsubscription.ObjectSubscription[struct{}], ok bool) {
+	s.withheldMu.Lock()
+	sub = s.pendingSubscription
+	s.withheldMu.Unlock()
+	if sub != nil {
+		return sub, true
+	}
+	withheld := s.startWithheld()
+	if withheld == nil {
+		return nil, false
+	}
+	if withheld.Len() == 0 {
+		return nil, true
+	}
+	sub = s.startOptional(&s.pendingSubscription, "spacestatus.pending", PendingObjectsFilters())
+	return sub, sub != nil
+}
+
+func idsOf(sub *objectsubscription.ObjectSubscription[struct{}]) []string {
+	ids := make([]string, 0, sub.Len())
+	sub.Iterate(func(id string, _ struct{}) bool {
 		ids = append(ids, id)
 		return true
 	})
-	return SyncingObjectsCount(ids, missing)
+	return ids
 }

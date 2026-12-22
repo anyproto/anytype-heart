@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
@@ -569,4 +571,99 @@ func TestRescheduleTransient(t *testing.T) {
 		got := rescheduleTransient(it, errors.New("some rpc error"))
 		assert.WithinDuration(t, time.Now().Add(time.Minute), got.ScheduledAt, 15*time.Second)
 	})
+
+	t.Run("a space the file node does not know yet is retried in 5s, then 10s", func(t *testing.T) {
+		spaceMissing := fmt.Errorf("check availability: %w", consensuserr.ErrLogNotFound)
+		got := rescheduleTransient(FileInfo{State: FileStatePendingUpload}, spaceMissing)
+		assert.WithinDuration(t, time.Now().Add(5*time.Second), got.ScheduledAt, time.Second)
+		got = rescheduleTransient(got, spaceMissing)
+		assert.WithinDuration(t, time.Now().Add(10*time.Second), got.ScheduledAt, time.Second)
+		assert.Equal(t, 2, got.SpaceMissingRetries)
+	})
+
+	t.Run("a broken stored count of misses starts over", func(t *testing.T) {
+		got := rescheduleTransient(FileInfo{SpaceMissingRetries: -5}, fmt.Errorf("check availability: %w", consensuserr.ErrLogNotFound))
+		assert.WithinDuration(t, time.Now().Add(5*time.Second), got.ScheduledAt, time.Second)
+		assert.Equal(t, 1, got.SpaceMissingRetries)
+	})
+
+	t.Run("a parked item whose space the file node does not know yet gets the short retry", func(t *testing.T) {
+		it := FileInfo{State: FileStateMissingBlocks, MissingBlocksRetries: 2}
+		got := rescheduleTransient(it, fmt.Errorf("check availability: %w", consensuserr.ErrLogNotFound))
+		assert.WithinDuration(t, time.Now().Add(5*time.Second), got.ScheduledAt, time.Second)
+		assert.Equal(t, 2, got.MissingBlocksRetries)
+	})
+}
+
+func TestSpaceMissingRetryDelay(t *testing.T) {
+	want := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute, time.Minute}
+	for retries, wantDelay := range want {
+		assert.Equal(t, wantDelay, spaceMissingRetryDelay(retries), "retries=%d", retries)
+	}
+	assert.Equal(t, time.Minute, spaceMissingRetryDelay(100))
+	assert.Equal(t, 5*time.Second, spaceMissingRetryDelay(-1), "a broken stored count")
+}
+
+func TestFileSync_RestoredPlanKeepsSpaceMissingRetries(t *testing.T) {
+	// given: the node has checked the blocks, and the space usage it is asked for next
+	// says the space is missing, every time
+	fx := newFixtureNotStarted(t, 1024*1024*1024)
+	fx.rpcStore.SetSpaceInfoError(consensuserr.ErrLogNotFound)
+	require.NoError(t, fx.a.Start(ctx))
+	defer fx.Finish(t)
+	spaceId := "space1"
+	fx.waitCondition(t, 2*time.Second, func() bool {
+		_, err := fx.limitManager.getSpace(spaceId)
+		return err == nil
+	})
+	fileId, _ := fx.givenFileAddedToDAG(t, 1024)
+	it := FileInfo{
+		FileId:       fileId,
+		SpaceId:      spaceId,
+		ObjectId:     "fileObjectId1",
+		State:        FileStatePendingUpload,
+		ScheduledAt:  time.Now(),
+		CidsToUpload: map[cid.Cid]struct{}{},
+		CidsToBind:   map[cid.Cid]struct{}{},
+	}
+
+	// when: the first attempt checks the blocks, the second reuses the plan stored with
+	// the item
+	first, err := fx.processFilePendingUpload(ctx, it)
+	require.ErrorIs(t, err, consensuserr.ErrLogNotFound)
+	require.NotEmpty(t, first.CidsToUpload)
+	stored, err := unmarshalFileInfo(marshalFileInfo(&anyenc.Arena{}, first))
+	require.NoError(t, err)
+	second, err := fx.processFilePendingUpload(ctx, stored)
+
+	// then: no node answered for the blocks the second time, so the retry keeps growing
+	require.ErrorIs(t, err, consensuserr.ErrLogNotFound)
+	assert.Equal(t, 2, second.SpaceMissingRetries)
+	assert.WithinDuration(t, time.Now().Add(10*time.Second), second.ScheduledAt, 2*time.Second)
+}
+
+func TestFileSync_CheckedSpaceResetsSpaceMissingRetries(t *testing.T) {
+	fx := newFixture(t, 1024*1024*1024)
+	defer fx.Finish(t)
+
+	spaceId := "space1"
+	fx.waitCondition(t, 2*time.Second, func() bool {
+		_, err := fx.limitManager.getSpace(spaceId)
+		return err == nil
+	})
+	fileId, _ := fx.givenFileAddedToDAG(t, 1024)
+
+	result, err := fx.processFilePendingUpload(ctx, FileInfo{
+		FileId:              fileId,
+		SpaceId:             spaceId,
+		ObjectId:            "fileObjectId1",
+		State:               FileStatePendingUpload,
+		ScheduledAt:         time.Now(),
+		CidsToUpload:        map[cid.Cid]struct{}{},
+		CidsToBind:          map[cid.Cid]struct{}{},
+		SpaceMissingRetries: 3,
+	})
+
+	require.NoError(t, err)
+	assert.Zero(t, result.SpaceMissingRetries, "the node knows the space now: the next miss starts short again")
 }

@@ -31,7 +31,7 @@ The first three say "the nodes do not take this now"; only the last one says "th
 
 ## The local API
 
-- `GET /v2/spaces/{space_id}/sync`: `status: grant_required` for the space status above, whether or not the connection to the node was tried. In `objects`, an object whose changes wait for a write grant is `status: error`, `error: grant_required` (a file object too, before its `not_backed_up`); `pending_object_count` leaves such objects out, as the app's counter does.
+- `GET /v2/spaces/{space_id}/sync`: `status: grant_required` for the space status above, whether or not the connection to the node was tried. In `objects`, an object whose changes wait for a write grant is `status: error`, `error: grant_required` (a file object too, before its `not_backed_up`); `pending_object_count` leaves such objects out while the grant is missing, as the app's counter does. Once the nodes take the account's writes, an object still marked so counts as pending (and the space as `Syncing`, not `Synced`) until the first round after the grant has pushed or confirmed it.
 - `GET /v2/spaces/{space_id}`: `write_grant_required: true` while this device makes no changes in the space until the account has a write grant (omitted when false). It is the answer the route gate got from the space service for the request, the one that refuses the write routes with `403 grant_required`; the `role` stays the member's real role.
 - The OpenAPI documents under `core/api/docs` are generated (`make openapi`).
 

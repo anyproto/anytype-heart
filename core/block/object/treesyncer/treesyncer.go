@@ -290,9 +290,14 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 	}
 	isResponsible := slices.Contains(t.nodeConf.NodeIds(t.spaceId), peerId)
 	// A round with a node is told to be gated or not before its walk, so one that began
-	// writable can land here after the refusal. It still reads, and sets no status: its
-	// existing objects would turn syncing, and stay marked until the grant.
+	// writable can land here after the refusal. It sets no status (its existing objects
+	// would turn syncing and stay so until the grant), and it only downloads: the head
+	// sync of an existing tree offers the node its heads, and the node asks for the
+	// changes it lacks, withheld ones included.
 	refusedNode := isResponsible && !t.grants.CanWrite(authproto.Permission_SyncWrite, t.spaceId)
+	if refusedNode {
+		headIds = nil
+	}
 	if t.headSync != nil && !refusedNode {
 		// before the lock: the observer is fast and lock-free, and a status
 		// surface must never sit inside a head-sync round's critical section

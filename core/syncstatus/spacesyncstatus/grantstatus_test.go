@@ -14,11 +14,14 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/files/filespaceusage"
 	"github.com/anyproto/anytype-heart/core/files/filesync"
 	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
 	"github.com/anyproto/anytype-heart/pb"
+	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 )
 
 const (
@@ -69,6 +72,8 @@ type grantFixture struct {
 	nodeUsageCalls  int
 	// accountEvents are the account events about write grants that were broadcast
 	accountEvents []pb.EventAccountSyncGrantsUpdate
+	// offline are the spaces whose node cannot be reached; the others are online
+	offline map[string]bool
 }
 
 // newGrantFixture starts the component on the Anytype network, or in the mode given.
@@ -82,6 +87,7 @@ func newGrantFixture(t *testing.T, loaded []string, before func(fx *grantFixture
 		roles:     map[string]role{},
 		roleCalls: map[string]int{},
 		loaded:    loaded,
+		offline:   map[string]bool{},
 	}
 	gfx.fixture = newFixture(t, func(fx *fixture) {
 		gfx.fixture = fx
@@ -108,8 +114,18 @@ func newGrantFixture(t *testing.T, loaded []string, before func(fx *grantFixture
 			answer := gfx.roles[spaceId]
 			return answer.readOnly, answer.removed, answer.err
 		}).Maybe()
-		fx.nodeStatus.EXPECT().GetNodeStatus(mock.Anything).Return(nodestatus.Online).Maybe()
-		fx.nodeStatus.EXPECT().TryGetNodeStatus(mock.Anything).Return(nodestatus.Online, true).Maybe()
+		nodeStatus := func(spaceId string) nodestatus.ConnectionStatus {
+			gfx.mu.Lock()
+			defer gfx.mu.Unlock()
+			if gfx.offline[spaceId] {
+				return nodestatus.ConnectionError
+			}
+			return nodestatus.Online
+		}
+		fx.nodeStatus.EXPECT().GetNodeStatus(mock.Anything).RunAndReturn(nodeStatus).Maybe()
+		fx.nodeStatus.EXPECT().TryGetNodeStatus(mock.Anything).RunAndReturn(func(spaceId string) (nodestatus.ConnectionStatus, bool) {
+			return nodeStatus(spaceId), true
+		}).Maybe()
 		fx.nodeUsage.EXPECT().GetNodeUsage(mock.Anything).RunAndReturn(func(context.Context) (*filespaceusage.NodeUsageResponse, error) {
 			gfx.mu.Lock()
 			gfx.nodeUsageCalls++
@@ -557,6 +573,137 @@ func TestSpaceStatus_GrantRequired(t *testing.T) {
 		// then
 		require.NoError(t, err)
 		assert.Equal(t, broadcast, *got)
+	})
+}
+
+func TestSpaceStatus_WithheldObjects(t *testing.T) {
+	const (
+		synced        = pb.EventSpace_Synced
+		syncing       = pb.EventSpace_Syncing
+		grantRequired = pb.EventSpace_GrantRequired
+	)
+	const withheldId = "withheld1"
+	withStatus := func(status domain.ObjectSyncStatus, syncError domain.SyncError) objectstore.TestObject {
+		object := genObject(status, grantSpace)
+		object[bundle.RelationKeyId] = domain.String(withheldId)
+		object[bundle.RelationKeySyncError] = domain.Int64(int64(syncError))
+		return object
+	}
+	// withWithheld starts refused, with one withheld object
+	withWithheld := func(t *testing.T, readOnly bool) func(fx *grantFixture) {
+		return func(fx *grantFixture) {
+			fx.setWrites(false, false, grantSpace)
+			fx.setRole(grantSpace, role{readOnly: readOnly})
+			fx.objectStore.AddObjects(t, grantSpace, []objectstore.TestObject{
+				withStatus(domain.ObjectSyncStatusError, domain.SyncErrorGrantRequired),
+			})
+		}
+	}
+	spaceStatus := func(t *testing.T, fx *grantFixture) *pb.EventSpaceSyncStatusUpdate {
+		got, _, err := fx.SpaceStatus(grantSpace)
+		require.NoError(t, err)
+		return got
+	}
+
+	t.Run("a grant: the withheld object counts as syncing, so no Synced comes before the round", func(t *testing.T) {
+		// given
+		fx := newGrantFixture(t, []string{grantSpace}, withWithheld(t, false))
+		fx.waitBroadcasts(t, grantSpace, grantRequired)
+
+		// when: the grant comes, and no round has turned the object Syncing yet
+		fx.setWrites(true, true, grantSpace)
+		fx.grants.Fire(t)
+
+		// then
+		fx.waitBroadcasts(t, grantSpace, grantRequired, syncing)
+		fx.settle(t)
+		assert.Equal(t, []pb.EventSpaceStatus{grantRequired, syncing}, fx.broadcasts(grantSpace))
+		assert.Equal(t, int64(1), fx.events(grantSpace, toEveryone)[1].SyncingObjectsCounter)
+		got, _, err := fx.SpaceStatus(grantSpace)
+		require.NoError(t, err)
+		assert.Equal(t, syncing, got.Status)
+		assert.Equal(t, int64(1), got.SyncingObjectsCounter)
+	})
+
+	t.Run("refused, read-only space: the withheld object is not counted", func(t *testing.T) {
+		// given: the status is hidden, and shows what it showed before
+		fx := newGrantFixture(t, []string{grantSpace}, withWithheld(t, true))
+
+		// then
+		fx.waitBroadcasts(t, grantSpace, synced)
+		got := spaceStatus(t, fx)
+		assert.Equal(t, synced, got.Status)
+		assert.Zero(t, got.SyncingObjectsCounter)
+	})
+
+	t.Run("an object that turns from withheld to syncing while SpaceStatus reads is counted", func(t *testing.T) {
+		// given: the grant is in, and no round has turned the object Syncing yet
+		fx := newGrantFixture(t, []string{grantSpace}, withWithheld(t, false))
+		fx.waitBroadcasts(t, grantSpace, grantRequired)
+		fx.setWrites(true, true, grantSpace)
+		fx.grants.Fire(t)
+		fx.waitBroadcasts(t, grantSpace, grantRequired, syncing)
+		fx.settle(t)
+
+		// when: the round turns it Syncing once the status has looked at the grants
+		fx.grants.AfterNextCanWrite(func() {
+			fx.objectStore.AddObjects(t, grantSpace, []objectstore.TestObject{withStatus(domain.ObjectSyncStatusSyncing, domain.SyncErrorNull)})
+		})
+		got := spaceStatus(t, fx)
+
+		// then
+		assert.Equal(t, syncing, got.Status)
+		assert.Equal(t, int64(1), got.SyncingObjectsCounter)
+	})
+
+	t.Run("a grant while SpaceStatus reads: the status and the count are of one moment", func(t *testing.T) {
+		// given
+		fx := newGrantFixture(t, []string{grantSpace}, withWithheld(t, false))
+		fx.waitBroadcasts(t, grantSpace, grantRequired)
+		fx.settle(t)
+
+		// when: the grant comes once the status has looked at the grants
+		fx.grants.AfterNextCanWrite(func() { fx.setWrites(true, true, grantSpace) })
+		got := spaceStatus(t, fx)
+
+		// then: refused as it was looked at, never Synced with the withheld object left out
+		assert.Equal(t, grantRequired, got.Status)
+		assert.Zero(t, got.SyncingObjectsCounter)
+	})
+
+	t.Run("a withheld object that is also missing counts once", func(t *testing.T) {
+		// given: the last round reported the object missing; it came from another device since
+		fx := newGrantFixture(t, []string{grantSpace}, withWithheld(t, false))
+		fx.waitBroadcasts(t, grantSpace, grantRequired)
+		fx.UpdateMissingIds(grantSpace, []string{withheldId})
+
+		// when
+		fx.setWrites(true, true, grantSpace)
+		fx.grants.Fire(t)
+
+		// then
+		fx.waitBroadcasts(t, grantSpace, grantRequired, syncing)
+		fx.settle(t)
+		assert.Equal(t, int64(1), fx.events(grantSpace, toEveryone)[1].SyncingObjectsCounter)
+		assert.Equal(t, int64(1), spaceStatus(t, fx).SyncingObjectsCounter)
+	})
+
+	t.Run("a grant while the node cannot be reached: the count is refreshed under Offline", func(t *testing.T) {
+		// given: Offline hides the refusal
+		fx := newGrantFixture(t, []string{grantSpace}, func(fx *grantFixture) {
+			withWithheld(t, false)(fx)
+			fx.offline[grantSpace] = true
+		})
+		fx.waitBroadcasts(t, grantSpace, pb.EventSpace_Offline)
+		fx.settle(t)
+
+		// when
+		fx.setWrites(true, true, grantSpace)
+		fx.grants.Fire(t)
+
+		// then
+		fx.waitBroadcasts(t, grantSpace, pb.EventSpace_Offline, pb.EventSpace_Offline)
+		assert.Equal(t, int64(1), fx.events(grantSpace, toEveryone)[1].SyncingObjectsCounter)
 	})
 }
 
