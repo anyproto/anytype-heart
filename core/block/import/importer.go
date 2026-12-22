@@ -50,6 +50,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/files/filesync"
 	"github.com/anyproto/anytype-heart/core/notifications"
 	"github.com/anyproto/anytype-heart/core/relationutils"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/core"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
@@ -90,6 +91,7 @@ func (i *Import) Init(a *app.App) (err error) {
 func (i *Import) initDependencies(a *app.App) {
 	i.deps.blockService = app.MustComponent[*block.Service](a)
 	i.deps.spaceService = app.MustComponent[space.Service](a)
+	i.deps.grants = syncgrants.FromApp(a)
 	i.deps.objectStore = app.MustComponent[objectstore.ObjectStore](a)
 	i.deps.fileSync = app.MustComponent[filesync.FileSync](a)
 	i.deps.notificationService = app.MustComponent[notifications.Notifications](a)

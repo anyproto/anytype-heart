@@ -31,10 +31,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/acl/aclclient"
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
@@ -54,6 +54,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/inviteservice"
 	"github.com/anyproto/anytype-heart/core/subscription"
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
@@ -102,7 +103,7 @@ type AclService interface {
 }
 
 func New() AclService {
-	return &aclService{}
+	return &aclService{aclClientLock: newAclLock()}
 }
 
 type identityRepoClient interface {
@@ -123,13 +124,14 @@ type aclService struct {
 	identityRepo     identityRepoClient
 	recordVerifier   recordverifier.AcceptorVerifier
 	updater          *aclUpdater
+	grants           syncgrants.Service
 	getter           *aclGetter
 
 	// aclClientLock serializes all ACL modification operations.
 	// This prevents race conditions where concurrent operations (e.g. GenerateInvite
 	// and AddAccounts) read the same ACL head, build records with the same prevId,
 	// and only one succeeds on the node ("incorrect prev id of a record" error).
-	aclClientLock sync.Mutex
+	aclClientLock aclLock
 
 	ctx       context.Context
 	ctxCancel context.CancelFunc
@@ -145,19 +147,25 @@ func (a *aclService) Init(ap *app.App) (err error) {
 	a.inviteCleanup = app.MustComponent[invitecleanup.Service](ap)
 	a.coordClient = app.MustComponent[coordinatorclient.CoordinatorClient](ap)
 	a.identityRepo = app.MustComponent[identityRepoClient](ap)
+	a.grants = syncgrants.FromApp(ap)
 	subService := app.MustComponent[subscription.Service](ap)
 	crossSub := app.MustComponent[crossspacesub.Service](ap)
 	wlt := app.MustComponent[wallet.Wallet](ap)
 	a.getter = newAclGetter(a.joiningClient, wlt.Account(), a.nodeConf)
-	a.updater, err = newAclUpdater("acl-updater",
-		wlt.Account().SignKey.GetPublic().Account(),
-		crossSub,
-		subService,
-		a.spaceService.TechSpaceId(),
-		a,
-		1*time.Second,
-		30*time.Second,
-		10*time.Second)
+	a.updater, err = newAclUpdater(aclUpdaterDeps{
+		id:                   "acl-updater",
+		ownIdentity:          wlt.Account().SignKey.GetPublic().Account(),
+		techSpaceId:          a.spaceService.TechSpaceId(),
+		crossSpaceSubService: crossSub,
+		subscriptionService:  subService,
+		remover:              a,
+		canWrite: func(spaceId string) bool {
+			return a.grants.CanWrite(authproto.Permission_SyncWrite, spaceId)
+		},
+		defaultTimeout: 1 * time.Second,
+		maxTimeout:     30 * time.Second,
+		requestTimeout: 10 * time.Second,
+	})
 	if err != nil {
 		return err
 	}
@@ -188,9 +196,9 @@ func (a *aclService) buildRecordVerifier() (recordverifier.AcceptorVerifier, err
 func (a *aclService) Run(_ context.Context) (err error) {
 	if a.updater != nil {
 		go func() {
-			err = a.updater.Run(a.ctx)
-			if err != nil {
-				log.With(zap.Error(err)).Error("acl updater run error")
+			// a variable of its own: Run has returned by the time the updater ends
+			if runErr := a.updater.Run(a.ctx); runErr != nil {
+				log.With(zap.Error(runErr)).Error("acl updater run error")
 			}
 		}()
 	}
@@ -210,7 +218,33 @@ func (a *aclService) Name() (name string) {
 	return CName
 }
 
+// requireGrant answers ErrGrantRequired while the nodes refuse the account's writes to
+// the space: the record of the request would be refused, so it is not made.
+func (a *aclService) requireGrant(spaceId string) error {
+	if a.grants != nil && !a.grants.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+		return fmt.Errorf("acl service error: %w", ErrGrantRequired)
+	}
+	return nil
+}
+
+// requireGrantAfterLookup is requireGrant for a request that first looked for the invite
+// the space has. A lookup that failed for another reason than "there is none" keeps its
+// error: a space that does not exist is not one that waits for a grant.
+func (a *aclService) requireGrantAfterLookup(spaceId string, lookupErr error) error {
+	grantErr := a.requireGrant(spaceId)
+	if grantErr == nil {
+		return nil
+	}
+	if lookupErr != nil && !errors.Is(lookupErr, inviteservice.ErrInviteNotExists) {
+		return convertedOrInternalError("get the invite of the space", lookupErr)
+	}
+	return grantErr
+}
+
 func (a *aclService) MakeShareable(ctx context.Context, spaceId string) error {
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	err := a.coordClient.SpaceMakeShareable(ctx, spaceId)
 	if err != nil {
 		return convertedOrInternalError("make shareable", err)
@@ -253,6 +287,9 @@ func (a *aclService) AddGuestAccount(ctx context.Context, spaceId string) (privK
 }
 
 func (a *aclService) AddAccounts(ctx context.Context, spaceId string, additions []list.AccountAdd) error {
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	sp, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -267,6 +304,9 @@ func (a *aclService) AddAccounts(ctx context.Context, spaceId string, additions 
 }
 
 func (a *aclService) Remove(ctx context.Context, spaceId string, identities []crypto.PubKey) error {
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	removeSpace, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -312,7 +352,11 @@ func (a *aclService) RotateReadKey(ctx context.Context, spaceId string, expected
 	acl := sp.CommonSpace().Acl()
 	cl := sp.CommonSpace().AclClient()
 
-	a.aclClientLock.Lock()
+	// The rotation runs in the background of its space: a space that closes while another
+	// space's request holds the lock must not wait for it.
+	if err = a.aclClientLock.LockCtx(ctx); err != nil {
+		return convertedOrInternalError("wait for the acl requests under way", err)
+	}
 	defer a.aclClientLock.Unlock()
 
 	acl.RLock()
@@ -348,6 +392,9 @@ func (a *aclService) RotateReadKey(ctx context.Context, spaceId string, expected
 }
 
 func (a *aclService) CancelJoin(ctx context.Context, spaceId string) (err error) {
+	if err = a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	err = a.joiningClient.CancelJoin(ctx, spaceId)
 	if err != nil {
 		return convertedOrAclRequestError(err)
@@ -360,6 +407,9 @@ func (a *aclService) CancelJoin(ctx context.Context, spaceId string) (err error)
 }
 
 func (a *aclService) Decline(ctx context.Context, spaceId string, identity crypto.PubKey) (err error) {
+	if err = a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	sp, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -375,6 +425,9 @@ func (a *aclService) Decline(ctx context.Context, spaceId string, identity crypt
 }
 
 func (a *aclService) RevokeInvite(ctx context.Context, spaceId string) error {
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	sp, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -443,6 +496,9 @@ func (a *aclService) ChangePermissions(ctx context.Context, spaceId string, perm
 	if len(perms) == 0 {
 		return fmt.Errorf("%w: empty permissions", ErrIncorrectPermissions)
 	}
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	sp, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -490,6 +546,9 @@ func (a *aclService) ChangePermissions(ctx context.Context, spaceId string, perm
 }
 
 func (a *aclService) ApproveLeave(ctx context.Context, spaceId string, identities []crypto.PubKey) error {
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	sp, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -530,9 +589,19 @@ func (a *aclService) Leave(ctx context.Context, spaceId string) (err error) {
 	defer func() {
 		for _, state := range aclList.AclState().CurrentAccounts() {
 			if state.PubKey.Equals(myIdentity) {
-				err = a.spaceService.TechSpace().DoSpaceView(ctx, spaceId, func(spaceView techspace.SpaceView) error {
+				viewErr := a.spaceService.TechSpace().DoSpaceView(ctx, spaceId, func(spaceView techspace.SpaceView) error {
 					return spaceView.SetMyParticipantStatus(domain.ConvertAclStatus(state.Status))
 				})
+				// A request the node denied for a missing grant was not made: the error
+				// stays, so that the leave is tried again. Any other result is replaced
+				// as before.
+				if errors.Is(err, ErrGrantRequired) {
+					if viewErr != nil {
+						log.Warn("set participant status after a denied leave", zap.String("spaceId", spaceId), zap.Error(viewErr))
+					}
+					continue
+				}
+				err = viewErr
 			}
 		}
 	}()
@@ -549,6 +618,9 @@ func (a *aclService) Leave(ctx context.Context, spaceId string) (err error) {
 }
 
 func (a *aclService) StopSharing(ctx context.Context, spaceId string) error {
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	removeSpace, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -643,6 +715,10 @@ func (a *aclService) Join(ctx context.Context, spaceId, networkId string, invite
 		}
 		return a.joinAsGuest(ctx, invitePayload.SpaceId, guestKey)
 	case model.InviteType_Member:
+		// a request to join is an ACL record; a guest writes none
+		if err := a.requireGrant(spaceId); err != nil {
+			return err
+		}
 		inviteKey, err := crypto.UnmarshalEd25519PrivateKeyProto(invitePayload.AclKey)
 		if err != nil {
 			return convertedOrInternalError("unmarshal invite key", err)
@@ -670,6 +746,9 @@ func (a *aclService) Join(ctx context.Context, spaceId, networkId string, invite
 			return convertedOrInternalError("set space data", err)
 		}
 	case model.InviteType_WithoutApprove:
+		if err := a.requireGrant(spaceId); err != nil {
+			return err
+		}
 		inviteKey, err := crypto.UnmarshalEd25519PrivateKeyProto(invitePayload.AclKey)
 		if err != nil {
 			return convertedOrInternalError("unmarshal invite key", err)
@@ -762,6 +841,9 @@ func (a *aclService) Accept(ctx context.Context, spaceId string, identity crypto
 	if !validPerms {
 		return ErrIncorrectPermissions
 	}
+	if err := a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	acceptSpace, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -814,6 +896,9 @@ func (a *aclService) ChangeInvite(ctx context.Context, spaceId string, permissio
 	if spaceId == a.accountService.PersonalSpaceID() {
 		err = ErrPersonalSpace
 		return
+	}
+	if err = a.requireGrant(spaceId); err != nil {
+		return err
 	}
 	current, err := a.inviteService.GetCurrent(ctx, spaceId)
 	if err == nil {
@@ -887,6 +972,10 @@ func (a *aclService) GenerateInvite(ctx context.Context, spaceId string, invType
 			// the client's call to make, not ours
 			return domain.InviteInfo{}, ErrInviteAlreadyShared
 		}
+	}
+	// the invite the space has is returned above: that is a read. A new one is written
+	if grantErr := a.requireGrantAfterLookup(spaceId, err); grantErr != nil {
+		return domain.InviteInfo{}, grantErr
 	}
 	acceptSpace, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
@@ -964,6 +1053,10 @@ func (a *aclService) GenerateInvite(ctx context.Context, spaceId string, invType
 	if replaces && (err == nil || revokedEarly) {
 		a.onInviteRevoked(ctx, spaceId, current)
 	}
+	// the error of the invite service is returned as it is, but for a denial inside it
+	if denied := grantDenied(err); denied != nil {
+		err = denied
+	}
 	return result, err
 }
 
@@ -975,6 +1068,10 @@ func (a *aclService) GetGuestUserInvite(ctx context.Context, spaceId string) (in
 	current, err := a.inviteService.GetExistingGuestUserInvite(ctx, spaceId)
 	if err == nil {
 		return current, nil
+	}
+	// the invite the space has is read above; a new one is written
+	if grantErr := a.requireGrantAfterLookup(spaceId, err); grantErr != nil {
+		return domain.InviteInfo{}, grantErr
 	}
 	var shareableStatus spaceinfo.ShareableStatus
 	err = a.spaceService.TechSpace().DoSpaceView(ctx, spaceId, func(spaceView techspace.SpaceView) error {
@@ -1014,6 +1111,9 @@ func (a *aclService) OwnershipChange(ctx context.Context, spaceId string, newOwn
 		err = ErrPersonalSpace
 		return
 	}
+	if err = a.requireGrant(spaceId); err != nil {
+		return err
+	}
 	ownedSpace, err := a.spaceService.Get(ctx, spaceId)
 	if err != nil {
 		return convertedOrSpaceErr(err)
@@ -1021,5 +1121,10 @@ func (a *aclService) OwnershipChange(ctx context.Context, spaceId string, newOwn
 	aclClient := ownedSpace.CommonSpace().AclClient()
 	a.aclClientLock.Lock()
 	defer a.aclClientLock.Unlock()
-	return aclClient.OwnershipChange(ctx, newOwner, domain.ConvertParticipantPermissions(oldOwnerPerm))
+	err = aclClient.OwnershipChange(ctx, newOwner, domain.ConvertParticipantPermissions(oldOwnerPerm))
+	// the client's error is returned as it is, but for a denial of the node
+	if denied := grantDenied(err); denied != nil {
+		return denied
+	}
+	return err
 }

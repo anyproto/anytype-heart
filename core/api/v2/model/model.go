@@ -38,6 +38,11 @@ const (
 	CodeSpaceNotGranted             = "space_not_granted"
 	CodeWriteNotGranted             = "write_not_granted"
 	CodeV1NotAvailableForScopedKeys = "v1_not_available_for_scoped_keys"
+	// CodeWriteGrantRequired is the 403 for a write into a shared space
+	// that is read-only for the account until it has a write grant: every
+	// key is read-only for that space meanwhile. Distinct from
+	// write_not_granted, which is about the key and is settled by another key.
+	CodeWriteGrantRequired = "grant_required"
 	// Permanent object deletion is limited to objects the calling API key
 	// created, and the message names what IS recorded so the repair is
 	// discoverable.
@@ -163,6 +168,21 @@ func SpaceLoading(spaceId string) *Error {
 // read-only grant.
 func WriteNotGranted(message string) *Error {
 	return NewError(http.StatusForbidden, CodeWriteNotGranted, message)
+}
+
+// WriteGrantRequiredMessage is the message of the grant_required 403, the
+// same on both API versions: it says what the space is and why the write
+// was refused, in the words of the protection it is part of.
+const WriteGrantRequiredMessage = "write grant required: this shared space is read-only for your account until it has a write grant"
+
+// WriteGrantRequired is the 403 for a write into a shared space that is
+// read-only for the account until it has a write grant. The key is not at
+// fault and no other key helps: reads keep working, and the same write goes
+// through once the account has the grant.
+func WriteGrantRequired(spaceId string) *Error {
+	return NewError(http.StatusForbidden, CodeWriteGrantRequired, WriteGrantRequiredMessage,
+		Issue{Path: "space_id", Message: fmt.Sprintf("space %q is shared with your account, which has no write grant: every API key is read-only for it meanwhile", spaceId),
+			Hint: "reads of the space keep working; send the same write again once the account has a write grant"})
 }
 
 // V1NotAvailableForScopedKeys is the 403 a granted key gets on every /v1
@@ -348,8 +368,9 @@ type ListSpacesResponse struct {
 // Space describes one live space for the caller.
 type Space struct {
 	SpaceRow
-	Role        string `json:"role" readonly:"true" enums:"owner,admin,editor,viewer,no_permissions" binding:"required"` // The caller's role, or no_permissions until their participant is indexed.
-	MemberCount int    `json:"member_count" readonly:"true" minimum:"0" binding:"required"`                              // Number of active participants in the local index.
+	Role               string `json:"role" readonly:"true" enums:"owner,admin,editor,viewer,no_permissions" binding:"required"` // The caller's role, or no_permissions until their participant is indexed.
+	MemberCount        int    `json:"member_count" readonly:"true" minimum:"0" binding:"required"`                              // Number of active participants in the local index.
+	WriteGrantRequired bool   `json:"write_grant_required,omitempty" readonly:"true"`                                           // While true, this device makes no changes in the space until the account has a write grant. The role is unchanged. Omitted when false.
 }
 
 // SpaceReceipt describes a space creation or update, including a dry run.

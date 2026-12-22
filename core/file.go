@@ -49,6 +49,13 @@ func (mw *Middleware) FileDrop(cctx context.Context, req *pb.RpcFileDropRequest)
 		}
 		return m
 	}
+	// a drop into a space is asked here; a drop into an object asks the space of the
+	// object when it has the object at hand
+	if req.ContextId == "" {
+		if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+			return response(0, pb.RpcFileDropResponseError_UNKNOWN_ERROR, err)
+		}
+	}
 	var filesCount int
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
 		filesCount, err = bs.DropFiles(*req)
@@ -130,6 +137,9 @@ func (mw *Middleware) FileUpload(cctx context.Context, req *pb.RpcFileUploadRequ
 			m.Error.Description = getErrorDescription(err)
 		}
 		return m
+	}
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response("", "", nil, pb.RpcFileUploadResponseError_UNKNOWN_ERROR, err)
 	}
 	var (
 		objectId      string

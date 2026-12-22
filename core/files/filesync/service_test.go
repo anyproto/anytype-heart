@@ -50,12 +50,16 @@ func (s *dummyCollectionService) UnsubscribeFromCollection(collectionID string, 
 func (s *dummyCollectionService) Name() string          { return "dummyCollectionService" }
 func (s *dummyCollectionService) Init(a *app.App) error { return nil }
 
-func newFixtureNotStarted(t *testing.T, limit int) *fixture {
+// fixtureOption changes the fixture before its components are registered.
+type fixtureOption func(fx *fixture)
+
+func newFixtureNotStarted(t *testing.T, limit int, opts ...fixtureOption) *fixture {
 	fx := &fixture{
 		fileSync:    New().(*fileSync),
 		fileService: fileservice.New(),
 		ctrl:        gomock.NewController(t),
 		a:           new(app.App),
+		networkMode: pb.RpcAccount_DefaultConfig,
 	}
 
 	sender := mock_event.NewMockSender(t)
@@ -66,6 +70,14 @@ func newFixtureNotStarted(t *testing.T, limit int) *fixture {
 	}).Maybe()
 
 	fx.rpcStore = rpcstore.NewInMemoryStore(limit)
+	fx.dbDir = t.TempDir()
+	for _, opt := range opts {
+		opt(fx)
+	}
+	var nodeStore rpcstore.RpcStore = fx.rpcStore
+	if fx.nodeStore != nil {
+		nodeStore = fx.nodeStore
+	}
 	localFileStorage := filestorage.NewInMemory()
 	fx.localFileStorage = localFileStorage
 
@@ -87,16 +99,25 @@ func newFixtureNotStarted(t *testing.T, limit int) *fixture {
 			bundle.RelationKeyResolvedLayout: domain.Int64(model.ObjectType_spaceView),
 		},
 	})
+	for _, spaceId := range fx.moreSpaces {
+		fx.subService.AddObjects(t, techSpaceId, []spaceindex.TestObject{
+			{
+				bundle.RelationKeyId:             domain.String("spaceView-" + spaceId),
+				bundle.RelationKeyTargetSpaceId:  domain.String(spaceId),
+				bundle.RelationKeyResolvedLayout: domain.Int64(model.ObjectType_spaceView),
+			},
+		})
+	}
 
 	collectionService := &dummyCollectionService{}
 
-	dbProvider, err := anystoreprovider.NewInPath(t.TempDir())
+	dbProvider, err := anystoreprovider.NewInPath(fx.dbDir)
 	require.NoError(t, err)
 
 	fx.a.Register(fx.fileService).
 		Register(localFileStorage).
 		Register(dbProvider).
-		Register(rpcstore.NewInMemoryService(fx.rpcStore)).
+		Register(rpcstore.NewInMemoryService(nodeStore)).
 		Register(fx.fileSync).
 		Register(fx.subService).
 		Register(testutil.PrepareMock(ctx, fx.a, sender)).
@@ -105,7 +126,10 @@ func newFixtureNotStarted(t *testing.T, limit int) *fixture {
 		Register(testutil.PrepareMock(ctx, fx.a, mock_accountservice.NewMockService(ctrl))).
 		Register(testutil.PrepareMock(ctx, fx.a, wallet)).
 		Register(testutil.PrepareMock(ctx, fx.a, spaceService)).
-		Register(&config.Config{DisableFileConfig: true, NetworkMode: pb.RpcAccount_DefaultConfig, PeferYamuxTransport: true})
+		Register(&config.Config{DisableFileConfig: true, NetworkMode: fx.networkMode, PeferYamuxTransport: true})
+	if fx.registerMore != nil {
+		fx.registerMore(fx.a)
+	}
 
 	return fx
 }
@@ -130,6 +154,13 @@ type fixture struct {
 	eventsLock       sync.Mutex
 	events           []*pb.Event
 	subService       *subscription.InternalTestService
+
+	// set by options
+	nodeStore    rpcstore.RpcStore
+	moreSpaces   []string
+	dbDir        string
+	networkMode  pb.RpcAccountNetworkMode
+	registerMore func(a *app.App)
 }
 
 func (f *fixture) waitLimitReachedEvent(t *testing.T, timeout time.Duration) {

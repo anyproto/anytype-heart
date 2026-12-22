@@ -16,6 +16,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/participants"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
@@ -432,4 +433,43 @@ func TestUpdateParticipantFromAclStateUnderAclWriteLock(t *testing.T) {
 	got, err := fx.objectStore.SpaceIndex(testSpaceId).GetDetails(domain.NewParticipantId(testSpaceId, identity.Account()))
 	require.NoError(t, err)
 	assert.Equal(t, "participantTypeId", got.GetString(bundle.RelationKeyType))
+}
+
+// The flag that tells the apps that this device makes no changes in the space until the
+// account has a write grant goes with the role: the write of the ACL keeps it while the
+// account may write and takes it off, in the same write, when it may not.
+func TestOwnWriteGrantFlagFollowsTheRole(t *testing.T) {
+	ownState := func(fx *watcherFixture, permissions aclrecordproto.AclUserPermissions) list.AccountState {
+		return list.AccountState{
+			PubKey:      fx.myKeys.SignKey.GetPublic(),
+			Permissions: list.AclPermissions(permissions),
+			Status:      list.StatusActive,
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		role        aclrecordproto.AclUserPermissions
+		wantFlagged bool
+	}{
+		{"the account becomes an admin: kept", aclrecordproto.AclUserPermissions_Admin, true},
+		{"the account becomes a reader: taken off", aclrecordproto.AclUserPermissions_Reader, false},
+		{"the account becomes the owner: taken off", aclrecordproto.AclUserPermissions_Owner, false},
+		{"the account is removed: taken off", aclrecordproto.AclUserPermissions_None, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given: the flagged record of the account's own participant, a writer
+			fx := newWatcherFixture(t)
+			fx.techSpaceMock.EXPECT().AccountObjectId().Return("accountObjectId", nil).Maybe()
+			ownId := domain.NewParticipantId(testSpaceId, fx.myKeys.SignKey.GetPublic().Account())
+			require.NoError(t, fx.UpdateParticipantFromAclState(context.Background(), fx.space, ownState(fx, aclrecordproto.AclUserPermissions_Writer)))
+			require.NoError(t, participants.SetWriteGrantRequired(fx.objectStore.SpaceIndex(testSpaceId), ownId, true))
+			require.True(t, fx.participantDetails(t, ownId).GetBool(bundle.RelationKeyParticipantWriteGrantRequired))
+
+			// when: the ACL is processed again, with another role
+			require.NoError(t, fx.UpdateParticipantFromAclState(context.Background(), fx.space, ownState(fx, tc.role)))
+
+			// then
+			assert.Equal(t, tc.wantFlagged, fx.participantDetails(t, ownId).Has(bundle.RelationKeyParticipantWriteGrantRequired))
+		})
+	}
 }

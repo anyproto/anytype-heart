@@ -60,6 +60,8 @@ type fakeStreamPool struct {
 	// workers every Space shares
 	viaWorkers int
 	added      int
+	// beforeTarget, when set, runs before Send asks for the peers of a message
+	beforeTarget func()
 }
 
 // SendById writes on the stream that is open to the peer, as the pool does:
@@ -109,6 +111,14 @@ func (f *fakeStreamPool) workerSends() int {
 }
 
 func (f *fakeStreamPool) Send(ctx context.Context, msg drpc.Message, target streampool.PeerGetter) error {
+	// a worker gets to the message later than it was queued: what a test lets happen
+	// in between happens here
+	f.mu.Lock()
+	beforeTarget := f.beforeTarget
+	f.mu.Unlock()
+	if beforeTarget != nil {
+		beforeTarget()
+	}
 	peers, err := target(ctx)
 	if err != nil {
 		return err

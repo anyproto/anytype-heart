@@ -1877,6 +1877,7 @@ enum SyncError {
     SyncErrorIncompatibleVersion = 2;
     SyncErrorNetworkError        = 3;
     SyncErrorOversized           = 4;
+    SyncErrorGrantRequired       = 5;
 }
 
 enum TemplateNamePrefillType {

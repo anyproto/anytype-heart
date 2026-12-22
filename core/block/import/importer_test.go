@@ -35,7 +35,7 @@ import (
 func Test_ImportSuccess(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		i := Import{
-			deps: &Dependencies{},
+			deps: openDeps(t),
 		}
 
 		converter := mock_common.NewMockConverter(t)
@@ -90,7 +90,7 @@ func Test_ImportSuccess(t *testing.T) {
 	})
 	t.Run("success with notification", func(t *testing.T) {
 		// given
-		i := Import{deps: &Dependencies{}}
+		i := Import{deps: openDeps(t)}
 
 		converter := mock_common.NewMockConverter(t)
 		converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: []*common.Snapshot{{
@@ -171,7 +171,7 @@ func setupProcessService(t *testing.T, notificationProcess process.Progress) {
 }
 
 func Test_ImportErrorFromConverter(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewError(0)
@@ -210,7 +210,7 @@ func Test_ImportErrorFromConverter(t *testing.T) {
 }
 
 func Test_ImportErrorFromObjectCreator(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 
 	converter := mock_common.NewMockConverter(t)
 	converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: []*common.Snapshot{{
@@ -266,7 +266,7 @@ func Test_ImportErrorFromObjectCreator(t *testing.T) {
 }
 
 func Test_ImportIgnoreErrorMode(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewError(0)
@@ -323,7 +323,7 @@ func Test_ImportIgnoreErrorMode(t *testing.T) {
 }
 
 func Test_ImportIgnoreErrorModeWithTwoErrorsPerFile(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewError(0)
@@ -380,7 +380,7 @@ func Test_ImportIgnoreErrorModeWithTwoErrorsPerFile(t *testing.T) {
 }
 
 func Test_ImportExternalPlugin(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 
 	i.deps.converters = make(map[string]common.Converter, 0)
 
@@ -438,7 +438,7 @@ func Test_ImportExternalPlugin(t *testing.T) {
 }
 
 func Test_ImportExternalPluginError(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 
 	i.deps.converters = make(map[string]common.Converter, 0)
 
@@ -472,7 +472,7 @@ func Test_ImportExternalPluginError(t *testing.T) {
 }
 
 func Test_ListImports(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	i.deps.converters = make(map[string]common.Converter, 0)
 	i.deps.converters["Notion"] = pbc.New(nil, nil, nil)
 	creator := mock_objectcreator.NewMockService(t)
@@ -488,7 +488,7 @@ func Test_ListImports(t *testing.T) {
 }
 
 func Test_ImportWebNoParser(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	i.deps.converters = make(map[string]common.Converter, 0)
 	i.deps.converters[web.Name] = web.NewConverter()
 
@@ -508,7 +508,7 @@ func Test_ImportWebNoParser(t *testing.T) {
 }
 
 func Test_ImportWebFailedToParse(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 
 	i.deps.converters = make(map[string]common.Converter, 0)
 	i.deps.converters[web.Name] = web.NewConverter()
@@ -537,7 +537,7 @@ func Test_ImportWebFailedToParse(t *testing.T) {
 }
 
 func Test_ImportWebSuccess(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	parsers.Parsers = []parsers.RegisterParser{}
 
 	i.deps.converters = make(map[string]common.Converter, 0)
@@ -580,7 +580,7 @@ func Test_ImportWebSuccess(t *testing.T) {
 }
 
 func Test_ImportWebFailedToCreateObject(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	parsers.Parsers = []parsers.RegisterParser{}
 
 	i.deps.converters = make(map[string]common.Converter, 0)
@@ -624,7 +624,7 @@ func Test_ImportWebFailedToCreateObject(t *testing.T) {
 }
 
 func Test_ImportCancelError(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewCancelError(fmt.Errorf("converter error"))
 	converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: nil}, e).Times(1)
@@ -655,7 +655,7 @@ func Test_ImportCancelError(t *testing.T) {
 }
 
 func Test_ImportNoObjectToImportError(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewFromError(common.ErrNoObjectInIntegration, pb.RpcObjectImportRequest_IGNORE_ERRORS)
 	converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: nil}, e).Times(1)
@@ -687,7 +687,7 @@ func Test_ImportNoObjectToImportError(t *testing.T) {
 }
 
 func Test_ImportNoObjectToImportErrorModeAllOrNothing(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewFromError(common.ErrNoObjectInIntegration, pb.RpcObjectImportRequest_ALL_OR_NOTHING)
 	converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: []*common.Snapshot{{
@@ -734,7 +734,7 @@ func Test_ImportNoObjectToImportErrorModeAllOrNothing(t *testing.T) {
 }
 
 func Test_ImportNoObjectToImportErrorIgnoreErrorsMode(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	e := common.NewFromError(common.ErrNoObjectInIntegration, pb.RpcObjectImportRequest_IGNORE_ERRORS)
 	converter := mock_common.NewMockConverter(t)
 	converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: []*common.Snapshot{{
@@ -790,7 +790,7 @@ func Test_ImportNoObjectToImportErrorIgnoreErrorsMode(t *testing.T) {
 }
 
 func Test_ImportErrLimitExceeded(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewFromError(common.ErrCsvLimitExceeded, pb.RpcObjectImportRequest_ALL_OR_NOTHING)
 	converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: []*common.Snapshot{{
@@ -838,7 +838,7 @@ func Test_ImportErrLimitExceeded(t *testing.T) {
 }
 
 func Test_ImportErrLimitExceededIgnoreErrorMode(t *testing.T) {
-	i := Import{deps: &Dependencies{}}
+	i := Import{deps: openDeps(t)}
 	converter := mock_common.NewMockConverter(t)
 	e := common.NewFromError(common.ErrCsvLimitExceeded, pb.RpcObjectImportRequest_ALL_OR_NOTHING)
 	converter.EXPECT().GetSnapshots(mock.Anything, mock.Anything, mock.Anything).Return(&common.Response{Snapshots: []*common.Snapshot{{
@@ -888,7 +888,7 @@ func Test_ImportErrLimitExceededIgnoreErrorMode(t *testing.T) {
 func Test_ImportRootCollectionInResponse(t *testing.T) {
 	t.Run("return root collection id in case of error", func(t *testing.T) {
 		// given
-		i := Import{deps: &Dependencies{}}
+		i := Import{deps: openDeps(t)}
 		expectedRootCollectionID := "id"
 		originalRootCollectionID := "rootCollectionId"
 
@@ -948,7 +948,7 @@ func Test_ImportRootCollectionInResponse(t *testing.T) {
 
 	t.Run("return empty root collection id in case of error", func(t *testing.T) {
 		// given
-		i := Import{deps: &Dependencies{}}
+		i := Import{deps: openDeps(t)}
 		expectedRootCollectionId := ""
 		originalRootCollectionId := "rootCollectionId"
 		creatorError := errors.New("creator error")
@@ -1005,7 +1005,7 @@ func Test_ImportRootCollectionInResponse(t *testing.T) {
 
 	t.Run("return empty root collection id in case of error from import converter", func(t *testing.T) {
 		// given
-		i := Import{deps: &Dependencies{}}
+		i := Import{deps: openDeps(t)}
 		expectedRootCollectionId := ""
 		originalRootCollectionId := "rootCollectionId"
 		converterError := common.NewFromError(errors.New("converter error"), pb.RpcObjectImportRequest_ALL_OR_NOTHING)
@@ -1052,7 +1052,7 @@ func Test_ImportRootCollectionInResponse(t *testing.T) {
 
 	t.Run("return empty root collection id in case of error with Ignore_Error mode", func(t *testing.T) {
 		// given
-		i := Import{deps: &Dependencies{}}
+		i := Import{deps: openDeps(t)}
 		expectedRootCollectionId := ""
 		originalRootCollectionId := "rootCollectionId"
 		converterError := common.NewFromError(errors.New("converter error"), pb.RpcObjectImportRequest_ALL_OR_NOTHING)

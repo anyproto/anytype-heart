@@ -323,6 +323,17 @@ func (k systemKeys) AccountStatus() string {
 	return "account_status"
 }
 
+// ParticipantGrantFlags is the key of the mark of the spaces on whose own participant
+// record the grant flag may be set (objectstore.ObjectStore).
+func (k systemKeys) ParticipantGrantFlags() string {
+	return "participant_grant_flags"
+}
+
+// SyncReceipt is the key of the sync receipt state of an account in a network.
+func (k systemKeys) SyncReceipt(networkId, account string) string {
+	return "sync_receipt/" + networkId + "/" + account
+}
+
 var SystemKeys = systemKeys{}
 
 type Provider interface {

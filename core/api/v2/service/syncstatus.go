@@ -243,14 +243,20 @@ func (s *Service) outOfSyncObjects(spaceId string, offset, limit int) ([]v2model
 		row := builder.row(record)
 		object := v2model.PendingObject{Id: row.Id, Name: row.Name, Type: row.Type}
 		status := domain.ObjectSyncStatus(record.Details.GetInt64(bundle.RelationKeySyncStatus)) //nolint:gosec
+		syncError := domain.SyncError(record.Details.GetInt64(bundle.RelationKeySyncError))      //nolint:gosec
 		switch {
+		case status == domain.ObjectSyncStatusError && syncError == domain.SyncErrorGrantRequired:
+			// before the limit: a file object whose own changes wait for a write
+			// grant is out of sync for that, whatever became of its upload
+			object.Status = v2model.PendingObjectError
+			object.Error = v2model.SyncErrorGrantRequired
 		case filesyncstatus.Status(record.Details.GetInt64(bundle.RelationKeyFileBackupStatus)) == filesyncstatus.Limited: //nolint:gosec
 			object.Status = v2model.PendingObjectNotBackedUp
 		case status == domain.ObjectSyncStatusQueued:
 			object.Status = v2model.PendingObjectQueued
 		case status == domain.ObjectSyncStatusError:
 			object.Status = v2model.PendingObjectError
-			if domain.SyncError(record.Details.GetInt64(bundle.RelationKeySyncError)) == domain.SyncErrorNetworkError { //nolint:gosec
+			if syncError == domain.SyncErrorNetworkError {
 				object.Error = v2model.SyncErrorNetwork
 			}
 		default:
@@ -755,7 +761,9 @@ func storageRemedy(network string, payer spacePayer, canBuy bool) string {
 	}
 }
 
-// syncStatusName maps the app's space status to its wire value. Three
+// syncStatusName maps the app's space status to its wire value. GrantRequired
+// is served as it is, checked or not: it is told by the account's receipt,
+// not by a connection to the node. Three
 // mappings differ from the app on purpose. A local-only account is
 // local_only rather than offline: nothing is wrong with its connection. A
 // connection not tried yet is connecting rather than synced: the app shows
@@ -780,6 +788,8 @@ func syncStatusName(event *pb.EventSpaceSyncStatusUpdate, checked bool) string {
 		return v2model.SyncStatusOffline
 	case pb.EventSpace_NetworkNeedsUpdate:
 		return v2model.SyncStatusNetworkNeedsUpdate
+	case pb.EventSpace_GrantRequired:
+		return v2model.SyncStatusGrantRequired
 	default:
 		return v2model.SyncStatusError
 	}

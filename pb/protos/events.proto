@@ -26,6 +26,7 @@ message Event {
       Account.LinkApprovalHide accountLinkApprovalHide = 205;
       Account.Recovery.Update accountRecoveryUpdate = 206;
       Account.JsonApiStatus accountJsonApiStatus = 207;
+      Account.SyncGrants.Update accountSyncGrantsUpdate = 208;
 
       Object.Details.Set objectDetailsSet = 16;
       Object.Details.Amend objectDetailsAmend = 50;
@@ -261,6 +262,16 @@ message Event {
     message Update {
       anytype.model.Account.Config config = 1;
       anytype.model.Account.Status status = 2;
+    }
+
+    message SyncGrants {
+      // Update tells whether the network takes the account's writes now. It is
+      // sent when the answer changes and to every new session; Rpc.Account.SyncGrants.Get
+      // returns the same. A space tells of itself with Event.Space.Status.GrantRequired.
+      message Update {
+        bool syncWrite = 1; // changes to sync nodes
+        bool fileWrite = 2; // uploads to file nodes
+      }
     }
 
     // LinkApprovalRequest asks the user to approve a local-link pairing. It
@@ -1445,6 +1456,7 @@ message Event {
       Error = 2;
       Offline = 3;
       NetworkNeedsUpdate = 4;
+      GrantRequired = 5; // a write grant is required for some writes of the account to this space: changes or file uploads
     }
     enum Network {
       Anytype = 0;
@@ -1456,6 +1468,8 @@ message Event {
       StorageLimitExceed = 1;
       IncompatibleVersion = 2;
       NetworkError = 3;
+
+      // 4 is reserved; a grant value, if ever added, is 5
     }
   }
   message P2PStatus {

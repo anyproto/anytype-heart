@@ -369,12 +369,18 @@ func (s *service) probeSpace(ctx context.Context, spaceId string) spaceStatus {
 	if spaceId == "" {
 		return spaceGone
 	}
-	_, err := s.spaceService.Get(ctx, spaceId)
+	spc, err := s.spaceService.Get(ctx, spaceId)
 	if err != nil && ctx.Err() != nil {
 		return spaceUnknown
 	}
 	switch {
 	case err == nil:
+		if spc.WriteGate() != nil {
+			// the space waits for a write grant: it takes neither the rest of a run
+			// nor its cleanup. The run is kept as it is, with its attempts, for a
+			// start that finds the space open
+			return spaceUnknown
+		}
 		return spaceOK
 	case errors.Is(err, space.ErrSpaceNotExists),
 		errors.Is(err, space.ErrSpaceDeleted),

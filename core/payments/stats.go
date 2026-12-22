@@ -9,7 +9,7 @@ Scope: part of the payments component
 ## Responsibility
 - Retained counters for membership V2 fetch attempts, their outcomes
   (FRESH/STALE/NONE/error), ordering drops, recovery events and forced-poll
-  admissions, exposed through debugstat (ProvideStat) so they survive renderer
+  admissions, and the status stream watch, exposed through debugstat (ProvideStat) so they survive renderer
   reloads. Counters carry denominators (attempts), so rates can be computed.
 */
 
@@ -196,6 +196,8 @@ type paymentsStat struct {
 	LimitsNotifications int64         `json:"limitsNotifications"`
 	ManualRequests      int64         `json:"manualRequests"`
 	Force               *forceStat    `json:"force,omitempty"`
+	// Watch: the status stream (V2 mode)
+	Watch *watchStat `json:"watch,omitempty"`
 }
 
 func (rc *refreshController) stat() *forceStat {
@@ -284,6 +286,9 @@ func (s *service) ProvideStat() any {
 		st.Force = s.refreshCtrlV2.stat()
 	} else if s.refreshCtrl != nil {
 		st.Force = s.refreshCtrl.stat()
+	}
+	if st.Watch = s.watch.Load().stat(); st.Watch != nil {
+		st.Watch.HintFetches = s.hints.stat()
 	}
 	return st
 }

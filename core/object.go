@@ -44,6 +44,9 @@ func (mw *Middleware) ObjectDuplicate(cctx context.Context, req *pb.RpcObjectDup
 		}
 		return m
 	}
+	if err := mw.objectWriteGate(cctx, req.ContextId); err != nil {
+		return response("", err)
+	}
 	var objectIds []string
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
 		objectIds, err = bs.ObjectsDuplicate(cctx, []string{req.ContextId})
@@ -66,6 +69,9 @@ func (mw *Middleware) ObjectListDuplicate(cctx context.Context, req *pb.RpcObjec
 			m.Error.Description = getErrorDescription(err)
 		}
 		return m
+	}
+	if err := mw.objectWriteGate(cctx, req.ObjectIds...); err != nil {
+		return response(nil, err)
 	}
 	var objectIds []string
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
@@ -679,6 +685,9 @@ func (mw *Middleware) ObjectBookmarkFetch(cctx context.Context, req *pb.RpcObjec
 		return m
 	}
 
+	if err := mw.objectWriteGate(cctx, req.ContextId); err != nil {
+		return response(pb.RpcObjectBookmarkFetchResponseError_UNKNOWN_ERROR, err)
+	}
 	err := mw.doBlockService(func(bs *block.Service) error {
 		return bs.ObjectBookmarkFetch(*req)
 	})
@@ -822,6 +831,9 @@ func (mw *Middleware) ObjectImportUseCase(cctx context.Context, req *pb.RpcObjec
 		return resp
 	}
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response("", pb.RpcObjectImportUseCaseResponseError_UNKNOWN_ERROR, err)
+	}
 	objCreator := mustService[builtinobjects.BuiltinObjects](mw)
 	return response(objCreator.CreateObjectsForUseCase(ctx, req.SpaceId, req.UseCase))
 }
@@ -839,6 +851,9 @@ func (mw *Middleware) ObjectImportExperience(ctx context.Context, req *pb.RpcObj
 		return resp
 	}
 
+	if err := mw.spaceWriteGate(ctx, req.SpaceId); err != nil {
+		return response(common.GetGalleryResponseCode(err), err)
+	}
 	objCreator := mustService[builtinobjects.BuiltinObjects](mw)
 	err := objCreator.CreateObjectsForExperience(ctx, req.SpaceId, req.Url, req.Title, req.IsNewSpace, req.IsAi)
 	return response(common.GetGalleryResponseCode(err), err)

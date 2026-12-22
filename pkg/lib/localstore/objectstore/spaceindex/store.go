@@ -214,18 +214,30 @@ func (s *dsObjectStore) Init() error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	if s.db != nil {
+	// the collections are set together when all of them were opened: an Init that got
+	// the database and failed at a collection is not done, and is made again, instead of
+	// leaving an index with a database and nil collections behind
+	if s.objects != nil {
 		return nil
 	}
 
-	db, err := s.dbProvider.GetSpaceIndexDb(s.spaceId)
-	if err != nil {
-		return fmt.Errorf("get crdt db: %w", err)
+	if s.db == nil {
+		db, err := s.dbProvider.GetSpaceIndexDb(s.spaceId)
+		if err != nil {
+			return fmt.Errorf("get crdt db: %w", err)
+		}
+		s.db = db
 	}
 
-	s.db = db
-
-	return s.initCollections(s.componentCtx)
+	if err := s.initCollections(s.componentCtx); err != nil {
+		// what this attempt opened is closed: the next one opens its own
+		for _, col := range s.collections {
+			_ = col.Close()
+		}
+		s.collections = nil
+		return err
+	}
+	return nil
 }
 
 type LinksUpdateInfo struct {

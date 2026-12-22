@@ -114,7 +114,7 @@ func probeYamux(ctx context.Context, a *app.App, addr string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("split host and port of %s: %w", addr, err)
 	}
-	cctx, err := ss.SecureOutbound(ctx, conn, host)
+	cctx, sconn, err := ss.SecureOutbound(ctx, conn, host)
 	if err != nil {
 		return "", fmt.Errorf("handshake error: %w, dur: %s", err, time.Since(hst))
 	} else {
@@ -123,14 +123,16 @@ func probeYamux(ctx context.Context, a *app.App, addr string) (string, error) {
 
 	yst := time.Now()
 	sb.WriteString("open yamux session\n")
-	sess, err := yamux2.Client(conn, yamux2.DefaultConfig())
+	// the session runs over the conn the handshake returned, as in the any-sync yamux transport
+	luc := connutil.NewLastUsageConn(sconn)
+	sess, err := yamux2.Client(luc, yamux2.DefaultConfig())
 	if err != nil {
 		return "", fmt.Errorf("yamux session error: %w, dur: %s", err, time.Since(yst))
 	} else {
 		sb.WriteString(fmt.Sprintf("yamux session success, dur: %s, total: %s\n", time.Since(yst), time.Since(st)))
 	}
 
-	mc := yamux.NewMultiConn(cctx, connutil.NewLastUsageConn(conn), conn.RemoteAddr().String(), sess)
+	mc := yamux.NewMultiConn(cctx, luc, conn.RemoteAddr().String(), sess)
 	sb.WriteString("open sub connection\n")
 	scst := time.Now()
 	sc, err := mc.Open(ctx)

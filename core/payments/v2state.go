@@ -49,6 +49,8 @@ const (
 	originUser fetchOrigin = iota
 	originBackground
 	originForced
+	// originHint: a status-only fetch asked for by a status stream event
+	originHint
 	originCount
 )
 
@@ -58,6 +60,8 @@ func (o fetchOrigin) String() string {
 		return "user"
 	case originBackground:
 		return "background"
+	case originHint:
+		return "hint"
 	default:
 		return "forced"
 	}
@@ -100,6 +104,11 @@ type v2ResourceState struct {
 	// error-code transition (answered in responses only, no event). One
 	// (epoch, revision) always labels one payload on every path.
 	revision uint64
+	// lastPublishedSeq: the fetch whose commit sent the latest event
+	lastPublishedSeq uint64
+	// uncommittedSeq: the latest allocated fetch order whose outcome is not
+	// committed yet, 0 if none
+	uncommittedSeq uint64
 }
 
 // v2State is the in-memory mirror of the V2 cache plus the per-resource
@@ -117,6 +126,13 @@ type v2State struct {
 	products   []*model.MembershipV2Product
 	expireTime time.Time
 	res        [v2ResourceCount]v2ResourceState
+	// stopOwed: a hint fetch that began at admission stopSeq changed the
+	// status and its event is not sent yet (v2FlushStopLocked)
+	stopSeq  uint64
+	stopOwed bool
+	// hintOwed: the target of a hint the hint fetches gave up on, 0 if none
+	// (v2OweHint)
+	hintOwed uint64
 }
 
 func newV2State() *v2State {
@@ -143,6 +159,10 @@ type v2Result struct {
 	// callerGone: the caller canceled; like leaving the queue, not a
 	// resource outcome (seq is 0)
 	callerGone bool
+	// stopsForced (status, hint fetches): if this success changes the status,
+	// the forced windows admitted up to stopSeq end when it is published
+	stopsForced bool
+	stopSeq     uint64
 }
 
 // v2Response is what a caller gets for one resource
@@ -218,8 +238,111 @@ func (s *service) v2InstallLoadedLocked(rs *v2ResourceState, fetched bool, lastS
 func (s *service) v2AllocSeq(r v2Resource) uint64 {
 	s.v2.mu.Lock()
 	defer s.v2.mu.Unlock()
-	s.v2.res[r].nextSeq++
-	return s.v2.res[r].nextSeq
+	rs := &s.v2.res[r]
+	rs.nextSeq++
+	rs.uncommittedSeq = rs.nextSeq
+	return rs.nextSeq
+}
+
+// v2DropSeq forgets an attempt that will have no outcome
+func (s *service) v2DropSeq(r v2Resource, seq uint64) {
+	s.v2.mu.Lock()
+	defer s.v2.mu.Unlock()
+	if rs := &s.v2.res[r]; rs.uncommittedSeq == seq {
+		rs.uncommittedSeq = 0
+	}
+}
+
+// hintPending reports whether a status fetch at or above target has left the
+// node and is not committed yet: it may be about to satisfy the hint
+func (s *service) hintPending(target uint64) bool {
+	s.v2.mu.Lock()
+	defer s.v2.mu.Unlock()
+	return s.v2.res[v2Status].uncommittedSeq >= target
+}
+
+// hintTarget is the lowest fetch order of a status fetch that starts from
+// now on
+func (s *service) hintTarget() uint64 {
+	s.v2.mu.Lock()
+	defer s.v2.mu.Unlock()
+	return s.v2.res[v2Status].nextSeq + 1
+}
+
+// hintSatisfied reports whether a status fetch at or above target succeeded
+// and nothing of the status is left unpublished
+func (s *service) hintSatisfied(target uint64) bool {
+	s.v2.mu.Lock()
+	defer s.v2.mu.Unlock()
+	rs := s.v2.res[v2Status]
+	return rs.lastSuccessSeq >= target && !rs.recoveryOwed
+}
+
+// hintPublished reports whether the status fetch seq is the one whose commit
+// sent the latest status event
+func (s *service) hintPublished(seq uint64) bool {
+	s.v2.mu.Lock()
+	defer s.v2.mu.Unlock()
+	return seq != 0 && s.v2.res[v2Status].lastPublishedSeq == seq
+}
+
+// v2FlushStopLocked ends the forced windows a changed hint fetch has earned
+// (v2Result.stopsForced). It is called where a status event is sent, so the
+// windows end with the publication of the change, whichever fetch publishes
+// it: a success applied behind a newer failure publishes nothing itself.
+func (s *service) v2FlushStopLocked() {
+	if !s.v2.stopOwed || s.refreshCtrlV2 == nil {
+		return
+	}
+	s.v2.stopOwed = false
+	s.refreshCtrlV2.StopIntentsOnChange(s.v2.stopSeq)
+}
+
+// hintGate lets every other status fetch pass a hint fetch at the limiter. A
+// hint fetch is an extra: a forced poll or a user call that waits must not
+// lose part of its budget to one.
+type hintGate struct {
+	mu sync.Mutex
+	// waiters: fetches of other origins that wait for the limiter
+	waiters int
+	// preempt cancels the hint fetch that holds the limiter
+	preempt func()
+}
+
+// enter is called by a fetch of another origin before it waits
+func (g *hintGate) enter() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.waiters++
+	if g.preempt != nil {
+		g.preempt()
+		g.preempt = nil
+	}
+}
+
+// leave is called when that fetch has the limiter or gave up
+func (g *hintGate) leave() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.waiters--
+}
+
+// occupy is called by a hint fetch that holds the limiter; false means
+// another fetch waits and the limiter is to be given back
+func (g *hintGate) occupy(preempt func()) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.waiters > 0 {
+		return false
+	}
+	g.preempt = preempt
+	return true
+}
+
+func (g *hintGate) vacate() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.preempt = nil
 }
 
 // v2NeedsFetch tells the background loop to go to the network although the
@@ -237,7 +360,22 @@ func (s *service) v2NeedsFetch() bool {
 			return true
 		}
 	}
+	if s.v2.hintOwed != 0 {
+		if s.v2.res[v2Status].lastSuccessSeq < s.v2.hintOwed {
+			return true
+		}
+		s.v2.hintOwed = 0
+	}
 	return false
+}
+
+// v2OweHint records a stream hint that the hint fetches could not satisfy:
+// the status is to be fetched by the ordinary refresh until a fetch at or
+// above target succeeds, although the cache is fresh
+func (s *service) v2OweHint(target uint64) {
+	s.v2.mu.Lock()
+	defer s.v2.mu.Unlock()
+	s.v2.hintOwed = max(s.v2.hintOwed, target)
 }
 
 func (s *service) v2FreshnessLocked(r v2Resource, now time.Time) model.MembershipV2Freshness {
@@ -339,6 +477,9 @@ type v2Round struct {
 	resWritten [v2ResourceCount]bool
 	commit     cache.V2Commit
 	persisted  bool
+	// grantRelevant: the accepted status differs from the previous one in
+	// what makes heart ask for a fresh receipt; never set by a first fetch
+	grantRelevant bool
 }
 
 func (rd *v2Round) changed() bool {
@@ -375,6 +516,9 @@ func (s *service) commitV2(callerCtx context.Context, results []v2Result, forCal
 	rd.commit.RenewExpiry = renewExpiry && allSuccess && (rd.resChanged[v2Status] || rd.resChanged[v2Products])
 	s.v2PersistLocked(rd)
 	s.v2ApplyLocked(rd)
+	if rd.grantRelevant {
+		s.grants.ExpectGrants()
+	}
 	changed = rd.changed()
 	if changed {
 		s.notifyLimits()
@@ -410,6 +554,9 @@ func (s *service) v2AcceptLocked(rd *v2Round) (allSuccess bool) {
 	for i, r := range rd.results {
 		rs := &s.v2.res[r.res]
 		rstats := s.stats.resource(r.res)
+		if r.seq != 0 && rs.uncommittedSeq == r.seq {
+			rs.uncommittedSeq = 0
+		}
 		switch {
 		case r.seq == 0:
 			rd.verdicts[i] = verdictQueueExit
@@ -437,6 +584,8 @@ func (s *service) v2AcceptLocked(rd *v2Round) (allSuccess bool) {
 			continue
 		}
 		if r.res == v2Status {
+			// s.v2.status is still the previous status here; v2ApplyLocked replaces it
+			rd.grantRelevant = rs.fetched && membershipV2GrantRelevant(s.v2.status, r.status)
 			rd.resChanged[r.res] = !membershipV2DataEqual(s.v2.status, r.status)
 			rd.resDiffers[r.res] = !rs.fetched || !s.v2.status.Equal(r.status)
 		} else {
@@ -504,6 +653,9 @@ func (s *service) v2ApplySuccessLocked(rd *v2Round, r v2Result) {
 	st := s.v2
 	rs := &st.res[r.res]
 	prevErr, prevFetched, owed := rs.lastErr, rs.fetched, rs.recoveryOwed
+	if r.stopsForced && rd.resChanged[r.res] {
+		st.stopSeq, st.stopOwed = max(st.stopSeq, r.stopSeq), true
+	}
 	if r.res == v2Status {
 		st.status = r.status
 		if st.status == nil {
@@ -550,6 +702,10 @@ func (s *service) v2ApplySuccessLocked(rd *v2Round, r v2Result) {
 	if rd.resDiffers[r.res] || prevErr != nil || owed || !prevFetched {
 		rs.revision++
 		rs.recoveryOwed = false
+		rs.lastPublishedSeq = r.seq
+		if r.res == v2Status {
+			s.v2FlushStopLocked()
+		}
 		s.publishV2Locked(r.res)
 		if !rd.resDiffers[r.res] {
 			s.stats.resource(r.res).recoveryEvents.Inc()
@@ -646,20 +802,43 @@ func (s *service) sendMembershipV2ProductsUpdateEvent(products []*model.Membersh
 // seq=0. fetchSeq is allocated after the limiter is acquired and the context
 // checked, right before the network call.
 func (s *service) fetchV2StatusAttempt(ctx context.Context, origin fetchOrigin) v2Result {
+	return s.fetchV2StatusGated(ctx, origin, nil)
+}
+
+// fetchV2StatusGated is fetchV2StatusAttempt with a last check: admit, if
+// set, is asked with the limiter held, before the fetch order is allocated.
+// Its error gives the limiter back without a call to the node and is
+// returned with seq=0. A fetch of any origin but a hint passes a hint fetch
+// that waits for or holds the limiter (hintGate).
+func (s *service) fetchV2StatusGated(ctx context.Context, origin fetchOrigin, admit func() error) v2Result {
 	rstats := s.stats.resource(v2Status)
 	rstats.attempts[origin].Inc()
 	start := time.Now()
 	budgetCtx, cancel := context.WithTimeoutCause(ctx, getStatusV2Budget, errCallBudget)
 	defer cancel()
 
+	passes := origin != originHint
+	if passes {
+		s.hintGate.enter()
+	}
 	select {
 	case <-budgetCtx.Done():
+		if passes {
+			s.hintGate.leave()
+		}
 		rstats.observe(time.Since(start), time.Since(start))
 		return v2Result{res: v2Status, err: budgetCtx.Err(), callerGone: callerCanceled(ctx)}
 	case s.getStatusV2Limiter <- struct{}{}:
 	}
+	if passes {
+		s.hintGate.leave()
+	}
 	queued := time.Since(start)
-	if err := budgetCtx.Err(); err != nil {
+	err := budgetCtx.Err()
+	if err == nil && admit != nil {
+		err = admit()
+	}
+	if err != nil {
 		<-s.getStatusV2Limiter
 		rstats.observe(queued, queued)
 		return v2Result{res: v2Status, err: err, callerGone: callerCanceled(ctx)}
@@ -682,6 +861,7 @@ func (s *service) v2AttemptResult(callerCtx context.Context, r v2Result) v2Resul
 	}
 	r.err, r.callerGone = normalizeFetchErr(callerCtx, r.err)
 	if r.callerGone {
+		s.v2DropSeq(r.res, r.seq)
 		r.seq = 0
 		return r
 	}

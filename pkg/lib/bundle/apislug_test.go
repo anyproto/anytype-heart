@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,10 +15,28 @@ import (
 // whole claim to authority is collision-freedom. These tests are the loud
 // failure a future bundle addition hits if it ever mints a colliding slug.
 
+// relationsWithNoApiSlug are the bundled relations the API's vocabulary leaves out.
+var relationsWithNoApiSlug = []domain.RelationKey{RelationKeyParticipantWriteGrantRequired}
+
+// The flag a device keeps on its own participant of a space reserves no spelling: neither table knows it,
+// and it holds no slug in a space, so a relation of a space's own may take the name.
+func TestApiSlugLeavesOutTheParticipantFlag(t *testing.T) {
+	for _, key := range relationsWithNoApiSlug {
+		slug := ApiSlug(key.String())
+		_, known := RelationKeyByApiSlug(slug)
+		assert.False(t, known, key)
+		assert.Empty(t, RelationKeysByApiFold(slug), key)
+		assert.False(t, RelationKeepsApiSlug(key), key)
+	}
+	for key := range relations {
+		assert.Equal(t, slices.Contains(relationsWithNoApiSlug, key), noApiSlug(key), key)
+	}
+}
+
 func TestApiSlugTableIsCollisionFree(t *testing.T) {
 	t.Run("every bundled relation key has a distinct slug", func(t *testing.T) {
 		require.NotEmpty(t, relations)
-		assert.Len(t, relationKeyByApiSlug, len(relations),
+		assert.Len(t, relationKeyByApiSlug, len(relations)-len(relationsWithNoApiSlug),
 			"two bundled relation keys derive the same slug — the table lost an entry")
 	})
 
@@ -42,6 +61,9 @@ func TestApiSlugTableIsCollisionFree(t *testing.T) {
 func TestApiSlugRoundTrip(t *testing.T) {
 	t.Run("every relation slug resolves back to its key", func(t *testing.T) {
 		for key := range relations {
+			if noApiSlug(key) {
+				continue
+			}
 			got, ok := RelationKeyByApiSlug(ApiSlug(key.String()))
 			require.True(t, ok, "slug of %q does not resolve", key)
 			assert.Equal(t, key, got)
@@ -181,7 +203,9 @@ func TestMintApiSlug(t *testing.T) {
 func TestApiSlugTablesAreInjective(t *testing.T) {
 	relationKeys := sortedApiSlugKeys(len(relations), func(yield func(string)) {
 		for key := range relations {
-			yield(key.String())
+			if !noApiSlug(key) {
+				yield(key.String())
+			}
 		}
 	})
 	typeKeys := sortedApiSlugKeys(len(types), func(yield func(string)) {
@@ -212,4 +236,13 @@ func TestApiSlugInjectivityGuardFires(t *testing.T) {
 	t.Run("a clean table passes", func(t *testing.T) {
 		assert.NoError(t, checkApiSlugInjectivity("relation", []string{"dueDate", "name", "_score"}, ApiSlug))
 	})
+}
+
+func TestRelationInApiVocabulary(t *testing.T) {
+	assert.True(t, RelationInApiVocabulary(RelationKeyName))
+	assert.False(t, RelationInApiVocabulary("aKeyOfASpace"))
+	for _, key := range relationsWithNoApiSlug {
+		assert.True(t, HasRelation(key), key)
+		assert.False(t, RelationInApiVocabulary(key), key)
+	}
 }

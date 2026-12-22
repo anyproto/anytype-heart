@@ -21,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 
 	"github.com/anyproto/anytype-heart/core/block/object/objectcache"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/space/clientspace"
 	dependencies2 "github.com/anyproto/anytype-heart/space/internal/components/dependencies"
 	"github.com/anyproto/anytype-heart/space/internal/components/spacestatus"
@@ -53,6 +54,7 @@ type spaceBuilder struct {
 	customAccountKey crypto.PrivKey
 	status           spacestatus.SpaceStatus
 	migrationService dependencies2.MigrationService
+	grants           syncgrants.Service
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -68,6 +70,7 @@ func (b *spaceBuilder) Init(a *app.App) (err error) {
 	b.objectFactory = app.MustComponent[objectcache.ObjectFactory](a)
 	b.storageService = app.MustComponent[storage.ClientStorage](a)
 	b.migrationService = app.MustComponent[dependencies2.MigrationService](a)
+	b.grants = syncgrants.FromApp(a)
 	b.personalSpaceId, err = b.spaceCore.DeriveID(context.Background(), spacedomain.SpaceTypeRegular)
 	return
 }
@@ -108,7 +111,22 @@ func (b *spaceBuilder) BuildSpace(ctx context.Context, disableRemoteLoad bool) (
 	if disableRemoteLoad {
 		coreSpace.TreeSyncer().StopSync()
 	}
-	deps := clientspace.SpaceDeps{
+	space, err := clientspace.BuildSpace(ctx, b.spaceDeps(coreSpace))
+	if err != nil {
+		return nil, err
+	}
+
+	err = b.status.RefreshAccessType(space.Id() == b.personalSpaceId)
+	if err != nil {
+		return nil, fmt.Errorf("refresh access type: %w", err)
+	}
+
+	return space, nil
+}
+
+// spaceDeps returns what a space is built from.
+func (b *spaceBuilder) spaceDeps(coreSpace *spacecore.AnySpace) clientspace.SpaceDeps {
+	return clientspace.SpaceDeps{
 		Indexer:          b.indexer,
 		Installer:        b.installer,
 		CommonSpace:      coreSpace,
@@ -120,16 +138,6 @@ func (b *spaceBuilder) BuildSpace(ctx context.Context, disableRemoteLoad bool) (
 		LoadCtx:          b.ctx,
 		KeyValueObserver: coreSpace.KeyValueObserver(),
 		MigrationService: b.migrationService,
+		Grants:           b.grants,
 	}
-	space, err := clientspace.BuildSpace(ctx, deps)
-	if err != nil {
-		return nil, err
-	}
-
-	err = b.status.RefreshAccessType(space.Id() == b.personalSpaceId)
-	if err != nil {
-		return nil, fmt.Errorf("refresh access type: %w", err)
-	}
-
-	return space, nil
 }

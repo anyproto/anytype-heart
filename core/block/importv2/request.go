@@ -25,6 +25,10 @@ type Request struct {
 // Result is the rich internal outcome of a run. The gRPC adapter maps it onto
 // the wire notification/event; nothing here is wire-coupled.
 type Result struct {
+	// NotStarted is set for an import that was refused for want of a write grant: no run
+	// began, and nothing of a run (its file events) is there to settle.
+	NotStarted bool
+
 	RootCollectionId string
 	WidgetLayout     model.BlockContentWidgetLayout
 

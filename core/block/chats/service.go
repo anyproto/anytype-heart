@@ -442,7 +442,7 @@ func (s *service) AddMessage(ctx context.Context, sessionCtx session.Context, ch
 		chatName           string
 	)
 
-	err := s.chatObjectDo(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
+	err := s.chatObjectWrite(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
 		var err error
 		messageId, err = sb.AddMessage(ctx, sessionCtx, message)
 		spaceId = sb.SpaceID()
@@ -677,14 +677,14 @@ func applyEmojiMarks(text string, marks []*model.BlockContentTextMark) string {
 }
 
 func (s *service) EditMessage(ctx context.Context, chatObjectId string, messageId string, newMessage *chatmodel.Message) error {
-	return s.chatObjectDo(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
+	return s.chatObjectWrite(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
 		return sb.EditMessage(ctx, messageId, newMessage)
 	})
 }
 
 func (s *service) ToggleMessageReaction(ctx context.Context, chatObjectId string, messageId string, emoji string) (bool, error) {
 	var added bool
-	err := s.chatObjectDo(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
+	err := s.chatObjectWrite(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
 		var err error
 		added, err = sb.ToggleMessageReaction(ctx, messageId, emoji)
 		return err
@@ -706,7 +706,7 @@ func (s *service) DeleteMessage(ctx context.Context, chatObjectId string, messag
 		linkTargetIds = messages[0].LinkBlockTargetIds()
 	}
 
-	err = s.chatObjectDo(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
+	err = s.chatObjectWrite(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
 		spaceId = sb.SpaceID()
 		return sb.DeleteMessage(ctx, messageId)
 	})
@@ -1206,6 +1206,20 @@ func (s *service) chatObjectDo(ctx context.Context, chatObjectId string, proc fu
 	return cache.DoWait(s.objectGetter, waitCtx, chatObjectId, proc)
 }
 
+// chatObjectWrite is chatObjectDo for a request of the user that changes the chat (a
+// message, an edit, a reaction, a deletion, a pin): the space of the chat is asked first,
+// before anything of the request has an effect. Nothing asks again after that. A request
+// of the local API was asked at its route and let in as a whole (domain.EntryDecided): it
+// is not asked again for that space.
+func (s *service) chatObjectWrite(ctx context.Context, chatObjectId string, proc func(sb chatobject.StoreObject) error) error {
+	return s.chatObjectDo(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
+		if err := sb.Space().WriteGate(); err != nil && !domain.EntryDecided(ctx, sb.SpaceID()) {
+			return err
+		}
+		return proc(sb)
+	})
+}
+
 // chatRepository returns the anystore-backed repository for a chat, without opening the object's
 // smartblock. Reads served from it (e.g. GetMessagesByIds, GetPinnedMessages) hit the persisted
 // materialized view directly and do not pay the change-tree build, which is O(messages) and can
@@ -1270,7 +1284,7 @@ func (s *service) ReadAll(ctx context.Context) error {
 }
 
 func (s *service) PinMessages(ctx context.Context, chatObjectId string, messageIds []string, pinned bool) error {
-	return s.chatObjectDo(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
+	return s.chatObjectWrite(ctx, chatObjectId, func(sb chatobject.StoreObject) error {
 		if err := sb.SetMessagesPinned(ctx, messageIds, pinned); err != nil {
 			return fmt.Errorf("set pinned status: %w", err)
 		}

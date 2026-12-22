@@ -771,6 +771,10 @@ func (a *aclListStub) ValidateRawRecord(rawRec *consensusproto.RawRecord, afterV
 	return err
 }
 
+func (a *aclListStub) ValidateRawRecordWithAuthorizer(*consensusproto.RawRecord, list.ParentAuthorizer, func(*list.AclState) error) error {
+	return nil
+}
+
 func (a *aclListStub) AddRawRecord(rawRec *consensusproto.RawRecordWithId) (err error) { return err }
 
 func (a *aclListStub) AddRawRecords(rawRecords []*consensusproto.RawRecordWithId) (err error) {

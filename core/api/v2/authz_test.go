@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/anytype-heart/core/api/util"
+	"github.com/anyproto/anytype-heart/core/domain"
 )
 
 // newGrantEngine builds a bare engine with a stub auth middleware carrying
@@ -25,7 +26,7 @@ func newGrantEngine(grant *util.ApiGrant) *gin.Engine {
 		c.Request = c.Request.WithContext(util.CtxWithApiGrant(c.Request.Context(), grant))
 		c.Next()
 	})
-	group.Use(ensureSpaceGrant("techSpaceTest"))
+	group.Use(ensureSpaceGrant("techSpaceTest", nil))
 	// registered probes (each present in v2RouteAuthz)
 	group.GET("/spaces/:space_id", ok)
 	group.GET("/spaces/:space_id/objects", ok)
@@ -218,7 +219,7 @@ func TestEnsureSpaceGrant(t *testing.T) {
 			c.Request = c.Request.WithContext(util.CtxWithApiGrant(c.Request.Context(), readGrant("space1")))
 			c.Next()
 		})
-		group.Use(ensureSpaceGrant("techSpaceTest"))
+		group.Use(ensureSpaceGrant("techSpaceTest", nil))
 		group.POST("/global-write", func(c *gin.Context) { c.String(http.StatusOK, "OK") })
 
 		w := httptest.NewRecorder()
@@ -320,4 +321,43 @@ func TestV2RouteAuthzTable(t *testing.T) {
 
 func containsSpaceParam(routeKey string) bool {
 	return strings.Contains(routeKey, "/:"+SpaceParam+"/") || strings.HasSuffix(routeKey, "/:"+SpaceParam)
+}
+
+// What the gate leaves on the context of a request it lets in: the decision for a space
+// that takes changes, the downgrade for a read of one that does not.
+func TestEnsureSpaceGrant_WriteGrantRequiredOnTheContext(t *testing.T) {
+	serve := func(method, path string) (status int, decided bool, downgraded string) {
+		router := gin.New()
+		group := router.Group("/v2")
+		group.Use(ensureSpaceGrant("techSpaceTest", func(spaceId string) bool { return spaceId == "locked" }))
+		handler := func(c *gin.Context) {
+			decided = domain.EntryDecided(c.Request.Context(), c.Param(SpaceParam))
+			downgraded = util.WriteGrantRequiredFromCtx(c.Request.Context())
+			c.String(http.StatusOK, "OK")
+		}
+		group.GET("/spaces/:space_id/objects", handler)
+		group.POST("/spaces/:space_id/objects", handler)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w.Code, decided, downgraded
+	}
+
+	t.Run("a space that takes changes: read and write are let in as a whole, nothing is downgraded", func(t *testing.T) {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			status, decided, downgraded := serve(method, "/v2/spaces/open/objects")
+			assert.Equal(t, http.StatusOK, status, method)
+			assert.True(t, decided, method)
+			assert.Empty(t, downgraded, method)
+		}
+	})
+
+	t.Run("a locked space: the read goes on downgraded and undecided, the write does not go on", func(t *testing.T) {
+		status, decided, downgraded := serve(http.MethodGet, "/v2/spaces/locked/objects")
+		assert.Equal(t, http.StatusOK, status)
+		assert.False(t, decided)
+		assert.Equal(t, "locked", downgraded)
+
+		status, _, _ = serve(http.MethodPost, "/v2/spaces/locked/objects")
+		assert.Equal(t, http.StatusForbidden, status)
+	})
 }

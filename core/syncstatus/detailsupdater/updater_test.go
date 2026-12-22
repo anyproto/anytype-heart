@@ -19,6 +19,8 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/editor/state"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/subscription"
+	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
+	"github.com/anyproto/anytype-heart/core/syncstatus/detailsupdater/helper"
 	"github.com/anyproto/anytype-heart/core/syncstatus/detailsupdater/mock_detailsupdater"
 	"github.com/anyproto/anytype-heart/core/syncstatus/filesyncstatus"
 	"github.com/anyproto/anytype-heart/core/syncstatus/syncsubscriptions"
@@ -503,12 +505,23 @@ func newFixture(t *testing.T) *fixture {
 
 	err = a.Start(ctx)
 	require.NoError(t, err)
+	// the subscriptions of the spaces read until the app closes
+	t.Cleanup(func() { require.NoError(t, a.Close(ctx)) })
+
+	// every space is writable until a test says otherwise
+	grants := syncgrantstest.New(t)
+	updater.(*syncStatusUpdater).grants = grants.Service
+	// Run replaces it; a test that drives the worker's steps itself needs one too
+	updater.(*syncStatusUpdater).ctx = context.Background()
+	// Run sets it too: the creator of a file object is told by it
+	updater.(*syncStatusUpdater).myIdentity = testAccountId
 
 	return &fixture{
 		syncStatusUpdater:   updater.(*syncStatusUpdater),
 		spaceService:        service,
 		spaceStatusUpdater:  statusUpdater,
 		subscriptionService: subscriptionService,
+		grants:              grants,
 	}
 }
 
@@ -517,4 +530,37 @@ type fixture struct {
 	spaceService        *mock_space.MockService
 	spaceStatusUpdater  *mock_detailsupdater.MockSpaceStatusUpdater
 	subscriptionService *subscription.InternalTestService
+	grants              *syncgrantstest.Fixture
+}
+
+// loadedSpace is a space whose one object is in the cache.
+type loadedSpace struct{ sb smartblock.SmartBlock }
+
+func (loadedSpace) DoLockedIfNotExists(string, func() error) error { return ocache.ErrExists }
+
+func (s loadedSpace) DoIfLoaded(_ context.Context, _ string, apply func(smartblock.SmartBlock) error) (bool, error) {
+	return true, apply(s.sb)
+}
+
+func (s loadedSpace) DoCtx(_ context.Context, _ string, apply func(smartblock.SmartBlock) error) error {
+	return apply(s.sb)
+}
+
+// setSyncDetails writes the status through a loaded object as the worker does.
+func (fx *fixture) setSyncDetails(sb smartblock.SmartBlock, status domain.ObjectSyncStatus, syncError domain.SyncError) error {
+	writer := helper.StatusWriter{
+		Space: loadedSpace{sb},
+		Index: func() helper.StatusIndex { return fx.objectStore.SpaceIndex(testSpaceId) },
+		Decide: func(helper.StatusView) helper.StatusDecision {
+			return helper.StatusDecision{Action: helper.StatusWrite, Status: status, SyncError: syncError, Tell: true}
+		},
+		FileStatus: func(status domain.ObjectSyncStatus, syncError domain.SyncError, view helper.StatusView) (domain.ObjectSyncStatus, domain.SyncError) {
+			return fx.tryUpdateFromFileBackupStatus(status, syncError, view.LocalDetails, view.Details, testSpaceId)
+		},
+	}
+	return writer.Write(context.Background(), sb.Id())
+}
+
+func (fx *fixture) isLayoutSuitableForSyncRelations(details *domain.Details) bool {
+	return helper.IsLayoutSuitableForSyncRelations(details)
 }

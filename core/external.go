@@ -63,6 +63,9 @@ func (mw *Middleware) UnsplashDownload(cctx context.Context, req *pb.RpcUnsplash
 		return m
 	}
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response("", err)
+	}
 	var objectId string
 	un := mw.applicationService.GetApp().Component(unsplash.CName).(unsplash.Unsplash)
 	if un == nil {

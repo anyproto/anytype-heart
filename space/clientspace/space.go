@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/object/objectcache"
 	"github.com/anyproto/anytype-heart/core/block/object/payloadcreator"
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	coresb "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
 	"github.com/anyproto/anytype-heart/pkg/lib/threads"
@@ -58,7 +59,18 @@ type Space interface {
 	GetRelationIdByKey(ctx context.Context, key domain.RelationKey) (id string, err error)
 	GetTypeIdByKey(ctx context.Context, key domain.TypeKey) (id string, err error)
 
+	// IsReadOnly is true for a role that cannot write and while the space is grant-locked.
 	IsReadOnly() bool
+	// IsReadOnlyByAcl is the role alone, read under the ACL lock.
+	IsReadOnlyByAcl() bool
+	// GrantLocked reports whether this device makes no changes in the space until the account
+	// has a write grant: the account is a member who may write, not the owner, the space is
+	// no one-to-one space, and the coordinator has refused the account's sync writes.
+	GrantLocked() bool
+	// WriteGate returns syncgrants.ErrWriteGrantRequired while the space is grant-locked.
+	// It is asked where a user operation begins, before its first effect; nothing asks it
+	// after that.
+	WriteGate() error
 	IsPersonal() bool
 	IsOneToOne() bool
 	CanManageSpace() bool
@@ -124,6 +136,9 @@ type space struct {
 	// instead.
 	aclGeneration atomic.Uint64
 	manageVerdict atomic.Pointer[manageVerdict]
+
+	// grants is nil in a space that is never grant-locked: the tech space, a virtual space
+	grants syncgrants.Service
 }
 
 // manageVerdict is a CanManageSpace answer together with the ACL generation it was computed from.
@@ -145,10 +160,13 @@ type SpaceDeps struct {
 	LoadCtx           context.Context
 	DisableRemoteLoad bool
 	MigrationService  migrationService
+	// Grants is optional: without it the space is never grant-locked
+	Grants syncgrants.Service
 }
 
-func BuildSpace(ctx context.Context, deps SpaceDeps) (Space, error) {
-	sp := &space{
+// newSpace returns the space of deps, before anything of it is loaded.
+func newSpace(deps SpaceDeps) *space {
+	return &space{
 		indexer:                deps.Indexer,
 		installer:              deps.Installer,
 		common:                 deps.CommonSpace,
@@ -157,7 +175,12 @@ func BuildSpace(ctx context.Context, deps SpaceDeps) (Space, error) {
 		aclIdentity:            deps.AccountService.Account().SignKey.GetPublic(),
 		loadMandatoryObjectsCh: make(chan struct{}),
 		migrationService:       deps.MigrationService,
+		grants:                 deps.Grants,
 	}
+}
+
+func BuildSpace(ctx context.Context, deps SpaceDeps) (Space, error) {
+	sp := newSpace(deps)
 
 	if res, ok := ctx.Value(spacecore.OptsKey).(spacecore.Opts); ok && res.SignKey != nil {
 		// override acl identity with the provided key
@@ -228,6 +251,11 @@ func (s *space) tryLoadBundledAndInstallIfMissing(disableRemoteLoad bool) {
 		log.Warn("missing bundled objects", zap.Strings("ids", missingSourceIds))
 	}
 
+	if s.GrantLocked() {
+		// a system writer asks where it starts: nothing is installed in a space this
+		// device makes no changes in
+		return
+	}
 	// provisioning installs the system's own set as it is
 	installCtx := domain.WithBundledInstallPolicy(s.loadMissingBundledObjectsCtx, domain.KeepBundledIdentity)
 	_, _, err = s.installer.InstallBundledObjects(installCtx, s, missingSourceIds)
@@ -570,8 +598,4 @@ func (s *space) RefreshObjects(objectIds []string) (err error) {
 
 func (s *space) SpaceType() spacedomain.SpaceType {
 	return s.spaceType
-}
-
-func (s *space) IsReadOnly() bool {
-	return !s.CommonSpace().Acl().AclState().Permissions(s.aclIdentity).CanWrite()
 }

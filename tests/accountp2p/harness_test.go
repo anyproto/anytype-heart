@@ -47,7 +47,8 @@ import (
 // Every device is a separate Heart process with its own repository: the test
 // binary runs itself again with a role. The processes talk through files in
 // the shared directory, and the parent only runs the relay, the pkarr store
-// and, where a scenario needs one, the sync node.
+// and, where a scenario needs one, a node: the standalone sync node, or the
+// in-process node that checks write grants (grantsnode_test.go).
 
 const (
 	roleEnv = "HEART_TEST_ACCOUNT_DEVICE_ROLE"
@@ -64,12 +65,37 @@ type fixture struct {
 	ctx context.Context
 	// stopNode stops the sync node; nil in a scenario without one
 	stopNode func()
+	// grants is the in-process node that checks write grants; nil in a
+	// scenario without it
+	grants *grantsNode
 }
 
+// nodeMode is the node the devices of a scenario find in network.yml.
+type nodeMode int
+
+const (
+	// noNode names one node at an address nothing listens on, so every
+	// device is without a node throughout
+	noNode nodeMode = iota
+	// standaloneNode is the node fixture (node_test.go)
+	standaloneNode
+	// grantsNodeEnforced and grantsNodeNotEnforced are the in-process node
+	// that checks write grants, refusing writes without one or only counting
+	grantsNodeEnforced
+	grantsNodeNotEnforced
+)
+
 // newFixture starts the relay and the pkarr store and writes network.yml. With
-// liveNode the network is the node fixture's; otherwise it names one node at
-// an address nothing listens on, so every device is without a node throughout.
+// liveNode the network is the node fixture's; otherwise no device has a node.
 func newFixture(t *testing.T, liveNode bool) *fixture {
+	t.Helper()
+	if liveNode {
+		return newFixtureWith(t, standaloneNode)
+	}
+	return newFixtureWith(t, noNode)
+}
+
+func newFixtureWith(t *testing.T, mode nodeMode) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	relay := httptest.NewUnstartedServer(relayserver.New())
@@ -106,12 +132,18 @@ func newFixture(t *testing.T, liveNode bool) *fixture {
 	fx := &fixture{t: t, dir: dir}
 	global := fmt.Sprintf("\np2p:\n  global:\n    enabled: true\n    relayUrls: [%s]\n    pkarrRelayUrls: [%s]\n", relay.URL, discovery.URL)
 	var network string
-	if liveNode {
+	switch mode {
+	case standaloneNode:
 		var live []byte
 		live, fx.stopNode = startNode(t, dir)
 		network = string(live) + global
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "live-node"), nil, 0600))
-	} else {
+	case grantsNodeEnforced, grantsNodeNotEnforced:
+		fx.grants = startGrantsNode(t, mode == grantsNodeEnforced)
+		network = fx.grants.network + global
+		// an account is created on the network at once, as with the node fixture
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "live-node"), nil, 0600))
+	default:
 		_, key, err := crypto.GenerateRandomEd25519KeyPair()
 		require.NoError(t, err)
 		network = fmt.Sprintf("id: offline-test\nnetworkId: %s\nnodes:\n  - peerId: %s\n    types: [tree, consensus, file, coordinator]\n    addresses: [yamux://127.0.0.1:1]\n", key.Network(), key.PeerId()) + global
@@ -225,6 +257,17 @@ type device struct {
 
 	statusMu sync.Mutex
 	status   map[string]*pb.EventP2PStatusUpdate
+	// accountWrites are the account events about write grants, in order;
+	// spaceStatus is the last sync status event of each space
+	accountWrites []*pb.EventAccountSyncGrantsUpdate
+	spaceStatus   map[string]*pb.EventSpaceSyncStatusUpdate
+	// sawGrantRequired: some space status event said a write grant is required
+	sawGrantRequired bool
+	// afterWallet runs in createAccount between the wallet and the account,
+	// with the id the account will have
+	afterWallet func(accountId string)
+	// asked numbers the requests to the parent (grantsnode_test.go)
+	asked int
 }
 
 type counter struct {
@@ -253,7 +296,7 @@ func isDevice() (role string, ok bool) {
 
 func newDevice(t *testing.T, role string) *device {
 	t.Helper()
-	d := &device{t: t, role: role, dir: os.Getenv(dirEnv), status: map[string]*pb.EventP2PStatusUpdate{}, irohReads: &counter{}}
+	d := &device{t: t, role: role, dir: os.Getenv(dirEnv), status: map[string]*pb.EventP2PStatusUpdate{}, spaceStatus: map[string]*pb.EventSpaceSyncStatusUpdate{}, irohReads: &counter{}}
 	d.repo = filepath.Join(d.dir, role)
 	require.NoError(t, os.MkdirAll(d.repo, 0700))
 
@@ -282,11 +325,18 @@ func newDevice(t *testing.T, role string) *device {
 	d.mw = core.New()
 	d.mw.SetEventSender(event.NewCallbackSender(func(ev *pb.Event) {
 		for _, msg := range ev.Messages {
+			d.statusMu.Lock()
 			if status := msg.GetP2PStatusUpdate(); status != nil {
-				d.statusMu.Lock()
 				d.status[status.SpaceId] = status
-				d.statusMu.Unlock()
 			}
+			if writes := msg.GetAccountSyncGrantsUpdate(); writes != nil {
+				d.accountWrites = append(d.accountWrites, writes)
+			}
+			if status := msg.GetSpaceSyncStatusUpdate(); status != nil {
+				d.spaceStatus[status.Id] = status
+				d.sawGrantRequired = d.sawGrantRequired || status.Status == pb.EventSpace_GrantRequired
+			}
+			d.statusMu.Unlock()
 		}
 	}))
 	init := d.mw.InitialSetParameters(d.ctx, &pb.RpcInitialSetParametersRequest{Platform: "integration-test", Version: "1.0.0"})
@@ -342,6 +392,13 @@ func (d *device) createAccount(lan bool) account {
 	d.stage("WalletCreate")
 	w := d.mw.WalletCreate(d.ctx, &pb.RpcWalletCreateRequest{RootPath: d.repo})
 	require.Equal(d.t, pb.RpcWalletCreateResponseError_NULL, w.GetError().GetCode(), w.GetError().GetDescription())
+	var derivedId string
+	if d.afterWallet != nil {
+		keys, err := libcore.WalletAccountAt(w.Mnemonic, 0)
+		require.NoError(d.t, err)
+		derivedId = keys.Identity.GetPublic().Account()
+		d.afterWallet(derivedId)
+	}
 	d.stage("AccountCreate")
 	create := &pb.RpcAccountCreateRequest{
 		Name: d.role, StorePath: d.repo, DisableLocalNetworkSync: !lan,
@@ -362,6 +419,9 @@ func (d *device) createAccount(lan bool) account {
 			NetworkMode: pb.RpcAccount_CustomConfig, NetworkCustomConfigFilePath: d.network(),
 		})
 		require.Equal(d.t, pb.RpcAccountChangeNetworkConfigAndRestartResponseError_NULL, resp.GetError().GetCode(), resp.GetError().GetDescription())
+	}
+	if d.afterWallet != nil {
+		require.Equal(d.t, derivedId, a.Account.Id, "the account id derived from the wallet is not the account's")
 	}
 	return account{Mnemonic: w.Mnemonic, Id: a.Account.Id, Space: a.Account.Info.AccountSpaceId, PeerId: d.peerId()}
 }

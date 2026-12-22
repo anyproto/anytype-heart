@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"go.uber.org/zap"
 
@@ -534,11 +537,13 @@ var addSyncDetailsBatchSize = 500
 // relations the syncstatus service continuously republishes for loaded
 // objects, so a stale baseline write is superseded.
 func (i *indexer) addSyncDetails(space clientspace.Space) {
-	syncStatus := domain.ObjectSyncStatusSynced
-	syncError := domain.SyncErrorNull
+	fill := syncDetailsFill{status: domain.ObjectSyncStatusSynced, syncError: domain.SyncErrorNull}
 	if i.config.IsLocalOnlyMode() {
-		syncStatus = domain.ObjectSyncStatusError
-		syncError = domain.SyncErrorNetworkError
+		fill = syncDetailsFill{status: domain.ObjectSyncStatusError, syncError: domain.SyncErrorNetworkError, localOnly: true}
+	} else if i.grants != nil {
+		// asked for every object: the pass is long, and a grant may come or go during it
+		spaceId := space.Id()
+		fill.refused = func() bool { return !i.grants.CanWrite(authproto.Permission_SyncWrite, spaceId) }
 	}
 	store := i.store.SpaceIndex(space.Id())
 	ctx := context.WithoutCancel(i.runCtx)
@@ -548,6 +553,23 @@ func (i *indexer) addSyncDetails(space clientspace.Space) {
 		log.Error("add sync details: list ids without sync details", zap.Error(err))
 		return
 	}
+	// marked holds every object whose status says that a write grant is required
+	marked := map[string]struct{}{}
+	if fill.localOnly {
+		// no node will ever say whether it takes the changes: a mark that waits for a
+		// write grant would stay for good
+		for _, id := range i.idsMarkedGrantRequired(store) {
+			marked[id] = struct{}{}
+		}
+		// one that also misses a sync relation is in the list already
+		missing := maps.Clone(marked)
+		for _, id := range ids {
+			delete(missing, id)
+		}
+		ids = slices.AppendSeq(ids, maps.Keys(missing))
+	}
+	// skipped holds the objects the store pass leaves to the object cache
+	var skipped []string
 
 	if len(ids) > 0 {
 		log.Infof("addSyncDetails: backfilling sync details for %d objects in space %s", len(ids), space.Id())
@@ -563,26 +585,178 @@ func (i *indexer) addSyncDetails(space clientspace.Space) {
 		// Re-done every batch so an id loaded while earlier batches were
 		// committing is re-checked against the cache, not written stale.
 		batch := space.FilterNotExists(ids[start:end])
+		skipped = appendMissing(skipped, ids[start:end], batch)
 		if len(batch) == 0 {
 			continue
 		}
-		txn, err := store.WriteTx(ctx)
-		if err != nil {
-			log.Error("add sync details: start write tx", zap.Error(err))
+		if !fill.writeBatch(ctx, store, batch) {
 			return
 		}
-		for _, id := range batch {
-			modErr := store.ModifyObjectDetailsCtx(txn.Context(), id, func(details *domain.Details) (*domain.Details, bool, error) {
-				return helper.InjectsSyncDetails(details, syncStatus, syncError), true, nil
-			}, true)
-			if modErr != nil {
-				log.Debug("failed to add sync status relations", zap.Error(modErr))
-			}
-		}
-		if err := txn.Commit(); err != nil {
-			log.Error("add sync details: commit write tx", zap.Error(err))
+	}
+	// the statuses nothing republishes for a loaded object: the status of a refused
+	// space, and in local-only mode the reset of a mark
+	if i.runCtx.Err() != nil {
+		return
+	}
+	switch {
+	case fill.localOnly:
+		// Every marked object, loaded or not: one that was loaded and gone again between
+		// two looks at the cache has written its old details back over the reset, and
+		// nothing would ever look at it again. The writer finds a reset record as it is.
+		i.writeSyncDetails(space, fill, slices.Sorted(maps.Keys(marked)))
+	case fill.refused != nil && fill.refused():
+		// the ones the store pass left to the cache, and the ones that are in the cache
+		// now: an object loaded between the filter of its batch and the commit read its
+		// old details
+		i.writeSyncDetails(space, fill, appendMissing(skipped, ids, space.FilterNotExists(ids)))
+	}
+}
+
+// writeBatch fills the stored records of the batch in one write tx, and reports whether
+// the tx could start.
+func (f syncDetailsFill) writeBatch(ctx context.Context, store spaceindex.Store, batch []string) (started bool) {
+	txn, err := store.WriteTx(ctx)
+	if err != nil {
+		log.Error("add sync details: start write tx", zap.Error(err))
+		return false
+	}
+	for _, id := range batch {
+		modErr := store.ModifyObjectDetailsCtx(txn.Context(), id, func(details *domain.Details) (*domain.Details, bool, error) {
+			return f.apply(details), true, nil
+		}, true)
+		if modErr != nil {
+			log.Debug("failed to add sync status relations", zap.Error(modErr))
 		}
 	}
+	if err := txn.Commit(); err != nil {
+		log.Error("add sync details: commit write tx", zap.Error(err))
+	}
+	return true
+}
+
+// appendMissing appends to list the ids of all that are not in kept.
+func appendMissing(list, all, kept []string) []string {
+	if len(all) == len(kept) {
+		return list
+	}
+	keptSet := make(map[string]struct{}, len(kept))
+	for _, id := range kept {
+		keptSet[id] = struct{}{}
+	}
+	for _, id := range all {
+		if _, isKept := keptSet[id]; !isKept {
+			list = append(list, id)
+		}
+	}
+	return list
+}
+
+// writeSyncDetails writes the status of the objects the store pass could not, or not
+// for certain, write behind the back of the object cache. Each goes through the status
+// writer, which writes the record of an object that is not loaded and the object itself
+// otherwise, and loads nothing. It runs after every write tx of the store pass is over
+// (see addSyncDetails), and ends with the indexer: the writer writes nothing once the
+// indexer's context has ended, also not for an object it was waiting for.
+func (i *indexer) writeSyncDetails(space clientspace.Space, fill syncDetailsFill, ids []string) {
+	writer := helper.StatusWriter{
+		Space:      space,
+		Index:      func() helper.StatusIndex { return i.store.SpaceIndex(space.Id()) },
+		Decide:     fill.decide,
+		RecordOnly: true,
+		Until:      i.runCtx,
+	}
+	done := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if i.runCtx.Err() != nil {
+			return
+		}
+		if _, ok := done[id]; ok {
+			continue
+		}
+		done[id] = struct{}{}
+		if err := writer.Write(i.runCtx, id); err != nil {
+			log.Debug("failed to set the sync status of an object", zap.String("objectId", id), zap.Error(err))
+		}
+	}
+}
+
+// decide is the rule of apply for an object the status writer holds: only the two
+// whole-status cases, which nothing republishes; a missing relation of a loaded object
+// is left to the sync status service as before.
+func (f syncDetailsFill) decide(view helper.StatusView) helper.StatusDecision {
+	switch {
+	case f.localOnly:
+		// the error alone, as apply reads it: a record can carry it without a status
+		if view.LocalDetails.GetInt64(bundle.RelationKeySyncError) == int64(domain.SyncErrorGrantRequired) {
+			return helper.StatusDecision{Action: helper.StatusWrite, Status: f.status, SyncError: f.syncError}
+		}
+	case !view.Stored.Has && f.refused != nil && f.refused():
+		return helper.StatusDecision{
+			Action:    helper.StatusWrite,
+			Status:    domain.ObjectSyncStatusError,
+			SyncError: domain.SyncErrorGrantRequired,
+		}
+	}
+	return helper.StatusDecision{}
+}
+
+// syncDetailsFill is what the backfill gives an object that misses sync relations.
+type syncDetailsFill struct {
+	status    domain.ObjectSyncStatus
+	syncError domain.SyncError
+	// refused tells whether the nodes refuse the sync writes of the account to the
+	// space now; nil when nothing is refused
+	refused func() bool
+	// localOnly: the account has no network
+	localOnly bool
+}
+
+// apply fills the sync relations the object misses, each on its own. Two cases write a
+// whole status instead:
+//   - in a refused space an object without a status, unless it is deleted, gets the status
+//     that says a write grant is required: its first status write may have been lost at a stop, and Synced
+//     would claim that the node has it. Only for the layouts whose status the details
+//     updater maintains: on another layout nothing would ever clear the mark.
+//   - in local-only mode an object marked so gets the local-only status.
+func (f syncDetailsFill) apply(details *domain.Details) *domain.Details {
+	if details == nil {
+		details = domain.NewDetails()
+	}
+	markedGrantRequired := details.GetInt64(bundle.RelationKeySyncError) == int64(domain.SyncErrorGrantRequired)
+	switch {
+	case f.localOnly && markedGrantRequired:
+		details.SetInt64(bundle.RelationKeySyncStatus, int64(f.status))
+		details.SetInt64(bundle.RelationKeySyncError, int64(f.syncError))
+	case !details.Has(bundle.RelationKeySyncStatus) && !details.GetBool(bundle.RelationKeyIsDeleted) &&
+		helper.IsLayoutSuitableForSyncRelations(details) && f.refused != nil && f.refused():
+		details.SetInt64(bundle.RelationKeySyncStatus, int64(domain.ObjectSyncStatusError))
+		details.SetInt64(bundle.RelationKeySyncError, int64(domain.SyncErrorGrantRequired))
+	}
+	return helper.InjectsSyncDetails(details, f.status, f.syncError)
+}
+
+// idsMarkedGrantRequired returns the objects whose status says that a write grant is
+// required, archived ones included.
+func (i *indexer) idsMarkedGrantRequired(store spaceindex.Store) []string {
+	ids, _, err := store.QueryObjectIds(database.Query{
+		Filters: []database.FilterRequest{
+			{
+				RelationKey: bundle.RelationKeySyncError,
+				Condition:   model.BlockContentDataviewFilter_Equal,
+				Value:       domain.Int64(domain.SyncErrorGrantRequired),
+			},
+			{
+				// named so that the query does not add its own "not archived"
+				RelationKey: bundle.RelationKeyIsArchived,
+				Condition:   model.BlockContentDataviewFilter_None,
+			},
+		},
+	})
+	if err != nil {
+		log.Error("add sync details: list ids marked as requiring a grant", zap.Error(err))
+		return nil
+	}
+	return ids
 }
 
 func (i *indexer) reindexDeletedObjects(space clientspace.Space) error {

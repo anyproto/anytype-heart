@@ -405,7 +405,7 @@ func (v *apiKeyVocab) PropertyTermFacts(term string) anyblockjson.KeyTermFacts {
 		// slot is resolved before the import and never asks.
 		return anyblockjson.KeyTermFacts{LiveStoredKey: true}
 	}
-	if bundle.HasRelation(domain.RelationKey(term)) && !v.yieldedBundled(term) {
+	if bundle.RelationInApiVocabulary(domain.RelationKey(term)) && !v.yieldedBundled(term) {
 		// v2's chain resolves an exact bundled stored key in every space,
 		// installed or not (resolvePropertyInput step 3) — so `coverType`
 		// in a filter is a real address, never the phantom-key warning the

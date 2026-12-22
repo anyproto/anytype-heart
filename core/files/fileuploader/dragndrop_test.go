@@ -13,6 +13,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/block/cache/mock_cache"
 	"github.com/anyproto/anytype-heart/core/block/editor/collection"
+	"github.com/anyproto/anytype-heart/core/block/editor/smartblock"
 	"github.com/anyproto/anytype-heart/core/block/editor/smartblock/smarttest"
 	"github.com/anyproto/anytype-heart/core/block/editor/template"
 	"github.com/anyproto/anytype-heart/core/block/object/objectcreator"
@@ -200,6 +201,56 @@ func TestDropFiles(t *testing.T) {
 		<-proc.Done()
 		storeSlice := cst.NewState().GetStoreSlice(template.CollectionStoreKey)
 		assert.Contains(t, storeSlice, "childColl")
+	})
+
+	t.Run("a file and a folder dropped together: the process asks no space for its gate", func(t *testing.T) {
+		// given: the drop was let begin where it was asked for. Its process creates the
+		// collection of the folder after the file, and must not be refused in between: the
+		// space of the root takes no question about its gate here
+		objectStore := spaceindex.NewStoreFixture(t)
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "loose"), nil, 0o600))
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "folder"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "folder", "inner"), nil, 0o600))
+
+		fx := newDropFixture(t)
+		sb := smarttest.New("root")
+		sb.SetSpace(smartblock.NewMockSpace(t))
+		st := sb.Doc.NewState()
+		st.SetDetail(bundle.RelationKeyResolvedLayout, domain.Int64(int64(model.ObjectType_collection)))
+		sb.Doc = st
+		cst := &objectWithCollection{SmartTest: sb, Collection: collection.New(sb, noopBacklinksWatcher{})}
+		childColl := newObjectWithCollection("childColl")
+		created := 0
+		fx.objectCreator.fn = func(_ context.Context, _ string, _ objectcreator.CreateObjectRequest) (string, *domain.Details, error) {
+			created++
+			return "childColl", domain.NewDetails(), nil
+		}
+		fx.pickerFx.EXPECT().GetObject(mock.Anything, "root").Return(cst, nil).Maybe()
+		fx.pickerFx.EXPECT().GetObject(mock.Anything, "childColl").Return(childColl, nil).Maybe()
+		fx.mockSender.EXPECT().Broadcast(mock.Anything).Return().Maybe()
+		fx.expectUpload(t, 2)
+
+		// when
+		proc := &dropFilesProcess{
+			spaceId:        sb.SpaceID(),
+			processService: fx.processServ,
+			picker:         fx.pickerFx,
+			service:        fx.fileUploader,
+			objectCreator:  fx.objectCreator,
+			objectStore:    objectStore,
+			contextId:      "root",
+		}
+		require.NoError(t, proc.Init([]string{filepath.Join(dir, "loose"), filepath.Join(dir, "folder")}))
+		ch := make(chan error)
+		go proc.Start("root", true, pb.RpcFileDropRequest{Position: model.Block_Bottom}, ch)
+		err := <-ch
+
+		// then: the folder got its collection
+		assert.Nil(t, err)
+		<-proc.Done()
+		assert.Equal(t, 1, created)
+		assert.Contains(t, cst.NewState().GetStoreSlice(template.CollectionStoreKey), "childColl")
 	})
 
 	t.Run("drop files in collection - success", func(t *testing.T) {

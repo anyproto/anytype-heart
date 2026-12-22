@@ -41,6 +41,7 @@ func (mw *Middleware) SpaceMakeShareable(cctx context.Context, req *pb.RpcSpaceM
 	aclService := mustService[acl.AclService](mw)
 	err := aclService.MakeShareable(cctx, req.SpaceId)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceMakeShareableResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceMakeShareableResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceMakeShareableResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrPersonalSpace, pb.RpcSpaceMakeShareableResponseError_BAD_INPUT),
@@ -60,6 +61,7 @@ func (mw *Middleware) SpaceInviteGenerate(cctx context.Context, req *pb.RpcSpace
 	inviteInfo, err := aclService.GenerateInvite(cctx, req.SpaceId, req.InviteType, req.Permissions, req.ShareWithinSpace)
 	if err != nil {
 		code := mapErrorCode(err,
+			errToCode(acl.ErrGrantRequired, pb.RpcSpaceInviteGenerateResponseError_GRANT_REQUIRED),
 			errToCode(space.ErrSpaceDeleted, pb.RpcSpaceInviteGenerateResponseError_SPACE_IS_DELETED),
 			errToCode(space.ErrSpaceNotExists, pb.RpcSpaceInviteGenerateResponseError_NO_SUCH_SPACE),
 			errToCode(acl.ErrPersonalSpace, pb.RpcSpaceInviteGenerateResponseError_BAD_INPUT),
@@ -90,6 +92,7 @@ func (mw *Middleware) SpaceInviteChange(cctx context.Context, req *pb.RpcSpaceIn
 	err := aclService.ChangeInvite(cctx, req.SpaceId, req.Permissions)
 	if err != nil {
 		code := mapErrorCode(err,
+			errToCode(acl.ErrGrantRequired, pb.RpcSpaceInviteChangeResponseError_GRANT_REQUIRED),
 			errToCode(space.ErrSpaceDeleted, pb.RpcSpaceInviteChangeResponseError_SPACE_IS_DELETED),
 			errToCode(space.ErrSpaceNotExists, pb.RpcSpaceInviteChangeResponseError_NO_SUCH_SPACE),
 			errToCode(acl.ErrPersonalSpace, pb.RpcSpaceInviteChangeResponseError_BAD_INPUT),
@@ -138,6 +141,7 @@ func (mw *Middleware) SpaceInviteGetGuest(cctx context.Context, req *pb.RpcSpace
 	inviteInfo, err := aclService.GetGuestUserInvite(cctx, req.SpaceId)
 	if err != nil {
 		code := mapErrorCode(err,
+			errToCode(acl.ErrGrantRequired, pb.RpcSpaceInviteGetGuestResponseError_GRANT_REQUIRED),
 			errToCode(inviteservice.ErrInvalidSpaceType, pb.RpcSpaceInviteGetGuestResponseError_INVALID_SPACE_TYPE),
 		)
 		return &pb.RpcSpaceInviteGetGuestResponse{
@@ -157,6 +161,7 @@ func (mw *Middleware) SpaceInviteRevoke(cctx context.Context, req *pb.RpcSpaceIn
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := aclService.RevokeInvite(cctx, req.SpaceId)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceInviteRevokeResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceInviteRevokeResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceInviteRevokeResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceInviteRevokeResponseError_REQUEST_FAILED),
@@ -219,6 +224,7 @@ func (mw *Middleware) SpaceJoin(cctx context.Context, req *pb.RpcSpaceJoinReques
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := join(cctx, aclService, req)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceJoinResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceJoinResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceJoinResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceJoinResponseError_REQUEST_FAILED),
@@ -241,6 +247,7 @@ func (mw *Middleware) SpaceStopSharing(cctx context.Context, req *pb.RpcSpaceSto
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := aclService.StopSharing(cctx, req.SpaceId)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceStopSharingResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceStopSharingResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceStopSharingResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceStopSharingResponseError_REQUEST_FAILED),
@@ -258,6 +265,7 @@ func (mw *Middleware) SpaceJoinCancel(cctx context.Context, req *pb.RpcSpaceJoin
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := aclService.CancelJoin(cctx, req.SpaceId)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceJoinCancelResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceJoinCancelResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceJoinCancelResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceJoinCancelResponseError_REQUEST_FAILED),
@@ -277,6 +285,7 @@ func (mw *Middleware) SpaceRequestApprove(cctx context.Context, req *pb.RpcSpace
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := accept(cctx, req.SpaceId, req.Identity, req.Permissions, aclService)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceRequestApproveResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceRequestApproveResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceRequestApproveResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrRequestNotExists, pb.RpcSpaceRequestApproveResponseError_NO_SUCH_REQUEST),
@@ -297,6 +306,7 @@ func (mw *Middleware) SpaceRequestDecline(cctx context.Context, req *pb.RpcSpace
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := decline(cctx, req.SpaceId, req.Identity, aclService)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceRequestDeclineResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceRequestDeclineResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceRequestDeclineResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceRequestDeclineResponseError_REQUEST_FAILED),
@@ -316,6 +326,7 @@ func (mw *Middleware) SpaceParticipantRemove(cctx context.Context, req *pb.RpcSp
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := remove(cctx, req.SpaceId, req.Identities, aclService)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceParticipantRemoveResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceParticipantRemoveResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceParticipantRemoveResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceParticipantRemoveResponseError_REQUEST_FAILED),
@@ -335,6 +346,7 @@ func (mw *Middleware) SpaceParticipantPermissionsChange(cctx context.Context, re
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := permissionsChange(cctx, req.SpaceId, req.Changes, aclService)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceParticipantPermissionsChangeResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceParticipantPermissionsChangeResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceParticipantPermissionsChangeResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceParticipantPermissionsChangeResponseError_REQUEST_FAILED),
@@ -355,6 +367,7 @@ func (mw *Middleware) SpaceLeaveApprove(cctx context.Context, req *pb.RpcSpaceLe
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := approveLeave(cctx, req.SpaceId, req.Identities, aclService)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceLeaveApproveResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceLeaveApproveResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceLeaveApproveResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceLeaveApproveResponseError_REQUEST_FAILED),
@@ -406,6 +419,7 @@ func (mw *Middleware) SpaceChangeOwnership(cctx context.Context, request *pb.Rpc
 	aclService := mw.applicationService.GetApp().MustComponent(acl.CName).(acl.AclService)
 	err := ownershipChange(cctx, request.SpaceId, request.NewOwnerIdentity, request.OldOwnerPermissions, aclService)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceChangeOwnershipResponseError_GRANT_REQUIRED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceChangeOwnershipResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceChangeOwnershipResponseError_NO_SUCH_SPACE),
 		errToCode(acl.ErrAclRequestFailed, pb.RpcSpaceChangeOwnershipResponseError_REQUEST_FAILED),
@@ -448,6 +462,7 @@ func (mw *Middleware) SpaceParticipantsAddList(cctx context.Context, req *pb.Rpc
 	identityService := mustService[identity.Service](mw)
 	err := addMembers(cctx, req, aclService, inboxSender, identityService)
 	code := mapErrorCode(err,
+		errToCode(acl.ErrGrantRequired, pb.RpcSpaceParticipantsAddListResponseError_GRANT_REQUIRED),
 		errToCode(inboxservice.ErrSendPayloadInvite, pb.RpcSpaceParticipantsAddListResponseError_SEND_INVITE_FAILED),
 		errToCode(space.ErrSpaceDeleted, pb.RpcSpaceParticipantsAddListResponseError_SPACE_IS_DELETED),
 		errToCode(space.ErrSpaceNotExists, pb.RpcSpaceParticipantsAddListResponseError_NO_SUCH_SPACE),

@@ -49,6 +49,7 @@ import (
 	subscriptionservice "github.com/anyproto/anytype-heart/core/subscription"
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub/mock_crossspacesub"
 	"github.com/anyproto/anytype-heart/core/subscription/mock_subscription"
+	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/core/wallet/mock_wallet"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
@@ -100,6 +101,9 @@ type fixture struct {
 	mockWallet              *mock_wallet.MockWallet
 	mockAcl                 *mock_list.MockAclList
 	mockConfig              *mockConfig
+	grantsFx                *syncgrantstest.Fixture
+	// t is the test of a table case, for the helpers its closures call
+	t *testing.T
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -124,6 +128,7 @@ func newFixture(t *testing.T) *fixture {
 		mockSpaceClient:         mock_aclclient.NewMockAclSpaceClient(ctrl),
 		mockAcl:                 mock_list.NewMockAclList(ctrl),
 		mockConfig:              &mockConfig{},
+		grantsFx:                syncgrantstest.New(t),
 	}
 	_, netPub, err := crypto.GenerateRandomEd25519KeyPair()
 	require.NoError(t, err)
@@ -149,8 +154,9 @@ func newFixture(t *testing.T) *fixture {
 		Register(testutil.PrepareMock(ctx, fx.a, fx.mockCoordinatorClient)).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.mockCrossSpace)).
 		Register(fx.mockConfig).
-		Register(mockNodeConf).
-		Register(fx.aclService)
+		Register(mockNodeConf)
+	fx.grantsFx.Register(fx.a)
+	fx.a.Register(fx.aclService)
 	keys, err := accountdata.NewRandom()
 	require.NoError(t, err)
 	fx.mockSpaceService.EXPECT().TechSpaceId().Return("techSpaceId")
@@ -170,6 +176,8 @@ func newFixture(t *testing.T) *fixture {
 }
 
 func (fx *fixture) finish(t *testing.T) {
+	// the app first: the updater and the grants loop stop before the mocks are checked
+	require.NoError(t, fx.a.Close(ctx))
 	fx.ctrl.Finish()
 }
 

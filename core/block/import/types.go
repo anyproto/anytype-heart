@@ -2,6 +2,7 @@ package importer
 
 import (
 	"context"
+	"errors"
 
 	"github.com/anyproto/any-sync/app"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/event"
 	"github.com/anyproto/anytype-heart/core/files/filesync"
 	"github.com/anyproto/anytype-heart/core/notifications"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
@@ -31,6 +33,11 @@ type ImportRequest struct {
 	SendNotification bool
 	IsSync           bool
 }
+
+// ErrImportNotStarted is in the error of an import that was turned away where it begins
+// (its space waits for a write grant, or could not be asked): nothing was converted,
+// nothing was created, and whoever started the import has nothing of it to finish.
+var ErrImportNotStarted = errors.New("import not started")
 
 type ImportResponse struct {
 	RootCollectionId string
@@ -50,6 +57,7 @@ type Dependencies struct {
 	eventSender         event.Sender
 	objectStore         objectstore.ObjectStore
 	spaceService        space.Service
+	grants              syncgrants.Service
 }
 
 // Importer encapsulate logic with import

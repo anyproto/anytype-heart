@@ -57,6 +57,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/inbox/inboxservice"
 	"github.com/anyproto/anytype-heart/core/subscription"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
@@ -111,6 +112,15 @@ type Service interface {
 	InviteJoin(ctx context.Context, id, aclHeadId string) error
 	CancelLeave(ctx context.Context, id string) (err error)
 	Get(ctx context.Context, id string) (space clientspace.Space, err error)
+	// GetLoaded returns the space if it is loaded now. It starts no space and waits for none.
+	GetLoaded(id string) (space clientspace.Space, loaded bool)
+	// WriteGrantRequired reports whether this device makes no changes in the space until the
+	// account has a write grant. It starts no space, waits for none and opens no index: a
+	// loaded space answers for itself, one that is not loaded is read-only when its last
+	// load locked it (the mark of the flag writer has it). Always false while the
+	// coordinator does not refuse the account's writes to the space, and for the tech and
+	// the personal space.
+	WriteGrantRequired(id string) bool
 	Wait(ctx context.Context, spaceId string) (sp clientspace.Space, err error)
 	AddStreamable(ctx context.Context, id string, guestKey crypto.PrivKey) (err error)
 	Delete(ctx context.Context, id string) (err error)
@@ -157,6 +167,9 @@ type service struct {
 	notificationService NotificationSender
 	updater             coordinatorStatusUpdater
 	spaceNameGetter     objectstore.SpaceNameGetter
+	// objectStore has the indexes of the spaces, where the record of the account's own
+	// participant of a space carries the grant flag, and the mark of the flagged spaces
+	objectStore objectstore.ObjectStore
 
 	personalSpaceId     string
 	techSpaceId         string
@@ -186,6 +199,11 @@ type service struct {
 	watcher                *spaceWatcher
 	recovery               recoveryObserver     // optional; nil when the tracker is not registered
 	devices                accountReadyObserver // optional; the own-device layer over iroh
+	grants                 syncgrants.Service
+	// grantFlags is the only writer of the flag on the account's own participant of a
+	// space; cancelGrants ends the subscription that wakes it
+	grantFlags   *grantFlags
+	cancelGrants func()
 
 	mu        sync.Mutex
 	ctx       context.Context // use ctx for the long operations within the lifecycle of the service, excluding Run
@@ -276,6 +294,7 @@ func (s *service) Init(a *app.App) (err error) {
 	subService := app.MustComponent[subscription.Service](a)
 	s.notificationService = app.MustComponent[NotificationSender](a)
 	s.spaceNameGetter = app.MustComponent[objectstore.SpaceNameGetter](a)
+	s.objectStore = app.MustComponent[objectstore.ObjectStore](a)
 	s.spaceLoaderListener = app.MustComponent[aclobjectmanager.SpaceLoaderListener](a)
 	s.identityService = app.MustComponent[dependencies.IdentityService](a)
 	s.inboxSender = app.MustComponent[inboxservice.Sender](a)
@@ -317,6 +336,16 @@ func (s *service) Init(a *app.App) (err error) {
 
 	s.repKey, err = getRepKey(s.personalSpaceId)
 	s.ctx, s.ctxCancel = context.WithCancel(context.Background())
+	s.grants = syncgrants.FromApp(a)
+	s.grantFlags = newGrantFlags(grantFlagDeps{
+		refusedAnywhere: func() bool { return s.syncWritesRefused("") },
+		refused:         s.syncWritesRefused,
+		open:            s.openOwnParticipantFlag,
+		loadMark:        func() ([]string, error) { return s.objectStore.ParticipantGrantFlagSpaces() },
+		saveMark:        func(spaceIds []string) error { return s.objectStore.SetParticipantGrantFlagSpaces(spaceIds) },
+	})
+	// a pass of the grants only signals: a slow write of a record holds no later stage
+	s.cancelGrants = s.grants.Subscribe(syncgrants.StageStatus, func(syncgrants.Change) { s.grantFlags.notify() })
 	s.watcher = newSpaceWatcher(s.techSpaceId, subService, s)
 
 	return err
@@ -544,6 +573,7 @@ func (s *service) initAccount(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("run watcher: %w", err)
 	}
+	s.grantFlags.start(s.ctx)
 	if s.lazyMode {
 		go func() {
 			select {
@@ -612,6 +642,7 @@ func (s *service) createAccount(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("run watcher: %w", err)
 	}
+	s.grantFlags.start(s.ctx)
 	s.techSpace.StartSync()
 	// only persist networkId after successful space init
 	err = s.config.PersistAccountNetworkId()
@@ -1037,6 +1068,14 @@ func (s *service) Close(ctx context.Context) error {
 	// a create still in flight has seen s.ctx end; once it returns, its
 	// controller was either in the list above or closed by the create itself
 	s.creating.Wait()
+	// the writer of the grant flags has seen s.ctx end too: it writes to the indexes of
+	// loaded spaces, which are closed after this
+	if s.cancelGrants != nil {
+		s.cancelGrants()
+	}
+	if s.grantFlags != nil {
+		s.grantFlags.wait()
+	}
 	err := s.techSpace.Close(ctx)
 	if err != nil {
 		log.Error("close tech space", zap.Error(err))

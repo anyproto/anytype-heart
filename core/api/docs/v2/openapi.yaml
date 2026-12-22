@@ -1192,9 +1192,11 @@ components:
     PendingObject:
       properties:
         error:
-          description: Cause of the error.
+          description: 'Cause of the error. grant_required: the object''s changes
+            stay on the account''s devices until it has a write grant.'
           enum:
           - network_error
+          - grant_required
           type: string
         id:
           type: string
@@ -1409,6 +1411,11 @@ components:
           - no_permissions
           readOnly: true
           type: string
+        write_grant_required:
+          description: While true, this device makes no changes in the space until
+            the account has a write grant. The role is unchanged. Omitted when false.
+          readOnly: true
+          type: boolean
       required:
       - member_count
       - role
@@ -1499,14 +1506,19 @@ components:
           uniqueItems: false
         pending_object_count:
           description: App count of objects out of sync with the backup node. Includes
-            objects not yet downloaded, which `objects` omits.
+            objects not yet downloaded, which `objects` omits. Leaves out objects
+            waiting for a write grant, which `objects` lists with error grant_required,
+            while the grant is missing; once the nodes take the account's writes they
+            count until a round has pushed them.
           type: integer
         space_id:
           type: string
         status:
           description: The app's object sync status. In local_only, devices sync on
             one network without node backup. While connecting, this device hasn't
-            reached the backup node. Quota refusals don't affect status.
+            reached the backup node. In grant_required, a write grant is required
+            for some of the account's writes to this space; they stay on its devices.
+            Quota refusals don't affect status.
           enum:
           - synced
           - syncing
@@ -1515,6 +1527,7 @@ components:
           - network_needs_update
           - local_only
           - connecting
+          - grant_required
           type: string
         storage:
           $ref: '#/components/schemas/Storage'

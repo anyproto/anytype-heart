@@ -370,3 +370,122 @@ func TestRefreshControllerV1Compatibility(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshControllerOnAdmit(t *testing.T) {
+	// admitted records the deadlines the controller reports
+	admitted := func(rc *refreshController) *[]clockReading {
+		var got []clockReading
+		rc.onAdmit = func(deadline clockReading) { got = append(got, deadline) }
+		return &got
+	}
+
+	t.Run("Force: the intent's deadline after the merge", func(t *testing.T) {
+		rc, clock := newTestController(t, noopFetch)
+		got := admitted(rc)
+
+		rc.Force(30 * time.Minute)
+		long := clock.read().add(30 * time.Minute)
+		clock.advance(time.Minute)
+		rc.Force(time.Minute) // merged: the longest deadline is kept
+
+		assert.Equal(t, []clockReading{long, long}, *got)
+		assert.Equal(t, long, rc.intent(forceOriginPurchase).deadline)
+	})
+
+	t.Run("manual: capped by the limit, nothing when rate limited", func(t *testing.T) {
+		rc, clock := newTestController(t, noopFetch)
+		got := admitted(rc)
+
+		require.True(t, rc.AdmitManual(10*time.Minute))
+		limit := clock.read().add(manualForceMaxWindow)
+		require.False(t, rc.AdmitManual(3*time.Minute), "rate limited")
+		clock.advance(manualForceMinGap)
+		require.True(t, rc.AdmitManual(3*time.Minute)) // an extension can't pass the cap
+
+		assert.Equal(t, []clockReading{limit, limit}, *got)
+		assert.Equal(t, limit, rc.intent(forceOriginManual).deadline)
+	})
+
+	t.Run("a controller without a fetch admits nothing", func(t *testing.T) {
+		rc := newRefreshController(context.Background(), nil, time.Minute, 10*time.Second)
+		defer rc.cancel()
+		got := admitted(rc)
+		rc.Force(30 * time.Minute)
+		assert.False(t, rc.AdmitManual(3*time.Minute))
+		assert.Empty(t, *got)
+	})
+
+	t.Run("the forced poll cadence is the same with and without it", func(t *testing.T) {
+		waits := func(withOnAdmit bool) (out []time.Duration) {
+			rc, clock := newTestController(t, noopFetch)
+			if withOnAdmit {
+				admitted(rc)
+			}
+			next := func() {
+				wait, ok := rc.nextWait()
+				require.True(t, ok)
+				out = append(out, wait)
+			}
+			rc.Force(30 * time.Minute)
+			next()
+			rc.runFetch()
+			clock.advance(3 * time.Second)
+			rc.Force(30 * time.Minute)
+			next()
+			clock.advance(31 * time.Second)
+			rc.runFetch()
+			clock.advance(2 * time.Second)
+			require.True(t, rc.AdmitManual(3*time.Minute))
+			next()
+			return out
+		}
+		want := []time.Duration{0, 7 * time.Second, 10 * time.Second}
+		assert.Equal(t, want, waits(false))
+		assert.Equal(t, want, waits(true))
+	})
+}
+
+func TestRefreshControllerStopIntentsOnChange(t *testing.T) {
+	t.Run("ends the intents admitted up to the fetch's start, keeps the later ones", func(t *testing.T) {
+		rc, _ := newTestController(t, noopFetch)
+		rc.Force(30 * time.Minute)
+		startSeq := rc.AdmitSeq()
+		require.True(t, rc.AdmitManual(3*time.Minute)) // admitted while the fetch ran
+
+		rc.StopIntentsOnChange(startSeq)
+
+		assert.False(t, rc.intent(forceOriginPurchase).active)
+		assert.True(t, rc.intent(forceOriginManual).active)
+		assert.Equal(t, int64(1), rc.stats.stoppedOnChange.Load())
+
+		rc.StopIntentsOnChange(rc.AdmitSeq())
+		assert.False(t, rc.intent(forceOriginManual).active)
+		assert.Equal(t, int64(2), rc.stats.stoppedOnChange.Load())
+	})
+
+	t.Run("an extension during the fetch keeps the window", func(t *testing.T) {
+		rc, _ := newTestController(t, noopFetch)
+		rc.Force(30 * time.Minute)
+		startSeq := rc.AdmitSeq()
+		rc.Force(30 * time.Minute)
+
+		rc.StopIntentsOnChange(startSeq)
+
+		assert.True(t, rc.intent(forceOriginPurchase).active)
+		assert.Zero(t, rc.stats.stoppedOnChange.Load())
+	})
+
+	t.Run("it doesn't move the forced poll time", func(t *testing.T) {
+		rc, clock := newTestController(t, noopFetch)
+		rc.Force(30 * time.Minute)
+		rc.runFetch()
+		clock.advance(4 * time.Second)
+		rc.Force(30 * time.Minute)
+
+		rc.StopIntentsOnChange(0) // older than every intent
+
+		wait, ok := rc.nextWait()
+		require.True(t, ok)
+		assert.Equal(t, 6*time.Second, wait)
+	})
+}

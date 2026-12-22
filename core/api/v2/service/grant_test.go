@@ -379,3 +379,43 @@ func TestGlobalSearchGrantIntersection(t *testing.T) {
 		assert.Equal(t, 2, total)
 	})
 }
+
+// The write backstop for a shared space that is read-only for the account until it has a
+// write grant: the route gate puts the downgrade on the context of a request it lets in
+// as a read, and a write that such a request reaches is refused here, for a legacy key too.
+func TestEnsureWriteGranted_WriteGrantRequired(t *testing.T) {
+	locked := func(ctx context.Context) context.Context { return util.CtxWithWriteGrantRequired(ctx, "spaceA") }
+
+	for name, ctx := range map[string]context.Context{
+		"a legacy key":        locked(context.Background()),
+		"a readwrite grant":   locked(grantCtx(util.GrantPermsReadWrite, "spaceA")),
+		"an all-spaces grant": locked(allSpacesGrantCtx(util.GrantPermsReadWrite)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			// when
+			err := ensureWriteGranted(ctx)
+
+			// then
+			var v2Err *v2model.Error
+			require.ErrorAs(t, err, &v2Err)
+			assert.Equal(t, http.StatusForbidden, v2Err.Status)
+			assert.Equal(t, v2model.CodeWriteGrantRequired, v2Err.Code)
+			assert.Equal(t, "write grant required: this shared space is read-only for your account until it has a write grant", v2Err.Message)
+		})
+	}
+
+	t.Run("a key that is read-only by its grant keeps its own reason", func(t *testing.T) {
+		// when
+		err := ensureWriteGranted(locked(grantCtx(util.GrantPermsRead, "spaceA")))
+
+		// then
+		var v2Err *v2model.Error
+		require.ErrorAs(t, err, &v2Err)
+		assert.Equal(t, v2model.CodeWriteNotGranted, v2Err.Code)
+	})
+
+	t.Run("no downgrade on the context: a legacy key and a readwrite grant write", func(t *testing.T) {
+		require.NoError(t, ensureWriteGranted(context.Background()))
+		require.NoError(t, ensureWriteGranted(grantCtx(util.GrantPermsReadWrite, "spaceA")))
+	})
+}

@@ -573,6 +573,64 @@ func (_c *MockCache_DeriveTreePayload_Call) RunAndReturn(run func(context.Contex
 	return _c
 }
 
+// DoIfLoaded provides a mock function with given fields: ctx, objectID, apply
+func (_m *MockCache) DoIfLoaded(ctx context.Context, objectID string, apply func(smartblock.SmartBlock) error) (bool, error) {
+	ret := _m.Called(ctx, objectID, apply)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DoIfLoaded")
+	}
+
+	var r0 bool
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, func(smartblock.SmartBlock) error) (bool, error)); ok {
+		return rf(ctx, objectID, apply)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, func(smartblock.SmartBlock) error) bool); ok {
+		r0 = rf(ctx, objectID, apply)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string, func(smartblock.SmartBlock) error) error); ok {
+		r1 = rf(ctx, objectID, apply)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockCache_DoIfLoaded_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DoIfLoaded'
+type MockCache_DoIfLoaded_Call struct {
+	*mock.Call
+}
+
+// DoIfLoaded is a helper method to define mock.On call
+//   - ctx context.Context
+//   - objectID string
+//   - apply func(smartblock.SmartBlock) error
+func (_e *MockCache_Expecter) DoIfLoaded(ctx interface{}, objectID interface{}, apply interface{}) *MockCache_DoIfLoaded_Call {
+	return &MockCache_DoIfLoaded_Call{Call: _e.mock.On("DoIfLoaded", ctx, objectID, apply)}
+}
+
+func (_c *MockCache_DoIfLoaded_Call) Run(run func(ctx context.Context, objectID string, apply func(smartblock.SmartBlock) error)) *MockCache_DoIfLoaded_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(func(smartblock.SmartBlock) error))
+	})
+	return _c
+}
+
+func (_c *MockCache_DoIfLoaded_Call) Return(found bool, err error) *MockCache_DoIfLoaded_Call {
+	_c.Call.Return(found, err)
+	return _c
+}
+
+func (_c *MockCache_DoIfLoaded_Call) RunAndReturn(run func(context.Context, string, func(smartblock.SmartBlock) error) (bool, error)) *MockCache_DoIfLoaded_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // DoLockedIfNotExists provides a mock function with given fields: objectID, proc
 func (_m *MockCache) DoLockedIfNotExists(objectID string, proc func() error) error {
 	ret := _m.Called(objectID, proc)

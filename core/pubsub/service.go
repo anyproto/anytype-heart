@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth/authproto"
 	anysyncpubsub "github.com/anyproto/any-sync/commonspace/pubsub"
 	"github.com/anyproto/any-sync/commonspace/pubsub/pubsubproto"
 	"github.com/anyproto/any-sync/net/pool"
@@ -16,6 +17,7 @@ import (
 	"github.com/globalsign/mgo/bson"
 
 	"github.com/anyproto/anytype-heart/core/event"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/space"
@@ -65,8 +67,13 @@ func New() Service {
 		cancel:   cancel,
 		subs:     make(map[string]*subscription),
 		patterns: make(map[string]map[string]*patternEntry),
+		grants:   syncgrants.Nop{},
 	}
 }
+
+// publishCtxKey marks the context of a publish: the engine hands it to SpacePeers, which
+// then leaves out a node that would refuse the publish.
+type publishCtxKey struct{}
 
 type service struct {
 	ctx         context.Context
@@ -77,6 +84,10 @@ type service struct {
 	peerStore   peerstore.PeerStore
 	pool        pool.Pool
 	eventSender event.Sender
+	grants      syncgrants.Service
+	// nodeTypes tells the tree nodes of the network; nil in an app without the
+	// network configuration
+	nodeTypes nodeTypes
 
 	mu       sync.Mutex
 	subs     map[string]*subscription            // subId -> subscription
@@ -115,6 +126,8 @@ func (s *service) Init(a *app.App) error {
 	s.peerStore = app.MustComponent[peerstore.PeerStore](a)
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
 	s.eventSender = app.MustComponent[event.Sender](a)
+	s.grants = syncgrants.FromApp(a)
+	s.nodeTypes = nodeTypesFromApp(a)
 	// serve inbound pubsub streams from LAN peers on the shared DRPC server
 	if err := anysyncpubsub.RegisterRpc(a.MustComponent(server.CName).(server.DRPCServer), s.engine); err != nil {
 		return fmt.Errorf("register pubsub rpc: %w", err)
@@ -140,7 +153,7 @@ func (s *service) Publish(ctx context.Context, spaceId, topic string, payload []
 	}
 	// The engine queues delivery and may open a persistent stream after this
 	// RPC returns. Its context must survive the end of the unary request.
-	if err := s.engine.Publish(s.ctx, spaceId, topic, payload); err != nil {
+	if err := s.engine.Publish(context.WithValue(s.ctx, publishCtxKey{}, true), spaceId, topic, payload); err != nil {
 		return fmt.Errorf("publish to topic %s: %w", topic, err)
 	}
 	return nil
@@ -325,4 +338,7 @@ func (s *service) makeHandler(pattern string) anysyncpubsub.Handler {
 func (s *service) onStatus(peerId string, status *pubsubproto.Status) {
 	log.With("peerId", peerId, "spaceId", status.SpaceId, "topics", status.Topics, "code", status.Code.String()).
 		Info("pubsub rejection from serving peer")
+	if status.Code == pubsubproto.ErrCodes_GrantRequired {
+		s.grants.WriteDenied(peerId, authproto.Permission_SyncWrite, status.SpaceId)
+	}
 }

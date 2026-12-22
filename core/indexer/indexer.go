@@ -21,6 +21,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/participants"
 	"github.com/anyproto/anytype-heart/core/relationutils"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
 	"github.com/anyproto/anytype-heart/pkg/lib/datastore/anystoreprovider"
@@ -80,6 +81,9 @@ type indexer struct {
 	ftQueueStop     context.CancelFunc
 	ftQueueFinished chan struct{}
 	config          *config.Config
+	// grants tells which spaces the nodes refuse the writes of the account to;
+	// nil in tests that build the indexer by hand, where no space is refused
+	grants syncgrants.Service
 	// reindexLimiter bounds cross-space concurrency of the outdated-objects
 	// reindex pass and prioritizes spaces the user is looking at
 	reindexLimiter *reindexLimiter
@@ -104,6 +108,7 @@ func (i *indexer) Init(a *app.App) (err error) {
 	i.btHash = a.MustComponent("builtintemplate").(Hasher)
 	i.ftsearch = app.MustComponent[ftsearch.FTSearch](a)
 	i.picker = app.MustComponent[cache.CachedObjectGetter](a)
+	i.grants = syncgrants.FromApp(a)
 	i.runCtx, i.runCtxCancel = context.WithCancel(context.Background())
 	i.forceFt = make(chan struct{})
 	// optional (absent in tests): reindex slot priority source, resolved by name

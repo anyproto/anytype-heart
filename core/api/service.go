@@ -20,6 +20,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/cache"
 	"github.com/anyproto/anytype-heart/core/block/chats/chatrepository"
 	"github.com/anyproto/anytype-heart/core/block/chats/chatsubscription"
+	"github.com/anyproto/anytype-heart/core/block/object/idresolver"
 	"github.com/anyproto/anytype-heart/core/block/object/objectcreator"
 	"github.com/anyproto/anytype-heart/core/block/template"
 	"github.com/anyproto/anytype-heart/core/domain"
@@ -29,6 +30,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/publish"
 	"github.com/anyproto/anytype-heart/core/subscription"
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/core/syncstatus/spacesyncstatus"
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/pb"
@@ -108,6 +110,7 @@ type apiService struct {
 	objectProvenance     apicore.ObjectProvenance
 	widgets              apicore.Widgets
 	spaceLoads           apicore.SpaceLoads
+	writeLocks           apicore.SpaceWriteLocks
 	publisher            apicore.WebPublisher
 	syncStatus           apicore.SyncStatus
 	objectStore          objectstore.ObjectStore
@@ -178,6 +181,7 @@ func (s *apiService) Init(a *app.App) error {
 	s.objectProvenance = newObjectProvenanceAdapter(app.MustComponent[space.Service](a), a.MustComponent(account.CName).(account.Service))
 	s.widgets = newWidgetAdapter(app.MustComponent[cache.ObjectGetterComponent](a), app.MustComponent[space.Service](a))
 	s.spaceLoads = newSpaceLoadsAdapter(app.MustComponent[space.Service](a))
+	s.writeLocks = newWriteLocksAdapter(app.MustComponent[space.Service](a), app.MustComponent[idresolver.Resolver](a), syncgrants.FromApp(a))
 	s.syncStatus = newSyncStatusAdapter(app.MustComponent[spacesyncstatus.Updater](a), app.MustComponent[filesync.FileSync](a),
 		app.MustComponent[spacesyncstatus.NetworkConfig](a))
 	return nil
@@ -316,7 +320,7 @@ func (s *apiService) bindLocked(listenAddr string) *pb.EventAccountJsonApiStatus
 		s.crossSpaceSubService,
 		s.chatSubService,
 		s.fileObjectService,
-		server.V2Deps{Publisher: s.publisher, Reader: s.objectReader, Creator: s.objectCreator, Mutator: s.objectMutator, Provenance: s.objectProvenance, Widgets: s.widgets, ChatSub: s.chatSubService, ObjectSearch: s.objectSearch, SpaceLoads: s.spaceLoads, SyncStatus: s.syncStatus, Store: s.objectStore, FullTable: FullTable, AccountId: s.accountId()},
+		server.V2Deps{Publisher: s.publisher, Reader: s.objectReader, Creator: s.objectCreator, Mutator: s.objectMutator, Provenance: s.objectProvenance, Widgets: s.widgets, ChatSub: s.chatSubService, ObjectSearch: s.objectSearch, SpaceLoads: s.spaceLoads, WriteLocks: s.writeLocks, SyncStatus: s.syncStatus, Store: s.objectStore, FullTable: FullTable, AccountId: s.accountId()},
 		listenAddr,
 		server.OpenApiDocs{
 			V1YAML: openapiV1YAML,

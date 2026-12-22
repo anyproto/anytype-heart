@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/pubsub/pubsubproto"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -17,6 +21,11 @@ import (
 // peer pool for connectivity.
 
 var errNoReadKey = errors.New("no read key for key id")
+
+// nodeTypes is the part of the network configuration that tells what a peer is.
+type nodeTypes interface {
+	NodeTypes(nodeId string) []nodeconf.NodeType
+}
 
 // Encrypt implements anysyncpubsub.Crypto: payloads are encrypted with the
 // space's current ACL read key — the same key object-tree changes are
@@ -86,6 +95,19 @@ func (s *service) CheckMember(ctx context.Context, spaceId string, identity cryp
 	return nil
 }
 
+// nodeTypesFromApp resolves the network configuration by its name; nil without it.
+func nodeTypesFromApp(a *app.App) nodeTypes {
+	types, _ := a.Component(nodeconf.CName).(nodeTypes)
+	return types
+}
+
+// isTreeNode reports whether the peer is a tree node of the network, the rule the push
+// gate of any-sync uses: a node that served the space before a configuration change
+// can still be listed as a local peer of it.
+func (s *service) isTreeNode(peerId string) bool {
+	return s.nodeTypes != nil && slices.Contains(s.nodeTypes.NodeTypes(peerId), nodeconf.NodeTypeTree)
+}
+
 // SpacePeers implements anysyncpubsub.PeerProvider using the shared sync peer
 // pool. Connected node and LAN routes take precedence over pending dials.
 func (s *service) SpacePeers(ctx context.Context, spaceId string) (peers []peer.Peer, err error) {
@@ -97,6 +119,16 @@ func (s *service) SpacePeers(ctx context.Context, spaceId string) (peers []peer.
 	}
 	nodeIds := s.peerStore.ResponsibleNodeIds(spaceId)
 	localIds := s.peerStore.LocalPeerIds(spaceId)
+	if ctx.Value(publishCtxKey{}) != nil && !s.grants.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+		// the node would refuse the publish: it goes to the LAN peers only, also
+		// when a node is listed among them. A lookup for a subscription still
+		// takes the node.
+		responsible := nodeIds
+		localIds = slices.DeleteFunc(slices.Clone(localIds), func(id string) bool {
+			return slices.Contains(responsible, id) || s.isTreeNode(id)
+		})
+		nodeIds = nil
+	}
 	// Pick can wait behind a dial already in flight. A canceled context makes
 	// this a nonblocking scan; completed cache loads still win in ocache.Pick.
 	pickCtx, cancelPick := context.WithCancel(ctx)

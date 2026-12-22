@@ -122,6 +122,10 @@ type ObjectStore interface {
 
 	IterateSpaceIndex(ctx context.Context, f func(store spaceindex.Store) error) error
 	SpaceIndex(spaceId string) spaceindex.Store
+	// OpenedSpaceIndex returns the index of a space only if it is open now. It creates
+	// nothing: a space whose index was never opened in this run, or is being deleted
+	// or was deleted, answers false.
+	OpenedSpaceIndex(spaceId string) (index spaceindex.Store, opened bool)
 
 	// FulltextNameHits runs a full-text query once over the name and
 	// plural-name docs of the index (ftsearch.SearchNames) and returns every
@@ -205,6 +209,10 @@ type IndexerStore interface {
 type AccountStore interface {
 	GetAccountStatus() (status *coordinatorproto.SpaceStatusPayload, err error)
 	SaveAccountStatus(status *coordinatorproto.SpaceStatusPayload) (err error)
+	// SetParticipantGrantFlagSpaces and ParticipantGrantFlagSpaces: the account-level mark
+	// of the spaces on whose own participant record a grant flag may be set
+	SetParticipantGrantFlagSpaces(spaceIds []string) error
+	ParticipantGrantFlagSpaces() (spaceIds []string, err error)
 }
 
 type VirtualSpacesStore interface {
@@ -237,9 +245,10 @@ type dsObjectStore struct {
 	indexerChecksums anystore.Collection
 	virtualSpaces    anystore.Collection
 
-	fileKeys      keyvaluestore.Store[map[string]string]
-	accountStatus keyvaluestore.Store[*coordinatorproto.SpaceStatusPayload]
-	fulltextQueue anystore.Collection
+	fileKeys        keyvaluestore.Store[map[string]string]
+	accountStatus   keyvaluestore.Store[*coordinatorproto.SpaceStatusPayload]
+	grantFlagSpaces keyvaluestore.Store[[]string]
+	fulltextQueue   anystore.Collection
 
 	arenaPool *anyenc.ArenaPool
 
@@ -254,6 +263,11 @@ type dsObjectStore struct {
 
 	lock         sync.Mutex
 	spaceIndexes map[string]spaceindex.Store
+	// readySpaceIndexes has, per space, the index whose Init has ended well: the one
+	// OpenedSpaceIndex may hand out. An index is registered in spaceIndexes before it is
+	// initialized; until then, and after an Init that failed, it is not here. Guarded
+	// by lock, like spaceIndexes
+	readySpaceIndexes map[string]spaceindex.Store
 	// deletedSpaceIds is a tombstone set guarded by lock. A space is added
 	// here at the very start of DeleteSpaceIndex (before the store is closed
 	// and its files removed) so that any concurrent getOrInitSpaceIndex /
@@ -316,6 +330,7 @@ func New() ObjectStore {
 		componentCtxCancel: cancel,
 		subManager:         &spaceindex.SubscriptionManager{},
 		spaceIndexes:       map[string]spaceindex.Store{},
+		readySpaceIndexes:  map[string]spaceindex.Store{},
 		deletedSpaceIds:    map[string]struct{}{},
 		openedSpaceIds:     map[string]struct{}{},
 		loadedCh:           make(chan struct{}),
@@ -392,6 +407,7 @@ func (s *dsObjectStore) initCollections(ctx context.Context) error {
 
 	system := s.anystoreProvider.GetSystemCollection()
 	s.accountStatus = keyvaluestore.NewJsonFromCollection[*coordinatorproto.SpaceStatusPayload](system)
+	s.grantFlagSpaces = keyvaluestore.NewJsonFromCollection[[]string](system)
 
 	indexerChecksums, err := store.Collection(ctx, "indexerChecksums")
 	if err != nil {
@@ -482,6 +498,7 @@ func (s *dsObjectStore) SpaceIndex(spaceId string) spaceindex.Store {
 	}
 	s.lock.Lock()
 	spaceIndex, ok := s.getOrInitSpaceIndex(spaceId)
+	ready := ok && s.readySpaceIndexes[spaceId] == spaceIndex
 	s.lock.Unlock()
 	if !ok {
 		// Space is tombstoned (being / already deleted): refuse to reopen it
@@ -493,8 +510,45 @@ func (s *dsObjectStore) SpaceIndex(spaceId string) spaceindex.Store {
 	if err != nil {
 		return spaceindex.NewInvalidStore(err)
 	}
+	if !ready {
+		s.publishSpaceIndexReady(spaceId, spaceIndex)
+	}
 	s.markSpaceIndexOpened(spaceId)
 	return spaceIndex
+}
+
+// publishSpaceIndexReady notes that the Init of an index has ended well, unless the space
+// was deleted or got another index meanwhile.
+func (s *dsObjectStore) publishSpaceIndexReady(spaceId string, spaceIndex spaceindex.Store) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if _, deleted := s.deletedSpaceIds[spaceId]; !deleted && s.spaceIndexes[spaceId] == spaceIndex {
+		s.readySpaceIndexes[spaceId] = spaceIndex
+	}
+}
+
+// OpenedSpaceIndex is SpaceIndex for a caller that must not bring an index into being: a
+// background writer that looks at a space after it has learned that the space is loaded,
+// and may find the space offloaded in between. The lookup shares the lock of the registry
+// with DeleteSpaceIndex, which marks a space deleted and takes its index out of the
+// registry in one step: an index that is being deleted or was deleted is never returned,
+// and none is made. An index that is deleted after it was returned is closed, and what is
+// done with it then fails (see the remaining barrier work at DeleteSpaceIndex).
+//
+// An index is in the registry before its Init has run (SpaceIndex registers it, and
+// initializes it outside the lock): it is returned only once an Init of that very index
+// has ended well (readySpaceIndexes), never while its first open is under way and never
+// after an open that failed.
+func (s *dsObjectStore) OpenedSpaceIndex(spaceId string) (spaceindex.Store, bool) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if _, deleted := s.deletedSpaceIds[spaceId]; deleted {
+		return nil, false
+	}
+	// a ready index is the registered one: it is noted only while it is registered, and
+	// DeleteSpaceIndex takes both away together
+	index, ok := s.readySpaceIndexes[spaceId]
+	return index, ok
 }
 
 // DeleteSpaceIndex closes the in-memory space index, drops it from the
@@ -533,6 +587,7 @@ func (s *dsObjectStore) DeleteSpaceIndex(spaceId string) error {
 	if ok {
 		delete(s.spaceIndexes, spaceId)
 	}
+	delete(s.readySpaceIndexes, spaceId)
 	// Wait for in-flight cross-space iterations to finish: any snapshot that
 	// captured this store before the tombstone must release it before we close
 	// the store and remove its files. New iterations started after the

@@ -188,7 +188,7 @@ func TestMaximalEventSize(t *testing.T) {
 
 	// then
 	assert.Equal(t, len(schema(relays)), len(ev.props))
-	assert.LessOrEqual(t, len(ev.props), 212+16*relays)
+	assert.LessOrEqual(t, len(ev.props), 213+16*relays)
 	assert.LessOrEqual(t, size, 7500+600*relays)
 }
 
@@ -457,4 +457,90 @@ func TestCollectedVersion(t *testing.T) {
 			assert.Regexp(t, versionPattern, got)
 		})
 	}
+}
+
+func TestWindow_CoverageGrowsAtTheEnd(t *testing.T) {
+	t.Run("a persisted window whose coverageNs has 5 entries still loads", func(t *testing.T) {
+		// given: a window written before the read-only node had a slot of its own
+		w := newWindow("2026-12-09", testVersion, testRelays)
+		for route := range w.Counters.CoverageNs {
+			w.Counters.CoverageNs[route] = int64(route+1) * int64(time.Minute)
+		}
+		data, err := encodeWindow(&w)
+		require.NoError(t, err)
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal(data, &doc))
+		counters := doc["counters"].(map[string]any)
+		older := counters["coverageNs"].([]any)
+		require.Len(t, older, int(p2pobs.NumCoverage))
+		counters["coverageNs"] = older[:5]
+		data, err = json.Marshal(doc)
+		require.NoError(t, err)
+		want := w.Counters.CoverageNs
+		want[p2pobs.CoverageNodeReadOnly] = 0
+
+		// when
+		loaded, err := decodeWindow(data)
+
+		// then: the five keep their slots, the new one starts empty
+		require.NoError(t, err)
+		assert.Equal(t, want, loaded.Counters.CoverageNs)
+	})
+	t.Run("a window that lacks more than that one entry, or lacks another one, is still no whole document", func(t *testing.T) {
+		for name, cut := range map[string]func(counters map[string]any){
+			"two coverage entries less": func(counters map[string]any) {
+				counters["coverageNs"] = counters["coverageNs"].([]any)[:4]
+			},
+			"an adoption entry less": func(counters map[string]any) {
+				adoption := counters["adoptionNs"].([]any)
+				counters["adoptionNs"] = adoption[:len(adoption)-1]
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				// given
+				w := newWindow("2026-12-09", testVersion, testRelays)
+				data, err := encodeWindow(&w)
+				require.NoError(t, err)
+				var doc map[string]any
+				require.NoError(t, json.Unmarshal(data, &doc))
+				cut(doc["counters"].(map[string]any))
+				data, err = json.Marshal(doc)
+				require.NoError(t, err)
+
+				// when
+				_, err = decodeWindow(data)
+
+				// then
+				require.ErrorIs(t, err, errInvalidWindow)
+			})
+		}
+	})
+	t.Run("a window of today, with all six entries, loads as it was written", func(t *testing.T) {
+		// given
+		w := newWindow("2026-12-09", testVersion, testRelays)
+		w.Counters.CoverageNs[p2pobs.CoverageNodeReadOnly] = int64(time.Minute)
+		data, err := encodeWindow(&w)
+		require.NoError(t, err)
+
+		// when
+		loaded, err := decodeWindow(data)
+
+		// then
+		require.NoError(t, err)
+		assert.Equal(t, w.Counters.CoverageNs, loaded.Counters.CoverageNs)
+	})
+	t.Run("the new route is the last one, and the five before it keep their numbers and names", func(t *testing.T) {
+		// given
+		want := []string{"node", "lan", "device", "none", "unknown", "node_read_only"}
+
+		// when
+		var got []string
+		for route := p2pobs.Coverage(0); route < p2pobs.NumCoverage; route++ {
+			got = append(got, route.String())
+		}
+
+		// then
+		assert.Equal(t, want, got)
+		assert.Equal(t, p2pobs.Coverage(5), p2pobs.CoverageNodeReadOnly)
+	})
 }

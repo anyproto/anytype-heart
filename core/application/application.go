@@ -89,6 +89,14 @@ func New() *Service {
 	return s
 }
 
+// SetAppForTest makes a the app of the running account, for tests of the request
+// handlers, which reach their services through it.
+func (s *Service) SetAppForTest(a *app.App) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.app = a
+}
+
 func (s *Service) GetApp() *app.App {
 	s.lock.RLock()
 	defer s.lock.RUnlock()

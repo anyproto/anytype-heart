@@ -26,14 +26,17 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/net/streampool/streamhandler"
+	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/samber/lo"
 	"go.uber.org/atomic"
 
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
@@ -65,6 +68,16 @@ type provider struct {
 	pool         pool.Pool
 	peerStore    peerstore.PeerStore
 	connectivity networkConnectivity
+	// grants tells which writes the nodes would refuse; nil in tests that build
+	// the provider by hand, where nothing is refused
+	grants       syncgrants.Service
+	cancelGrants func()
+	// nodeReadOnly tells that the nodes take no sync writes of the account: the own
+	// devices are then routed to next to a served node. One flag for the account; the
+	// zero value is writable.
+	nodeReadOnly atomic.Bool
+	// nodeConf tells a tree node from another peer; nil in the same tests
+	nodeConf nodeconf.Service
 	// devices is the own-device layer over iroh; nil when not registered
 	devices       deviceSource
 	headSyncStats *accountp2p.HeadSyncStats
@@ -184,6 +197,7 @@ type providerStats struct {
 	connectivityEvents  atomic.Int64
 	rebuildSignals      atomic.Int64
 	reconnectDiffKicks  atomic.Int64
+	grantDiffKicks      atomic.Int64
 	closedPeersFiltered atomic.Int64
 	localPeerSignals    atomic.Int64
 }
@@ -194,6 +208,7 @@ type providerStat struct {
 	ConnectivityEvents  int64 `json:"connectivityEvents"`
 	RebuildSignals      int64 `json:"rebuildSignals"`
 	ReconnectDiffKicks  int64 `json:"reconnectDiffKicks"`
+	GrantDiffKicks      int64 `json:"grantDiffKicks"`
 	ClosedPeersFiltered int64 `json:"closedPeersFiltered"`
 	LocalPeerSignals    int64 `json:"localPeerSignals"`
 }
@@ -208,6 +223,7 @@ func (p *provider) ProvideStat() any {
 		ConnectivityEvents:  p.stats.connectivityEvents.Load(),
 		RebuildSignals:      p.stats.rebuildSignals.Load(),
 		ReconnectDiffKicks:  p.stats.reconnectDiffKicks.Load(),
+		GrantDiffKicks:      p.stats.grantDiffKicks.Load(),
 		ClosedPeersFiltered: p.stats.closedPeersFiltered.Load(),
 		LocalPeerSignals:    p.stats.localPeerSignals.Load(),
 	}
@@ -223,6 +239,9 @@ func (p *provider) Init(a *app.App) (err error) {
 	p.pool = poolService
 	p.managers = make(map[*clientPeerManager]struct{})
 	p.rec = p2pobs.FromApp(a)
+	p.grants = syncgrants.FromApp(a)
+	p.subscribeGrants()
+	p.nodeConf, _ = a.Component(nodeconf.CName).(nodeconf.Service)
 	p.peerStore.AddObserver(p.onLocalPeerUpdated)
 	if devices, ok := a.Component(accountp2p.CName).(*accountp2p.Service); ok {
 		p.devices = devices
@@ -261,9 +280,17 @@ func (p *provider) Run(context.Context) error { return nil }
 // Close ends the streams the provider opened to devices, and waits for the
 // goroutines that opened them.
 func (p *provider) Close(context.Context) error {
+	if p.cancelGrants != nil {
+		p.cancelGrants()
+	}
+	// under the lock an opening is admitted under (openDeviceStream): an admission
+	// either counts its opening before the context ends, and is waited for below, or
+	// finds the context ended. The lock is released before the wait.
+	p.mu.Lock()
 	if p.ctxCancel != nil {
 		p.ctxCancel()
 	}
+	p.mu.Unlock()
 	p.streamWg.Wait()
 	return nil
 }
@@ -328,6 +355,71 @@ func (p *provider) onDevicePeerUpdated(_ string, before, after []string, _ bool)
 	}
 }
 
+// subscribeGrants makes the provider hear of every change of the write grants,
+// after the routes, the statuses and the writers.
+func (p *provider) subscribeGrants() {
+	if p.grants == nil {
+		return
+	}
+	cancelRoutes := p.grants.Subscribe(syncgrants.StageRoutes, p.onAccountGrantChanged)
+	cancelResume := p.grants.Subscribe(syncgrants.StageResume, p.onGrantsChanged)
+	p.cancelGrants = func() {
+		cancelRoutes()
+		cancelResume()
+	}
+}
+
+// onAccountGrantChanged takes the account's sync write grant for routing: while the
+// nodes take no sync writes of the account, the own devices are routed to next to a
+// served node. It is the first stage of a pass, so that what the later stages send
+// finds the routes in place. Only a change re-plans: every space publishes its peers
+// again, which gives the devices their watchers and reports the route, and plans its
+// ask for head updates now instead of at the next refresh.
+func (p *provider) onAccountGrantChanged(change syncgrants.Change) {
+	readOnly := !change.Cur.SyncWrite
+	if p.nodeReadOnly.Swap(readOnly) == readOnly {
+		return
+	}
+	p.mu.Lock()
+	managers := make([]*clientPeerManager, 0, len(p.managers))
+	for m := range p.managers {
+		managers = append(managers, m)
+	}
+	p.mu.Unlock()
+	for _, m := range managers {
+		m.Lock()
+		// closed since the list was taken: looked at under its lock, as its Close
+		// takes the lock after it has ended the context
+		closed := m.ctx != nil && m.ctx.Err() != nil
+		if !closed {
+			m.publishLocked()
+		}
+		m.Unlock()
+		if !closed {
+			m.wakeLeaseAsk()
+		}
+	}
+}
+
+// onGrantsChanged lets every space look at its own grant: a change says that
+// some answer of CanWrite may have changed, not which.
+func (p *provider) onGrantsChanged(syncgrants.Change) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for m := range p.managers {
+		m.onGrantsChanged()
+	}
+}
+
+// canWrite reports whether a write with the permission to the space is worth sending to
+// the nodes.
+func (p *provider) canWrite(perm authproto.Permission, spaceId string) bool {
+	if p == nil || p.grants == nil {
+		return true
+	}
+	return p.grants.CanWrite(perm, spaceId)
+}
+
 func (p *provider) isOffline() bool {
 	if p.connectivity == nil {
 		return false
@@ -341,6 +433,13 @@ func (p *provider) registerManager(m *clientPeerManager) {
 	if p.managers != nil {
 		p.managers[m] = struct{}{}
 	}
+	// The baseline of the grant kick is read here, under the lock the passes of
+	// syncgrants are delivered under: a manager hears of every pass from now on,
+	// and of none before. Read earlier, a refusal that came in between would be
+	// missed, and the grant after it would kick nothing.
+	m.kickMu.Lock()
+	m.pushRefused = !p.canWrite(authproto.Permission_SyncWrite, m.spaceId)
+	m.kickMu.Unlock()
 }
 
 func (p *provider) unregisterManager(m *clientPeerManager) {

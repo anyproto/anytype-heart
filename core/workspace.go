@@ -239,6 +239,9 @@ func (mw *Middleware) WorkspaceObjectListAdd(cctx context.Context, req *pb.RpcWo
 		ids []string
 	)
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response(nil, pb.RpcWorkspaceObjectListAddResponseError_UNKNOWN_ERROR, err)
+	}
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
 		ids, _, err = bs.SpaceInstallBundledObjects(cctx, req.SpaceId, req.ObjectIds)
 		return
@@ -261,6 +264,9 @@ func (mw *Middleware) WorkspaceObjectAdd(cctx context.Context, req *pb.RpcWorksp
 		return m
 	}
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response("", nil, pb.RpcWorkspaceObjectAddResponseError_UNKNOWN_ERROR, err)
+	}
 	var (
 		id      string
 		details *domain.Details
@@ -288,6 +294,9 @@ func (mw *Middleware) WorkspaceObjectListRemove(cctx context.Context, req *pb.Rp
 		return m
 	}
 
+	if err := mw.objectWriteGate(cctx, req.ObjectIds...); err != nil {
+		return response([]string{}, pb.RpcWorkspaceObjectListRemoveResponseError_UNKNOWN_ERROR, err)
+	}
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
 		return bs.DeleteArchivedObjects(cctx, req.ObjectIds)
 	})

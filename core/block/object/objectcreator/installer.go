@@ -67,7 +67,11 @@ func (s *service) InstallBundledObjects(
 	space clientspace.Space,
 	sourceObjectIds []string,
 ) (ids []string, objects []*domain.Details, err error) {
-	if space.IsReadOnly() {
+	// the role alone, as before: the installer is also a step of operations that have begun
+	// (an import, the creation of a type, its own installation of what a type recommends),
+	// so it does not ask whether the space waits for a write grant. Who starts an
+	// installation asks that
+	if space.IsReadOnlyByAcl() {
 		return
 	}
 

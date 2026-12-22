@@ -10,6 +10,7 @@ import (
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	blocks "github.com/ipfs/go-block-format"
@@ -54,10 +55,13 @@ func (s *fileSync) AddFile(req AddFileRequest) error {
 		// explicit AddFile means the file was re-added or its object was
 		// opened, so its blocks may have just become available locally. The
 		// retry counter is kept, so a still-broken file returns to its long
-		// backoff after one attempt.
-		var missingBlocksRetries int
+		// backoff after one attempt; so is the count of misses of its space.
+		var missingBlocksRetries, spaceMissingRetries int
 		if exists {
 			missingBlocksRetries = info.MissingBlocksRetries
+			if info.SpaceId == req.FileId.SpaceId {
+				spaceMissingRetries = info.SpaceMissingRetries
+			}
 		}
 		info = FileInfo{
 			FileId:               req.FileId.FileId,
@@ -71,6 +75,7 @@ func (s *fileSync) AddFile(req AddFileRequest) error {
 			CidsToUpload:         map[cid.Cid]struct{}{},
 			CidsToBind:           map[cid.Cid]struct{}{},
 			MissingBlocksRetries: missingBlocksRetries,
+			SpaceMissingRetries:  spaceMissingRetries,
 		}
 		return info, true, nil
 	})
@@ -163,6 +168,13 @@ func logProcessingError(msg string, err error) {
 }
 
 func (s *fileSync) processNextPendingUploadItem(ctx context.Context, state FileState) error {
+	// No upload is begun while the file node takes no writes of the account: the items
+	// stay in the queue as they are
+	s.gate.wait(ctx, s.filesWritable)
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	item, err := s.queue.GetNextScheduled(ctx, filequeue.GetNextScheduledRequest[FileInfo]{
 		Subscribe:   true,
 		StoreFilter: filterByState(state),
@@ -178,7 +190,20 @@ func (s *fileSync) processNextPendingUploadItem(ctx context.Context, state FileS
 		return fmt.Errorf("get next scheduled item: %w", err)
 	}
 
+	// The refusal came while this loop waited for the item: the item goes back as it
+	// is stored, and the loop to the gate
+	if !s.filesWritable() {
+		if err = s.queue.Release(item.ObjectId); err != nil {
+			return fmt.Errorf("release the item of a refused upload: %w", err)
+		}
+		return nil
+	}
+
 	next, err := s.processFilePendingUpload(ctx, item)
+	if errors.Is(err, errFileWritesRefused) {
+		// no failure: the file waits for its next turn
+		err = nil
+	}
 	if err != nil {
 		err = fmt.Errorf("object %s, file %s: %w", item.ObjectId, item.FileId, err)
 	}
@@ -189,6 +214,13 @@ func (s *fileSync) processNextPendingUploadItem(ctx context.Context, state FileS
 }
 
 func (s *fileSync) processFilePendingUpload(ctx context.Context, it FileInfo) (FileInfo, error) {
+	// A space the node refuses on its own, or a refusal that came after the loop has
+	// looked: the file is tried again later, and the node is not asked. The error tells
+	// the caller that nothing was uploaded.
+	if !s.spaceFilesWritable(it.SpaceId) {
+		return rescheduleTransient(it, errFileWritesRefused), errFileWritesRefused
+	}
+
 	blocksAvailability, err := s.checkBlocksAvailability(ctx, it)
 	if err != nil {
 		if errors.Is(err, errBlockNotFound) {
@@ -197,19 +229,28 @@ func (s *fileSync) processFilePendingUpload(ctx context.Context, it FileInfo) (F
 		it = rescheduleTransient(it, err)
 		return it, fmt.Errorf("check blocks availability: %w", err)
 	}
-
-	it.BytesToUploadOrBind = blocksAvailability.bytesToUploadOrBind
-	it.CidsToBind = blocksAvailability.cidsToBind
-	it.CidsToUpload = blocksAvailability.cidsToUpload
-
 	// The blocks were enumerated and checked successfully, so the
 	// missing-blocks condition no longer holds: leave the parked state now, so
-	// that a transient failure below gets the normal short retry instead of
+	// that a transient failure or a refusal below gets the normal short retry instead of
 	// the long missing-blocks backoff
 	if it.State == FileStateMissingBlocks {
 		it.State = FileStatePendingUpload
 		it.MissingBlocksRetries = 0
 	}
+	if blocksAvailability.nodeChecked {
+		it.SpaceMissingRetries = 0
+	}
+
+	// The last look before the first write: the node was asked meanwhile, and the
+	// refusal may have come. A step that has begun to write runs to its end: what the
+	// node denies of it then is a failed write like any other.
+	if !s.spaceFilesWritable(it.SpaceId) {
+		return rescheduleTransient(it, errFileWritesRefused), errFileWritesRefused
+	}
+
+	it.BytesToUploadOrBind = blocksAvailability.bytesToUploadOrBind
+	it.CidsToBind = blocksAvailability.cidsToBind
+	it.CidsToUpload = blocksAvailability.cidsToUpload
 
 	spaceLimits, err := s.limitManager.getSpace(it.SpaceId)
 	// If space is deleted, move file to deletion queue. It'll help to reclaim space if file is partially uploaded
@@ -405,8 +446,16 @@ func (s *fileSync) parkMissingBlocks(it FileInfo, err error) FileInfo {
 // in MissingBlocks keep their long backoff instead of the 1-minute retry, and
 // connectivity failures (device offline, node unreachable) get a longer delay
 // than other transient errors — so an offline device doesn't churn its whole
-// queue with dial attempts every minute.
+// queue with dial attempts every minute. A space the file node does not know yet
+// is usually being pushed (a new space, a grant): its retry starts short, also for
+// a parked item, whose blocks were found locally to get this far.
 func rescheduleTransient(it FileInfo, err error) FileInfo {
+	if errors.Is(err, consensuserr.ErrLogNotFound) {
+		retries := max(it.SpaceMissingRetries, 0)
+		it.ScheduledAt = time.Now().Add(spaceMissingRetryDelay(retries))
+		it.SpaceMissingRetries = retries + 1
+		return it
+	}
 	if it.State == FileStateMissingBlocks {
 		it.ScheduledAt = time.Now().Add(missingBlocksRetryDelay(it.MissingBlocksRetries))
 		return it
@@ -420,6 +469,11 @@ func rescheduleTransient(it FileInfo, err error) FileInfo {
 
 func isConnectivityError(err error) bool {
 	return errors.Is(err, rpcstore2.ErrNoConnectionToAnyFileClient) || errors.Is(err, net.ErrUnableToConnect)
+}
+
+// spaceMissingRetryDelay doubles from 5 seconds up to the 1-minute retry.
+func spaceMissingRetryDelay(retries int) time.Duration {
+	return min(5*time.Second<<min(max(retries, 0), 4), time.Minute)
 }
 
 func missingBlocksRetryDelay(retries int) time.Duration {
@@ -482,6 +536,8 @@ type blocksAvailabilityResponse struct {
 	// order holds the enumeration order of the whole DAG (small variants
 	// first); empty for a plan restored from a persisted queue item
 	order []cid.Cid
+	// nodeChecked tells that the node answered for the blocks now, not a plan restored
+	nodeChecked bool
 }
 
 // orderedCids returns the members of the set in enumeration order when it is
@@ -539,6 +595,7 @@ func (s *fileSync) checkBlocksAvailability(ctx context.Context, info FileInfo) (
 		if err != nil {
 			return nil, fmt.Errorf("check availability: %w", err)
 		}
+		response.nodeChecked = true
 		statusByCid := make(map[cid.Cid]fileproto.AvailabilityStatus, len(availabilities))
 		for _, availability := range availabilities {
 			blockCid, err := cid.Cast(availability.Cid)

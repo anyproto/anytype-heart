@@ -164,8 +164,9 @@ var handshakeNames = [NumHandshakeResults]string{
 
 func (r HandshakeResult) String() string { return nameOf(handshakeNames[:], int(r)) }
 
-// Coverage is the route a Space has at a moment. The order is the
-// precedence.
+// Coverage is the route a Space has at a moment. The first five are in the
+// order of their precedence; the sixth was added later and stands at the end,
+// so that the numbers of the others, which stored windows carry, stay.
 type Coverage uint8
 
 const (
@@ -177,10 +178,14 @@ const (
 	// CoverageUnknown: no node verdict yet, and neither a LAN peer nor a
 	// device is live.
 	CoverageUnknown
+	// CoverageNodeReadOnly: a node is served that takes no sync writes of the
+	// account, and neither a LAN peer nor a device is live. Reads go to the
+	// node; this device's changes reach nobody.
+	CoverageNodeReadOnly
 	NumCoverage
 )
 
-var coverageNames = [NumCoverage]string{"node", "lan", "device", "none", "unknown"}
+var coverageNames = [NumCoverage]string{"node", "lan", "device", "none", "unknown", "node_read_only"}
 
 func (c Coverage) String() string { return nameOf(coverageNames[:], int(c)) }
 

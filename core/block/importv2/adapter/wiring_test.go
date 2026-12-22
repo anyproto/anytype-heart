@@ -15,7 +15,6 @@ import (
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/space/clientspace"
-	"github.com/anyproto/anytype-heart/space/clientspace/mock_clientspace"
 )
 
 // The legacy process scalar is the compatibility path the redesign promised to
@@ -205,7 +204,7 @@ func TestInstallerAdapter_InstallBundledObjects(t *testing.T) {
 	t.Run("installs with the keep-identity policy", func(t *testing.T) {
 		// given
 		installer := mock_objectcreator.NewMockService(t)
-		spc := mock_clientspace.NewMockSpace(t)
+		spc := openSpace(t)
 		want := []string{bundle.TypeKeyBook.BundledURL()}
 		var gotPolicies []domain.BundledInstallPolicy
 		installer.EXPECT().InstallBundledObjects(mock.Anything, spc, want).RunAndReturn(

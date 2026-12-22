@@ -72,6 +72,7 @@ import (
 	rpcstore2 "github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
 	"github.com/anyproto/anytype-heart/core/files/filesync/filequeue"
 	"github.com/anyproto/anytype-heart/core/subscription"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/core/syncstatus/filesyncstatus"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/datastore/anystoreprovider"
@@ -152,6 +153,12 @@ type fileSync struct {
 
 	queue *filequeue.Queue[FileInfo]
 
+	// grants tells whether the file node takes the writes of the account; the upload
+	// loops wait at gate while it does not
+	grants       syncgrants.Service
+	cancelGrants func()
+	gate         uploadGate
+
 	importEventsMutex sync.Mutex
 	importEvents      []*pb.Event
 	cfg               *config.Config
@@ -200,6 +207,14 @@ func (s *fileSync) Init(a *app.App) (err error) {
 
 	s.requestsCh = make(chan blockPushManyRequest, 10)
 	s.requestsBatcher = newRequestsBatcher(1024*1024+14, 100*time.Millisecond, s.requestsCh)
+
+	s.grants = syncgrants.FromApp(a)
+	if !s.cfg.IsLocalOnlyMode() {
+		// every change of the grants makes the loops at the gate look again
+		s.cancelGrants = s.grants.Subscribe(syncgrants.StageWriters, func(syncgrants.Change) {
+			s.gate.wake()
+		})
+	}
 
 	return
 }
@@ -260,6 +275,9 @@ func (s *fileSync) Run(ctx context.Context) error {
 func (s *fileSync) Close(ctx context.Context) error {
 	if s.loopCancel != nil {
 		s.loopCancel()
+	}
+	if s.cancelGrants != nil {
+		s.cancelGrants()
 	}
 	s.queue.Close()
 	// Don't wait

@@ -8,6 +8,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
@@ -19,6 +20,8 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 )
 
 var log = logger.NewNamed(treemanager.CName)
@@ -67,6 +70,9 @@ type SyncedTreeRemover interface {
 type SyncDetailsUpdater interface {
 	app.Component
 	UpdateSpaceDetails(existing, missing []string, spaceId string)
+	// UpdateSpaceDetailsGated takes a round with a node that refuses the writes of
+	// the account: its withheld objects get their status, nothing is confirmed
+	UpdateSpaceDetailsGated(spaceId string, round treesyncer.GatedRound)
 }
 
 // PriorityProvider supplies tree ids that should be head-synced first within a
@@ -88,6 +94,20 @@ type PriorityProvider interface {
 // their load result, never on sync. Optional, resolved like PriorityProvider.
 type HeadSyncObserver interface {
 	OnHeadSync(spaceId, peerId string, missing []string, responsible bool)
+}
+
+// GatedHeadSyncObserver is an optional extension of HeadSyncObserver for the
+// rounds with a node that refuses the writes of the account. Such a node does
+// not hold what this account made since the refusal began, so its diff does
+// not prove that nothing is missing.
+type GatedHeadSyncObserver interface {
+	OnGatedHeadSync(spaceId, peerId string, missing []string)
+}
+
+// syncStartObserver is implemented by the registered SyncedTreeRemover that
+// wants to hear of the start of the space's sync.
+type syncStartObserver interface {
+	SyncStarted()
 }
 
 // RoundObserver receives the result of every completed head-sync comparison,
@@ -123,7 +143,17 @@ type treeSyncer struct {
 	priority           PriorityProvider
 	headSync           HeadSyncObserver
 	rounds             RoundObserver
+	grants             syncgrants.Service
+
+	// gatedMu orders the status calls of the gated rounds. It is not the syncer's
+	// own lock and is never taken while that lock is held: a device's round and a
+	// kicked round can run next to a gated one.
+	gatedMu sync.Mutex
+	// lastGated is the highest number of a gated round seen; the numbers rise per space
+	lastGated uint64
 }
+
+var _ treesyncer.GatedSyncer = (*treeSyncer)(nil)
 
 func NewTreeSyncer(spaceId string) treesyncer.TreeSyncer {
 	mainCtx, cancel := context.WithCancel(context.Background())
@@ -136,6 +166,7 @@ func NewTreeSyncer(spaceId string) treesyncer.TreeSyncer {
 		requestPools: map[string]*executor{},
 		headPools:    map[string]*executor{},
 		poolPeers:    map[string]peer.Peer{},
+		grants:       syncgrants.Nop{},
 	}
 }
 
@@ -168,6 +199,8 @@ func (t *treeSyncer) Init(a *app.App) (err error) {
 	if observer, err := app.GetComponent[RoundObserver](a); err == nil {
 		t.rounds = observer
 	}
+	// the space's app resolves the components of the root app
+	t.grants = syncgrants.FromApp(a)
 	return nil
 }
 
@@ -200,6 +233,14 @@ func (t *treeSyncer) Close(ctx context.Context) (err error) {
 }
 
 func (t *treeSyncer) StartSync() {
+	t.startPools()
+	// after the lock is released: the start of the space's sync, lazily loaded spaces included
+	if observer, ok := t.syncedTreeRemover.(syncStartObserver); ok {
+		observer.SyncStarted()
+	}
+}
+
+func (t *treeSyncer) startPools() {
 	t.Lock()
 	defer t.Unlock()
 	t.isRunning = true
@@ -248,7 +289,16 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 		counted.ObserveTreesSynced(len(existing) + len(missing))
 	}
 	isResponsible := slices.Contains(t.nodeConf.NodeIds(t.spaceId), peerId)
-	if t.headSync != nil {
+	// A round with a node is told to be gated or not before its walk, so one that began
+	// writable can land here after the refusal. It sets no status (its existing objects
+	// would turn syncing and stay so until the grant), and it only downloads: the head
+	// sync of an existing tree offers the node its heads, and the node asks for the
+	// changes it lacks, withheld ones included.
+	refusedNode := isResponsible && !t.grants.CanWrite(authproto.Permission_SyncWrite, t.spaceId)
+	if refusedNode {
+		headIds = nil
+	}
+	if t.headSync != nil && !refusedNode {
 		// before the lock: the observer is fast and lock-free, and a status
 		// surface must never sit inside a head-sync round's critical section
 		t.headSync.OnHeadSync(t.spaceId, peerId, missing, isResponsible)
@@ -259,13 +309,89 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 	}
 	t.Lock()
 	defer t.Unlock()
+	if !refusedNode {
+		t.sendSyncEvents(lo.Filter(existing, func(id string, index int) bool {
+			return id != t.spaceSettingsId
+		}), missing, isResponsible)
+	}
+	t.syncRoundLocked(p, isResponsible, headIds, missing)
+	if !refusedNode {
+		t.syncedTreeRemover.RemoveAllExcept(peerId, existing)
+	}
+	return nil
+}
+
+// SyncGated takes a round that has compared the objects with a node which refuses the
+// writes of this account. It reads what the node has and this side lacks; the withheld
+// objects are never asked for. Nothing is confirmed: the withheld objects get their
+// status, and tempSynced waits for the first writable round.
+func (t *treeSyncer) SyncGated(ctx context.Context, p peer.Peer, round treesyncer.GatedRound) (err error) {
+	headIds := round.Existing
+	if t.priority != nil {
+		headIds = prioritizeFront(round.Existing, t.priority.GetPriorityIds(t.spaceId))
+	}
+	peerId := p.Id()
+	isResponsible := slices.Contains(t.nodeConf.NodeIds(t.spaceId), peerId)
+	t.reportGatedRound(peerId, isResponsible, round)
+	// a round that sets no status still reads
+	t.Lock()
+	defer t.Unlock()
+	t.syncRoundLocked(p, isResponsible, headIds, round.Missing)
+	return nil
+}
+
+// reportGatedRound tells the observers and the details updater of a gated round, unless
+// a later round was reported already or the space takes writes again: then the next
+// normal round sets the statuses.
+func (t *treeSyncer) reportGatedRound(peerId string, isResponsible bool, round treesyncer.GatedRound) {
+	t.gatedMu.Lock()
+	defer t.gatedMu.Unlock()
+	stale := round.Number < t.lastGated
+	if !stale {
+		t.lastGated = round.Number
+	}
+	if stale || t.grants.CanWrite(authproto.Permission_SyncWrite, t.spaceId) {
+		return
+	}
+	if t.headSync != nil {
+		if gated, ok := t.headSync.(GatedHeadSyncObserver); ok {
+			gated.OnGatedHeadSync(t.spaceId, peerId, round.Missing)
+		} else {
+			t.headSync.OnHeadSync(t.spaceId, peerId, round.Missing, isResponsible)
+		}
+	}
+	if t.rounds != nil {
+		// the round did not find the space equal while objects are withheld. A new
+		// slice: Existing usually has spare capacity, and an append would write into it.
+		t.rounds.RoundDone(t.spaceId, peerId, isResponsible, slices.Concat(round.Existing, round.Withheld), round.Missing)
+	}
+	if !isResponsible {
+		return
+	}
+	notSettings := func(id string, _ int) bool { return id != t.spaceSettingsId }
+	t.syncDetailsUpdater.UpdateSpaceDetailsGated(t.spaceId, treesyncer.GatedRound{
+		Number:      round.Number,
+		Existing:    lo.Filter(round.Existing, notSettings),
+		Missing:     round.Missing,
+		Withheld:    lo.Filter(round.Withheld, notSettings),
+		OtherUnread: round.OtherUnread,
+	})
+}
+
+// SyncUnchanged takes a periodic round that has not compared the objects: there is
+// nothing to read and nothing to say.
+func (t *treeSyncer) SyncUnchanged(ctx context.Context, p peer.Peer, round uint64) (err error) {
+	return nil
+}
+
+// syncRoundLocked queues the reads of a round: the head sync of the objects both sides
+// have and the requests of the ones only the peer has. The syncer's lock is held.
+func (t *treeSyncer) syncRoundLocked(p peer.Peer, isResponsible bool, headIds, missing []string) {
+	peerId := p.Id()
 	t.releaseClosedPeersLocked(peerId)
 	if !isResponsible {
 		t.poolPeers[peerId] = p
 	}
-	t.sendSyncEvents(lo.Filter(existing, func(id string, index int) bool {
-		return id != t.spaceSettingsId
-	}), missing, isResponsible)
 	reqExec, exists := t.requestPools[peerId]
 	if !exists {
 		reqExec = newExecutor(t.requests, 0)
@@ -284,7 +410,7 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 	}
 	for _, id := range headIds {
 		idCopy := id
-		err = headExec.tryAdd(idCopy, func() {
+		err := headExec.tryAdd(idCopy, func() {
 			t.updateTree(p, idCopy)
 		})
 		if err != nil {
@@ -293,15 +419,13 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 	}
 	for _, id := range missing {
 		idCopy := id
-		err = reqExec.tryAdd(idCopy, func() {
+		err := reqExec.tryAdd(idCopy, func() {
 			t.requestTree(p, idCopy)
 		})
 		if err != nil {
 			log.Error("failed to add to request queue", zap.Error(err))
 		}
 	}
-	t.syncedTreeRemover.RemoveAllExcept(peerId, existing)
-	return nil
 }
 
 // releaseClosedPeersLocked closes the pools of the peers whose connection is

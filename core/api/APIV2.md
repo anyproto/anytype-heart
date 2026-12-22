@@ -307,6 +307,15 @@ citation is one nothing in the tree pins yet.
   an all-spaces grant — because the gate runs before the service admits the
   tech space as an ordinary space id. These are v2's own middleware, so they
   answer in the C6 error shape (`core/api/v2/authz.go:218`).
+- A shared space that is read-only for the account until it has a write grant
+  (docs/SyncGrants.md) makes every key read-only for that space, scoped, unscoped
+  and legacy alike, for the length of a request: a write-classified route answers
+  403 `grant_required` ("write grant required: this shared space is read-only for
+  your account until it has a write grant"), with the same `insufficient_scope`
+  challenge as `write_not_granted`; reads are served. The key is not at fault and
+  no other key helps. A key that is read-only by its own grant keeps
+  `write_not_granted`. The write routes of /v1 answer the same code in /v1's error
+  shape. Nothing is stored with the key.
 - **Every `/v2` route is classified in an explicit authorization registry** —
   a verb (read or write) describing what the route does to **data**, not its
   HTTP method, plus a global class for routes carrying no space param.
@@ -2241,7 +2250,7 @@ Design: `docs/superpowers/specs/2026-10-06-apiv2-space-chat-stream-design.md`.
 ### Phase 7 — spaces
 
 ```
-GET   /v2/spaces/{space_id}      # id, name, optional description and icon_image, role, member_count
+GET   /v2/spaces/{space_id}      # id, name, optional description and icon_image, role, member_count, write_grant_required
 POST  /v2/spaces                 # ONE WorkspaceCreate call
 PATCH /v2/spaces/{space_id}
 GET   /v2/spaces/stream          # SSE: GET /v2/spaces held open; when enabled
@@ -2250,6 +2259,11 @@ GET   /v2/spaces/{space_id}/sync # the app's sync status + the storage quota
 
 - GET-one reads the caller's `role` from their participant and `member_count`
   from the active participants counted by the members list. Both are output-only.
+  `write_grant_required` (output-only, omitted when false) is true while this device makes no changes
+  in the space until the account has a write grant: the answer the route gate got
+  from the space service for this request (`space.Service.WriteGrantRequired`), the
+  same one that refuses the write routes with 403 `grant_required`. It is no
+  detail of the space, and the role stays the member's real role.
 - **`GET /v2/spaces/{space_id}/sync`** (`get_sync_status`) is the space's
   sync state for an agent asked "is my data syncing?". It is a unary read,
   not a stream, and never waits on the backup node: the quota is a snapshot
@@ -2270,6 +2284,9 @@ GET   /v2/spaces/{space_id}/sync # the app's sync status + the storage quota
     check). And the app's `StorageLimitExceed` is not computed for this read
     at all: the app raises it below 10% of the CALLER's own account storage
     left, whichever space this is, and also when that usage could not be read.
+    The app's `GrantRequired` is served as `status: grant_required`, whether or
+    not the node connection was tried: a write grant is required for some of the
+    account's writes to the space, and they stay on its devices.
   - **`objects` pages what is out of sync on this device**, most recently
     changed first: the app's pending objects (syncing, queued or error,
     oversized excluded) and the files refused for the limit as
@@ -2278,7 +2295,11 @@ GET   /v2/spaces/{space_id}/sync # the app's sync status + the storage quota
     Counts alone are the default; `?objects=true` adds the list. Local-only
     lists nothing.
     Objects not downloaded yet are counted, not listed: an agent can neither
-    read nor name them.
+    read nor name them. An object whose changes wait for a write grant is listed
+    as `error` with `error: grant_required` (a file object too, before its
+    `not_backed_up`), and `pending_object_count` leaves it out while the grant
+    is missing, as the app's count does; once the nodes take the account's
+    writes, it counts until a round has pushed it.
   - **`storage` is the quota the uploader itself checks for the space**:
     the limit of whoever pays, the usage the node last reported plus the
     uploads it confirmed since (a confirmed file still reading waiting in the

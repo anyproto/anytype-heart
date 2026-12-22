@@ -8,6 +8,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/core/application"
 	"github.com/anyproto/anytype-heart/core/session"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	walletComp "github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/datastore/anystoremigrate"
@@ -270,6 +271,26 @@ func (mw *Middleware) AccountGlobalP2PSet(_ context.Context, req *pb.RpcAccountG
 			Code:        code,
 			Description: getErrorDescription(err),
 		},
+	}
+}
+
+// AccountSyncGrantsGet returns whether the network takes the account's writes now: what
+// the last accountSyncGrantsUpdate event said.
+func (mw *Middleware) AccountSyncGrantsGet(_ context.Context, _ *pb.RpcAccountSyncGrantsGetRequest) *pb.RpcAccountSyncGrantsGetResponse {
+	a := mw.applicationService.GetApp()
+	if a == nil {
+		return &pb.RpcAccountSyncGrantsGetResponse{
+			Error: &pb.RpcAccountSyncGrantsGetResponseError{
+				Code:        pb.RpcAccountSyncGrantsGetResponseError_ACCOUNT_IS_NOT_RUNNING,
+				Description: getErrorDescription(application.ErrApplicationIsNotRunning),
+			},
+		}
+	}
+	account := syncgrants.FromApp(a).Account()
+	return &pb.RpcAccountSyncGrantsGetResponse{
+		Error:     &pb.RpcAccountSyncGrantsGetResponseError{Code: pb.RpcAccountSyncGrantsGetResponseError_NULL},
+		SyncWrite: account.SyncWrite,
+		FileWrite: account.FileWrite,
 	}
 }
 

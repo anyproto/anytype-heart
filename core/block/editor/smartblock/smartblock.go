@@ -150,6 +150,8 @@ type Space interface {
 	IsPersonal() bool
 	IsOneToOne() bool
 	CanManageSpace() bool
+	// WriteGate returns an error while this device makes no changes in the space
+	WriteGate() error
 	SpaceType() spacedomain.SpaceType
 
 	Do(objectId string, apply func(sb SmartBlock) error) error

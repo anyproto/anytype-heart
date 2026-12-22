@@ -328,7 +328,8 @@ func bundledTypeNamed(term string) (string, bool) {
 
 // bundledPropertyNamed is bundledTypeNamed for properties.
 func bundledPropertyNamed(term string) (string, bool) {
-	if bundle.HasRelation(domain.RelationKey(term)) {
+	// a bundled key the vocabulary leaves out is named by nothing a caller sends
+	if bundle.RelationInApiVocabulary(domain.RelationKey(term)) {
 		return term, true
 	}
 	if key, ok := bundle.RelationKeyByApiSlug(term); ok {
@@ -483,7 +484,7 @@ func notFoundWithKeys(subject, param, input, what string, known []string, list v
 // corpse. The primed form is the loop shape (§7.5a-2: one bounded query
 // per request, never one per reference).
 func propertyKeyExistsIn(entries []propertyEntry, key string) bool {
-	return propertyKeyInstalledIn(entries, key) || bundle.HasRelation(domain.RelationKey(key))
+	return propertyKeyInstalledIn(entries, key) || bundle.RelationInApiVocabulary(domain.RelationKey(key))
 }
 
 // servedPropertyEntry finds the live property whose SERVED spelling is `key` —

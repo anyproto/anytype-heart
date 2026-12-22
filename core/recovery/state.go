@@ -83,7 +83,10 @@ type spaceState struct {
 // for, plus the stall bound that keeps one permanently stuck id from holding
 // the run open forever.
 type viewGate struct {
-	diffSeen          bool
+	diffSeen bool
+	// gatedDiff: the latest diff came from a node that refuses the writes of
+	// this account; it lists what is missing and confirms nothing
+	gatedDiff         bool
 	unresolved        map[string]struct{} // missing per the latest diff, not yet arrived
 	seen              map[string]struct{} // every SpaceView id the subscription delivered
 	stalledDiffs      int                 // consecutive diffs that resolved nothing

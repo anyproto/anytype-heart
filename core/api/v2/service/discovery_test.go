@@ -513,3 +513,43 @@ func TestV2ListPropertyOptions(t *testing.T) {
 		assert.Contains(t, v2Err.Message, "did you mean priority?")
 	})
 }
+
+// The flag of the account's own participant is no property of other objects: its key and spellings stay free
+// for a property of the space's own, on an account that has nothing to do with grants too.
+func TestV2ListPropertyOptions_KeyOfTheParticipantFlag(t *testing.T) {
+	for name, tc := range map[string]struct{ storedKey, input string }{
+		"the property is stored under the spelling, asked by the key of the flag":      {storedKey: "participant_write_grant_required", input: "participantWriteGrantRequired"},
+		"the property has a key of its own and the name, asked by the key of the flag": {storedKey: "65f0c0ffee0123456789abcd", input: "participantWriteGrantRequired"},
+		"the property is stored under the spelling":                                    {storedKey: "participant_write_grant_required", input: "participant_write_grant_required"},
+		"the property has a key of its own and the name":                               {storedKey: "65f0c0ffee0123456789abcd", input: "participant_write_grant_required"},
+		"the property is stored under the key of the flag":                             {storedKey: "participantWriteGrantRequired", input: "participantWriteGrantRequired"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// given: a select property of the space's own, with one option
+			fx := newV2Fixture(t)
+			fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+				{
+					bundle.RelationKeyId:             domain.String("rel-own"),
+					bundle.RelationKeyRelationKey:    domain.String(tc.storedKey),
+					bundle.RelationKeyName:           domain.String("Participant write grant required"),
+					bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_status)),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relation)),
+				},
+				{
+					bundle.RelationKeyId:             domain.String("opt-yes"),
+					bundle.RelationKeyRelationKey:    domain.String(tc.storedKey),
+					bundle.RelationKeyName:           domain.String("Yes"),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
+				},
+			})
+
+			// when
+			rows, _, _, err := fx.ListPropertyOptions(context.Background(), testSpaceId, tc.input, "", 0, 25)
+
+			// then
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			assert.Equal(t, "Yes", rows[0].Name)
+		})
+	}
+}

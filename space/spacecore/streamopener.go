@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/net/peer"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/net/context"
 	"storj.io/drpc"
 
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/space/spacecore/peermanager"
 	"github.com/anyproto/anytype-heart/space/spacedomain"
@@ -30,11 +32,15 @@ func NewStreamOpener() streamhandler.StreamHandler {
 type streamOpener struct {
 	spaceCore  *service
 	streamPool streampool.StreamPool
+	// grants is told of the write-denied notices of nodes; nil in tests that
+	// build the opener by hand
+	grants syncgrants.Service
 }
 
 func (s *streamOpener) Init(a *app.App) (err error) {
 	s.spaceCore = app.MustComponent[SpaceCoreService](a).(*service)
 	s.streamPool = app.MustComponent[streampool.StreamPool](a)
+	s.grants = syncgrants.FromApp(a)
 	return nil
 }
 
@@ -96,11 +102,33 @@ type deviceLeaseRegistry interface {
 	WithdrawDeviceAsk(peerId string, spaceIds []string)
 }
 
+// passWriteDenied passes the notice of a node to the receipt client, which ignores one
+// from a peer that is no node.
+func (s *streamOpener) passWriteDenied(peerId string, wd *spacesyncproto.WriteDenied) {
+	if s.grants == nil {
+		return
+	}
+	perm := wd.GetPerm()
+	if perm == authproto.Permission_PermUnspecified {
+		perm = authproto.Permission_SyncWrite
+	}
+	s.grants.WriteDenied(peerId, perm, wd.GetSpaceId())
+}
+
 func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg drpc.Message) (err error) {
 	syncMsg, ok := msg.(*objectmessages.HeadUpdate)
 	if !ok {
 		err = errUnexpectedMessage
 		return
+	}
+	if wd := syncMsg.WriteDenied(); wd != nil {
+		// a node dropped a write of this account: the notice has no space id and no
+		// payload of its own, and must not be read as a subscription
+		if id, idErr := peer.CtxPeerId(peerCtx); peerId == "" && idErr == nil {
+			peerId = id
+		}
+		s.passWriteDenied(peerId, wd)
+		return nil
 	}
 	if syncMsg.SpaceId() == "" {
 		// the size is checked on the raw bytes: decoding allocates for

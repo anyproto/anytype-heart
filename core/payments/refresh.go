@@ -73,6 +73,11 @@ func (c clockReading) elapsedSince(earlier clockReading) time.Duration {
 	return max(c.wall.Sub(earlier.wall), c.mono-earlier.mono)
 }
 
+// until is the time left before deadline d by the clock that reaches it first
+func (c clockReading) until(d clockReading) time.Duration {
+	return max(min(d.wall.Sub(c.wall), d.mono-c.mono), 0)
+}
+
 // later returns the element-wise maximum, so merging deadlines never shortens
 // either clock's view of a window
 func (c clockReading) later(o clockReading) clockReading {
@@ -136,6 +141,10 @@ type refreshController struct {
 	// including the first one after an admission, and an extension doesn't
 	// reset the next poll. V1 keeps polling immediately on every Force.
 	spaceForcedPolls bool
+
+	// onAdmit is told the deadline of every accepted admission, after the
+	// merge and the caps; set before Start, it must not block
+	onAdmit func(deadline clockReading)
 
 	mu                  sync.Mutex
 	intents             [forceOriginCount]forceIntent
@@ -208,8 +217,10 @@ func (rc *refreshController) Force(duration time.Duration) {
 		rc.pokeNow = true
 	}
 	rc.stats.admissions[forceOriginPurchase].Inc()
+	admitted := in.deadline
 	rc.mu.Unlock()
 	rc.wake()
+	rc.notifyAdmit(admitted)
 }
 
 // AdmitManual opens or extends the manual forced-poll window after an
@@ -246,9 +257,46 @@ func (rc *refreshController) AdmitManual(window time.Duration) bool {
 	rc.lastForcedFetch = now
 	rc.hasLastForcedFetch = true
 	rc.stats.admissions[forceOriginManual].Inc()
+	admitted := in.deadline
 	rc.mu.Unlock()
 	rc.wake()
+	rc.notifyAdmit(admitted)
 	return true
+}
+
+func (rc *refreshController) notifyAdmit(deadline clockReading) {
+	if rc.onAdmit != nil {
+		rc.onAdmit(deadline)
+	}
+}
+
+// AdmitSeq is the sequence of the latest admission: a fetch that starts now
+// can stop the intents admitted up to it
+func (rc *refreshController) AdmitSeq() uint64 {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.admitSeq
+}
+
+// StopIntentsOnChange ends the forced windows admitted before a fetch that
+// started at startSeq and saw a change. Windows admitted or extended after
+// it stay.
+func (rc *refreshController) StopIntentsOnChange(startSeq uint64) {
+	rc.mu.Lock()
+	rc.stopIntentsLocked(startSeq)
+	rc.mu.Unlock()
+	// the loop may be waiting for a forced poll that is no longer due
+	rc.wake()
+}
+
+func (rc *refreshController) stopIntentsLocked(startSeq uint64) {
+	for o := range rc.intents {
+		in := &rc.intents[o]
+		if in.active && in.seq <= startSeq {
+			*in = forceIntent{}
+			rc.stats.stoppedOnChange.Inc()
+		}
+	}
 }
 
 func (rc *refreshController) wake() {
@@ -292,7 +340,7 @@ func (rc *refreshController) loop() {
 // dropExpiredLocked retires intents whose deadline passed by either clock.
 // Unlike the old V1 loop (deadline checked after the fetch), an intent can
 // expire before its first forced fetch; only windows shorter than the poll
-// gap are affected, and every Force caller uses 30m.
+// gap are affected, and the Force callers use 15m or 30m.
 func (rc *refreshController) dropExpiredLocked(now clockReading) {
 	for o := range rc.intents {
 		in := &rc.intents[o]
@@ -384,13 +432,7 @@ func (rc *refreshController) runFetch() {
 			// P0 stop rule: the controller's own changed=true. An intent
 			// admitted or extended while this fetch ran is newer than it and
 			// stays.
-			for o := range rc.intents {
-				in := &rc.intents[o]
-				if in.active && in.seq <= startSeq {
-					*in = forceIntent{}
-					rc.stats.stoppedOnChange.Inc()
-				}
-			}
+			rc.stopIntentsLocked(startSeq)
 		}
 	}
 }

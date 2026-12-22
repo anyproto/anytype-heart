@@ -37,7 +37,7 @@ func TestObjectCreator_Create(t *testing.T) {
 		detailsService := mock_detailservice.NewMockService(t)
 		mockService := mock_space.NewMockService(t)
 		mockSpace := mock_clientspace.NewMockSpace(t)
-		mockSpace.EXPECT().IsReadOnly().Return(true)
+		mockSpace.EXPECT().IsReadOnlyByAcl().Return(true)
 		mockService.EXPECT().Get(context.Background(), spaceID).Return(mockSpace, nil)
 
 		importedSpaceId := "importedSpaceID"

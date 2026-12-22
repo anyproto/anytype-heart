@@ -273,7 +273,7 @@ func TestCreateObjectType_MintsUniqueApiObjectKey(t *testing.T) {
 	f := newFixture(t)
 	f.spaceService.EXPECT().Get(mock.Anything, apiKeySpaceId).Return(f.spc, nil)
 	f.spc.EXPECT().Id().Return(apiKeySpaceId).Maybe()
-	f.spc.EXPECT().IsReadOnly().Return(true).Maybe() // skips the bundled-relation install
+	f.spc.EXPECT().IsReadOnlyByAcl().Return(true).Maybe() // skips the bundled-relation install
 	f.spc.EXPECT().GetRelationIdByKey(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, key domain.RelationKey) (string, error) { return key.URL(), nil }).Maybe()
 	f.spc.EXPECT().GetTypeIdByKey(mock.Anything, mock.Anything).RunAndReturn(

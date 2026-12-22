@@ -112,6 +112,7 @@ message Rpc {
                         LIMIT_REACHED = 104;
                         NO_APPROVE_REQUESTS = 105;
                         NOT_SHAREABLE = 106;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -138,6 +139,7 @@ message Rpc {
                         SPACE_IS_DELETED = 102;
                         REQUEST_FAILED = 103;
                         LIMIT_REACHED = 104;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -168,6 +170,7 @@ message Rpc {
                         // the invite is shared within the space and these permissions are above read access:
                         // whoever holds such a link is in the space, and every member holds it
                         INVITE_NOT_SHAREABLE = 107;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -210,6 +213,7 @@ message Rpc {
                         // an invite anyone can join with cannot be shared within the space: whoever holds such a
                         // link is in, so it stays in the owner's account and is theirs alone to hand out
                         INVITE_NOT_SHAREABLE = 107;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -236,6 +240,7 @@ message Rpc {
                         SPACE_IS_DELETED = 102;
                         REQUEST_FAILED = 103;
                         LIMIT_REACHED = 104;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -291,6 +296,7 @@ message Rpc {
                         BAD_INPUT = 2;
 
                         INVALID_SPACE_TYPE = 101;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -319,6 +325,7 @@ message Rpc {
                         LIMIT_REACHED = 103;
                         REQUEST_FAILED = 104;
                         NOT_SHAREABLE = 105;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -388,6 +395,7 @@ message Rpc {
                         LIMIT_REACHED = 106;
                         NOT_SHAREABLE = 107;
                         DIFFERENT_NETWORK = 108;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -416,6 +424,7 @@ message Rpc {
                         LIMIT_REACHED = 104;
                         NO_SUCH_REQUEST = 105;
                         NOT_SHAREABLE = 106;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -447,6 +456,7 @@ message Rpc {
                         REQUEST_FAILED = 105;
                         LIMIT_REACHED = 106;
                         NOT_SHAREABLE = 107;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -476,6 +486,7 @@ message Rpc {
                         LIMIT_REACHED = 104;
                         NO_SUCH_REQUEST = 105;
                         NOT_SHAREABLE = 106;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -505,6 +516,7 @@ message Rpc {
                         REQUEST_FAILED = 104;
                         LIMIT_REACHED = 105;
                         NOT_SHAREABLE = 106;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -535,6 +547,7 @@ message Rpc {
                         PARTICIPANT_NOT_FOUND = 105;
                         INCORRECT_PERMISSIONS = 106;
                         NOT_SHAREABLE = 107;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -651,6 +664,7 @@ message Rpc {
                         REQUEST_FAILED = 103;
                         PARTICIPANT_NOT_FOUND = 105;
                         INCORRECT_PERMISSIONS = 106;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -681,6 +695,7 @@ message Rpc {
                         LIMIT_REACHED = 104;
                         NOT_SHAREABLE = 105;
                         INCORRECT_PERMISSIONS = 106;
+                        GRANT_REQUIRED = 110;
                     }
                 }
             }
@@ -1304,6 +1319,33 @@ message Rpc {
                 }
             }
 
+        }
+
+        message SyncGrants {
+            // Get returns whether the network takes the account's writes now: what the last
+            // accountSyncGrantsUpdate event said. Both are true while the network does not
+            // require write grants.
+            message Get {
+                message Request {
+                }
+                message Response {
+                    Error error = 1;
+                    bool syncWrite = 2; // changes to sync nodes
+                    bool fileWrite = 3; // uploads to file nodes
+
+                    message Error {
+                        Code code = 1;
+                        string description = 2;
+
+                        enum Code {
+                            NULL = 0;
+                            UNKNOWN_ERROR = 1;
+                            BAD_INPUT = 2;
+                            ACCOUNT_IS_NOT_RUNNING = 101;
+                        }
+                    }
+                }
+            }
         }
 
         // GlobalP2PSet turns discovery and sync with this account's other devices over the global

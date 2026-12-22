@@ -63,6 +63,10 @@ type RouteDeps struct {
 	// grants (the same id the v2 service holds for its ensureSpaceGranted
 	// backstop — both sides consult util.SpaceGrantRefusal).
 	TechSpaceId string
+	// WriteGrantRequired reports whether a space takes no changes on this
+	// device until the account has a write grant; the space-grant gate then
+	// treats every key as read-only for it (authz.go). Nil: no space does.
+	WriteGrantRequired func(spaceId string) bool
 	// WriteRateLimit is the shared write-rate limiter.
 	WriteRateLimit gin.HandlerFunc
 	// AnalyticsEvent builds the analytics middleware for one event code.
@@ -135,7 +139,7 @@ func RegisterRoutes(router *gin.Engine, deps RouteDeps) {
 	// which verbs the key's grant covers (authz.go). It must run before any
 	// handler resolves a space — the service's ensureSpace admits the tech
 	// space, this gate denies it unless explicitly granted.
-	v2.Use(ensureSpaceGrant(deps.TechSpaceId))
+	v2.Use(ensureSpaceGrant(deps.TechSpaceId, deps.WriteGrantRequired))
 	v2.Use(ensureDryRun())
 	v2.Use(ensureCreateMissingOptions())
 	idempotencyMW := ensureIdempotency(newIdempotencyStore(idempotencyMaxEntries))

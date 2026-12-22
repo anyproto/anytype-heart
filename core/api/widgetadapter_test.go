@@ -185,7 +185,7 @@ func permissiveSpace(t *testing.T) *mock_clientspace.MockSpace {
 	space := mock_clientspace.NewMockSpace(t)
 	space.EXPECT().DerivedIDs().Return(threads.DerivedSmartblockIds{Widgets: widgetTestRootId}).Maybe()
 	space.EXPECT().CanManageSpace().Return(true).Maybe()
-	space.EXPECT().IsReadOnly().Return(false).Maybe()
+	space.EXPECT().IsReadOnlyByAcl().Return(false).Maybe()
 	space.EXPECT().IsOneToOne().Return(false).Maybe()
 	return space
 }
@@ -409,7 +409,7 @@ func TestWidgetAdapter(t *testing.T) {
 		space := mock_clientspace.NewMockSpace(t)
 		space.EXPECT().DerivedIDs().Return(threads.DerivedSmartblockIds{Widgets: widgetTestRootId}).Maybe()
 		space.EXPECT().CanManageSpace().Return(false).Maybe()
-		space.EXPECT().IsReadOnly().Return(true).Maybe()
+		space.EXPECT().IsReadOnlyByAcl().Return(true).Maybe()
 		refused := newWidgetAdapter(fx.getter, widgetTestSpaces{spc: space})
 
 		// when
@@ -490,19 +490,24 @@ func TestWidgetAdapter(t *testing.T) {
 		type verdicts struct {
 			manage, readOnly, oneToOne bool
 			space, personal            bool
+			// grantLocked is a space the device makes no changes in until the account has
+			// a write grant: its personal root is in the tech space and stays the account's
+			grantLocked bool
 		}
 		for name, v := range map[string]verdicts{
-			"owner":      {manage: true, space: true, personal: true},
-			"writer":     {manage: false, space: false, personal: true},
-			"reader":     {manage: false, readOnly: true, space: false, personal: false},
-			"one-to-one": {manage: true, oneToOne: true, space: false, personal: true},
+			"owner":               {manage: true, space: true, personal: true},
+			"writer":              {manage: false, space: false, personal: true},
+			"reader":              {manage: false, readOnly: true, space: false, personal: false},
+			"one-to-one":          {manage: true, oneToOne: true, space: false, personal: true},
+			"grant-locked writer": {manage: false, grantLocked: true, space: false, personal: true},
 		} {
 			t.Run(name, func(t *testing.T) {
 				fx := newWidgetAdapterFixture(t)
 				space := mock_clientspace.NewMockSpace(t)
 				space.EXPECT().DerivedIDs().Return(threads.DerivedSmartblockIds{Widgets: widgetTestRootId}).Maybe()
 				space.EXPECT().CanManageSpace().Return(v.manage).Maybe()
-				space.EXPECT().IsReadOnly().Return(v.readOnly).Maybe()
+				space.EXPECT().IsReadOnlyByAcl().Return(v.readOnly).Maybe()
+				space.EXPECT().IsReadOnly().Return(v.readOnly || v.grantLocked).Maybe()
 				space.EXPECT().IsOneToOne().Return(v.oneToOne).Maybe()
 				adapter := newWidgetAdapter(fx.getter, widgetTestSpaces{spc: space})
 				for scope, want := range map[apicore.WidgetScope]bool{apicore.WidgetScopeSpace: v.space, apicore.WidgetScopePersonal: v.personal} {
@@ -523,7 +528,7 @@ func TestWidgetAdapter(t *testing.T) {
 		space := mock_clientspace.NewMockSpace(t)
 		space.EXPECT().DerivedIDs().Return(threads.DerivedSmartblockIds{Widgets: widgetTestRootId}).Maybe()
 		space.EXPECT().CanManageSpace().Return(false).Maybe()
-		space.EXPECT().IsReadOnly().Return(true).Maybe()
+		space.EXPECT().IsReadOnlyByAcl().Return(true).Maybe()
 		space.EXPECT().IsOneToOne().Return(false).Maybe()
 		denied := newWidgetAdapter(fx.getter, widgetTestSpaces{spc: space})
 		limit := int32(30)
@@ -579,7 +584,7 @@ func TestWidgetAdapter(t *testing.T) {
 		space.EXPECT().DerivedIDs().Return(threads.DerivedSmartblockIds{Widgets: widgetTestRootId}).Maybe()
 		space.EXPECT().CanManageSpace().RunAndReturn(manage.Load).Maybe()
 		space.EXPECT().IsOneToOne().Return(false).Maybe()
-		space.EXPECT().IsReadOnly().Return(false).Maybe()
+		space.EXPECT().IsReadOnlyByAcl().Return(false).Maybe()
 		adapter := newWidgetAdapter(fx.getter, widgetTestSpaces{spc: space})
 		ok, err := adapter.CanEditWidgets(context.Background(), widgetTestSpaceId, apicore.WidgetScopeSpace)
 		require.NoError(t, err)
@@ -718,7 +723,7 @@ func TestWidgetAdapter(t *testing.T) {
 		space.EXPECT().DerivedIDs().Return(threads.DerivedSmartblockIds{Widgets: widgetTestRootId}).Maybe()
 		space.EXPECT().CanManageSpace().Return(true).Maybe()
 		space.EXPECT().IsOneToOne().Return(false).Maybe()
-		space.EXPECT().IsReadOnly().RunAndReturn(readOnly.Load).Maybe()
+		space.EXPECT().IsReadOnlyByAcl().RunAndReturn(readOnly.Load).Maybe()
 		fetched := make(chan string, 1)
 		fx.getter.fetched = fetched
 		adapter := newWidgetAdapter(fx.getter, widgetTestSpaces{spc: space})

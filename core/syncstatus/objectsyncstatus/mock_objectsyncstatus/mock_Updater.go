@@ -21,6 +21,40 @@ func (_m *MockUpdater) EXPECT() *MockUpdater_Expecter {
 	return &MockUpdater_Expecter{mock: &_m.Mock}
 }
 
+// ChangedByPeer provides a mock function with given fields: objectId, spaceId
+func (_m *MockUpdater) ChangedByPeer(objectId string, spaceId string) {
+	_m.Called(objectId, spaceId)
+}
+
+// MockUpdater_ChangedByPeer_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ChangedByPeer'
+type MockUpdater_ChangedByPeer_Call struct {
+	*mock.Call
+}
+
+// ChangedByPeer is a helper method to define mock.On call
+//   - objectId string
+//   - spaceId string
+func (_e *MockUpdater_Expecter) ChangedByPeer(objectId interface{}, spaceId interface{}) *MockUpdater_ChangedByPeer_Call {
+	return &MockUpdater_ChangedByPeer_Call{Call: _e.mock.On("ChangedByPeer", objectId, spaceId)}
+}
+
+func (_c *MockUpdater_ChangedByPeer_Call) Run(run func(objectId string, spaceId string)) *MockUpdater_ChangedByPeer_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string), args[1].(string))
+	})
+	return _c
+}
+
+func (_c *MockUpdater_ChangedByPeer_Call) Return() *MockUpdater_ChangedByPeer_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockUpdater_ChangedByPeer_Call) RunAndReturn(run func(string, string)) *MockUpdater_ChangedByPeer_Call {
+	_c.Run(run)
+	return _c
+}
+
 // Init provides a mock function with given fields: a
 func (_m *MockUpdater) Init(a *app.App) error {
 	ret := _m.Called(a)
@@ -109,6 +143,140 @@ func (_c *MockUpdater_Name_Call) Return(name string) *MockUpdater_Name_Call {
 
 func (_c *MockUpdater_Name_Call) RunAndReturn(run func() string) *MockUpdater_Name_Call {
 	_c.Call.Return(run)
+	return _c
+}
+
+// ReceivedFromNode provides a mock function with given fields: objectId, spaceId
+func (_m *MockUpdater) ReceivedFromNode(objectId string, spaceId string) {
+	_m.Called(objectId, spaceId)
+}
+
+// MockUpdater_ReceivedFromNode_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReceivedFromNode'
+type MockUpdater_ReceivedFromNode_Call struct {
+	*mock.Call
+}
+
+// ReceivedFromNode is a helper method to define mock.On call
+//   - objectId string
+//   - spaceId string
+func (_e *MockUpdater_Expecter) ReceivedFromNode(objectId interface{}, spaceId interface{}) *MockUpdater_ReceivedFromNode_Call {
+	return &MockUpdater_ReceivedFromNode_Call{Call: _e.mock.On("ReceivedFromNode", objectId, spaceId)}
+}
+
+func (_c *MockUpdater_ReceivedFromNode_Call) Run(run func(objectId string, spaceId string)) *MockUpdater_ReceivedFromNode_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string), args[1].(string))
+	})
+	return _c
+}
+
+func (_c *MockUpdater_ReceivedFromNode_Call) Return() *MockUpdater_ReceivedFromNode_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockUpdater_ReceivedFromNode_Call) RunAndReturn(run func(string, string)) *MockUpdater_ReceivedFromNode_Call {
+	_c.Run(run)
+	return _c
+}
+
+// SpaceStarted provides a mock function with given fields: spaceId
+func (_m *MockUpdater) SpaceStarted(spaceId string) {
+	_m.Called(spaceId)
+}
+
+// MockUpdater_SpaceStarted_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SpaceStarted'
+type MockUpdater_SpaceStarted_Call struct {
+	*mock.Call
+}
+
+// SpaceStarted is a helper method to define mock.On call
+//   - spaceId string
+func (_e *MockUpdater_Expecter) SpaceStarted(spaceId interface{}) *MockUpdater_SpaceStarted_Call {
+	return &MockUpdater_SpaceStarted_Call{Call: _e.mock.On("SpaceStarted", spaceId)}
+}
+
+func (_c *MockUpdater_SpaceStarted_Call) Run(run func(spaceId string)) *MockUpdater_SpaceStarted_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockUpdater_SpaceStarted_Call) Return() *MockUpdater_SpaceStarted_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockUpdater_SpaceStarted_Call) RunAndReturn(run func(string)) *MockUpdater_SpaceStarted_Call {
+	_c.Run(run)
+	return _c
+}
+
+// SpaceStopped provides a mock function with given fields: spaceId
+func (_m *MockUpdater) SpaceStopped(spaceId string) {
+	_m.Called(spaceId)
+}
+
+// MockUpdater_SpaceStopped_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SpaceStopped'
+type MockUpdater_SpaceStopped_Call struct {
+	*mock.Call
+}
+
+// SpaceStopped is a helper method to define mock.On call
+//   - spaceId string
+func (_e *MockUpdater_Expecter) SpaceStopped(spaceId interface{}) *MockUpdater_SpaceStopped_Call {
+	return &MockUpdater_SpaceStopped_Call{Call: _e.mock.On("SpaceStopped", spaceId)}
+}
+
+func (_c *MockUpdater_SpaceStopped_Call) Run(run func(spaceId string)) *MockUpdater_SpaceStopped_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockUpdater_SpaceStopped_Call) Return() *MockUpdater_SpaceStopped_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockUpdater_SpaceStopped_Call) RunAndReturn(run func(string)) *MockUpdater_SpaceStopped_Call {
+	_c.Run(run)
+	return _c
+}
+
+// SweepSpace provides a mock function with given fields: spaceId, arrived
+func (_m *MockUpdater) SweepSpace(spaceId string, arrived []string) {
+	_m.Called(spaceId, arrived)
+}
+
+// MockUpdater_SweepSpace_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SweepSpace'
+type MockUpdater_SweepSpace_Call struct {
+	*mock.Call
+}
+
+// SweepSpace is a helper method to define mock.On call
+//   - spaceId string
+//   - arrived []string
+func (_e *MockUpdater_Expecter) SweepSpace(spaceId interface{}, arrived interface{}) *MockUpdater_SweepSpace_Call {
+	return &MockUpdater_SweepSpace_Call{Call: _e.mock.On("SweepSpace", spaceId, arrived)}
+}
+
+func (_c *MockUpdater_SweepSpace_Call) Run(run func(spaceId string, arrived []string)) *MockUpdater_SweepSpace_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string), args[1].([]string))
+	})
+	return _c
+}
+
+func (_c *MockUpdater_SweepSpace_Call) Return() *MockUpdater_SweepSpace_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockUpdater_SweepSpace_Call) RunAndReturn(run func(string, []string)) *MockUpdater_SweepSpace_Call {
+	_c.Run(run)
 	return _c
 }
 

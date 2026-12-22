@@ -16,6 +16,7 @@ import (
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -26,7 +27,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"storj.io/drpc"
 
+	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -174,6 +177,54 @@ func TestStore_doNodeReserved_TimeoutUnblocksMutex(t *testing.T) {
 	}
 }
 
+// countingPeer counts the reserved connections taken from a peer and given back.
+type countingPeer struct {
+	peer.Peer
+	acquired, released atomic.Int32
+}
+
+func (p *countingPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
+	p.acquired.Add(1)
+	return p.Peer.AcquireDrpcConn(ctx)
+}
+
+func (p *countingPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
+	p.released.Add(1)
+	p.Peer.ReleaseDrpcConn(ctx, conn)
+}
+
+func TestStore_doNodeReserved_NodeErrorGivesConnBack(t *testing.T) {
+	// given: the node answers every space info with an error of its own
+	fx := newFixture(t)
+	defer fx.Finish(t)
+	fx.serv.setSpaceInfoHook(func(ctx context.Context) error { return consensuserr.ErrLogNotFound })
+	addPeer := func(id string) *countingPeer {
+		p, err := fx.rserv.Dial(id)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = p.Close() })
+		counting := &countingPeer{Peer: p}
+		require.NoError(t, fx.store.pool.AddPeer(ctx, counting))
+		return counting
+	}
+	nodeA := addPeer(fx.filePeers[5])
+
+	// when
+	_, err := fx.SpaceInfo(ctx, "spaceA")
+
+	// then: the working connection is back in its peer, not left active there
+	require.ErrorIs(t, err, consensuserr.ErrLogNotFound)
+	assert.Equal(t, int32(1), nodeA.released.Load())
+
+	// when: another file node comes first now (GetOneOf takes the first one known)
+	nodeB := addPeer(fx.filePeers[0])
+	_, err = fx.SpaceInfo(ctx, "spaceA")
+
+	// then: the next call picked the file node again
+	require.ErrorIs(t, err, consensuserr.ErrLogNotFound)
+	assert.Equal(t, int32(1), nodeB.acquired.Load())
+	assert.Equal(t, int32(1), nodeA.acquired.Load())
+}
+
 // TestStore_LocalPeerStallOverRealDrpc runs the local peer path over a real
 // drpc connection (rpctest, yamux over net.Pipe): it proves that the conn
 // any-sync hands out exposes BytesRead (so the watchdog is armed in
@@ -312,7 +363,12 @@ func TestStore_AddAsync(t *testing.T) {
 	require.NoError(t, fx.AddToFile(ctx, "", "", bs))
 }
 
-func newFixture(t *testing.T) *fixture {
+// withGrants registers the grants fixture, so that the service finds it at its Init.
+func withGrants(grants *syncgrantstest.Fixture) func(fx *fixture) {
+	return func(fx *fixture) { grants.Register(fx.a) }
+}
+
+func newFixture(t *testing.T, opts ...func(fx *fixture)) *fixture {
 	ctrl := gomock.NewController(t)
 	fx := &fixture{
 		a: new(app.App),
@@ -340,6 +396,9 @@ func newFixture(t *testing.T) *fixture {
 	fx.nodeConf.EXPECT().Close(ctx).AnyTimes()
 	fx.nodeConf.EXPECT().FilePeers().Return(filePeers).AnyTimes()
 
+	for _, opt := range opts {
+		opt(fx)
+	}
 	fx.a.Register(fx.s).
 		Register(mock_accountservice.NewAccountServiceWithAccount(fx.ctrl, &accountdata.AccountKeys{})).
 		Register(rpctest.NewTestPool().WithServer(rserv)).
@@ -378,6 +437,16 @@ type testServer struct {
 	spaceInfoHook func(ctx context.Context) error
 	// blockGetHook, if set, runs at the start of BlockGet (outside mu).
 	blockGetHook func(ctx context.Context, req *fileproto.BlockGetRequest) error
+	// writeErr, if set, answers BlockPush, BlockPushMany and BlocksBind; checkErr BlocksCheck.
+	writeErr, checkErr error
+	// deleteErr, if set, answers FilesDelete.
+	deleteErr error
+}
+
+func (t *testServer) answerWith(writeErr, checkErr error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.writeErr, t.checkErr = writeErr, checkErr
 }
 
 func (t *testServer) setSpaceInfoHook(f func(ctx context.Context) error) {
@@ -393,6 +462,11 @@ func (t *testServer) setBlockGetHook(f func(ctx context.Context, req *fileproto.
 }
 
 func (t *testServer) BlockPushMany(ctx2 context.Context, request *fileproto.BlockPushManyRequest) (*fileproto.Ok, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.writeErr != nil {
+		return nil, t.writeErr
+	}
 	return nil, fileprotoerr.ErrForbidden
 }
 
@@ -436,6 +510,9 @@ func (t *testServer) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 func (t *testServer) BlockPush(ctx context.Context, req *fileproto.BlockPushRequest) (*fileproto.Ok, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.writeErr != nil {
+		return nil, t.writeErr
+	}
 	t.data[string(req.Cid)] = req.Data
 	fcids := t.files[req.FileId]
 	t.files[req.FileId] = append(fcids, req.Cid)
@@ -445,6 +522,9 @@ func (t *testServer) BlockPush(ctx context.Context, req *fileproto.BlockPushRequ
 func (t *testServer) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheckRequest) (resp *fileproto.BlocksCheckResponse, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.checkErr != nil {
+		return nil, t.checkErr
+	}
 	resp = &fileproto.BlocksCheckResponse{}
 	for _, c := range req.Cids {
 		status := fileproto.AvailabilityStatus_NotExists
@@ -462,6 +542,9 @@ func (t *testServer) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheck
 func (t *testServer) BlocksBind(ctx context.Context, req *fileproto.BlocksBindRequest) (*fileproto.Ok, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.writeErr != nil {
+		return nil, t.writeErr
+	}
 	t.files[req.FileId] = append(t.files[req.FileId], req.Cids...)
 	return &fileproto.Ok{}, nil
 }
@@ -469,6 +552,9 @@ func (t *testServer) BlocksBind(ctx context.Context, req *fileproto.BlocksBindRe
 func (t *testServer) FilesDelete(ctx context.Context, req *fileproto.FilesDeleteRequest) (*fileproto.FilesDeleteResponse, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.deleteErr != nil {
+		return nil, t.deleteErr
+	}
 	for _, fileId := range req.FileIds {
 		delete(t.files, fileId)
 	}
