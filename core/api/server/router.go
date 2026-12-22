@@ -11,7 +11,10 @@ import (
 	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	"github.com/anyproto/anytype-heart/core/api/handler"
 	"github.com/anyproto/anytype-heart/core/api/pagination"
+	"github.com/anyproto/anytype-heart/core/api/util"
 	apiv2 "github.com/anyproto/anytype-heart/core/api/v2"
+	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/util/localorigin"
 )
 
@@ -70,17 +73,21 @@ func (srv *Server) NewRouter(mw apicore.ClientCommands, eventService apicore.Eve
 	// there. Legacy (nil-grant) keys pass untouched.
 	v1.Use(ensureUngrantedKey())
 
-	srv.registerChatRoutes(v1, eventService, writeRateLimitMW)
-	srv.registerFileRoutes(v1, eventService, writeRateLimitMW)
-	srv.registerListRoutes(v1, eventService, writeRateLimitMW)
+	// Every write route of /v1 takes the write limiter; with it goes the check
+	// of the space the route addresses (ensureSpaceTakesWrites).
+	v1WriteMW := srv.ensureSpaceTakesWrites(writeRateLimitMW)
+
+	srv.registerChatRoutes(v1, eventService, v1WriteMW)
+	srv.registerFileRoutes(v1, eventService, v1WriteMW)
+	srv.registerListRoutes(v1, eventService, v1WriteMW)
 	srv.registerMemberRoutes(v1, eventService)
-	srv.registerObjectRoutes(v1, eventService, writeRateLimitMW)
-	srv.registerPropertyRoutes(v1, eventService, writeRateLimitMW)
+	srv.registerObjectRoutes(v1, eventService, v1WriteMW)
+	srv.registerPropertyRoutes(v1, eventService, v1WriteMW)
 	srv.registerSearchRoutes(v1, eventService)
-	srv.registerSpaceRoutes(v1, eventService, writeRateLimitMW)
-	srv.registerTagRoutes(v1, eventService, writeRateLimitMW)
+	srv.registerSpaceRoutes(v1, eventService, v1WriteMW)
+	srv.registerTagRoutes(v1, eventService, v1WriteMW)
 	srv.registerTemplateRoutes(v1, eventService)
-	srv.registerTypeRoutes(v1, eventService, writeRateLimitMW)
+	srv.registerTypeRoutes(v1, eventService, v1WriteMW)
 
 	apiv2.RegisterRoutes(router, apiv2.RouteDeps{
 		Service:              srv.v2Service,
@@ -92,6 +99,7 @@ func (srv *Server) NewRouter(mw apicore.ClientCommands, eventService apicore.Eve
 		KeyScope:             ensureJsonApiScope(),
 		CacheInit:            srv.ensureCacheInitialized(),
 		TechSpaceId:          srv.techSpaceId,
+		WriteGrantRequired:   srv.writeGrantRequired,
 		WriteRateLimit:       writeRateLimitMW,
 		WatchKey:             srv.watchKey(mw),
 		RefuseKey:            refuseKey,
@@ -476,4 +484,80 @@ func (srv *Server) registerTypeRoutes(v1 *gin.RouterGroup, eventService apicore.
 		ensureAnalyticsEvent("DeleteType", eventService),
 		handler.DeleteTypeHandler(srv.service),
 	)
+}
+
+// writeGrantRequired reports whether the space takes no changes on this device until the
+// account has a write grant. It reads the port at every request, so nothing is cached.
+func (srv *Server) writeGrantRequired(spaceId string) bool {
+	return srv.writeLocks != nil && srv.writeLocks.WriteGrantRequired(spaceId)
+}
+
+// v1GrantRequiredError is the grant_required 403 in /v1's error shape, with the issue
+// that names the space, as /v2 answers it.
+type v1GrantRequiredError struct {
+	util.ForbiddenError
+	Issues []v2model.Issue `json:"issues"`
+}
+
+// ensureSpaceTakesWrites is the /v1 half of what the space-grant gate does on /v2
+// (apiv2.ensureSpaceGrant): for a space that takes no changes on this device until the
+// account has a write grant every key is read-only, so a write route that addresses it
+// answers 403 grant_required, in /v1's error shape. It wraps the write limiter, which
+// every write route of /v1 takes and no read route does.
+//
+// /v1 finds the target of several writes by its id alone and not by the space of the
+// route (a list, a file, a chat, a property): the space each id of the route is in is
+// asked as well, so a write that names a writable space and a target in a locked one is
+// refused for the locked one. An id that does not match the space of its route is
+// otherwise served as it always was.
+//
+// A write that is let in is let in as a whole (domain.CtxWithEntryDecided): for the space
+// of its route and for the space of every target that was asked about, so that a refusal
+// that arrives while the target is opened does not stop the request halfway. While the
+// account is refused nothing, no id is looked up and the request is let in wherever its
+// targets are.
+func (srv *Server) ensureSpaceTakesWrites(next gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		spaceId := c.Param(apiv2.SpaceParam)
+		if spaceId == "" {
+			next(c)
+			return
+		}
+		if srv.writeLocks != nil && !srv.writeLocks.WritesRefused() {
+			c.Request = c.Request.WithContext(domain.CtxWithEntryDecidedEverywhere(c.Request.Context()))
+			next(c)
+			return
+		}
+		locked := ""
+		decided := []string{spaceId}
+		if srv.writeGrantRequired(spaceId) {
+			locked = spaceId
+		} else if srv.writeLocks != nil {
+			for _, param := range c.Params {
+				if param.Key == apiv2.SpaceParam {
+					continue
+				}
+				targetSpaceId, required := srv.writeLocks.ObjectWriteGrantRequired(param.Value)
+				if required {
+					locked = targetSpaceId
+					break
+				}
+				if targetSpaceId != "" {
+					decided = append(decided, targetSpaceId)
+				}
+			}
+		}
+		if locked != "" {
+			refusal := v2model.WriteGrantRequired(locked)
+			c.Header(util.WwwAuthenticateHeader,
+				util.BearerChallengeInsufficientScope(util.SpaceScope(locked, util.GrantPermsReadWrite)))
+			c.AbortWithStatusJSON(http.StatusForbidden, v1GrantRequiredError{
+				ForbiddenError: util.ForbiddenError{Object: "error", Status: http.StatusForbidden, Code: refusal.Code, Message: refusal.Message},
+				Issues:         refusal.Issues,
+			})
+			return
+		}
+		c.Request = c.Request.WithContext(domain.CtxWithEntryDecided(c.Request.Context(), decided...))
+		next(c)
+	}
 }

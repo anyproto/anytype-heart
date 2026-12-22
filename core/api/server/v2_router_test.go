@@ -28,6 +28,12 @@ import (
 // newV2Fixture builds a server with the v2 dependencies present, so the /v2
 // route group is registered.
 func newV2ServerFixture(t *testing.T) *fixture {
+	return newV2ServerFixtureWithLocks(t, nil)
+}
+
+// newV2ServerFixtureWithLocks is newV2ServerFixture for a server that is told, as in
+// production, which spaces take no changes on this device.
+func newV2ServerFixtureWithLocks(t *testing.T, locks apicore.SpaceWriteLocks) *fixture {
 	mwMock := mock_apicore.NewMockClientCommands(t)
 	accountMock := mock_apicore.NewMockAccountService(t)
 	eventMock := mock_apicore.NewMockEventService(t)
@@ -69,7 +75,7 @@ func newV2ServerFixture(t *testing.T) *fixture {
 	accountMock.On("GetInfo", mock.Anything).Return(&model.AccountInfo{TechSpaceId: objectstore.TestTechSpaceId}, nil).Once()
 
 	server := NewServer(mwMock, accountMock, eventMock, crossSpaceSubService, chatSubService, fileObjectMock,
-		V2Deps{Reader: readerMock, Creator: creatorMock, Mutator: mutatorMock, Widgets: widgetsMock, ChatSub: chatSubService, ObjectSearch: objectSearchMock, Store: store, FullTable: testFullTable(t)}, mockedListenAddr, OpenApiDocs{})
+		V2Deps{WriteLocks: locks, Reader: readerMock, Creator: creatorMock, Mutator: mutatorMock, Widgets: widgetsMock, ChatSub: chatSubService, ObjectSearch: objectSearchMock, Store: store, FullTable: testFullTable(t)}, mockedListenAddr, OpenApiDocs{})
 
 	return &fixture{
 		Server:               server,

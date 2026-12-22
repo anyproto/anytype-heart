@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/anytype-heart/space/clientspace"
+	"github.com/anyproto/anytype-heart/space/clientspace/mock_clientspace"
 	"github.com/anyproto/anytype-heart/space/internal/components/spacestatus/mock_spacestatus"
 	spaceservice "github.com/anyproto/anytype-heart/space/spacecore"
 	"github.com/anyproto/anytype-heart/space/spacecore/storage/mock_storage"
@@ -391,4 +392,58 @@ func TestLoadObserver(t *testing.T) {
 		fx := newLoaderForTest(t, spaceinfo.LocalStatusUnknown, false)
 		assert.NotPanics(t, func() { _ = fx.loader.onLoad(nil, nil) })
 	})
+}
+
+// LoadedNow is the readiness the entry checks and the local API ask: it answers at once
+// also while the loader writes the status of the space it has just loaded, which it does
+// under its lock and for as long as the tech space takes.
+func TestLoadedNow_DoesNotWaitForTheStatusWrite(t *testing.T) {
+	// given: a loader whose write of the status is held
+	status := mock_spacestatus.NewMockSpaceStatus(t)
+	status.EXPECT().SpaceId().Return("spaceId").Maybe()
+	writing, release := make(chan struct{}), make(chan struct{})
+	status.EXPECT().SetLocalInfo(mock.Anything).RunAndReturn(func(spaceinfo.SpaceLocalInfo) error {
+		close(writing)
+		<-release
+		return nil
+	}).Once()
+	loader := &spaceLoader{status: status}
+	_, loadedBefore := loader.LoadedNow()
+	sp := mock_clientspace.NewMockSpace(t)
+	done := make(chan error, 1)
+	go func() { done <- loader.onLoad(sp, nil) }()
+	<-writing
+
+	// when: asked while the write is under way
+	answered := make(chan struct{})
+	var got clientspace.Space
+	var loaded bool
+	go func() {
+		defer close(answered)
+		got, loaded = loader.LoadedNow()
+	}()
+
+	// then
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the readiness waits for the status write")
+	}
+	assert.False(t, loadedBefore)
+	assert.True(t, loaded)
+	assert.Same(t, sp, got)
+	close(release)
+	require.NoError(t, <-done)
+}
+
+func TestLoadedNow_AFailedLoadIsNotLoaded(t *testing.T) {
+	// given
+	fx := newLoaderForTest(t, spaceinfo.LocalStatusLoading, false)
+
+	// when
+	require.NoError(t, fx.loader.onLoad(nil, errors.New("no such space")))
+
+	// then
+	_, loaded := fx.loader.LoadedNow()
+	assert.False(t, loaded)
 }

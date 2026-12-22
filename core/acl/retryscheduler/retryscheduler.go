@@ -97,6 +97,11 @@ type RetryScheduler[T any] struct {
 	cancel context.CancelFunc
 	notify chan struct{}
 	closed bool
+	// running is the id of the item the handler has now, "" when it has none. The item
+	// is in neither the heap nor items meanwhile. runningRemoved tells that Remove was
+	// called for it since: its failure is not scheduled again.
+	running        string
+	runningRemoved bool
 }
 
 type Config struct {
@@ -139,7 +144,10 @@ func NewRetryScheduler[T any](
 func (q *RetryScheduler[T]) Schedule(id string, value T, timeout time.Duration) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.scheduleLocked(id, value, timeout)
+}
 
+func (q *RetryScheduler[T]) scheduleLocked(id string, value T, timeout time.Duration) error {
 	if q.closed {
 		return context.Canceled
 	}
@@ -175,6 +183,9 @@ func (q *RetryScheduler[T]) Remove(id string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if q.running == id {
+		q.runningRemoved = true
+	}
 	if item, ok := q.items[id]; ok {
 		delete(q.items, id)
 		if item.index >= 0 && item.index < len(q.heap) {
@@ -250,24 +261,34 @@ func (q *RetryScheduler[T]) processNextItem() {
 
 	item := heap.Pop(&q.heap).(*Item[T])
 	delete(q.items, item.ID)
+	q.running, q.runningRemoved = item.ID, false
 
 	q.mu.Unlock()
-	// nolint: nestif
-	if err := q.process(q.ctx, item.Value); err != nil {
-		if q.shouldRetry(item.Value, err) {
-			originalTimeout := item.Timeout
-			if originalTimeout == 0 {
-				originalTimeout = q.defaultTimeout
-			}
+	err := q.process(q.ctx, item.Value)
 
-			newTimeout := time.Duration(float64(originalTimeout) * 1.5)
-			if newTimeout > q.maxTimeout {
-				newTimeout = q.maxTimeout
-			}
-			// nolint: errcheck
-			q.Schedule(item.ID, item.Value, newTimeout)
-		}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	removed := q.runningRemoved
+	q.running, q.runningRemoved = "", false
+	if err == nil || !q.shouldRetry(item.Value, err) {
+		return
 	}
+	// The item is scheduled again only if nobody has spoken for its id meanwhile: not
+	// if it was removed, and not over an item scheduled under the id since. Checked
+	// and done under one lock.
+	if _, replaced := q.items[item.ID]; removed || replaced {
+		return
+	}
+	originalTimeout := item.Timeout
+	if originalTimeout == 0 {
+		originalTimeout = q.defaultTimeout
+	}
+	newTimeout := time.Duration(float64(originalTimeout) * 1.5)
+	if newTimeout > q.maxTimeout {
+		newTimeout = q.maxTimeout
+	}
+	// nolint: errcheck
+	q.scheduleLocked(item.ID, item.Value, newTimeout)
 }
 
 func (q *RetryScheduler[T]) Close() error {
@@ -283,4 +304,18 @@ func (q *RetryScheduler[T]) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.items)
+}
+
+// Idle reports whether nothing is scheduled and the handler has no item.
+func (q *RetryScheduler[T]) Idle() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items) == 0 && q.running == ""
+}
+
+// RunningRemoved reports whether the item the handler has now was removed meanwhile.
+func (q *RetryScheduler[T]) RunningRemoved() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.running != "" && q.runningRemoved
 }

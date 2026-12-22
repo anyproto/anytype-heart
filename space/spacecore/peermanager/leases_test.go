@@ -318,7 +318,7 @@ func TestLeaseSendsStayOffTheSharedWorkers(t *testing.T) {
 		f.cm.p.RecordDeviceAsk("device", []string{deviceSpace})
 
 		// when: a push, a withdrawal, and an ask
-		f.cm.pushToLeaseholders(headUpdate)
+		f.cm.pushToLeaseholders(headUpdate, nil)
 		f.cm.leaseAsked = true
 		f.cm.leaseAskStep()
 		f.cm.setNodePeer(nil)

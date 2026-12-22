@@ -353,6 +353,18 @@ func encodeWindow(w *Window) ([]byte, error) {
 	return data, nil
 }
 
+// padCoverage makes the document of a window that was written before the
+// read-only node had a route of its own the whole document again: its
+// coverage has one entry less, at the end, and that route had no time yet.
+func padCoverage(doc any) {
+	root, _ := doc.(map[string]any)
+	counters, _ := root["counters"].(map[string]any)
+	coverage, ok := counters["coverageNs"].([]any)
+	if ok && len(coverage) == int(p2pobs.CoverageNodeReadOnly) {
+		counters["coverageNs"] = append(coverage, float64(0))
+	}
+}
+
 // decodeWindow reads a stored window. It takes the typed document and
 // nothing else: an unknown field, a value of another type or a bound that
 // does not hold makes the document invalid.
@@ -378,7 +390,10 @@ func decodeWindow(data []byte) (*Window, error) {
 		return nil, err
 	}
 	var given, written any
-	if json.Unmarshal(data, &given) != nil || json.Unmarshal(canonical, &written) != nil || !reflect.DeepEqual(given, written) {
+	if json.Unmarshal(data, &given) == nil {
+		padCoverage(given)
+	}
+	if given == nil || json.Unmarshal(canonical, &written) != nil || !reflect.DeepEqual(given, written) {
 		return nil, fmt.Errorf("decode p2p stats window: %w: not the whole document", errInvalidWindow)
 	}
 	return w, nil

@@ -101,6 +101,13 @@ func (f *fakeFileSync) ClearImportEvents() {
 	f.cleared++
 }
 
+// openSpace is a space that takes changes and no other call.
+func openSpace(t *testing.T) *mock_clientspace.MockSpace {
+	spc := mock_clientspace.NewMockSpace(t)
+	spc.EXPECT().WriteGate().Return(nil).Maybe()
+	return spc
+}
+
 type lifecycleFixture struct {
 	t       *testing.T
 	service *service
@@ -115,7 +122,7 @@ func newLifecycleFixture(t *testing.T) *lifecycleFixture {
 	componentCtx, componentCancel := context.WithCancelCause(context.Background())
 	fx.service = &service{
 		config:          &config.Config{RepoPath: fx.repo},
-		spaceService:    &fakeSpaceGetter{spc: mock_clientspace.NewMockSpace(t)},
+		spaceService:    &fakeSpaceGetter{spc: openSpace(t)},
 		processes:       fakeProcesses{},
 		objects:         &sweepDeleter{},
 		fileSync:        &fakeFileSync{},
@@ -535,7 +542,7 @@ func TestLifecycleRealEngine(t *testing.T) {
 		// runEngine over a mock space: one markdown page, full pass 1 →
 		// spool → materialize → dispose.
 		fx := newLifecycleFixture(t)
-		spc := mock_clientspace.NewMockSpace(t)
+		spc := openSpace(t)
 		var minted atomic.Int64
 		spc.EXPECT().CreateTreePayload(mock.Anything, mock.Anything).RunAndReturn(
 			func(ctx context.Context, _ payloadcreator.PayloadCreationParams) (treestorage.TreeStorageCreatePayload, error) {

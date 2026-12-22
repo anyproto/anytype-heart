@@ -113,6 +113,69 @@ func (_c *MockSpaceIdGetter_Init_Call) RunAndReturn(run func(*app.App) error) *M
 	return _c
 }
 
+// IsSpaceReadOnly provides a mock function with given fields: spaceId
+func (_m *MockSpaceIdGetter) IsSpaceReadOnly(spaceId string) (bool, bool, error) {
+	ret := _m.Called(spaceId)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsSpaceReadOnly")
+	}
+
+	var r0 bool
+	var r1 bool
+	var r2 error
+	if rf, ok := ret.Get(0).(func(string) (bool, bool, error)); ok {
+		return rf(spaceId)
+	}
+	if rf, ok := ret.Get(0).(func(string) bool); ok {
+		r0 = rf(spaceId)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	if rf, ok := ret.Get(1).(func(string) bool); ok {
+		r1 = rf(spaceId)
+	} else {
+		r1 = ret.Get(1).(bool)
+	}
+
+	if rf, ok := ret.Get(2).(func(string) error); ok {
+		r2 = rf(spaceId)
+	} else {
+		r2 = ret.Error(2)
+	}
+
+	return r0, r1, r2
+}
+
+// MockSpaceIdGetter_IsSpaceReadOnly_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsSpaceReadOnly'
+type MockSpaceIdGetter_IsSpaceReadOnly_Call struct {
+	*mock.Call
+}
+
+// IsSpaceReadOnly is a helper method to define mock.On call
+//   - spaceId string
+func (_e *MockSpaceIdGetter_Expecter) IsSpaceReadOnly(spaceId interface{}) *MockSpaceIdGetter_IsSpaceReadOnly_Call {
+	return &MockSpaceIdGetter_IsSpaceReadOnly_Call{Call: _e.mock.On("IsSpaceReadOnly", spaceId)}
+}
+
+func (_c *MockSpaceIdGetter_IsSpaceReadOnly_Call) Run(run func(spaceId string)) *MockSpaceIdGetter_IsSpaceReadOnly_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockSpaceIdGetter_IsSpaceReadOnly_Call) Return(readOnly bool, removed bool, err error) *MockSpaceIdGetter_IsSpaceReadOnly_Call {
+	_c.Call.Return(readOnly, removed, err)
+	return _c
+}
+
+func (_c *MockSpaceIdGetter_IsSpaceReadOnly_Call) RunAndReturn(run func(string) (bool, bool, error)) *MockSpaceIdGetter_IsSpaceReadOnly_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Name provides a mock function with no fields
 func (_m *MockSpaceIdGetter) Name() string {
 	ret := _m.Called()

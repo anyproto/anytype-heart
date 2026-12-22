@@ -53,6 +53,59 @@ func (s *service) getCtrl(ctx context.Context, spaceId string) (ctrl spacecontro
 	return nil, ErrSpaceNotExists
 }
 
+// loadedSpace returns the space if it is loaded now. It starts nothing and waits for
+// nothing: a space the lazy start has put off stays put off, and a space whose load has
+// not ended answers with an error.
+func (s *service) loadedSpace(spaceId string) (clientspace.Space, error) {
+	s.mu.Lock()
+	ctrl, ok := s.spaceControllers[spaceId]
+	s.mu.Unlock()
+	if !ok {
+		return nil, ErrSpaceNotExists
+	}
+	return nowLoaded(ctrl)
+}
+
+func nowLoaded(ctrl spacecontroller.SpaceController) (clientspace.Space, error) {
+	// the process of the controller is read once, and only its answer that does not wait
+	// is used: WaitLoad takes the lock of the loader, which the loader holds while it
+	// writes the status of a space it has loaded. A process that is no loader (joining,
+	// offloading, deleting) has no loaded space
+	if now, ok := ctrl.Current().(loader.NowLoaded); ok {
+		if sp, loaded := now.LoadedNow(); loaded {
+			return sp, nil
+		}
+	}
+	return nil, ErrFailedToLoad
+}
+
+// IsSpaceReadOnly reports whether the account's role in the space cannot write (a reader,
+// a guest); a space that is read-only only for want of a write grant is not. Like
+// loadedSpace it starts nothing and waits for nothing: a space that is not loaded now
+// answers with an error, and removed tells that this device has no such space any more
+// (or has not started it). The tech space, which has no controller, is the account's own.
+func (s *service) IsSpaceReadOnly(spaceId string) (readOnly, removed bool, err error) {
+	if spaceId == s.techSpaceId {
+		return false, false, nil
+	}
+	s.mu.Lock()
+	ctrl, ok := s.spaceControllers[spaceId]
+	s.mu.Unlock()
+	if !ok {
+		return false, true, ErrSpaceNotExists
+	}
+	sp, err := nowLoaded(ctrl)
+	if err != nil {
+		return false, ctrl.Mode() == mode.ModeOffloading, err
+	}
+	return sp.IsReadOnlyByAcl(), false, nil
+}
+
+func (s *service) GetLoaded(spaceId string) (clientspace.Space, bool) {
+	sp, err := s.loadedSpace(spaceId)
+	return sp, err == nil
+}
+
 func (s *service) startStatus(ctx context.Context, info spaceinfo.SpacePersistentInfo) (ctrl spacecontroller.SpaceController, err error) {
 	s.mu.Lock()
 	if ctrl, ok := s.spaceControllers[info.SpaceID]; ok {

@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/anytype-heart/core/api/util"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
@@ -414,4 +415,32 @@ func TestV2UpdateSpace(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A space is listed with write_grant_required while this device makes no changes in it
+// until the account has a write grant: what the route decided for the request.
+func TestV2GetSpaceWriteGrantRequired(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{
+		{"no space of the request is locked", context.Background(), false},
+		{"the space of the request is locked", util.CtxWithWriteGrantRequired(context.Background(), testSpaceId), true},
+		{"another space is locked", util.CtxWithWriteGrantRequired(context.Background(), "anotherSpace"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given: the account is an editor of the space, whatever the lock
+			fx := newV2Fixture(t)
+			fx.setOwnPermissions(t, model.ParticipantPermissions_Writer)
+
+			// when
+			got, err := fx.GetSpace(tc.ctx, testSpaceId)
+
+			// then
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.WriteGrantRequired)
+			assert.Equal(t, "editor", got.Role)
+		})
+	}
 }

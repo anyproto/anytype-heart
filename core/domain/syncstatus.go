@@ -28,4 +28,5 @@ const (
 	SyncErrorIncompatibleVersion = SyncError(model.SyncError_SyncErrorIncompatibleVersion)
 	SyncErrorNetworkError        = SyncError(model.SyncError_SyncErrorNetworkError)
 	SyncErrorOversized           = SyncError(model.SyncError_SyncErrorOversized)
+	SyncErrorGrantRequired       = SyncError(model.SyncError_SyncErrorGrantRequired)
 )

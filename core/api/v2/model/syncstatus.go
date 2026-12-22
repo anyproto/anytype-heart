@@ -14,6 +14,7 @@ const (
 	SyncStatusNetworkNeedsUpdate = "network_needs_update"
 	SyncStatusLocalOnly          = "local_only"
 	SyncStatusConnecting         = "connecting"
+	SyncStatusGrantRequired      = "grant_required"
 )
 
 // The wire values of SyncStatus.Network.
@@ -29,6 +30,10 @@ const (
 	SyncErrorIncompatibleVersion = "incompatible_version"
 )
 
+// SyncErrorGrantRequired is the wire value of PendingObject.Error for an
+// object whose changes wait on this account's devices for a write grant.
+const SyncErrorGrantRequired = "grant_required"
+
 // The wire values of PendingObject.Status.
 const (
 	PendingObjectSyncing     = "syncing"
@@ -43,12 +48,12 @@ const (
 // shared schema.
 type SyncStatus struct {
 	SpaceId              string          `json:"space_id"`
-	Status               string          `json:"status" enums:"synced,syncing,offline,error,network_needs_update,local_only,connecting"` // The app's object sync status. In local_only, devices sync on one network without node backup. While connecting, this device hasn't reached the backup node. Quota refusals don't affect status.
-	Network              string          `json:"network" enums:"anytype,self_hosted,local_only"`                                         // Backup network, or local_only for none.
-	Error                string          `json:"error,omitempty" enums:"network_error,incompatible_version"`                             // Cause of offline or error.
-	PendingObjectCount   int             `json:"pending_object_count"`                                                                   // App count of objects out of sync with the backup node. Includes objects not yet downloaded, which `objects` omits.
-	UploadingFileCount   int             `json:"uploading_file_count"`                                                                   // This account's files uploading here.
-	NotBackedUpFileCount int             `json:"not_backed_up_file_count"`                                                               // Files refused for lack of room stay on the device that added them and upload once they fit.
+	Status               string          `json:"status" enums:"synced,syncing,offline,error,network_needs_update,local_only,connecting,grant_required"` // The app's object sync status. In local_only, devices sync on one network without node backup. While connecting, this device hasn't reached the backup node. In grant_required, a write grant is required for some of the account's writes to this space; they stay on its devices. Quota refusals don't affect status.
+	Network              string          `json:"network" enums:"anytype,self_hosted,local_only"`                                                        // Backup network, or local_only for none.
+	Error                string          `json:"error,omitempty" enums:"network_error,incompatible_version"`                                            // Cause of offline or error.
+	PendingObjectCount   int             `json:"pending_object_count"`                                                                                  // App count of objects out of sync with the backup node. Includes objects not yet downloaded, which `objects` omits. Leaves out objects waiting for a write grant, which `objects` lists with error grant_required.
+	UploadingFileCount   int             `json:"uploading_file_count"`                                                                                  // This account's files uploading here.
+	NotBackedUpFileCount int             `json:"not_backed_up_file_count"`                                                                              // Files refused for lack of room stay on the device that added them and upload once they fit.
 	UpgradeNeeded        bool            `json:"upgrade_needed"`
 	Storage              *Storage        `json:"storage,omitempty"`
 	Objects              []PendingObject `json:"objects,omitempty"`  // This device's out-of-sync objects, last changed first. Page with objects=true, offset and limit. Omitted in local_only or when empty.
@@ -74,6 +79,6 @@ type PendingObject struct {
 	Id     string `json:"id"`
 	Name   string `json:"name"`
 	Type   string `json:"type"`
-	Status string `json:"status" enums:"syncing,queued,error,not_backed_up"` // not_backed_up means the file didn't fit the quota.
-	Error  string `json:"error,omitempty" enums:"network_error"`             // Cause of the error.
+	Status string `json:"status" enums:"syncing,queued,error,not_backed_up"`    // not_backed_up means the file didn't fit the quota.
+	Error  string `json:"error,omitempty" enums:"network_error,grant_required"` // Cause of the error. grant_required: the object's changes stay on the account's devices until it has a write grant.
 }

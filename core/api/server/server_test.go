@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	apicore "github.com/anyproto/anytype-heart/core/api/core"
 	"testing"
 	"time"
 
@@ -44,6 +45,12 @@ type fixture struct {
 }
 
 func newFixture(t *testing.T) *fixture {
+	return newFixtureWithLocks(t, nil)
+}
+
+// newFixtureWithLocks is newFixture for a server that is told, as in production, which
+// spaces take no changes on this device.
+func newFixtureWithLocks(t *testing.T, locks apicore.SpaceWriteLocks) *fixture {
 	mwMock := mock_apicore.NewMockClientCommands(t)
 	accountMock := mock_apicore.NewMockAccountService(t)
 	eventMock := mock_apicore.NewMockEventService(t)
@@ -56,7 +63,7 @@ func newFixture(t *testing.T) *fixture {
 		TechSpaceId: mockedTechSpaceId,
 	}, nil).Once()
 
-	server := NewServer(mwMock, accountMock, eventMock, crossSpaceSubService, chatSubService, fileObjectMock, V2Deps{}, mockedListenAddr, OpenApiDocs{})
+	server := NewServer(mwMock, accountMock, eventMock, crossSpaceSubService, chatSubService, fileObjectMock, V2Deps{WriteLocks: locks}, mockedListenAddr, OpenApiDocs{})
 
 	return &fixture{
 		Server:               server,

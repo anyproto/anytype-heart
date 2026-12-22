@@ -156,6 +156,27 @@ func ApiGrantFromCtx(ctx context.Context) *ApiGrant {
 	return grant
 }
 
+// writeGrantRequiredCtxKey is the private carrier type for the space the
+// request addresses when that space takes no changes on this device.
+type writeGrantRequiredCtxKey struct{}
+
+// CtxWithWriteGrantRequired marks the request as addressing a space that
+// takes no changes on this device until the account has a write grant: for
+// that space every key is read-only for the length of the request, whatever
+// its grant says. Nothing is persisted; the next request is decided anew.
+// The route gates refuse the write routes themselves and set this for the
+// rest, so the service's write backstop refuses a write a read route reached.
+func CtxWithWriteGrantRequired(ctx context.Context, spaceId string) context.Context {
+	return context.WithValue(ctx, writeGrantRequiredCtxKey{}, spaceId)
+}
+
+// WriteGrantRequiredFromCtx returns the space the request addresses if that
+// space takes no changes on this device, "" otherwise.
+func WriteGrantRequiredFromCtx(ctx context.Context) string {
+	spaceId, _ := ctx.Value(writeGrantRequiredCtxKey{}).(string)
+	return spaceId
+}
+
 //
 // ---- WWW-Authenticate (RFC 6750) ----
 //

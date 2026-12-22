@@ -72,3 +72,17 @@ func (l *loader) WaitLoad(ctx context.Context) (sp clientspace.Space, err error)
 	spaceLoader := app.MustComponent[spaceloader.SpaceLoader](l.app)
 	return spaceLoader.WaitLoad(ctx)
 }
+
+// NowLoaded is the non-blocking readiness of a loader.
+type NowLoaded interface {
+	// LoadedNow returns the space if it is loaded now; it takes no lock of the loader
+	// and waits for nothing.
+	LoadedNow() (sp clientspace.Space, loaded bool)
+}
+
+func (l *loader) LoadedNow() (clientspace.Space, bool) {
+	if now, ok := app.MustComponent[spaceloader.SpaceLoader](l.app).(NowLoaded); ok {
+		return now.LoadedNow()
+	}
+	return nil, false
+}

@@ -61,3 +61,15 @@ func withRetry(ctx context.Context, f func() error) error {
 		}
 	}
 }
+
+// ErrWaitsForWriteGrant is the result of a pass that left out the rotation of the read key because
+// the nodes take no writes of the account to the space. The pass is to be run again when they do.
+// The space components cannot import this package: they find the error by its method.
+var ErrWaitsForWriteGrant error = waitsForWriteGrant{}
+
+type waitsForWriteGrant struct{}
+
+func (waitsForWriteGrant) Error() string { return "the read key rotation waits for a write grant" }
+
+// WaitsForWriteGrant marks the error for those who cannot name it.
+func (waitsForWriteGrant) WaitsForWriteGrant() bool { return true }

@@ -174,6 +174,11 @@
     - [Rpc.Account.Stop.Request](#anytype-Rpc-Account-Stop-Request)
     - [Rpc.Account.Stop.Response](#anytype-Rpc-Account-Stop-Response)
     - [Rpc.Account.Stop.Response.Error](#anytype-Rpc-Account-Stop-Response-Error)
+    - [Rpc.Account.SyncGrants](#anytype-Rpc-Account-SyncGrants)
+    - [Rpc.Account.SyncGrants.Get](#anytype-Rpc-Account-SyncGrants-Get)
+    - [Rpc.Account.SyncGrants.Get.Request](#anytype-Rpc-Account-SyncGrants-Get-Request)
+    - [Rpc.Account.SyncGrants.Get.Response](#anytype-Rpc-Account-SyncGrants-Get-Response)
+    - [Rpc.Account.SyncGrants.Get.Response.Error](#anytype-Rpc-Account-SyncGrants-Get-Response-Error)
     - [Rpc.App](#anytype-Rpc-App)
     - [Rpc.App.GetVersion](#anytype-Rpc-App-GetVersion)
     - [Rpc.App.GetVersion.Request](#anytype-Rpc-App-GetVersion-Request)
@@ -1616,6 +1621,7 @@
     - [Rpc.Account.RevertDeletion.Response.Error.Code](#anytype-Rpc-Account-RevertDeletion-Response-Error-Code)
     - [Rpc.Account.Select.Response.Error.Code](#anytype-Rpc-Account-Select-Response-Error-Code)
     - [Rpc.Account.Stop.Response.Error.Code](#anytype-Rpc-Account-Stop-Response-Error-Code)
+    - [Rpc.Account.SyncGrants.Get.Response.Error.Code](#anytype-Rpc-Account-SyncGrants-Get-Response-Error-Code)
     - [Rpc.App.GetVersion.Response.Error.Code](#anytype-Rpc-App-GetVersion-Response-Error-Code)
     - [Rpc.App.SetDeviceState.Request.DeviceState](#anytype-Rpc-App-SetDeviceState-Request-DeviceState)
     - [Rpc.App.SetDeviceState.Response.Error.Code](#anytype-Rpc-App-SetDeviceState-Response-Error-Code)
@@ -1998,6 +2004,8 @@
     - [Event.Account.Recovery.Started](#anytype-Event-Account-Recovery-Started)
     - [Event.Account.Recovery.Update](#anytype-Event-Account-Recovery-Update)
     - [Event.Account.Show](#anytype-Event-Account-Show)
+    - [Event.Account.SyncGrants](#anytype-Event-Account-SyncGrants)
+    - [Event.Account.SyncGrants.Update](#anytype-Event-Account-SyncGrants-Update)
     - [Event.Account.Update](#anytype-Event-Account-Update)
     - [Event.Block](#anytype-Event-Block)
     - [Event.Block.Add](#anytype-Event-Block-Add)
@@ -2537,6 +2545,7 @@
 | AccountSelect | [Rpc.Account.Select.Request](#anytype-Rpc-Account-Select-Request) | [Rpc.Account.Select.Response](#anytype-Rpc-Account-Select-Response) |  |
 | AccountEnableLocalNetworkSync | [Rpc.Account.EnableLocalNetworkSync.Request](#anytype-Rpc-Account-EnableLocalNetworkSync-Request) | [Rpc.Account.EnableLocalNetworkSync.Response](#anytype-Rpc-Account-EnableLocalNetworkSync-Response) |  |
 | AccountGlobalP2PSet | [Rpc.Account.GlobalP2PSet.Request](#anytype-Rpc-Account-GlobalP2PSet-Request) | [Rpc.Account.GlobalP2PSet.Response](#anytype-Rpc-Account-GlobalP2PSet-Response) |  |
+| AccountSyncGrantsGet | [Rpc.Account.SyncGrants.Get.Request](#anytype-Rpc-Account-SyncGrants-Get-Request) | [Rpc.Account.SyncGrants.Get.Response](#anytype-Rpc-Account-SyncGrants-Get-Response) |  |
 | AccountChangeJsonApiAddr | [Rpc.Account.ChangeJsonApiAddr.Request](#anytype-Rpc-Account-ChangeJsonApiAddr-Request) | [Rpc.Account.ChangeJsonApiAddr.Response](#anytype-Rpc-Account-ChangeJsonApiAddr-Response) |  |
 | AccountStop | [Rpc.Account.Stop.Request](#anytype-Rpc-Account-Stop-Request) | [Rpc.Account.Stop.Response](#anytype-Rpc-Account-Stop-Response) |  |
 | AccountMove | [Rpc.Account.Move.Request](#anytype-Rpc-Account-Move-Request) | [Rpc.Account.Move.Response](#anytype-Rpc-Account-Move-Response) |  |
@@ -5343,6 +5352,71 @@ Middleware-to-front-end response for an account stop request
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | code | [Rpc.Account.Stop.Response.Error.Code](#anytype-Rpc-Account-Stop-Response-Error-Code) |  |  |
+| description | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-SyncGrants"></a>
+
+### Rpc.Account.SyncGrants
+
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-SyncGrants-Get"></a>
+
+### Rpc.Account.SyncGrants.Get
+Get returns whether the network takes the account&#39;s writes now: what the last
+accountSyncGrantsUpdate event said. Both are true while the network does not
+require write grants.
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-SyncGrants-Get-Request"></a>
+
+### Rpc.Account.SyncGrants.Get.Request
+
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-SyncGrants-Get-Response"></a>
+
+### Rpc.Account.SyncGrants.Get.Response
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| error | [Rpc.Account.SyncGrants.Get.Response.Error](#anytype-Rpc-Account-SyncGrants-Get-Response-Error) |  |  |
+| syncWrite | [bool](#bool) |  | changes to sync nodes |
+| fileWrite | [bool](#bool) |  | uploads to file nodes |
+
+
+
+
+
+
+<a name="anytype-Rpc-Account-SyncGrants-Get-Response-Error"></a>
+
+### Rpc.Account.SyncGrants.Get.Response.Error
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| code | [Rpc.Account.SyncGrants.Get.Response.Error.Code](#anytype-Rpc-Account-SyncGrants-Get-Response-Error-Code) |  |  |
 | description | [string](#string) |  |  |
 
 
@@ -26470,6 +26544,20 @@ Per-device preference for discovery and sync with this account&#39;s other devic
 
 
 
+<a name="anytype-Rpc-Account-SyncGrants-Get-Response-Error-Code"></a>
+
+### Rpc.Account.SyncGrants.Get.Response.Error.Code
+
+
+| Name | Number | Description |
+| ---- | ------ | ----------- |
+| NULL | 0 |  |
+| UNKNOWN_ERROR | 1 |  |
+| BAD_INPUT | 2 |  |
+| ACCOUNT_IS_NOT_RUNNING | 101 |  |
+
+
+
 <a name="anytype-Rpc-App-GetVersion-Response-Error-Code"></a>
 
 ### Rpc.App.GetVersion.Response.Error.Code
@@ -30615,6 +30703,7 @@ overwritten the next time those types are revised.
 | REQUEST_FAILED | 103 |  |
 | PARTICIPANT_NOT_FOUND | 105 |  |
 | INCORRECT_PERMISSIONS | 106 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30664,6 +30753,7 @@ overwritten the next time those types are revised.
 | REQUEST_FAILED | 103 |  |
 | INCORRECT_PERMISSIONS | 105 |  |
 | INVITE_NOT_SHAREABLE | 107 | the invite is shared within the space and these permissions are above read access: whoever holds such a link is in the space, and every member holds it |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30684,6 +30774,7 @@ overwritten the next time those types are revised.
 | NOT_SHAREABLE | 105 |  |
 | INVITE_ALREADY_SHARED | 106 | the current invite is already shared within the space and cannot be taken back into the owner&#39;s account: revoke it and generate a new one |
 | INVITE_NOT_SHAREABLE | 107 | an invite anyone can join with cannot be shared within the space: whoever holds such a link is in, so it stays in the owner&#39;s account and is theirs alone to hand out |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30712,6 +30803,7 @@ overwritten the next time those types are revised.
 | UNKNOWN_ERROR | 1 |  |
 | BAD_INPUT | 2 |  |
 | INVALID_SPACE_TYPE | 101 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30730,6 +30822,7 @@ overwritten the next time those types are revised.
 | LIMIT_REACHED | 103 |  |
 | REQUEST_FAILED | 104 |  |
 | NOT_SHAREABLE | 105 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30767,6 +30860,7 @@ overwritten the next time those types are revised.
 | LIMIT_REACHED | 106 |  |
 | NOT_SHAREABLE | 107 |  |
 | DIFFERENT_NETWORK | 108 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30786,6 +30880,7 @@ overwritten the next time those types are revised.
 | LIMIT_REACHED | 104 |  |
 | NO_SUCH_REQUEST | 105 |  |
 | NOT_SHAREABLE | 106 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30805,6 +30900,7 @@ overwritten the next time those types are revised.
 | LIMIT_REACHED | 104 |  |
 | NO_APPROVE_REQUESTS | 105 |  |
 | NOT_SHAREABLE | 106 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30822,6 +30918,7 @@ overwritten the next time those types are revised.
 | SPACE_IS_DELETED | 102 |  |
 | REQUEST_FAILED | 103 |  |
 | LIMIT_REACHED | 104 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30842,6 +30939,7 @@ overwritten the next time those types are revised.
 | PARTICIPANT_NOT_FOUND | 105 |  |
 | INCORRECT_PERMISSIONS | 106 |  |
 | NOT_SHAREABLE | 107 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30861,6 +30959,7 @@ overwritten the next time those types are revised.
 | REQUEST_FAILED | 104 |  |
 | LIMIT_REACHED | 105 |  |
 | NOT_SHAREABLE | 106 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30881,6 +30980,7 @@ overwritten the next time those types are revised.
 | LIMIT_REACHED | 104 |  |
 | NOT_SHAREABLE | 105 |  |
 | INCORRECT_PERMISSIONS | 106 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30901,6 +31001,7 @@ overwritten the next time those types are revised.
 | REQUEST_FAILED | 105 |  |
 | LIMIT_REACHED | 106 |  |
 | NOT_SHAREABLE | 107 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30920,6 +31021,7 @@ overwritten the next time those types are revised.
 | LIMIT_REACHED | 104 |  |
 | NO_SUCH_REQUEST | 105 |  |
 | NOT_SHAREABLE | 106 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -30950,6 +31052,7 @@ overwritten the next time those types are revised.
 | SPACE_IS_DELETED | 102 |  |
 | REQUEST_FAILED | 103 |  |
 | LIMIT_REACHED | 104 |  |
+| GRANT_REQUIRED | 110 |  |
 
 
 
@@ -31900,6 +32003,34 @@ AccountRecoverRequest
 | ----- | ---- | ----- | ----------- |
 | index | [int32](#int32) |  | Number of an account in an all found accounts list |
 | account | [model.Account](#anytype-model-Account) |  | An Account, that has been found for the mnemonic |
+
+
+
+
+
+
+<a name="anytype-Event-Account-SyncGrants"></a>
+
+### Event.Account.SyncGrants
+
+
+
+
+
+
+
+<a name="anytype-Event-Account-SyncGrants-Update"></a>
+
+### Event.Account.SyncGrants.Update
+Update tells whether the network takes the account&#39;s writes now. It is
+sent when the answer changes and to every new session; Rpc.Account.SyncGrants.Get
+returns the same. A space tells of itself with Event.Space.Status.GrantRequired.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| syncWrite | [bool](#bool) |  | changes to sync nodes |
+| fileWrite | [bool](#bool) |  | uploads to file nodes |
 
 
 
@@ -34465,6 +34596,7 @@ engine.
 | accountLinkApprovalHide | [Event.Account.LinkApprovalHide](#anytype-Event-Account-LinkApprovalHide) |  |  |
 | accountRecoveryUpdate | [Event.Account.Recovery.Update](#anytype-Event-Account-Recovery-Update) |  |  |
 | accountJsonApiStatus | [Event.Account.JsonApiStatus](#anytype-Event-Account-JsonApiStatus) |  |  |
+| accountSyncGrantsUpdate | [Event.Account.SyncGrants.Update](#anytype-Event-Account-SyncGrants-Update) |  |  |
 | objectDetailsSet | [Event.Object.Details.Set](#anytype-Event-Object-Details-Set) |  |  |
 | objectDetailsAmend | [Event.Object.Details.Amend](#anytype-Event-Object-Details-Amend) |  |  |
 | objectDetailsUnset | [Event.Object.Details.Unset](#anytype-Event-Object-Details-Unset) |  |  |
@@ -35721,6 +35853,7 @@ is on Event.Space.SyncStatus.Update.
 | Error | 2 |  |
 | Offline | 3 |  |
 | NetworkNeedsUpdate | 4 |  |
+| GrantRequired | 5 | a write grant is required for some writes of the account to this space: changes or file uploads |
 
 
 
@@ -39693,6 +39826,7 @@ RelationFormat describes how the underlying data is stored in the google.protobu
 | SyncErrorIncompatibleVersion | 2 |  |
 | SyncErrorNetworkError | 3 |  |
 | SyncErrorOversized | 4 |  |
+| SyncErrorGrantRequired | 5 |  |
 
 
 

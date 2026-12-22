@@ -1007,6 +1007,64 @@ func (_c *MockSpace_DoCtx_Call) RunAndReturn(run func(context.Context, string, f
 	return _c
 }
 
+// DoIfLoaded provides a mock function with given fields: ctx, objectID, apply
+func (_m *MockSpace) DoIfLoaded(ctx context.Context, objectID string, apply func(smartblock.SmartBlock) error) (bool, error) {
+	ret := _m.Called(ctx, objectID, apply)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DoIfLoaded")
+	}
+
+	var r0 bool
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, func(smartblock.SmartBlock) error) (bool, error)); ok {
+		return rf(ctx, objectID, apply)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, func(smartblock.SmartBlock) error) bool); ok {
+		r0 = rf(ctx, objectID, apply)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string, func(smartblock.SmartBlock) error) error); ok {
+		r1 = rf(ctx, objectID, apply)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockSpace_DoIfLoaded_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DoIfLoaded'
+type MockSpace_DoIfLoaded_Call struct {
+	*mock.Call
+}
+
+// DoIfLoaded is a helper method to define mock.On call
+//   - ctx context.Context
+//   - objectID string
+//   - apply func(smartblock.SmartBlock) error
+func (_e *MockSpace_Expecter) DoIfLoaded(ctx interface{}, objectID interface{}, apply interface{}) *MockSpace_DoIfLoaded_Call {
+	return &MockSpace_DoIfLoaded_Call{Call: _e.mock.On("DoIfLoaded", ctx, objectID, apply)}
+}
+
+func (_c *MockSpace_DoIfLoaded_Call) Run(run func(ctx context.Context, objectID string, apply func(smartblock.SmartBlock) error)) *MockSpace_DoIfLoaded_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(func(smartblock.SmartBlock) error))
+	})
+	return _c
+}
+
+func (_c *MockSpace_DoIfLoaded_Call) Return(found bool, err error) *MockSpace_DoIfLoaded_Call {
+	_c.Call.Return(found, err)
+	return _c
+}
+
+func (_c *MockSpace_DoIfLoaded_Call) RunAndReturn(run func(context.Context, string, func(smartblock.SmartBlock) error) (bool, error)) *MockSpace_DoIfLoaded_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // DoLockedIfNotExists provides a mock function with given fields: objectID, proc
 func (_m *MockSpace) DoLockedIfNotExists(objectID string, proc func() error) error {
 	ret := _m.Called(objectID, proc)
@@ -1381,6 +1439,51 @@ func (_c *MockSpace_GetTypeIdByKey_Call) RunAndReturn(run func(context.Context, 
 	return _c
 }
 
+// GrantLocked provides a mock function with no fields
+func (_m *MockSpace) GrantLocked() bool {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for GrantLocked")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func() bool); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockSpace_GrantLocked_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GrantLocked'
+type MockSpace_GrantLocked_Call struct {
+	*mock.Call
+}
+
+// GrantLocked is a helper method to define mock.On call
+func (_e *MockSpace_Expecter) GrantLocked() *MockSpace_GrantLocked_Call {
+	return &MockSpace_GrantLocked_Call{Call: _e.mock.On("GrantLocked")}
+}
+
+func (_c *MockSpace_GrantLocked_Call) Run(run func()) *MockSpace_GrantLocked_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockSpace_GrantLocked_Call) Return(_a0 bool) *MockSpace_GrantLocked_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockSpace_GrantLocked_Call) RunAndReturn(run func() bool) *MockSpace_GrantLocked_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Id provides a mock function with no fields
 func (_m *MockSpace) Id() string {
 	ret := _m.Called()
@@ -1557,6 +1660,51 @@ func (_c *MockSpace_IsReadOnly_Call) Return(_a0 bool) *MockSpace_IsReadOnly_Call
 }
 
 func (_c *MockSpace_IsReadOnly_Call) RunAndReturn(run func() bool) *MockSpace_IsReadOnly_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// IsReadOnlyByAcl provides a mock function with no fields
+func (_m *MockSpace) IsReadOnlyByAcl() bool {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsReadOnlyByAcl")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func() bool); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockSpace_IsReadOnlyByAcl_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsReadOnlyByAcl'
+type MockSpace_IsReadOnlyByAcl_Call struct {
+	*mock.Call
+}
+
+// IsReadOnlyByAcl is a helper method to define mock.On call
+func (_e *MockSpace_Expecter) IsReadOnlyByAcl() *MockSpace_IsReadOnlyByAcl_Call {
+	return &MockSpace_IsReadOnlyByAcl_Call{Call: _e.mock.On("IsReadOnlyByAcl")}
+}
+
+func (_c *MockSpace_IsReadOnlyByAcl_Call) Run(run func()) *MockSpace_IsReadOnlyByAcl_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockSpace_IsReadOnlyByAcl_Call) Return(_a0 bool) *MockSpace_IsReadOnlyByAcl_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockSpace_IsReadOnlyByAcl_Call) RunAndReturn(run func() bool) *MockSpace_IsReadOnlyByAcl_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2098,6 +2246,51 @@ func (_c *MockSpace_WaitMandatoryObjects_Call) Return(err error) *MockSpace_Wait
 }
 
 func (_c *MockSpace_WaitMandatoryObjects_Call) RunAndReturn(run func(context.Context) error) *MockSpace_WaitMandatoryObjects_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// WriteGate provides a mock function with no fields
+func (_m *MockSpace) WriteGate() error {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for WriteGate")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func() error); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockSpace_WriteGate_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'WriteGate'
+type MockSpace_WriteGate_Call struct {
+	*mock.Call
+}
+
+// WriteGate is a helper method to define mock.On call
+func (_e *MockSpace_Expecter) WriteGate() *MockSpace_WriteGate_Call {
+	return &MockSpace_WriteGate_Call{Call: _e.mock.On("WriteGate")}
+}
+
+func (_c *MockSpace_WriteGate_Call) Run(run func()) *MockSpace_WriteGate_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockSpace_WriteGate_Call) Return(_a0 error) *MockSpace_WriteGate_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockSpace_WriteGate_Call) RunAndReturn(run func() error) *MockSpace_WriteGate_Call {
 	_c.Call.Return(run)
 	return _c
 }

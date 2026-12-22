@@ -37,6 +37,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
@@ -56,6 +57,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/files/fileobject/filemodels"
 	"github.com/anyproto/anytype-heart/core/files/filestorage/rpcstore"
 	"github.com/anyproto/anytype-heart/core/invitestore"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/space"
@@ -124,6 +126,11 @@ type service struct {
 	objectDeleter     objectDeleter
 	readKeyRotator    readKeyRotator
 	spaceService      space.Service
+	// grants tells whether the nodes take the writes of the account to a space
+	grants syncgrants.Service
+	// reads is where CleanupSpace reads the acl and the workspace of a space; nil means
+	// the service itself. The tests answer it.
+	reads spaceReads
 
 	// ctx bounds the detached deletions, so that Close does not have to wait out their backoff
 	ctx    context.Context
@@ -147,6 +154,7 @@ func (s *service) Init(a *app.App) error {
 	s.objectDeleter = app.MustComponent[objectDeleter](a)
 	s.readKeyRotator = app.MustComponent[readKeyRotator](a)
 	s.spaceService = app.MustComponent[space.Service](a)
+	s.grants = syncgrants.FromApp(a)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.passes = make(chan struct{}, concurrentPasses)
 	return nil
@@ -186,7 +194,42 @@ func (s *service) goEager(f func(ctx context.Context)) {
 	}()
 }
 
-// CleanupSpace deletes the invite files of every invite of sp that the acl has revoked.
+// spaceReads is what CleanupSpace reads of a space before it decides anything.
+type spaceReads interface {
+	readAcl(sp clientspace.Space) (aclView, error)
+	refreshAcl(ctx context.Context, sp clientspace.Space) (aclView, error)
+	readWorkspace(sp clientspace.Space) (workspaceView, error)
+	collectCandidates(ctx context.Context, sp clientspace.Space) ([]inviteFile, error)
+}
+
+func (s *service) reader() spaceReads {
+	if s.reads != nil {
+		return s.reads
+	}
+	return s
+}
+
+func (s *service) canWrite(spaceId string) bool {
+	return s.grants == nil || s.grants.CanWrite(authproto.Permission_SyncWrite, spaceId)
+}
+
+// rotateReadKey rotates the read key of the space against the acl head the rotation was decided
+// on. The rotation is an acl record: while the nodes take no writes of the account to the space it
+// is not attempted. It reports whether the rotation waits for a write grant: it was left out, or a
+// node denied its record for a missing grant.
+func (s *service) rotateReadKey(ctx context.Context, spaceId, head string) (waits bool) {
+	if !s.canWrite(spaceId) {
+		return true
+	}
+	err := s.readKeyRotator.RotateReadKey(ctx, spaceId, head)
+	if err != nil && !errors.Is(err, ErrAclHeadChanged) {
+		log.Warn("rotate read key", zap.String("spaceId", spaceId), zap.Error(err))
+	}
+	return syncgrants.IsDenied(err)
+}
+
+// CleanupSpace deletes the invite files of every invite of sp that the acl has revoked. It answers
+// ErrWaitsForWriteGrant when the pass stopped at a read key rotation that needs a write grant.
 func (s *service) CleanupSpace(ctx context.Context, sp clientspace.Space) error {
 	if s.ctx.Err() != nil {
 		// the app is going down. The caller's own context is cancelled when the space unloads, which is
@@ -194,7 +237,7 @@ func (s *service) CleanupSpace(ctx context.Context, sp clientspace.Space) error 
 		return nil
 	}
 
-	acl, err := s.readAcl(sp)
+	acl, err := s.reader().readAcl(sp)
 	if err != nil {
 		return fmt.Errorf("read acl: %w", err)
 	}
@@ -237,7 +280,7 @@ func (s *service) CleanupSpace(ctx context.Context, sp clientspace.Space) error 
 		return nil
 	}
 
-	workspace, err := s.readWorkspace(sp)
+	workspace, err := s.reader().readWorkspace(sp)
 	if err != nil {
 		return fmt.Errorf("read workspace: %w", err)
 	}
@@ -245,7 +288,7 @@ func (s *service) CleanupSpace(ctx context.Context, sp clientspace.Space) error 
 	// From here on the acl decides which files go and whether the space gets a certificate that
 	// silences this pass on every device. Neither is worth guessing at from a local copy that may be
 	// behind.
-	acl, err = s.refreshAcl(ctx, sp)
+	acl, err = s.reader().refreshAcl(ctx, sp)
 	if err != nil {
 		// leave the space uncertified rather than act on an acl we could not confirm
 		log.Warn("refresh acl", zap.String("spaceId", sp.Id()), zap.Error(err))
@@ -262,16 +305,17 @@ func (s *service) CleanupSpace(ctx context.Context, sp clientspace.Space) error 
 	// happened on another device is not duplicated; the acl having moved leaves the space for the next
 	// launch, by which point needsReadKeyRotation is false.
 	if acl.needsReadKeyRotation {
-		err := s.readKeyRotator.RotateReadKey(ctx, sp.Id(), acl.head)
-		if err != nil && !errors.Is(err, ErrAclHeadChanged) {
-			log.Warn("rotate read key", zap.String("spaceId", sp.Id()), zap.Error(err))
+		if s.rotateReadKey(ctx, sp.Id(), acl.head) {
+			// whoever runs the passes of the space runs this one again once the space is
+			// writable: the read key the retired invite handed out is still the current one
+			return ErrWaitsForWriteGrant
 		}
 		// certify nothing this pass: whether the rotation went through or the acl had moved, the file
 		// cleanup runs next time against an acl that is settled and no longer needs rotation
 		return nil
 	}
 
-	candidates, err := s.collectCandidates(ctx, sp)
+	candidates, err := s.reader().collectCandidates(ctx, sp)
 	if err != nil {
 		return fmt.Errorf("collect invite files from workspace history: %w", err)
 	}

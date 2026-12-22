@@ -16,8 +16,10 @@ import (
 )
 
 // Own devices connected over iroh take part in a space's sync only while no
-// node connection is up. Nodes stay the main path, and LAN peers behave as
-// they always did.
+// node connection is up, or while the node that is up takes no sync writes of
+// the account: then the node is still served, for reads, subscriptions and
+// head sync, and the devices take part next to it. Nodes stay the main path,
+// and LAN peers behave as they always did.
 //
 // One device joins per round, rotating: deviceSlot is the head-sync period,
 // so the diff, its KeepAlive and the broadcasts of one round go to the same
@@ -27,6 +29,9 @@ import (
 // Head updates:
 //   - a device without a node broadcasts to the served list, which holds the
 //     device of the round;
+//   - a device whose node takes no writes of the account broadcasts to the
+//     node as ever, and sends to the device of the round on its own, over the
+//     stream that is open to it (BroadcastMessage);
 //   - a device WITH a node would never tell a sibling without one, which
 //     would then learn of a change only from its own next diff. So a
 //     broadcast is also sent to the devices that asked for the space's head
@@ -130,10 +135,39 @@ func (n *clientPeerManager) fetchDevicePeers() {
 }
 
 // nodeServedLocked reports whether a live node connection is served. While
-// one is, no device takes part; a node lookup still in flight does not count,
-// since offline it can take a minute to give its verdict.
+// one is, and takes the writes of the account (nodeWritableLocked), no device
+// takes part; a node lookup still in flight does not count, since offline it
+// can take a minute to give its verdict.
 func (n *clientPeerManager) nodeServedLocked() bool {
 	return n.nodePeer != nil && !n.nodePeer.IsClosed()
+}
+
+// nodeWritableLocked reports whether a served node takes the writes of the account.
+// While it does not, the node is still served for reads, subscriptions and head sync,
+// and the own devices take part as they do while no node is served: one of them joins
+// each round, and they are asked for head updates.
+func (n *clientPeerManager) nodeWritableLocked() bool {
+	return n.nodeServedLocked() && (n.p == nil || !n.p.nodeReadOnly.Load())
+}
+
+// directDevice decides, once for a message, which device is sent to on its own: the
+// device of the round while it takes part next to a served node, that is while the
+// account's flag says that the node takes no writes. Nil otherwise: without the flag
+// nothing changes about the sends, and while no node is served the device of the round
+// is broadcast to with the other peers as ever. The flag and the node are read once,
+// in one locked step.
+func (n *clientPeerManager) directDevice() peer.Peer {
+	if n.p == nil || !n.p.nodeReadOnly.Load() {
+		return nil
+	}
+	n.Lock()
+	defer n.Unlock()
+	// the flag again, after the node and in the same step: the look above only spares
+	// the lock while nothing is refused
+	if !n.nodeServedLocked() || !n.p.nodeReadOnly.Load() {
+		return nil
+	}
+	return n.roundDeviceLocked()
 }
 
 // liveDevicesLocked lists the open device connections not already served as
@@ -162,11 +196,17 @@ func (n *clientPeerManager) liveDevicesLocked() []peer.Peer {
 }
 
 // deviceOfRoundLocked picks the device that joins the round at now, nil when
-// a node is served or no device is connected.
+// a node that takes the writes of the account is served or no device is connected.
 func (n *clientPeerManager) deviceOfRoundLocked(now time.Time) peer.Peer {
-	if n.nodeServedLocked() {
+	if n.nodeWritableLocked() {
 		return nil
 	}
+	return n.roundDeviceLocked()
+}
+
+// roundDeviceLocked picks the device of the current round among the live ones, whatever
+// the node; nil when no device is connected.
+func (n *clientPeerManager) roundDeviceLocked() peer.Peer {
 	live := n.liveDevicesLocked()
 	if len(live) == 0 {
 		return nil

@@ -56,6 +56,9 @@ func (mw *Middleware) BlockLinkCreateWithObject(cctx context.Context, req *pb.Rp
 		}
 		return m
 	}
+	if err := mw.linkedObjectWriteGate(cctx, req); err != nil {
+		return response(pb.RpcBlockLinkCreateWithObjectResponseError_UNKNOWN_ERROR, "", "", nil, err)
+	}
 	var (
 		id, targetId  string
 		objectDetails *domain.Details
@@ -338,6 +341,9 @@ func (mw *Middleware) BlockUpload(cctx context.Context, req *pb.RpcBlockUploadRe
 		}
 		return m
 	}
+	if err := mw.objectWriteGate(cctx, req.ContextId); err != nil {
+		return response(pb.RpcBlockUploadResponseError_UNKNOWN_ERROR, err)
+	}
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
 		req := block.UploadRequest{RpcBlockUploadRequest: *req, ObjectOrigin: objectorigin.None()}
 		_, err = bs.UploadBlockFile(ctx, req, "", false)
@@ -438,6 +444,9 @@ func (mw *Middleware) ObjectListDelete(cctx context.Context, req *pb.RpcObjectLi
 			m.Error.Description = getErrorDescription(err)
 		}
 		return m
+	}
+	if err := mw.objectWriteGate(cctx, req.ObjectIds...); err != nil {
+		return response(pb.RpcObjectListDeleteResponseError_UNKNOWN_ERROR, err)
 	}
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
 		return bs.DeleteArchivedObjects(cctx, req.ObjectIds)
@@ -624,6 +633,9 @@ func (mw *Middleware) BlockListConvertToObjects(cctx context.Context, req *pb.Rp
 			m.Event = mw.getResponseEvent(ctx)
 		}
 		return m
+	}
+	if err := mw.objectWriteGate(cctx, req.ContextId); err != nil {
+		return response(pb.RpcBlockListConvertToObjectsResponseError_UNKNOWN_ERROR, []string{}, err)
 	}
 	var linkIds []string
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
@@ -1024,6 +1036,9 @@ func (mw *Middleware) BlockBookmarkFetch(cctx context.Context, req *pb.RpcBlockB
 		}
 		return m
 	}
+	if err := mw.objectWriteGate(cctx, req.ContextId); err != nil {
+		return response(pb.RpcBlockBookmarkFetchResponseError_UNKNOWN_ERROR, err)
+	}
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
 		req := block.BookmarkFetchRequest{ObjectOrigin: objectorigin.Bookmark(), RpcBlockBookmarkFetchRequest: *req}
 		return bs.BookmarkFetch(ctx, req)
@@ -1044,6 +1059,9 @@ func (mw *Middleware) BlockBookmarkCreateAndFetch(cctx context.Context, req *pb.
 			m.Event = mw.getResponseEvent(ctx)
 		}
 		return m
+	}
+	if err := mw.objectWriteGate(cctx, req.ContextId); err != nil {
+		return response(pb.RpcBlockBookmarkCreateAndFetchResponseError_UNKNOWN_ERROR, "", err)
 	}
 	var id string
 	err := mw.doBlockService(func(bs *block.Service) (err error) {
@@ -1067,6 +1085,9 @@ func (mw *Middleware) BlockFileCreateAndUpload(cctx context.Context, req *pb.Rpc
 			m.Event = mw.getResponseEvent(ctx)
 		}
 		return m
+	}
+	if err := mw.objectWriteGate(cctx, req.ContextId); err != nil {
+		return response(pb.RpcBlockFileCreateAndUploadResponseError_UNKNOWN_ERROR, "", err)
 	}
 	var id string
 	err := mw.doBlockService(func(bs *block.Service) (err error) {

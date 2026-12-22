@@ -35,6 +35,7 @@ updaters; payments never waits on that work.
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -52,6 +53,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/nameservice"
 	"github.com/anyproto/anytype-heart/core/payments/cache"
 	"github.com/anyproto/anytype-heart/core/payments/emailcollector"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/core/wallet"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
@@ -195,6 +197,10 @@ type service struct {
 	fileLimitsUpdater        filesync.FileSync
 	emailCollector           emailcollector.EmailCollector
 
+	// grants is told when the write grant of the account may have changed
+	grants        interface{ ExpectGrants() }
+	grantBaseline v1GrantBaseline
+
 	v2          *v2State
 	stats       paymentsStats
 	statService debugstat.StatService
@@ -220,6 +226,7 @@ func (s *service) Init(a *app.App) (err error) {
 	s.getStatusV2Limiter = make(chan struct{}, 1)
 	s.componentCtx, s.componentCtxCancel = context.WithCancel(context.Background())
 	s.v2 = newV2State()
+	s.grants = syncgrants.FromApp(a)
 	if statService, err := app.GetComponent[debugstat.StatService](a); err == nil {
 		s.statService = statService
 	}
@@ -316,6 +323,7 @@ func (s *service) fetchAndUpdate(ctx context.Context, forceIfNotExpired, fetchTi
 	if cacheErr != nil {
 		log.Debug("periodic refresh: can not get from cache", zap.Error(cacheErr))
 	}
+	s.grantBaseline.seed(cachedStatus)
 	if !forceIfNotExpired && cacheExpirationTime.After(time.Now()) {
 		return false, cachedTiers, cachedStatus, nil
 	}
@@ -350,6 +358,9 @@ func (s *service) fetchAndUpdate(ctx context.Context, forceIfNotExpired, fetchTi
 				changed = true
 			}
 			membership = fetchedMembership
+			if s.grantBaseline.accept(fetchedMembership) {
+				s.grants.ExpectGrants()
+			}
 		}
 	}
 
@@ -375,6 +386,48 @@ func (s *service) fetchAndUpdate(ctx context.Context, forceIfNotExpired, fetchTi
 	}
 
 	return
+}
+
+// v1GrantBaseline is the last V1 membership this run has accepted, cut to what makes heart
+// ask for a fresh receipt: tier, status and end date. Refreshes overlap and the
+// cache may refuse writes, so a fetched membership is compared with this and not with
+// the cache snapshot its refresh began with.
+type v1GrantBaseline struct {
+	mu       sync.Mutex
+	tier     uint32
+	status   model.MembershipStatus
+	dateEnds uint64
+	known    bool
+}
+
+// seed takes a cached membership as the baseline when there is none yet. An empty or
+// cleared cache holds no membership: nothing is known then.
+func (b *v1GrantBaseline) seed(cached *model.Membership) {
+	if cached == nil || cached.Tier == uint32(proto.SubscriptionTier_TierUnknown) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.known {
+		b.set(cached)
+	}
+}
+
+// accept makes a fetched membership the baseline and reports whether it differs from the
+// one before it. The first membership ever known is no change.
+func (b *v1GrantBaseline) accept(fetched *model.Membership) (changed bool) {
+	if fetched == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	changed = b.known && (b.tier != fetched.Tier || b.status != fetched.Status || b.dateEnds != fetched.DateEnds)
+	b.set(fetched)
+	return changed
+}
+
+func (b *v1GrantBaseline) set(m *model.Membership) {
+	b.tier, b.status, b.dateEnds, b.known = m.Tier, m.Status, m.DateEnds, true
 }
 
 func (s *service) sendMembershipUpdateEvent(membership *model.Membership) {
@@ -924,6 +977,7 @@ func (s *service) FinalizeSubscription(ctx context.Context, req *pb.RpcMembershi
 	if err != nil {
 		return nil, err
 	}
+	s.grants.ExpectGrants()
 
 	// update any name immediately (optimistic)
 	s.profileUpdater.UpdateOwnGlobalName(nameservice.NsNameToFullName(req.NsName, req.NsNameType))
@@ -1030,6 +1084,7 @@ func (s *service) VerifyAppStoreReceipt(ctx context.Context, req *pb.RpcMembersh
 	if err != nil {
 		return nil, err
 	}
+	s.grants.ExpectGrants()
 
 	return &pb.RpcMembershipVerifyAppStoreReceiptResponse{
 		Error: &pb.RpcMembershipVerifyAppStoreReceiptResponseError{
@@ -1129,6 +1184,7 @@ func (s *service) CodeRedeem(ctx context.Context, req *pb.RpcMembershipCodeRedee
 		// return this error as if code was not found
 		return nil, proto.ErrCodeNotFound
 	}
+	s.grants.ExpectGrants()
 
 	// immediately update own any name, do not wait for background refresh
 	// only if nsName is provided

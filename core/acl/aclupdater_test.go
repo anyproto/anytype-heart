@@ -3,6 +3,7 @@ package acl
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,6 +50,10 @@ func (d *dummyCollectionService) UnsubscribeFromCollection(collectionID string, 
 
 type aclUpdaterFixture struct {
 	*aclUpdater
+	// setRefused tells whether the nodes take the writes of the account to the space
+	setRefused func(spaceId string, isRefused bool)
+	// looks is the number of times a job of the space was about to run
+	looks func(spaceId string) int
 
 	objectStore     *objectstore.StoreFixture
 	remover         *mock_acl.MockparticipantRemover
@@ -109,18 +114,27 @@ func newAclUpdaterFixture(t *testing.T) *aclUpdaterFixture {
 	require.NoError(t, err)
 
 	remover := mock_acl.NewMockparticipantRemover(t)
+	refusedMu := &sync.Mutex{}
+	refused := map[string]bool{}
 
-	updater, _ := newAclUpdater(
-		"test-updater",
-		testOwnIdentity,
-		crossSpaceSub,
-		subscriptionService,
-		techSpaceId,
-		remover,
-		100*time.Millisecond,
-		1*time.Second,
-		1*time.Second,
-	)
+	looks := map[string]int{}
+	updater, _ := newAclUpdater(aclUpdaterDeps{
+		id:                   "test-updater",
+		ownIdentity:          testOwnIdentity,
+		techSpaceId:          techSpaceId,
+		crossSpaceSubService: crossSpaceSub,
+		subscriptionService:  subscriptionService,
+		remover:              remover,
+		canWrite: func(spaceId string) bool {
+			refusedMu.Lock()
+			defer refusedMu.Unlock()
+			looks[spaceId]++
+			return !refused[spaceId]
+		},
+		defaultTimeout: 100 * time.Millisecond,
+		maxTimeout:     1 * time.Second,
+		requestTimeout: 1 * time.Second,
+	})
 
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -132,6 +146,16 @@ func newAclUpdaterFixture(t *testing.T) *aclUpdaterFixture {
 	})
 
 	return &aclUpdaterFixture{
+		setRefused: func(spaceId string, isRefused bool) {
+			refusedMu.Lock()
+			defer refusedMu.Unlock()
+			refused[spaceId] = isRefused
+		},
+		looks: func(spaceId string) int {
+			refusedMu.Lock()
+			defer refusedMu.Unlock()
+			return looks[spaceId]
+		},
 		aclUpdater:      updater,
 		objectStore:     objectStore,
 		remover:         remover,
@@ -698,5 +722,194 @@ func TestAclUpdater_Close(t *testing.T) {
 
 		err = fx.Close()
 		assert.NoError(t, err)
+	})
+}
+
+func TestAclUpdater_WaitsForGrant(t *testing.T) {
+	const wait = 10 * time.Second
+	// givenRemoving makes a participant of an own space ask to leave
+	givenRemoving := func(t *testing.T, fx *aclUpdaterFixture, spaceId string) {
+		fx.objectStore.AddObjects(t, fx.techSpaceId, []objectstore.TestObject{
+			givenSpaceViewObject("spaceView1", spaceId, fx.testOwnIdentity),
+		})
+		require.NoError(t, fx.Run(context.Background()))
+		fx.objectStore.AddObjects(t, spaceId, []objectstore.TestObject{
+			givenParticipantObject(spaceId, fx.pubKeys[1].Account(), model.ParticipantStatus_Removing),
+		})
+	}
+	// deletedView is the view of a space of another account that is deleted here, or
+	// active again
+	deletedView := func(fx *aclUpdaterFixture, spaceId string, status model.SpaceStatus) objectstore.TestObject {
+		return objectstore.TestObject{
+			bundle.RelationKeyId:                  domain.String("spaceView1"),
+			bundle.RelationKeyTargetSpaceId:       domain.String(spaceId),
+			bundle.RelationKeyCreator:             domain.String(fx.pubKeys[2].Account()),
+			bundle.RelationKeyResolvedLayout:      domain.Int64(int64(model.ObjectType_spaceView)),
+			bundle.RelationKeySpaceRemoteStatus:   domain.Int64(int64(model.SpaceStatus_Ok)),
+			bundle.RelationKeySpaceAccountStatus:  domain.Int64(int64(status)),
+			bundle.RelationKeyMyParticipantStatus: domain.Int64(int64(model.ParticipantStatus_Active)),
+		}
+	}
+	// givenDeleted makes this account leave the space
+	givenDeleted := func(t *testing.T, fx *aclUpdaterFixture, spaceId string) {
+		require.NoError(t, fx.Run(context.Background()))
+		fx.objectStore.AddObjects(t, fx.techSpaceId, []objectstore.TestObject{deletedView(fx, spaceId, model.SpaceStatus_SpaceDeleted)})
+	}
+	// triedTimes waits until the job of the space was about to run n times
+	triedTimes := func(t *testing.T, fx *aclUpdaterFixture, spaceId string, n int) {
+		require.Eventually(t, func() bool { return fx.looks(spaceId) >= n }, wait, time.Millisecond)
+	}
+	// idle waits until no job is queued and none is in the hands of the handler
+	idle := func(t *testing.T, fx *aclUpdaterFixture) {
+		require.Eventually(t, fx.scheduler.Idle, wait, time.Millisecond)
+	}
+
+	for _, job := range []struct {
+		name  string
+		given func(t *testing.T, fx *aclUpdaterFixture, spaceId string)
+		// expect makes the remover take one call of the job, and answer it
+		expect func(fx *aclUpdaterFixture, spaceId string, run func(), err error)
+	}{
+		{
+			name:  "an approve-leave",
+			given: givenRemoving,
+			expect: func(fx *aclUpdaterFixture, spaceId string, run func(), err error) {
+				fx.remover.EXPECT().ApproveLeave(mock.Anything, spaceId, mock.Anything).
+					Run(func(context.Context, string, []crypto.PubKey) { run() }).Return(err).Once()
+			},
+		},
+		{
+			name:  "a self-leave",
+			given: givenDeleted,
+			expect: func(fx *aclUpdaterFixture, spaceId string, run func(), err error) {
+				fx.remover.EXPECT().Leave(mock.Anything, spaceId).
+					Run(func(context.Context, string) { run() }).Return(err).Once()
+			},
+		},
+	} {
+		t.Run("refused: "+job.name+" is not made however often its turn comes, and is made once after the grant", func(t *testing.T) {
+			// given: the remover expects no call yet
+			fx := newAclUpdaterFixture(t)
+			spaceId := fx.spaceIds[0]
+			fx.setRefused(spaceId, true)
+			job.given(t, fx, spaceId)
+
+			// when: its turn comes three times
+			triedTimes(t, fx, spaceId, 3)
+
+			// when: the grant
+			done := make(chan struct{})
+			job.expect(fx, spaceId, func() { close(done) }, nil)
+			fx.setRefused(spaceId, false)
+
+			// then: made once, by itself, and the job is over
+			waitDone(t, done, "the request was not made after the grant")
+			idle(t, fx)
+		})
+		t.Run("the node denies "+job.name+" and the refusal is confirmed: no further call until the grant, then exactly one", func(t *testing.T) {
+			// given: the first call is denied, and by the time it returns the client knows
+			fx := newAclUpdaterFixture(t)
+			spaceId := fx.spaceIds[0]
+			denied := make(chan struct{})
+			job.expect(fx, spaceId, func() {
+				fx.setRefused(spaceId, true)
+				close(denied)
+			}, fmt.Errorf("acl service error: %w", ErrGrantRequired))
+			job.given(t, fx, spaceId)
+			waitDone(t, denied, "the request was not made")
+			tried := fx.looks(spaceId)
+
+			// when: its turn comes three more times; the remover expects no call
+			triedTimes(t, fx, spaceId, tried+3)
+
+			// when: the grant
+			done := make(chan struct{})
+			job.expect(fx, spaceId, func() { close(done) }, nil)
+			fx.setRefused(spaceId, false)
+
+			// then
+			waitDone(t, done, "the request was not made again after the grant")
+			idle(t, fx)
+		})
+	}
+	t.Run("another space is refused: the job of a writable space runs at once", func(t *testing.T) {
+		// given
+		fx := newAclUpdaterFixture(t)
+		spaceId := fx.spaceIds[0]
+		fx.setRefused(fx.spaceIds[1], true)
+		done := make(chan struct{})
+		fx.remover.EXPECT().ApproveLeave(mock.Anything, spaceId, mock.Anything).
+			Run(func(context.Context, string, []crypto.PubKey) { close(done) }).Return(nil).Once()
+
+		// when
+		givenRemoving(t, fx, spaceId)
+
+		// then
+		waitDone(t, done, "the approval of a writable space was not made")
+	})
+	t.Run("a denial of the node while the space counts as writable is tried again", func(t *testing.T) {
+		// given: the first try is denied, the second goes through
+		fx := newAclUpdaterFixture(t)
+		spaceId := fx.spaceIds[0]
+		done := make(chan struct{})
+		fx.remover.EXPECT().ApproveLeave(mock.Anything, spaceId, mock.Anything).
+			Return(fmt.Errorf("acl service error: %w", ErrGrantRequired)).Once()
+		fx.remover.EXPECT().ApproveLeave(mock.Anything, spaceId, mock.Anything).
+			Run(func(context.Context, string, []crypto.PubKey) { close(done) }).Return(nil).Once()
+
+		// when
+		givenRemoving(t, fx, spaceId)
+
+		// then
+		waitDone(t, done, "the denied approval was not tried again")
+	})
+	t.Run("a job that is removed while it waits for a grant does not run after the grant", func(t *testing.T) {
+		// given: a waiting approval; the remover expects no call
+		fx := newAclUpdaterFixture(t)
+		spaceId := fx.spaceIds[0]
+		fx.setRefused(spaceId, true)
+		givenRemoving(t, fx, spaceId)
+		triedTimes(t, fx, spaceId, 1)
+
+		// when: the participant is no longer leaving
+		fx.objectStore.AddObjects(t, spaceId, []objectstore.TestObject{
+			givenParticipantObject(spaceId, fx.pubKeys[1].Account(), model.ParticipantStatus_Active),
+		})
+		idle(t, fx)
+		tried := fx.looks(spaceId)
+
+		// when: the grant, and the longest wait between two tries passes
+		fx.setRefused(spaceId, false)
+		time.Sleep(1200 * time.Millisecond)
+
+		// then: its turn never came again
+		assert.Equal(t, tried, fx.looks(spaceId))
+		assert.True(t, fx.scheduler.Idle())
+	})
+	t.Run("the account rejoins while its self-leave is at the node, and the node denies it: the leave is not made again", func(t *testing.T) {
+		// given: the leave is in the hands of the remover
+		fx := newAclUpdaterFixture(t)
+		spaceId := fx.spaceIds[0]
+		atNode, answer := make(chan struct{}), make(chan struct{})
+		fx.remover.EXPECT().Leave(mock.Anything, spaceId).
+			Run(func(context.Context, string) {
+				close(atNode)
+				<-answer
+			}).Return(fmt.Errorf("acl service error: %w", ErrGrantRequired)).Once()
+		givenDeleted(t, fx, spaceId)
+		waitDone(t, atNode, "the leave was not made")
+		tried := fx.looks(spaceId)
+
+		// when: the space is active again here, which cancels the leave, and then the
+		// node's denial comes back
+		fx.objectStore.AddObjects(t, fx.techSpaceId, []objectstore.TestObject{deletedView(fx, spaceId, model.SpaceStatus_SpaceActive)})
+		require.Eventually(t, fx.scheduler.RunningRemoved, wait, time.Millisecond)
+		close(answer)
+
+		// then: the cancelled leave is over; the remover expects no second call
+		idle(t, fx)
+		time.Sleep(500 * time.Millisecond)
+		assert.Equal(t, tried, fx.looks(spaceId))
+		assert.True(t, fx.scheduler.Idle())
 	})
 }

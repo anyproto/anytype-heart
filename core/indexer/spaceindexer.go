@@ -55,6 +55,22 @@ type indexTask struct {
 	done    chan error
 }
 
+// newIndexTask makes a task whose answer is buffered: the batch answers once and never
+// depends on the caller listening already.
+func newIndexTask(info smartblock.DocInfo, options []smartblock.IndexOption) indexTask {
+	return indexTask{info: info, options: options, done: make(chan error, 1)}
+}
+
+// failTasks answers the tasks that have no answer yet with the error of their batch.
+func failTasks(tasks []indexTask, err error) {
+	for _, t := range tasks {
+		select {
+		case t.done <- err:
+		default:
+		}
+	}
+}
+
 func (i *spaceIndexer) indexBatchLoop() {
 	for {
 		tasks, err := i.batcher.Wait(i.runCtx)
@@ -72,6 +88,15 @@ func (i *spaceIndexer) indexBatch(tasks []indexTask) (err error) {
 	if len(tasks) == 0 {
 		return nil
 	}
+	// Every task is answered, whatever ends the batch: the caller of Index waits with
+	// the lock of its object held, and a batch that returned without an answer left it
+	// waiting until the indexer closed.
+	answered := false
+	defer func() {
+		if !answered {
+			failTasks(tasks, err)
+		}
+	}()
 	tx, err := i.spaceIndex.WriteTx(i.runCtx)
 	if err != nil {
 		return err
@@ -82,6 +107,7 @@ func (i *spaceIndexer) indexBatch(tasks []indexTask) (err error) {
 	st := time.Now()
 
 	closeTasks := func(closeErr error) {
+		answered = true
 		for _, t := range tasks {
 			if closeErr != nil {
 				select {
@@ -140,18 +166,14 @@ func (i *spaceIndexer) indexBatch(tasks []indexTask) (err error) {
 }
 
 func (i *spaceIndexer) Index(info smartblock.DocInfo, options ...smartblock.IndexOption) error {
-	done := make(chan error)
-	if err := i.batcher.Add(i.runCtx, indexTask{
-		info:    info,
-		options: options,
-		done:    done,
-	}); err != nil {
+	task := newIndexTask(info, options)
+	if err := i.batcher.Add(i.runCtx, task); err != nil {
 		return err
 	}
 	select {
 	case <-i.runCtx.Done():
 		return i.runCtx.Err()
-	case err := <-done:
+	case err := <-task.done:
 		return err
 	}
 }

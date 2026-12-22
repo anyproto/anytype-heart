@@ -230,7 +230,10 @@ func (s *Service) GetSpace(ctx context.Context, spaceId string) (v2model.Space, 
 	if role == "" {
 		role = memberRole(model.ParticipantPermissions_NoPermissions)
 	}
-	return v2model.Space{SpaceRow: row, Role: role, MemberCount: count}, nil
+	// what the route decided for this request, from the space service: read
+	// from the request, not from a detail of the space or of the participant
+	locked := util.WriteGrantRequiredFromCtx(ctx) == spaceId
+	return v2model.Space{SpaceRow: row, Role: role, MemberCount: count, WriteGrantRequired: locked}, nil
 }
 
 func (s *Service) liveSpaceRow(ctx context.Context, spaceId string) (v2model.SpaceRow, error) {

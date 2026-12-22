@@ -7,10 +7,12 @@ import (
 	"io"
 	"math/rand"
 	gonet "net"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonfile/fileblockstore"
 	"github.com/anyproto/any-sync/commonfile/fileproto"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotoerr"
@@ -26,6 +28,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
@@ -187,6 +190,9 @@ type store struct {
 	// rec counts how each block read ended (net/p2pstats); nil when nobody
 	// counts
 	rec p2pobs.Recorder
+	// grants is told of the file writes a node denies; nil when the store is built
+	// without its service
+	grants syncgrants.Service
 }
 
 // recorder is the P2P statistics recorder, the no-op without one.
@@ -294,6 +300,27 @@ func (s *store) doNodeDrpc(ctx context.Context, do func(cl fileproto.DRPCFileCli
 	return p.DoDrpc(ctx, func(conn drpc.Conn) error {
 		return do(fileproto.NewDRPCFileClient(conn))
 	})
+}
+
+// doNodeWrite is doNodeDrpc for a write of file data: a denial for a missing write
+// grant is reported to the receipt client, once per space of the write, with the id of
+// the node that gave it, and returned as it is.
+func (s *store) doNodeWrite(ctx context.Context, spaceIds []string, do func(cl fileproto.DRPCFileClient) error) error {
+	p, err := s.getNodePeer(ctx)
+	if err != nil {
+		return fmt.Errorf("get node peer: %w", err)
+	}
+	err = p.DoDrpc(ctx, func(conn drpc.Conn) error {
+		return do(fileproto.NewDRPCFileClient(conn))
+	})
+	if s.grants != nil && syncgrants.IsDenied(err) {
+		for i, spaceId := range spaceIds {
+			if !slices.Contains(spaceIds[:i], spaceId) {
+				s.grants.WriteDenied(p.Id(), authproto.Permission_FileWrite, spaceId)
+			}
+		}
+	}
+	return err
 }
 
 // doNodeReserved uses a lazily-acquired reserved sub-connection for small-payload operations.
@@ -778,7 +805,7 @@ func (s *store) AddToFile(ctx context.Context, spaceId string, fileId domain.Fil
 		return nil
 	}
 	for _, b := range bs {
-		err := s.doNodeDrpc(ctx, func(cl fileproto.DRPCFileClient) error {
+		err := s.doNodeWrite(ctx, []string{spaceId}, func(cl fileproto.DRPCFileClient) error {
 			_, err := cl.BlockPush(ctx, &fileproto.BlockPushRequest{
 				SpaceId: spaceId,
 				FileId:  fileId.String(),
@@ -802,7 +829,11 @@ func (s *store) AddToFileMany(ctx context.Context, req *fileproto.BlockPushManyR
 	if len(req.FileBlocks) == 0 {
 		return nil
 	}
-	return s.doNodeDrpc(ctx, func(cl fileproto.DRPCFileClient) error {
+	spaceIds := make([]string, 0, len(req.FileBlocks))
+	for _, fb := range req.FileBlocks {
+		spaceIds = append(spaceIds, fb.SpaceId)
+	}
+	return s.doNodeWrite(ctx, spaceIds, func(cl fileproto.DRPCFileClient) error {
 		_, err := cl.BlockPushMany(ctx, req)
 		if err != nil {
 			return rpcerr.Unwrap(err)
@@ -838,7 +869,7 @@ func (s *store) BindCids(ctx context.Context, spaceID string, fileId domain.File
 	for i, c := range cids {
 		cidsB[i] = c.Bytes()
 	}
-	return s.doNodeDrpc(ctx, func(cl fileproto.DRPCFileClient) error {
+	return s.doNodeWrite(ctx, []string{spaceID}, func(cl fileproto.DRPCFileClient) error {
 		_, err := cl.BlocksBind(ctx, &fileproto.BlocksBindRequest{
 			SpaceId: spaceID,
 			FileId:  fileId.String(),

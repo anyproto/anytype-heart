@@ -60,7 +60,7 @@ func IsSystemRelation(relationKey domain.RelationKey) bool {
 // relation yields both to a relation of the space's own until it is installed.
 func RelationKeepsApiSlug(key domain.RelationKey) bool {
 	rel, ok := relations[key]
-	if !ok {
+	if !ok || noApiSlug(key) {
 		return false
 	}
 	return IsSystemRelation(key) || rel.ReadOnly || rel.Hidden

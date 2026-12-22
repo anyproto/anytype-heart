@@ -339,6 +339,9 @@ type v2Round struct {
 	resWritten [v2ResourceCount]bool
 	commit     cache.V2Commit
 	persisted  bool
+	// grantRelevant: the accepted status differs from the previous one in
+	// what makes heart ask for a fresh receipt; never set by a first fetch
+	grantRelevant bool
 }
 
 func (rd *v2Round) changed() bool {
@@ -375,6 +378,9 @@ func (s *service) commitV2(callerCtx context.Context, results []v2Result, forCal
 	rd.commit.RenewExpiry = renewExpiry && allSuccess && (rd.resChanged[v2Status] || rd.resChanged[v2Products])
 	s.v2PersistLocked(rd)
 	s.v2ApplyLocked(rd)
+	if rd.grantRelevant {
+		s.grants.ExpectGrants()
+	}
 	changed = rd.changed()
 	if changed {
 		s.notifyLimits()
@@ -437,6 +443,8 @@ func (s *service) v2AcceptLocked(rd *v2Round) (allSuccess bool) {
 			continue
 		}
 		if r.res == v2Status {
+			// s.v2.status is still the previous status here; v2ApplyLocked replaces it
+			rd.grantRelevant = rs.fetched && membershipV2GrantRelevant(s.v2.status, r.status)
 			rd.resChanged[r.res] = !membershipV2DataEqual(s.v2.status, r.status)
 			rd.resDiffers[r.res] = !rs.fetched || !s.v2.status.Equal(r.status)
 		} else {

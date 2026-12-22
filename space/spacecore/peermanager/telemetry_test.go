@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth/authproto"
 	//nolint:misspell
 	"github.com/anyproto/any-sync/commonspace/headsync"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -20,6 +21,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"storj.io/drpc"
 
+	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
 	"github.com/anyproto/anytype-heart/net/p2pstats/p2pobs"
@@ -192,6 +194,20 @@ func routeFixture(t *testing.T) (*deviceFixture, *recordedStats) {
 	return f, rec
 }
 
+// withoutGrant puts the real syncgrants service on the provider of the fixture, for an
+// account whose sync writes the nodes do not take, and waits for its first pass.
+func withoutGrant(t *testing.T, f *deviceFixture) *syncgrantstest.Fixture {
+	t.Helper()
+	grants := syncgrantstest.New(t)
+	grants.SetWritable(authproto.Permission_SyncWrite, "", false)
+	f.cm.p.grants = grants.Service
+	f.cm.headSync = newCountingHeadSync()
+	f.cm.p.subscribeGrants()
+	grants.Start(t)
+	require.True(t, f.cm.p.nodeReadOnly.Load())
+	return grants
+}
+
 func TestSpaceRouteIsReported(t *testing.T) {
 	route := func(name string) string { return "route:" + deviceSpace + ":7:" + name }
 
@@ -241,6 +257,107 @@ func TestSpaceRouteIsReported(t *testing.T) {
 			require.NoError(t, p.Close())
 			f.waitFetchSignal(t)
 		}
+
+		// then
+		assert.Equal(t, want, rec.got())
+	})
+	t.Run("node served and writable is node", func(t *testing.T) {
+		// given: a LAN peer and a device are live too
+		f, rec := routeFixture(t)
+		f.connect("device")
+		f.cm.fetchDevicePeers()
+		f.cm.setLocalPeers([]peer.Peer{newTestPeer("lan")})
+		want := route("node")
+
+		// when
+		f.cm.setNodePeer(newTestPeer("node"))
+
+		// then
+		got := rec.got()
+		require.NotEmpty(t, got)
+		assert.Equal(t, want, got[len(got)-1])
+	})
+	// readOnly serves a node that takes no writes of the account: the account loses
+	// its grant in the receipt client, and a pass of the grants tells the provider
+	readOnly := func(t *testing.T, f *deviceFixture) {
+		withoutGrant(t, f)
+		f.cm.setNodePeer(newTestPeer("node"))
+	}
+	t.Run("node read-only with a LAN peer is lan", func(t *testing.T) {
+		// given: a device is live too
+		f, rec := routeFixture(t)
+		f.connect("device")
+		f.cm.fetchDevicePeers()
+		f.cm.setLocalPeers([]peer.Peer{newTestPeer("lan")})
+		want := route("lan")
+
+		// when
+		readOnly(t, f)
+
+		// then
+		got := rec.got()
+		assert.Equal(t, want, got[len(got)-1])
+		assert.NotContains(t, got, route("node"))
+	})
+	t.Run("node read-only with a live device is device", func(t *testing.T) {
+		// given
+		f, rec := routeFixture(t)
+		f.connect("device")
+		f.cm.fetchDevicePeers()
+		want := []string{route("device")}
+
+		// when
+		readOnly(t, f)
+
+		// then: the node changes nothing about the route
+		assert.Equal(t, want, rec.got())
+	})
+	t.Run("node read-only with neither is node_read_only", func(t *testing.T) {
+		// given
+		f, rec := routeFixture(t)
+		// the pass of the grants publishes before the node is looked up
+		want := []string{route("unknown"), route("node_read_only")}
+
+		// when
+		readOnly(t, f)
+
+		// then
+		assert.Equal(t, want, rec.got())
+	})
+	t.Run("a read-only node that closes leaves none", func(t *testing.T) {
+		// given
+		f, rec := routeFixture(t)
+		node := newTestPeer("node")
+		withoutGrant(t, f)
+		f.cm.setNodePeer(node)
+		want := []string{route("unknown"), route("node_read_only"), route("none")}
+
+		// when
+		require.NoError(t, node.Close())
+		f.waitFetchSignal(t)
+
+		// then
+		assert.Equal(t, want, rec.got())
+	})
+	t.Run("the grant of the account changes the route that is reported", func(t *testing.T) {
+		// given: a served node and nothing else
+		f := newRoutesFixture(t, false)
+		rec := &recordedStats{}
+		f.cm.p.rec = rec
+		f.cm.covered = true
+		f.cm.managerId = 7
+		f.cm.devicePeers = nil
+		f.devices.mu.Lock()
+		clear(f.devices.live)
+		f.devices.mu.Unlock()
+		f.cm.setNodePeer(newTestPeer("node"))
+		want := []string{route("node"), route("node_read_only"), route("node")}
+
+		// when
+		f.refuseAccount()
+		f.grants.Fire(t)
+		f.allowAccount()
+		f.grants.Fire(t)
 
 		// then
 		assert.Equal(t, want, rec.got())

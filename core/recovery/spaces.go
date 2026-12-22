@@ -195,6 +195,28 @@ func (t *Tracker) OnHeadSync(spaceId, peerId string, missing []string, responsib
 		// source there is
 		return
 	}
+	t.headSyncLocked(missing, false)
+}
+
+// OnGatedHeadSync is the treesyncer's seam for a round with a node that
+// refuses the writes of this account. Like OnHeadSync it is consumed for the
+// tech space only. Such a node cannot hold a SpaceView that another device of
+// the account created since the refusal began, so its diff tells which views
+// are still to arrive and does not prove the set complete: the run finishes
+// with viewsConfirmed=false.
+func (t *Tracker) OnGatedHeadSync(spaceId, peerId string, missing []string) {
+	defer containTelemetry("gated head sync")
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.begun || t.terminalLocked() || spaceId == "" || spaceId != t.account.techSpaceId {
+		return
+	}
+	t.headSyncLocked(missing, true)
+}
+
+// headSyncLocked folds the tech space's diff against a responsible node;
+// gated tells that the node refuses the writes of this account.
+func (t *Tracker) headSyncLocked(missing []string, gated bool) {
 	next := make(map[string]struct{}, len(missing))
 	for _, id := range missing {
 		if _, seen := t.views.seen[id]; !seen {
@@ -216,6 +238,7 @@ func (t *Tracker) OnHeadSync(spaceId, peerId string, missing []string, responsib
 		}
 	}
 	t.views.diffSeen = true
+	t.views.gatedDiff = gated
 	t.views.unresolved = next
 	t.views.resolvedSinceDiff = false
 	t.checkFinishedLocked()
@@ -330,8 +353,10 @@ func (t *Tracker) gateLocked() (open, confirmed bool) {
 	if !t.views.diffSeen || !t.views.initialDelivered || len(t.views.expected) > 0 {
 		return false, false
 	}
-	confirmed = len(t.views.unresolved) == 0
-	return confirmed || t.views.stalledDiffs >= viewGateStallBound, confirmed
+	resolved := len(t.views.unresolved) == 0
+	// a node that refuses writes does not prove the set complete
+	confirmed = resolved && !t.views.gatedDiff
+	return resolved || t.views.stalledDiffs >= viewGateStallBound, confirmed
 }
 
 // checkFinishedLocked is the terminal rule: the account is ready, the

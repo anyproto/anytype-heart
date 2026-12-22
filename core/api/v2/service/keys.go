@@ -398,7 +398,7 @@ func resolvePropertyChain(input string, entries []propertyEntry) (propertyEntry,
 		// a built-in installed after a property of the space's own took
 		// its spelling (a library type brought it in, an older peer synced
 		// it): the stored key alone no longer says which of the two is meant
-		if !entry.Hidden && bundle.HasRelation(domain.RelationKey(input)) {
+		if !entry.Hidden && bundle.RelationInApiVocabulary(domain.RelationKey(input)) {
 			if others := visibleSlugHolders(input, input, entries); len(others) > 0 {
 				return propertyEntry{}, false, append(liveCandidates(others), bundledCandidate(input, entries))
 			}
@@ -420,7 +420,10 @@ func resolvePropertyChain(input string, entries []propertyEntry) (propertyEntry,
 		return propertyEntry{}, false, liveCandidates(slugMatches)
 	}
 	// 3: the bundled vocabulary (exact key, then the derived table)
-	if rel, err := bundle.PickRelation(domain.RelationKey(input)); err == nil {
+	// (a bundled key the vocabulary leaves out is not found by its exact key
+	// either: the input goes on to the fold layer, where a property of the
+	// space's own that folds to it answers)
+	if rel, err := bundle.PickRelation(domain.RelationKey(input)); err == nil && bundle.RelationInApiVocabulary(domain.RelationKey(input)) {
 		return propertyEntry{Key: input, Name: rel.Name, Format: rel.Format}, true, nil
 	}
 	if key, ok := bundle.RelationKeyByApiSlug(input); ok {
@@ -547,7 +550,7 @@ func resolvePropertyChain(input string, entries []propertyEntry) (propertyEntry,
 // (resolvePropertyInputIn).
 func dormantBundledProperty(key string, keyTaken map[string]bool) bool {
 	relKey := domain.RelationKey(key)
-	if !bundle.HasRelation(relKey) || keyTaken[key] || bundle.RelationKeepsApiSlug(relKey) || internalPropertyKeys[key] {
+	if !bundle.RelationInApiVocabulary(relKey) || keyTaken[key] || bundle.RelationKeepsApiSlug(relKey) || internalPropertyKeys[key] {
 		return false
 	}
 	return !builtInReadOnly(bundle.ApiSlug(key))

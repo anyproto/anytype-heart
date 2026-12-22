@@ -3,8 +3,10 @@ package objectstore
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/app"
 	"github.com/stretchr/testify/require"
 
@@ -211,4 +213,41 @@ func (fx *StoreFixture) AddVirtualDetails(id string, details *domain.Details) {
 
 func (fx *StoreFixture) GetDetails(spaceId, objectId string) (*domain.Details, error) {
 	return fx.SpaceIndex(spaceId).GetDetails(objectId)
+}
+
+// FailCollectionOpens makes every open of a collection of a space index fail, as a store
+// under trouble does, until restore is called: the database of the index is got, and none
+// of its collections.
+func (fx *StoreFixture) FailCollectionOpens() (restore func()) {
+	failing := &failingProvider{Provider: fx.anystoreProvider}
+	failing.fail.Store(true)
+	fx.anystoreProvider = failing
+	return func() { failing.fail.Store(false) }
+}
+
+// failingProvider hands out space index databases whose collections cannot be opened
+// while fail is set.
+type failingProvider struct {
+	anystoreprovider.Provider
+	fail atomic.Bool
+}
+
+func (p *failingProvider) GetSpaceIndexDb(spaceId string) (anystore.DB, error) {
+	db, err := p.Provider.GetSpaceIndexDb(spaceId)
+	if err != nil {
+		return nil, err
+	}
+	return &failingDb{DB: db, fail: &p.fail}, nil
+}
+
+type failingDb struct {
+	anystore.DB
+	fail *atomic.Bool
+}
+
+func (d *failingDb) Collection(ctx context.Context, name string, opts ...anystore.CollectionOptions) (anystore.Collection, error) {
+	if d.fail.Load() {
+		return nil, fmt.Errorf("collection %s cannot be opened", name)
+	}
+	return d.DB.Collection(ctx, name, opts...)
 }

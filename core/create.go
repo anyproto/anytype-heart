@@ -27,6 +27,11 @@ func (mw *Middleware) ObjectCreate(cctx context.Context, req *pb.RpcObjectCreate
 		return m
 	}
 
+	if createsObject(req.ObjectTypeUniqueKey) {
+		if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+			return response(pb.RpcObjectCreateResponseError_UNKNOWN_ERROR, "", nil, err)
+		}
+	}
 	creator := mustService[objectcreator.Service](mw)
 	createReq := objectcreator.CreateObjectRequest{
 		Details:       domain.NewDetailsFromProto(req.Details),
@@ -64,6 +69,9 @@ func (mw *Middleware) ObjectAddDiscussion(cctx context.Context, req *pb.RpcObjec
 		return m
 	}
 
+	if err := mw.objectWriteGate(cctx, req.ObjectId); err != nil {
+		return response(pb.RpcObjectDiscussionAddResponseError_UNKNOWN_ERROR, "", err)
+	}
 	bs := mustService[*block.Service](mw)
 	discussionId, err := bs.ObjectAddDiscussion(cctx, req.ObjectId)
 	if err != nil {
@@ -85,6 +93,9 @@ func (mw *Middleware) ObjectCreateSet(cctx context.Context, req *pb.RpcObjectCre
 		return m
 	}
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response(pb.RpcObjectCreateSetResponseError_UNKNOWN_ERROR, "", nil, err)
+	}
 	if req.Details == nil {
 		req.Details = &types.Struct{}
 	}
@@ -122,6 +133,9 @@ func (mw *Middleware) ObjectCreateBookmark(cctx context.Context, req *pb.RpcObje
 		return m
 	}
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response(pb.RpcObjectCreateBookmarkResponseError_UNKNOWN_ERROR, "", nil, err)
+	}
 	creator := mustService[objectcreator.Service](mw)
 	createReq := objectcreator.CreateObjectRequest{
 		ObjectTypeKey: bundle.TypeKeyBookmark,
@@ -147,6 +161,9 @@ func (mw *Middleware) ObjectCreateObjectType(cctx context.Context, req *pb.RpcOb
 		return m
 	}
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response(pb.RpcObjectCreateObjectTypeResponseError_UNKNOWN_ERROR, "", nil, err)
+	}
 	creator := mustService[objectcreator.Service](mw)
 	createReq := objectcreator.CreateObjectRequest{
 		ObjectTypeKey: bundle.TypeKeyObjectType,
@@ -181,6 +198,9 @@ func (mw *Middleware) ObjectCreateRelation(cctx context.Context, req *pb.RpcObje
 			Details:  object.ToProto(),
 		}
 	}
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response("", nil, err)
+	}
 	creator := mustService[objectcreator.Service](mw)
 	createReq := objectcreator.CreateObjectRequest{
 		ObjectTypeKey: bundle.TypeKeyRelation,
@@ -212,6 +232,9 @@ func (mw *Middleware) ObjectCreateRelationOption(cctx context.Context, req *pb.R
 		}
 	}
 
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response("", nil, err)
+	}
 	creator := mustService[objectcreator.Service](mw)
 	createReq := objectcreator.CreateObjectRequest{
 		ObjectTypeKey: bundle.TypeKeyRelationOption,
@@ -228,6 +251,9 @@ func (mw *Middleware) ObjectCreateFromUrl(cctx context.Context, req *pb.RpcObjec
 			m.Error.Description = getErrorDescription(err)
 		}
 		return m
+	}
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response(pb.RpcObjectCreateFromUrlResponseError_UNKNOWN_ERROR, "", err, nil)
 	}
 	bs := mustService[*block.Service](mw)
 

@@ -450,6 +450,23 @@ type SpaceLoads interface {
 	WaitLoaded(ctx context.Context, spaceId string) error
 }
 
+// SpaceWriteLocks tells the API which spaces take no changes on this device.
+type SpaceWriteLocks interface {
+	// WriteGrantRequired reports whether this device makes no changes in the
+	// space until the account has a write grant. It never waits and starts
+	// no space, and is false for every space while nothing is refused.
+	WriteGrantRequired(spaceId string) bool
+	// WritesRefused reports whether the coordinator refuses the account's
+	// writes to any space at all. While it does not, no space is locked.
+	WritesRefused() bool
+	// ObjectWriteGrantRequired is WriteGrantRequired for the space an object is
+	// in, for a route that names its target by id: spaceId is that space,
+	// required or not, and "" for an id that is no object of the account, which
+	// is not required. It looks every id up: a caller that wants no lookup while
+	// the account is refused nothing reads WritesRefused first, once per request.
+	ObjectWriteGrantRequired(objectId string) (spaceId string, required bool)
+}
+
 // SyncStatus is the sync-state port of API v2: the sync status the app shows
 // for a space, and the storage quota the space's file uploads count against.
 // No read waits on the backup node.

@@ -24,9 +24,12 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/subscription"
 	"github.com/anyproto/anytype-heart/core/subscription/objectsubscription"
+	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 )
 
 const CName = "client.syncstatus.syncsubscriptions"
+
+var log = logging.Logger(CName)
 
 type SyncSubscription interface {
 	Run() error
@@ -35,6 +38,8 @@ type SyncSubscription interface {
 	LimitedFilesCount() int
 	SyncingObjectsCount(missing []string) int
 	UploadingFilesCount() int
+	// WithheldIds returns the objects whose status says that a write grant is required
+	WithheldIds() []string
 }
 
 type SyncSubscriptions interface {

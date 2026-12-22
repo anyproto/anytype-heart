@@ -2,6 +2,7 @@ package participants
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,7 +10,9 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	"github.com/anyproto/anytype-heart/pkg/lib/database"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore/spaceindex"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
@@ -176,4 +179,200 @@ func TestModifyDetails(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, fulltextQueueIds(t, store))
 	})
+}
+
+// The flag of the account's own participant: set on its record while this device makes no
+// changes in the space until the account has a write grant, and taken off again, so that
+// a record that was never flagged, and one that no longer is, are as they always were.
+func TestWriteGrantRequired(t *testing.T) {
+	const own, other = "_participant_space1_own", "_participant_space1_other"
+	// set writes the flag and returns what the record says afterwards
+	set := func(t *testing.T, store *objectstore.StoreFixture, required bool) bool {
+		require.NoError(t, SetWriteGrantRequired(store.SpaceIndex(testSpaceId), own, required))
+		return participantDetails(t, store, own).GetBool(bundle.RelationKeyParticipantWriteGrantRequired)
+	}
+	withRole := func(role model.ParticipantPermissions) *domain.Details {
+		details := domain.NewDetails()
+		details.SetInt64(bundle.RelationKeyParticipantPermissions, int64(role))
+		return details
+	}
+	countWrites := func(store *objectstore.StoreFixture) *int {
+		writes := new(int)
+		store.SpaceIndex(testSpaceId).SubscribeForAll(func(database.Record) { *writes++ })
+		return writes
+	}
+
+	t.Run("it is set on the record and taken off again, and no other key is touched", func(t *testing.T) {
+		// given
+		store := objectstore.NewStoreFixture(t)
+		addParticipantRecord(t, store, own)
+		addParticipantRecord(t, store, other)
+		before := participantDetails(t, store, own)
+
+		// when
+		flagged := set(t, store, true)
+
+		// then: on that record only
+		assert.True(t, flagged)
+		assert.True(t, participantDetails(t, store, own).GetBool(bundle.RelationKeyParticipantWriteGrantRequired))
+		assert.Equal(t, int64(model.ParticipantPermissions_Writer), participantDetails(t, store, own).GetInt64(bundle.RelationKeyParticipantPermissions))
+		assert.False(t, participantDetails(t, store, other).Has(bundle.RelationKeyParticipantWriteGrantRequired))
+
+		// when
+		flagged = set(t, store, false)
+
+		// then: the record is what it was before it was ever flagged
+		assert.False(t, flagged)
+		assert.True(t, before.Equal(participantDetails(t, store, own)))
+	})
+
+	t.Run("set twice: one write of the record", func(t *testing.T) {
+		// given
+		store := objectstore.NewStoreFixture(t)
+		addParticipantRecord(t, store, own)
+		writes := countWrites(store)
+
+		// when
+		first := set(t, store, true)
+		second := set(t, store, true)
+
+		// then
+		assert.True(t, first)
+		assert.True(t, second)
+		assert.Equal(t, 1, *writes)
+	})
+
+	t.Run("a record that was never flagged is not written when the flag is taken off", func(t *testing.T) {
+		// given
+		store := objectstore.NewStoreFixture(t)
+		addParticipantRecord(t, store, own)
+		writes := countWrites(store)
+
+		// when
+		flagged := set(t, store, false)
+
+		// then
+		assert.False(t, flagged)
+		assert.Zero(t, *writes)
+		assert.False(t, participantDetails(t, store, own).Has(bundle.RelationKeyParticipantWriteGrantRequired))
+	})
+
+	t.Run("a record that is not there is not made: the ACL of its space was not processed yet", func(t *testing.T) {
+		// given
+		store := objectstore.NewStoreFixture(t)
+
+		// when
+		flagged := set(t, store, true)
+
+		// then
+		assert.False(t, flagged)
+		ids, err := store.SpaceIndex(testSpaceId).ListIds()
+		require.NoError(t, err)
+		assert.Empty(t, ids)
+	})
+
+	for _, role := range []model.ParticipantPermissions{
+		model.ParticipantPermissions_Reader,
+		model.ParticipantPermissions_Owner,
+		model.ParticipantPermissions_NoPermissions,
+	} {
+		t.Run("never set on a record whose role is "+role.String(), func(t *testing.T) {
+			// given: the verdict was taken while the account was a writer, and the role
+			// has changed before it is written
+			store := objectstore.NewStoreFixture(t)
+			addParticipantRecord(t, store, own)
+			require.NoError(t, ModifyDetails(context.Background(), store, testSpaceId, own, nil, withRole(role)))
+			writes := countWrites(store)
+
+			// when
+			flagged := set(t, store, true)
+
+			// then
+			assert.False(t, flagged)
+			assert.Zero(t, *writes)
+			assert.False(t, participantDetails(t, store, own).Has(bundle.RelationKeyParticipantWriteGrantRequired))
+		})
+
+		t.Run("the write of the role "+role.String()+" takes the flag off with it", func(t *testing.T) {
+			// given: a flagged record
+			store := objectstore.NewStoreFixture(t)
+			addParticipantRecord(t, store, own)
+			require.True(t, set(t, store, true))
+			base := domain.NewDetails()
+			base.SetString(bundle.RelationKeyId, own)
+
+			// when: with base details, as the ACL writes
+			require.NoError(t, ModifyDetails(context.Background(), store, testSpaceId, own, base, withRole(role)))
+
+			// then
+			got := participantDetails(t, store, own)
+			assert.False(t, got.Has(bundle.RelationKeyParticipantWriteGrantRequired))
+			assert.Equal(t, int64(role), got.GetInt64(bundle.RelationKeyParticipantPermissions))
+		})
+	}
+
+	t.Run("an admin is flagged like a writer, and a write of the ACL or of the identity keeps the flag", func(t *testing.T) {
+		// given
+		store := objectstore.NewStoreFixture(t)
+		addParticipantRecord(t, store, own)
+		base := domain.NewDetails()
+		base.SetString(bundle.RelationKeyId, own)
+		require.NoError(t, ModifyDetails(context.Background(), store, testSpaceId, own, base, withRole(model.ParticipantPermissions_Admin)))
+		require.True(t, set(t, store, true))
+
+		// when: with base details, as the ACL writes; and update-only, as the identity does
+		require.NoError(t, ModifyDetails(context.Background(), store, testSpaceId, own, base, withRole(model.ParticipantPermissions_Writer)))
+		require.NoError(t, ModifyDetails(context.Background(), store, testSpaceId, own, nil, BuildIdentityDetails(&model.IdentityProfile{Name: "Name"})))
+
+		// then
+		got := participantDetails(t, store, own)
+		assert.True(t, got.GetBool(bundle.RelationKeyParticipantWriteGrantRequired))
+		assert.Equal(t, "Name", got.GetString(bundle.RelationKeyName))
+	})
+
+	t.Run("a record that cannot be read is an error, not a record without a flag", func(t *testing.T) {
+		// given
+		closed := errors.New("index is closed")
+
+		// when
+		for _, required := range []bool{true, false} {
+			err := SetWriteGrantRequired(spaceindex.NewInvalidStore(closed), own, required)
+
+			// then
+			require.ErrorIs(t, err, closed)
+		}
+	})
+
+	t.Run("the account is demoted between the read of the record and its write: the reader's record gets no flag", func(t *testing.T) {
+		// given: a writer's record, and an index in which the ACL writes the demotion
+		// after the record was read for the flag and before the write of the flag begins
+		store := objectstore.NewStoreFixture(t)
+		addParticipantRecord(t, store, own)
+		demoted := false
+		index := &betweenReadAndWrite{Store: store.SpaceIndex(testSpaceId), before: func() {
+			demoted = true
+			require.NoError(t, ModifyDetails(context.Background(), store, testSpaceId, own, nil, withRole(model.ParticipantPermissions_Reader)))
+		}}
+
+		// when
+		require.NoError(t, SetWriteGrantRequired(index, own, true))
+
+		// then
+		require.True(t, demoted)
+		got := participantDetails(t, store, own)
+		assert.False(t, got.Has(bundle.RelationKeyParticipantWriteGrantRequired))
+		assert.Equal(t, int64(model.ParticipantPermissions_Reader), got.GetInt64(bundle.RelationKeyParticipantPermissions))
+	})
+}
+
+// betweenReadAndWrite is an index in which something else is written after a record was
+// read and before the write that followed the read begins.
+type betweenReadAndWrite struct {
+	spaceindex.Store
+	before func()
+}
+
+func (s *betweenReadAndWrite) ModifyObjectDetails(id string, proc func(details *domain.Details) (*domain.Details, bool, error), createIfMissing bool) error {
+	s.before()
+	return s.Store.ModifyObjectDetails(id, proc, createIfMissing)
 }

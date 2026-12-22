@@ -87,8 +87,10 @@ func (a *widgetAdapter) resolveRoot(ctx context.Context, spaceId string, scope a
 	case apicore.WidgetScopePersonal:
 		// the personal root is this account's own, held in the tech space;
 		// the desktop still gates favorites on being able to write in the
-		// space, and so does this
-		return widgetRoot{id: domain.NewPersonalWidgetsId(spaceId), canEdit: func() bool { return !spc.IsReadOnly() }}, nil
+		// space, and so does this. It asks for the role alone: the root is not
+		// in the space, so it stays the account's while the device makes no
+		// changes in the space for want of a write grant
+		return widgetRoot{id: domain.NewPersonalWidgetsId(spaceId), canEdit: func() bool { return !spc.IsReadOnlyByAcl() }}, nil
 	}
 	return widgetRoot{}, fmt.Errorf("unknown widget scope %q", scope)
 }

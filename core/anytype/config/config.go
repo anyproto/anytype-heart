@@ -584,8 +584,10 @@ func getRandomPort() (int, error) {
 
 func (c *Config) GetSpace() config.Config {
 	return config.Config{
-		GCTTL:                60,
-		SyncPeriod:           20,
+		GCTTL:      60,
+		SyncPeriod: 20,
+		// seconds between comparisons with a node that refuses this account's writes; 10 sync periods
+		ReadOnlySyncPeriod:   200,
 		KeepTreeDataInMemory: true,
 	}
 }

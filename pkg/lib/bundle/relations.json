@@ -2064,5 +2064,15 @@
     "name": "Deleted object snapshot",
     "readonly": true,
     "source": "local"
+  },
+  {
+    "description": "Set on the account's own participant of a space while this device makes no changes in the space until the account has a write grant",
+    "format": "checkbox",
+    "hidden": true,
+    "key": "participantWriteGrantRequired",
+    "maxCount": 1,
+    "name": "Participant write grant required",
+    "readonly": true,
+    "source": "details"
   }
 ]

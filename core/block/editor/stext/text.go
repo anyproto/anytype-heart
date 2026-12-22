@@ -332,6 +332,11 @@ func (t *textImpl) cancelSetTextState() {
 }
 
 func (t *textImpl) SetText(parentCtx session.Context, req pb.RpcBlockTextSetTextRequest) (err error) {
+	// the space is asked before the edit is taken into the buffer; nothing asks when the
+	// buffer is applied. A refusal here leaves the edits that wait in the buffer as they are.
+	if err = t.Space().WriteGate(); err != nil {
+		return err
+	}
 	defer func() {
 		if err != nil {
 			t.cancelSetTextState()

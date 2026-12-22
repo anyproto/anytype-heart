@@ -5,9 +5,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/commonspace/objecttreebuilder/mock_objecttreebuilder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/anyproto/anytype-heart/core/block/editor/smartblock/smarttest"
 	"github.com/anyproto/anytype-heart/space"
@@ -79,5 +83,34 @@ func TestGetTreeWhileTheAccountIsNotReady(t *testing.T) {
 
 		// then
 		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+// loadedService is a space service that has the space.
+type loadedService struct {
+	space.Service
+	spc clientspace.Space
+}
+
+func (s *loadedService) Get(context.Context, string) (clientspace.Space, error) {
+	return s.spc, nil
+}
+
+func TestValidateAndPutTree(t *testing.T) {
+	t.Run("a tree from a peer is stored whatever the write gate of the space says", func(t *testing.T) {
+		// given: a space that takes no question about its write gate
+		spc := mock_clientspace.NewMockSpace(t)
+		builder := mock_objecttreebuilder.NewMockTreeBuilder(gomock.NewController(t))
+		spc.EXPECT().TreeBuilder().Return(builder)
+		payload := treestorage.TreeStorageCreatePayload{RootRawChange: &treechangeproto.RawTreeChangeWithId{Id: "tree1"}}
+		builder.EXPECT().PutTree(gomock.Any(), payload, nil).Return(nil, nil)
+		m := newTreeManager(nil)
+		m.spaceService = &loadedService{spc: spc}
+
+		// when
+		err := m.ValidateAndPutTree(context.Background(), "space1", payload)
+
+		// then
+		require.NoError(t, err)
 	})
 }

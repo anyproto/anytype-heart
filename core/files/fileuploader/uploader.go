@@ -256,6 +256,12 @@ func (f *service) DropFiles(req pb.RpcFileDropRequest) (int, error) {
 		}
 	} else {
 		err := cache.Do(f.picker, req.ContextId, func(sb smartblock.SmartBlock) error {
+			// the entry check of a drop into an object: the space the object is in is
+			// asked, with the object at hand and before the drop starts its process. (A
+			// drop into a space is asked by the handler of the request.)
+			if err := sb.Space().WriteGate(); err != nil {
+				return err
+			}
 			spaceID = sb.SpaceID()
 			rootId = sb.RootId()
 			layout, ok := sb.Layout()

@@ -535,6 +535,64 @@ func (_c *MockService_Get_Call) RunAndReturn(run func(context.Context, string) (
 	return _c
 }
 
+// GetLoaded provides a mock function with given fields: id
+func (_m *MockService) GetLoaded(id string) (clientspace.Space, bool) {
+	ret := _m.Called(id)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetLoaded")
+	}
+
+	var r0 clientspace.Space
+	var r1 bool
+	if rf, ok := ret.Get(0).(func(string) (clientspace.Space, bool)); ok {
+		return rf(id)
+	}
+	if rf, ok := ret.Get(0).(func(string) clientspace.Space); ok {
+		r0 = rf(id)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(clientspace.Space)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(string) bool); ok {
+		r1 = rf(id)
+	} else {
+		r1 = ret.Get(1).(bool)
+	}
+
+	return r0, r1
+}
+
+// MockService_GetLoaded_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetLoaded'
+type MockService_GetLoaded_Call struct {
+	*mock.Call
+}
+
+// GetLoaded is a helper method to define mock.On call
+//   - id string
+func (_e *MockService_Expecter) GetLoaded(id interface{}) *MockService_GetLoaded_Call {
+	return &MockService_GetLoaded_Call{Call: _e.mock.On("GetLoaded", id)}
+}
+
+func (_c *MockService_GetLoaded_Call) Run(run func(id string)) *MockService_GetLoaded_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockService_GetLoaded_Call) Return(_a0 clientspace.Space, loaded bool) *MockService_GetLoaded_Call {
+	_c.Call.Return(_a0, loaded)
+	return _c
+}
+
+func (_c *MockService_GetLoaded_Call) RunAndReturn(run func(string) (clientspace.Space, bool)) *MockService_GetLoaded_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetPersonalSpace provides a mock function with given fields: ctx
 func (_m *MockService) GetPersonalSpace(ctx context.Context) (clientspace.Space, error) {
 	ret := _m.Called(ctx)
@@ -1178,6 +1236,52 @@ func (_c *MockService_Wait_Call) Return(sp clientspace.Space, err error) *MockSe
 }
 
 func (_c *MockService_Wait_Call) RunAndReturn(run func(context.Context, string) (clientspace.Space, error)) *MockService_Wait_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// WriteGrantRequired provides a mock function with given fields: id
+func (_m *MockService) WriteGrantRequired(id string) bool {
+	ret := _m.Called(id)
+
+	if len(ret) == 0 {
+		panic("no return value specified for WriteGrantRequired")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(string) bool); ok {
+		r0 = rf(id)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockService_WriteGrantRequired_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'WriteGrantRequired'
+type MockService_WriteGrantRequired_Call struct {
+	*mock.Call
+}
+
+// WriteGrantRequired is a helper method to define mock.On call
+//   - id string
+func (_e *MockService_Expecter) WriteGrantRequired(id interface{}) *MockService_WriteGrantRequired_Call {
+	return &MockService_WriteGrantRequired_Call{Call: _e.mock.On("WriteGrantRequired", id)}
+}
+
+func (_c *MockService_WriteGrantRequired_Call) Run(run func(id string)) *MockService_WriteGrantRequired_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockService_WriteGrantRequired_Call) Return(_a0 bool) *MockService_WriteGrantRequired_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockService_WriteGrantRequired_Call) RunAndReturn(run func(string) bool) *MockService_WriteGrantRequired_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -241,6 +241,12 @@ func (b *builtinObjects) CreateObjectsForExperience(ctx context.Context, spaceId
 	if importErr != nil {
 		log.Errorf("failed to send notification: %v", importErr)
 	}
+	if errors.Is(importErr, importer.ErrImportNotStarted) {
+		// the import was turned away where it begins (a refusal, a space that could not
+		// be asked, a request that ended): nothing of the experience is applied to the space
+		removeFunc()
+		return importErr
+	}
 
 	if isNewSpace && importFormat == model.Import_Pb {
 		profile, err := b.getProfile(path)

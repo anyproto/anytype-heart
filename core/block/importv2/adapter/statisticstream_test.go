@@ -22,7 +22,6 @@ import (
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
-	"github.com/anyproto/anytype-heart/space/clientspace/mock_clientspace"
 )
 
 // The push producer, end to end over the REAL engine: a whole import
@@ -34,7 +33,7 @@ func TestImportStatisticStream(t *testing.T) {
 	t.Run("a real import pushes phases in order and finishes at its total", func(t *testing.T) {
 		// given: the real runEngine over a mock space, one markdown page
 		fx := newLifecycleFixture(t)
-		spc := mock_clientspace.NewMockSpace(t)
+		spc := openSpace(t)
 		var minted atomic.Int64
 		spc.EXPECT().CreateTreePayload(mock.Anything, mock.Anything).RunAndReturn(
 			func(ctx context.Context, _ payloadcreator.PayloadCreationParams) (treestorage.TreeStorageCreatePayload, error) {

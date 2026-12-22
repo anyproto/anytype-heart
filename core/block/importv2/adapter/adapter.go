@@ -40,6 +40,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/files/filesync"
 	"github.com/anyproto/anytype-heart/core/notifications"
 	"github.com/anyproto/anytype-heart/core/session"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
@@ -289,16 +290,22 @@ func (s *service) settleRun(req *pb.RpcObjectImportRequest, progress process.Pro
 	if result.Suspended {
 		log.With("importType", req.Type.String(), "spaceId", req.SpaceId).
 			Warnf("import suspended for shutdown")
-		s.fileSync.ClearImportEvents()
+		if !result.NotStarted {
+			s.fileSync.ClearImportEvents()
+		}
 		progress.Finish(result.Err)
 		return
 	}
 	logRunResult(req, result)
 	s.finishProgress(progress, req, result)
-	if result.Err == nil {
-		s.fileSync.SendImportEvents()
+	if !result.NotStarted {
+		// an import that was refused for want of a write grant made no file event: the
+		// queue holds those of other imports, which are not this one's to clear
+		if result.Err == nil {
+			s.fileSync.SendImportEvents()
+		}
+		s.fileSync.ClearImportEvents()
 	}
-	s.fileSync.ClearImportEvents()
 	s.eventSender.Broadcast(event.NewEventSingleMessage("", &pb.EventMessageValueOfImportFinish{
 		ImportFinish: &pb.EventImportFinish{
 			RootCollectionID: result.RootCollectionId,
@@ -394,6 +401,13 @@ func (s *service) execute(ctx context.Context, req *pb.RpcObjectImportRequest, p
 	spc, err := s.spaceService.Get(ctx, req.SpaceId)
 	if err != nil {
 		return stopFatal(ctx, importv2.IssueStoreError, fmt.Errorf("get space: %w", err))
+	}
+	// the entry check of an import: no run begins in a space this device makes no changes
+	// in. A run that has begun is not asked again
+	if err = spc.WriteGate(); err != nil {
+		result := stopFatal(ctx, importv2.IssueStoreError, err)
+		result.NotStarted = true
+		return result
 	}
 
 	request := importv2.Request{
@@ -783,7 +797,8 @@ func errorCode(err error, req *pb.RpcObjectImportRequest) model.ImportErrorCode 
 		return model.Import_NOTION_RATE_LIMIT_EXCEEDED
 	case errors.Is(err, notionclient.ErrUnavailable):
 		return model.Import_NOTION_SERVER_IS_UNAVAILABLE
-	case errors.Is(err, notionclient.ErrUnauthorized), errors.Is(err, notionclient.ErrForbidden):
+	case errors.Is(err, notionclient.ErrUnauthorized), errors.Is(err, notionclient.ErrForbidden),
+		errors.Is(err, syncgrants.ErrWriteGrantRequired):
 		return model.Import_INSUFFICIENT_PERMISSIONS
 	}
 	issue := importv2.AsIssue(err, importv2.SeverityFatal, importv2.IssueStoreError)

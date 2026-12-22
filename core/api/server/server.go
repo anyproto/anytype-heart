@@ -64,6 +64,8 @@ type Server struct {
 	// dependency was provided.
 	v2SearchStreamDisabled bool
 	chatSubSvc             apicore.ChatSubscriptionService
+	// writeLocks is V2Deps.WriteLocks; nil when no space is ever locked
+	writeLocks apicore.SpaceWriteLocks
 	// techSpaceId feeds the /v2 space-grant gate (RouteDeps.TechSpaceId) so
 	// the tech space stays excluded under allSpaces grants — the same id the
 	// v2 service holds for its ensureSpaceGranted backstop.
@@ -145,6 +147,11 @@ type V2Deps struct {
 	// (APIV2_SPACE_STREAM.md §3.4). With it nil nothing is bounded: a write
 	// or a live read into a loading space waits as long as its own call does.
 	SpaceLoads apicore.SpaceLoads
+	// WriteLocks tells which spaces take no changes on this device until the
+	// account has a write grant: for those every key is read-only, on /v2
+	// (the space-grant gate) and on the write routes of /v1 alike. With it
+	// nil no space is treated so.
+	WriteLocks apicore.SpaceWriteLocks
 	// SyncStatus backs the space sync status read and the storage report
 	// on file uploads. With it nil the sync route answers 501 and an upload
 	// reports no storage.
@@ -185,6 +192,7 @@ func NewServer(mw apicore.ClientCommands, accountService apicore.AccountService,
 		docs:        docs,
 		fullTable:   v2Deps.FullTable,
 		mcp:         newMCPSessions(),
+		writeLocks:  v2Deps.WriteLocks,
 	}
 	if v2Deps.Reader != nil && v2Deps.Store != nil {
 		s.v2Service = v2service.NewService(mw, v2Deps.Reader, v2Deps.Creator, v2Deps.Mutator, v2Deps.Provenance, v2Deps.Widgets, v2Deps.ChatSub, v2Deps.ObjectSearch, v2Deps.SpaceLoads, v2Deps.SyncStatus, fileObjectService, v2Deps.Publisher, v2Deps.Store, techSpaceId, v2Deps.AccountId)

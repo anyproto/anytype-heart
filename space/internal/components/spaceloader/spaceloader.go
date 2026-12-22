@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/anyproto/any-sync/app"
 
@@ -67,6 +68,8 @@ type spaceLoader struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	space  clientspace.Space
+	// loaded is the loaded space for LoadedNow, which takes no lock
+	loaded atomic.Pointer[clientspace.Space]
 	mx     sync.Mutex
 }
 
@@ -153,6 +156,7 @@ func (s *spaceLoader) onLoad(sp clientspace.Space, loadErr error) (err error) {
 	switch {
 	case loadErr == nil:
 		s.space = sp
+		s.loaded.Store(&sp)
 		info.SetLocalStatus(spaceinfo.LocalStatusOk)
 	case errors.Is(loadErr, spaceservice.ErrSpaceDeletionPending):
 		info.SetLocalStatus(spaceinfo.LocalStatusMissing).
@@ -184,6 +188,16 @@ func (s *spaceLoader) notifyLoaded(loadErr error) {
 
 func (s *spaceLoader) open(ctx context.Context) (clientspace.Space, error) {
 	return s.builder.BuildSpace(ctx, s.disableRemoteLoad)
+}
+
+// LoadedNow returns the space if its load has ended well. It takes no lock and waits for
+// nothing: WaitLoad waits for the loader's lock, which onLoad holds while it writes the
+// status of the space to the tech space.
+func (s *spaceLoader) LoadedNow() (clientspace.Space, bool) {
+	if sp := s.loaded.Load(); sp != nil {
+		return *sp, true
+	}
+	return nil, false
 }
 
 func (s *spaceLoader) WaitLoad(ctx context.Context) (sp clientspace.Space, err error) {

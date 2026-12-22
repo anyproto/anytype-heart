@@ -137,6 +137,10 @@ func (s *stubSpace) CanManageSpace() bool {
 	return true
 }
 
+func (s *stubSpace) WriteGate() error {
+	return nil
+}
+
 func (s *stubSpace) SpaceType() spacedomain.SpaceType {
 	return spacedomain.SpaceTypeRegular
 }

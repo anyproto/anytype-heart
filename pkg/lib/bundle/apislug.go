@@ -170,6 +170,22 @@ func FoldApiKey(s string) string {
 	}, strings.ToLower(norm.NFC.String(s)))
 }
 
+// noApiSlug reports whether a bundled relation is left out of the API's vocabulary: a
+// detail this device keeps on the account's own participant of a space, which no object
+// carries as a property. Its spellings reserve nothing, and stay free for a relation of a
+// space's own.
+func noApiSlug(key domain.RelationKey) bool {
+	return key == RelationKeyParticipantWriteGrantRequired
+}
+
+// RelationInApiVocabulary reports whether a bundled relation is one the local API
+// resolves a property name to. It is false for a key that is no bundled relation and for
+// the ones noApiSlug leaves out: those are never the answer to a name a caller sends, by
+// slug, by fold or by their exact key.
+func RelationInApiVocabulary(key domain.RelationKey) bool {
+	return HasRelation(key) && !noApiSlug(key)
+}
+
 var (
 	relationKeyByApiSlug map[string]domain.RelationKey
 	typeKeyByApiSlug     map[string]domain.TypeKey
@@ -197,6 +213,9 @@ var (
 func init() {
 	relationKeys := sortedApiSlugKeys(len(relations), func(yield func(string)) {
 		for key := range relations {
+			if noApiSlug(key) {
+				continue
+			}
 			yield(key.String())
 		}
 	})

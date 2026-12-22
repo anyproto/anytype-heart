@@ -76,6 +76,8 @@ type aclObjectManager struct {
 	spaceLoaderListener SpaceLoaderListener
 	participantWatcher  participantwatcher.ParticipantWatcher
 	accountService      accountservice.Service
+	// aclProcessed is told when the ACL was processed; nil when the app has no listener
+	aclProcessed AclProcessedListener
 
 	ownerMetadata []byte
 	lastIndexed   string
@@ -86,6 +88,16 @@ type aclObjectManager struct {
 type SpaceLoaderListener interface {
 	OnSpaceLoad(spaceId string)
 	OnSpaceUnload(spaceId string)
+}
+
+// AclProcessedListener is told every time the ACL of a loaded space was processed, also
+// when the processing failed. It is called under the lock of the ACL and must not wait:
+// it is given what it needs of the ACL, read under that lock, and reads nothing itself.
+// lockableRole says that the account is a member who may write and does not own the
+// space, in a space that is no one-to-one space (clientspace.GrantLockableRole). The space
+// service listens, for its writer of the grant flags (space.Service.OnAclProcessed).
+type AclProcessedListener interface {
+	OnAclProcessed(spaceId string, lockableRole bool)
 }
 
 func (a *aclObjectManager) ProvideStat() any {
@@ -125,6 +137,9 @@ func (a *aclObjectManager) Init(ap *app.App) (err error) {
 	a.participantWatcher = app.MustComponent[participantwatcher.ParticipantWatcher](ap)
 	a.notificationService = app.MustComponent[aclnotifications.AclNotification](ap)
 	a.spaceLoaderListener = app.MustComponent[SpaceLoaderListener](ap)
+	if listener, lerr := app.GetComponent[AclProcessedListener](ap); lerr == nil && a.aclProcessed == nil {
+		a.aclProcessed = listener
+	}
 	a.statService, _ = ap.Component(debugstat.CName).(debugstat.StatService)
 	if a.statService == nil {
 		a.statService = debugstat.NewNoOp()
@@ -190,6 +205,12 @@ func (a *aclObjectManager) processAcl() (err error) {
 		aclState = acl.AclState()
 		upToDate bool
 	)
+	if a.aclProcessed != nil {
+		// whatever this did, the role of the account may have changed
+		defer func() {
+			a.aclProcessed.OnAclProcessed(common.Id(), clientspace.GrantLockableRole(acl.AclState(), a.sp.GetAclIdentity()))
+		}()
+	}
 	firstRec, err := acl.GetIndex(0)
 	if err != nil {
 		return

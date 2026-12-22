@@ -30,6 +30,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/nameservice/mock_nameservice"
 	"github.com/anyproto/anytype-heart/core/payments/cache"
 	"github.com/anyproto/anytype-heart/core/payments/cache/mock_cache"
+	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/core/wallet/mock_wallet"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/datastore/anystoreprovider"
@@ -77,6 +78,7 @@ type fixture struct {
 	emailCollector           *mock_emailcollector.MockEmailCollector
 	events                   *eventRecorder
 	limitsNotifications      atomic.Int32
+	grants                   *countingGrants
 
 	*service
 }
@@ -86,6 +88,9 @@ type fixtureConfig struct {
 	// realCacheDir: use the DB-backed cache in this directory
 	realCacheDir string
 	statService  *fakeStatService
+	// syncGrants: the real syncgrants service over a mock receipt client,
+	// in place of the counting stub
+	syncGrants *syncgrantstest.Fixture
 }
 
 // withStatService registers a debugstat service
@@ -165,6 +170,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 		service:           New().(*service),
 		identitiesUpdater: &mockGlobalNamesUpdater{},
 		events:            &eventRecorder{},
+		grants:            &countingGrants{},
 	}
 
 	var cacheComponent app.Component
@@ -225,6 +231,11 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 		Register(testutil.PrepareMock(ctx, fx.a, fx.fileLimitsUpdater)).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.ns)).
 		Register(&config.Config{DisableFileConfig: true, NetworkMode: pb.RpcAccount_DefaultConfig, PeferYamuxTransport: true, EnableMembershipV2: cfg.v2})
+	if cfg.syncGrants != nil {
+		cfg.syncGrants.Register(fx.a)
+	} else {
+		fx.a.Register(fx.grants)
+	}
 
 	require.NoError(t, fx.a.Start(ctx))
 
@@ -454,6 +465,8 @@ func TestRegisterPaymentRequest(t *testing.T) {
 		waitForcedRefresh(t, refreshed)
 		assert.Equal(t, "https://xxxx.com", resp.PaymentUrl)
 		assert.Equal(t, "killbillingid", resp.BillingId)
+		// what the link starts reaches the receipt client through the forced poll
+		assert.Equal(t, int32(0), fx.grants.expected.Load())
 	})
 }
 
@@ -497,6 +510,7 @@ func TestGetPortalURL(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, "https://xxxx.com", resp.PortalUrl)
 		waitForcedRefresh(t, refreshed)
+		assert.Equal(t, int32(0), fx.grants.expected.Load())
 	})
 }
 

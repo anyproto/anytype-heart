@@ -25,7 +25,11 @@ func (mw *Middleware) ObjectSetDetails(cctx context.Context, req *pb.RpcObjectSe
 		return m
 	}
 
-	err := mustService[detailservice.Service](mw).SetDetails(ctx, req.ContextId, requestDetailsListToDomain(req.GetDetails()))
+	details := requestDetailsListToDomain(req.GetDetails())
+	if err := mw.detailsWriteGate(cctx, detailKeys(details), req.ContextId); err != nil {
+		return response(pb.RpcObjectSetDetailsResponseError_UNKNOWN_ERROR, err)
+	}
+	err := mustService[detailservice.Service](mw).SetDetails(ctx, req.ContextId, details)
 	if err != nil {
 		return response(pb.RpcObjectSetDetailsResponseError_UNKNOWN_ERROR, err)
 	}
@@ -44,7 +48,11 @@ func (mw *Middleware) ObjectListSetDetails(cctx context.Context, req *pb.RpcObje
 		return m
 	}
 
-	err := mustService[detailservice.Service](mw).SetDetailsList(ctx, req.ObjectIds, requestDetailsListToDomain(req.Details))
+	details := requestDetailsListToDomain(req.Details)
+	if err := mw.detailsWriteGate(cctx, detailKeys(details), req.ObjectIds...); err != nil {
+		return response(pb.RpcObjectListSetDetailsResponseError_UNKNOWN_ERROR, err)
+	}
+	err := mustService[detailservice.Service](mw).SetDetailsList(ctx, req.ObjectIds, details)
 	if err != nil {
 		return response(pb.RpcObjectListSetDetailsResponseError_UNKNOWN_ERROR, err)
 	}
@@ -63,6 +71,9 @@ func (mw *Middleware) ObjectSetInternalFlags(cctx context.Context, req *pb.RpcOb
 		}
 		return m
 	}
+	if err := mw.detailsWriteGate(cctx, nil, req.ContextId); err != nil {
+		return response(pb.RpcObjectSetInternalFlagsResponseError_UNKNOWN_ERROR, err)
+	}
 	ds := mustService[detailservice.Service](mw)
 	err := ds.ModifyDetails(ctx, req.ContextId, func(current *domain.Details) (*domain.Details, error) {
 		d := current.Copy()
@@ -74,13 +85,20 @@ func (mw *Middleware) ObjectSetInternalFlags(cctx context.Context, req *pb.RpcOb
 	return response(pb.RpcObjectSetInternalFlagsResponseError_NULL, nil)
 }
 
-func (mw *Middleware) ObjectListModifyDetailValues(_ context.Context, req *pb.RpcObjectListModifyDetailValuesRequest) *pb.RpcObjectListModifyDetailValuesResponse {
+func (mw *Middleware) ObjectListModifyDetailValues(cctx context.Context, req *pb.RpcObjectListModifyDetailValuesRequest) *pb.RpcObjectListModifyDetailValuesResponse {
 	response := func(code pb.RpcObjectListModifyDetailValuesResponseErrorCode, err error) *pb.RpcObjectListModifyDetailValuesResponse {
 		m := &pb.RpcObjectListModifyDetailValuesResponse{Error: &pb.RpcObjectListModifyDetailValuesResponseError{Code: code}}
 		if err != nil {
 			m.Error.Description = getErrorDescription(err)
 		}
 		return m
+	}
+	keys := make([]domain.RelationKey, 0, len(req.Operations))
+	for _, op := range req.Operations {
+		keys = append(keys, domain.RelationKey(op.RelationKey))
+	}
+	if err := mw.detailsWriteGate(cctx, keys, req.ObjectIds...); err != nil {
+		return response(pb.RpcObjectListModifyDetailValuesResponseError_UNKNOWN_ERROR, err)
 	}
 	err := mustService[detailservice.Service](mw).ModifyDetailsList(req)
 	if err != nil {
@@ -164,6 +182,19 @@ func (mw *Middleware) ObjectRelationAdd(cctx context.Context, req *pb.RpcObjectR
 		}}
 	}
 
+	relationKeys := make([]domain.RelationKey, 0, len(req.RelationKeys))
+	for _, key := range req.RelationKeys {
+		relationKeys = append(relationKeys, domain.RelationKey(key))
+	}
+	response := func(err error) *pb.RpcObjectRelationAddResponse {
+		return &pb.RpcObjectRelationAddResponse{Error: &pb.RpcObjectRelationAddResponseError{
+			Code:        pb.RpcObjectRelationAddResponseError_BAD_INPUT,
+			Description: getErrorDescription(err),
+		}}
+	}
+	if err := mw.detailsWriteGate(cctx, relationKeys, req.ContextId); err != nil {
+		return response(err)
+	}
 	detailsService := mustService[detailservice.Service](mw)
 	objectStore := mustService[objectstore.ObjectStore](mw)
 	err := detailsService.ModifyDetails(ctx, req.ContextId, func(current *domain.Details) (*domain.Details, error) {
@@ -223,4 +254,12 @@ func (mw *Middleware) ObjectCleanupSuggestionIgnore(cctx context.Context, req *p
 		return response(pb.RpcObjectCleanupSuggestionIgnoreResponseError_UNKNOWN_ERROR, err)
 	}
 	return response(pb.RpcObjectCleanupSuggestionIgnoreResponseError_NULL, nil)
+}
+
+func detailKeys(details []domain.Detail) []domain.RelationKey {
+	keys := make([]domain.RelationKey, 0, len(details))
+	for _, detail := range details {
+		keys = append(keys, detail.Key)
+	}
+	return keys
 }

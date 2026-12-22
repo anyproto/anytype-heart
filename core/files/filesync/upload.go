@@ -163,6 +163,13 @@ func logProcessingError(msg string, err error) {
 }
 
 func (s *fileSync) processNextPendingUploadItem(ctx context.Context, state FileState) error {
+	// No upload is begun while the file node takes no writes of the account: the items
+	// stay in the queue as they are
+	s.gate.wait(ctx, s.filesWritable)
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	item, err := s.queue.GetNextScheduled(ctx, filequeue.GetNextScheduledRequest[FileInfo]{
 		Subscribe:   true,
 		StoreFilter: filterByState(state),
@@ -178,7 +185,20 @@ func (s *fileSync) processNextPendingUploadItem(ctx context.Context, state FileS
 		return fmt.Errorf("get next scheduled item: %w", err)
 	}
 
+	// The refusal came while this loop waited for the item: the item goes back as it
+	// is stored, and the loop to the gate
+	if !s.filesWritable() {
+		if err = s.queue.Release(item.ObjectId); err != nil {
+			return fmt.Errorf("release the item of a refused upload: %w", err)
+		}
+		return nil
+	}
+
 	next, err := s.processFilePendingUpload(ctx, item)
+	if errors.Is(err, errFileWritesRefused) {
+		// no failure: the file waits for its next turn
+		err = nil
+	}
 	if err != nil {
 		err = fmt.Errorf("object %s, file %s: %w", item.ObjectId, item.FileId, err)
 	}
@@ -189,6 +209,13 @@ func (s *fileSync) processNextPendingUploadItem(ctx context.Context, state FileS
 }
 
 func (s *fileSync) processFilePendingUpload(ctx context.Context, it FileInfo) (FileInfo, error) {
+	// A space the node refuses on its own, or a refusal that came after the loop has
+	// looked: the file is tried again later, and the node is not asked. The error tells
+	// the caller that nothing was uploaded.
+	if !s.spaceFilesWritable(it.SpaceId) {
+		return rescheduleTransient(it, errFileWritesRefused), errFileWritesRefused
+	}
+
 	blocksAvailability, err := s.checkBlocksAvailability(ctx, it)
 	if err != nil {
 		if errors.Is(err, errBlockNotFound) {
@@ -197,19 +224,25 @@ func (s *fileSync) processFilePendingUpload(ctx context.Context, it FileInfo) (F
 		it = rescheduleTransient(it, err)
 		return it, fmt.Errorf("check blocks availability: %w", err)
 	}
-
-	it.BytesToUploadOrBind = blocksAvailability.bytesToUploadOrBind
-	it.CidsToBind = blocksAvailability.cidsToBind
-	it.CidsToUpload = blocksAvailability.cidsToUpload
-
 	// The blocks were enumerated and checked successfully, so the
 	// missing-blocks condition no longer holds: leave the parked state now, so
-	// that a transient failure below gets the normal short retry instead of
+	// that a transient failure or a refusal below gets the normal short retry instead of
 	// the long missing-blocks backoff
 	if it.State == FileStateMissingBlocks {
 		it.State = FileStatePendingUpload
 		it.MissingBlocksRetries = 0
 	}
+
+	// The last look before the first write: the node was asked meanwhile, and the
+	// refusal may have come. A step that has begun to write runs to its end: what the
+	// node denies of it then is a failed write like any other.
+	if !s.spaceFilesWritable(it.SpaceId) {
+		return rescheduleTransient(it, errFileWritesRefused), errFileWritesRefused
+	}
+
+	it.BytesToUploadOrBind = blocksAvailability.bytesToUploadOrBind
+	it.CidsToBind = blocksAvailability.cidsToBind
+	it.CidsToUpload = blocksAvailability.cidsToUpload
 
 	spaceLimits, err := s.limitManager.getSpace(it.SpaceId)
 	// If space is deleted, move file to deletion queue. It'll help to reclaim space if file is partially uploaded

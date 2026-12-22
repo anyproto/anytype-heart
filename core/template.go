@@ -19,11 +19,14 @@ func (mw *Middleware) TemplateCreateFromObject(ctx context.Context, req *pb.RpcT
 		}
 		return m
 	}
+	if err := mw.objectWriteGate(ctx, req.ContextId); err != nil {
+		return response("", err)
+	}
 	templateId, err := mustService[template.Service](mw).TemplateCreateFromObject(ctx, req.ContextId)
 	return response(templateId, err)
 }
 
-func (mw *Middleware) TemplateClone(_ context.Context, req *pb.RpcTemplateCloneRequest) *pb.RpcTemplateCloneResponse {
+func (mw *Middleware) TemplateClone(cctx context.Context, req *pb.RpcTemplateCloneRequest) *pb.RpcTemplateCloneResponse {
 	response := func(templateId string, err error) *pb.RpcTemplateCloneResponse {
 		m := &pb.RpcTemplateCloneResponse{
 			Error: &pb.RpcTemplateCloneResponseError{Code: pb.RpcTemplateCloneResponseError_NULL},
@@ -34,6 +37,9 @@ func (mw *Middleware) TemplateClone(_ context.Context, req *pb.RpcTemplateCloneR
 			m.Error.Description = getErrorDescription(err)
 		}
 		return m
+	}
+	if err := mw.spaceWriteGate(cctx, req.SpaceId); err != nil {
+		return response("", err)
 	}
 	templateId, err := mustService[template.Service](mw).TemplateClone(req.SpaceId, req.ContextId)
 	return response(templateId, err)

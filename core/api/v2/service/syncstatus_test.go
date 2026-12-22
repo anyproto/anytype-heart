@@ -649,6 +649,103 @@ func TestGetSyncStatus(t *testing.T) {
 		assert.Empty(t, got.Notes)
 	})
 
+	t.Run("GrantRequired maps to grant_required", func(t *testing.T) {
+		for name, checked := range map[string]bool{"the connection was checked": true, "the connection was not tried yet": false} {
+			t.Run(name, func(t *testing.T) {
+				// given
+				fx, syncStatus := newSyncFixture(t)
+				syncStatus.EXPECT().SpaceSyncStatus(testSpaceId).Return(&pb.EventSpaceSyncStatusUpdate{
+					Id: testSpaceId, Status: pb.EventSpace_GrantRequired, Network: pb.EventSpace_Anytype,
+					SyncingObjectsCounter: 2,
+				}, checked, nil)
+				syncStatus.EXPECT().SpaceStorage(testSpaceId).Return(apicore.SpaceStorage{}, false, nil)
+
+				// when
+				got := get(t, fx, false)
+
+				// then
+				assert.Equal(t, "grant_required", got.Status)
+				assert.Empty(t, got.Error)
+				assert.Equal(t, 2, got.PendingObjectCount)
+			})
+		}
+	})
+
+	t.Run("a withheld object is listed with error grant_required", func(t *testing.T) {
+		// given: an object waiting for a write grant, which the app's count leaves out,
+		// and one with a network error
+		fx, syncStatus := newSyncFixture(t)
+		fx.addPendingObject(t, "obj-withheld", domain.ObjectSyncStatusError, domain.SyncErrorGrantRequired, 200)
+		fx.addPendingObject(t, "obj-err", domain.ObjectSyncStatusError, domain.SyncErrorNetworkError, 100)
+		// the app's counter has the object with the network error, and not the withheld one
+		expect(syncStatus, &pb.EventSpaceSyncStatusUpdate{
+			Id: testSpaceId, Status: pb.EventSpace_GrantRequired, Network: pb.EventSpace_Anytype,
+			SyncingObjectsCounter: 1,
+		}, nil)
+		want := []v2model.PendingObject{
+			{Id: "obj-withheld", Name: "Name obj-withheld", Type: "page", Status: "error", Error: "grant_required"},
+			{Id: "obj-err", Name: "Name obj-err", Type: "page", Status: "error", Error: "network_error"},
+		}
+
+		// when
+		got := get(t, fx, true)
+
+		// then
+		assert.Equal(t, want, got.Objects)
+		assert.Equal(t, 1, got.PendingObjectCount)
+	})
+
+	t.Run("a file object whose tree is withheld is listed error/grant_required", func(t *testing.T) {
+		// given: a file refused for the limit whose own changes wait for a write grant,
+		// and a file that is only refused for the limit
+		fx, syncStatus := newSyncFixture(t)
+		fx.addFile(t, "file-refused", filesyncstatus.Limited, 30, myParticipant())
+		fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{{
+			bundle.RelationKeyId:               domain.String("file-withheld"),
+			bundle.RelationKeyName:             domain.String("file-withheld"),
+			bundle.RelationKeyResolvedLayout:   domain.Int64(int64(model.ObjectType_file)),
+			bundle.RelationKeyFileBackupStatus: domain.Int64(int64(filesyncstatus.Limited)),
+			bundle.RelationKeyCreator:          domain.String(myParticipant()),
+			bundle.RelationKeySyncStatus:       domain.Int64(int64(domain.ObjectSyncStatusError)),
+			bundle.RelationKeySyncError:        domain.Int64(int64(domain.SyncErrorGrantRequired)),
+			bundle.RelationKeyLastModifiedDate: domain.Int64(900),
+		}})
+		expect(syncStatus, &pb.EventSpaceSyncStatusUpdate{
+			Id: testSpaceId, Status: pb.EventSpace_GrantRequired, Network: pb.EventSpace_Anytype,
+		}, nil)
+
+		// when
+		got := get(t, fx, true)
+
+		// then
+		require.Len(t, got.Objects, 2)
+		assert.Equal(t, "file-withheld", got.Objects[0].Id)
+		assert.Equal(t, "error", got.Objects[0].Status)
+		assert.Equal(t, "grant_required", got.Objects[0].Error)
+		assert.Equal(t, "file-refused", got.Objects[1].Id)
+		assert.Equal(t, "not_backed_up", got.Objects[1].Status)
+		assert.Empty(t, got.Objects[1].Error)
+	})
+
+	t.Run("an app whose version cannot sync with the network", func(t *testing.T) {
+		// given: checked or not, the incompatibility is told
+		for _, checked := range []bool{true, false} {
+			fx, syncStatus := newSyncFixture(t)
+			syncStatus.EXPECT().SpaceSyncStatus(testSpaceId).Return(&pb.EventSpaceSyncStatusUpdate{
+				Id: testSpaceId, Status: pb.EventSpace_Error, Error: pb.EventSpace_IncompatibleVersion, Network: pb.EventSpace_Anytype,
+			}, checked, nil)
+			syncStatus.EXPECT().SpaceStorage(testSpaceId).Return(apicore.SpaceStorage{}, false, nil)
+
+			// when
+			got := get(t, fx, false)
+
+			// then
+			assert.Equal(t, v2model.SyncStatusError, got.Status)
+			assert.Equal(t, v2model.SyncErrorIncompatibleVersion, got.Error)
+			assert.Equal(t, []string{"This app version cannot sync with the network. Update the app."}, got.Notes)
+		}
+	})
+
 	t.Run("an app too old for the network", func(t *testing.T) {
 		// given
 		fx, syncStatus := newSyncFixture(t)

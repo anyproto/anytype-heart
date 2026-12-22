@@ -8,6 +8,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 
 	"github.com/anyproto/anytype-heart/core/inviteservice"
+	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/space"
 )
 
@@ -21,6 +22,9 @@ var (
 	ErrLimitReached         = errors.New("limit reached")
 	ErrDifferentNetwork     = errors.New("different network")
 	ErrInternal             = errors.New("internal error")
+	// ErrGrantRequired answers a request that writes to the space while the nodes take no
+	// writes of the account to it
+	ErrGrantRequired = errors.New("write grant required")
 	// ErrInviteAlreadyShared is returned when an invite that is shared within the space is asked to be
 	// held by the owner instead. The workspace's change history has already handed its cid and key to
 	// every member, and no amount of clearing details takes that back: the invite has to be revoked
@@ -41,6 +45,10 @@ var passthroughErrors = []error{
 func convertErrorOrReturn(err, otherErr error) error {
 	if err == nil {
 		return nil
+	}
+	// first: a denial can come inside an error that is passed through
+	if denied := grantDenied(err); denied != nil {
+		return denied
 	}
 	for _, passthroughErr := range passthroughErrors {
 		if errors.Is(err, passthroughErr) {
@@ -63,6 +71,22 @@ func convertErrorOrReturn(err, otherErr error) error {
 	default:
 		return otherErr
 	}
+}
+
+// grantDenied returns err as ErrGrantRequired when a node or the coordinator has denied
+// the write for a missing grant, nil otherwise.
+func grantDenied(err error) error {
+	if err == nil {
+		return nil
+	}
+	// converted already, on its way through another method of the service
+	if errors.Is(err, ErrGrantRequired) {
+		return err
+	}
+	if !syncgrants.IsDenied(err) {
+		return nil
+	}
+	return wrapError("acl service error", err, ErrGrantRequired)
 }
 
 func wrapError(msg string, err, typedErr error) error {

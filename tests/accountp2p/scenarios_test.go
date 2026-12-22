@@ -292,7 +292,7 @@ func TestAccountP2PNodeFirst(t *testing.T) {
 		require.Eventually(t, func() bool {
 			gained = d.coverageOver(clock, span)
 			return gained[p2pobs.CoverageNode] > 0 && gained[p2pobs.CoverageNode]%span == 0 &&
-				gained[p2pobs.CoverageLAN]+gained[p2pobs.CoverageDevice]+gained[p2pobs.CoverageNone]+gained[p2pobs.CoverageUnknown] == 0
+				gained[p2pobs.CoverageLAN]+gained[p2pobs.CoverageDevice]+gained[p2pobs.CoverageNone]+gained[p2pobs.CoverageUnknown]+gained[p2pobs.CoverageNodeReadOnly] == 0
 		}, stepTimeout, 200*time.Millisecond, "with the node up, the time of the Spaces was not all the node's: %v", gained)
 		d.put("second.with-node.done", true)
 

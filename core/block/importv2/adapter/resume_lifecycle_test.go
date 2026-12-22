@@ -61,7 +61,7 @@ func makeResumableRun(t *testing.T, root, name string) string {
 // resumeFixture wires the real resume path over a mock space.
 func resumeFixture(t *testing.T) (*lifecycleFixture, *mock_clientspace.MockSpace) {
 	fx := newLifecycleFixture(t)
-	spc := mock_clientspace.NewMockSpace(t)
+	spc := openSpace(t)
 	fx.service.spaceService = &fakeSpaceGetter{spc: spc}
 	fx.service.objectStore = objectstore.NewStoreFixture(t)
 	fx.service.installer = fakeInstaller{}

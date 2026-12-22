@@ -134,11 +134,16 @@ func (s *Service) ensureSpaceGranted(ctx context.Context, spaceId string) error 
 // passes; only the exact readwrite value writes (util.ApiGrant.CanWrite).
 func ensureWriteGranted(ctx context.Context) error {
 	grant := util.ApiGrantFromCtx(ctx)
-	if grant == nil || grant.CanWrite() {
-		return nil
+	if grant != nil && !grant.CanWrite() {
+		return v2model.WriteNotGranted(fmt.Sprintf(
+			"this operation is a write and the key's grant is read-only; granted: %s", grant.Describe()))
 	}
-	return v2model.WriteNotGranted(fmt.Sprintf(
-		"this operation is a write and the key's grant is read-only; granted: %s", grant.Describe()))
+	// the space the request addresses takes no changes on this device: every
+	// key, a legacy one too, is read-only for it for the length of the request
+	if spaceId := util.WriteGrantRequiredFromCtx(ctx); spaceId != "" {
+		return v2model.WriteGrantRequired(spaceId)
+	}
+	return nil
 }
 
 // ensureSpace rejects an unknown or non-live space_id before any per-space

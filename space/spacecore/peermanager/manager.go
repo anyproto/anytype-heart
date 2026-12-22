@@ -16,9 +16,12 @@ import (
 	"storj.io/drpc"
 
 	//nolint:misspell
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/headsync"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
@@ -120,7 +123,15 @@ type clientPeerManager struct {
 	spaceSyncService          Updater
 	streamPool                streampool.StreamPool
 	headSync                  headsync.HeadSync
-	diffKickRunning           atomic.Bool
+	// kickMu guards the single flight of the diff sync kicks: diffKickRunning
+	// tells that a kick runs, diffKickAgain that it runs once more when its
+	// round ends (a grant that arrived during a round which pushed nothing).
+	// pushRefused is whether the nodes refused the space's sync writes at the
+	// last look; the first look is the registration with the provider.
+	kickMu          sync.Mutex
+	diffKickRunning bool
+	diffKickAgain   bool
+	pushRefused     bool
 	// nodePeer and localPeers are the two sources responsiblePeers is composed
 	// of (under the mutex): the latest node verdict, nil after a failed lookup,
 	// and what the local pass has found. Each publishes on its own, so neither
@@ -209,9 +220,12 @@ func (n *clientPeerManager) noteWatchedLocked(p peer.Peer) {
 
 // routeLocked is how the Space is reached right now: its node, else a LAN
 // peer, else an own device over iroh that is hinted for it, else nothing.
-// Until the first node lookup has answered, "nothing" is not known yet.
+// Until the first node lookup has answered, "nothing" is not known yet. A
+// node that takes no sync writes of the account is no route for this device's
+// changes: a LAN peer or a device counts before it, and alone it is a route
+// of its own.
 func (n *clientPeerManager) routeLocked() p2pobs.Coverage {
-	if n.nodeServedLocked() {
+	if n.nodeWritableLocked() {
 		return p2pobs.CoverageNode
 	}
 	for _, p := range n.localPeers {
@@ -221,6 +235,9 @@ func (n *clientPeerManager) routeLocked() p2pobs.Coverage {
 	}
 	if n.hasLiveDeviceLocked() {
 		return p2pobs.CoverageDevice
+	}
+	if n.nodeServedLocked() {
+		return p2pobs.CoverageNodeReadOnly
 	}
 	if !n.nodeVerdict {
 		return p2pobs.CoverageUnknown
@@ -383,14 +400,26 @@ func (n *clientPeerManager) GetNodePeers(ctx context.Context) (peers []peer.Peer
 }
 
 func (n *clientPeerManager) BroadcastMessage(ctx context.Context, msg drpc.Message) (err error) {
-	err = n.broadcast(ctx, msg)
+	// one decision per message, which the three sends below share: the device that
+	// is sent to on its own
+	direct := n.directDevice()
+	err = n.broadcast(ctx, msg, direct)
+	if direct != nil {
+		// over the stream that is open to it, not through the shared workers
+		n.sendToDevice(msg, direct, "send to the device of the round")
+	}
 	// own devices that asked for this space's head updates and are not among
 	// the responsible peers (this device has its node, they do not)
-	n.pushToLeaseholders(msg)
+	n.pushToLeaseholders(msg, direct)
 	return err
 }
 
-func (n *clientPeerManager) broadcast(ctx context.Context, msg drpc.Message) (err error) {
+// broadcast sends msg to the responsible peers through the shared workers of the
+// stream pool. direct is the device this message is sent to on its own, if any: it is
+// never among the peers here. Nor is any device that would be served next to a node
+// when the workers get to the message: an iroh device that does not answer the
+// handshake of its stream must not hold a worker while a node is served through them.
+func (n *clientPeerManager) broadcast(ctx context.Context, msg drpc.Message, direct peer.Peer) (err error) {
 	// the context which comes here should not be used. It can be cancelled and thus kill the stream,
 	// because the stream can be opened with this context
 	ctx = logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...)
@@ -398,27 +427,64 @@ func (n *clientPeerManager) broadcast(ctx context.Context, msg drpc.Message) (er
 	// dial worker and must not park it until reconnect
 	ctx = context.WithValue(ctx, ContextPeerFindDeadlineKey, time.Now().Add(broadcastPeerFindDeadline))
 	return n.streamPool.Send(ctx, msg, func(ctx context.Context) (peers []peer.Peer, err error) {
-		return n.responsible(ctx, false)
+		peers, beside, err := n.responsibleSplit(ctx, false)
+		if err != nil {
+			return peers, err
+		}
+		peers = slices.DeleteFunc(peers, func(p peer.Peer) bool {
+			return (beside != nil && p.Id() == beside.Id()) || (direct != nil && p.Id() == direct.Id())
+		})
+		if !n.withheldFromNode(msg) {
+			return peers, nil
+		}
+		// the node would drop it: the others still get it, and nobody is waited for
+		return slices.DeleteFunc(peers, func(p peer.Peer) bool { return n.isTreeNode(p.Id()) }), nil
 	})
+}
+
+// withheldFromNode reports whether msg is a head update the space's node would refuse.
+func (n *clientPeerManager) withheldFromNode(msg drpc.Message) bool {
+	hu, ok := msg.(*objectmessages.HeadUpdate)
+	return ok && hu.SpaceId() != "" && !n.p.canWrite(authproto.Permission_SyncWrite, n.spaceId)
+}
+
+// isTreeNode reports whether the peer is a tree node of the network, the rule the push
+// gate of any-sync uses. The cached responsible ids are not asked: after a configuration
+// change the node that is still served may no longer be among them.
+func (n *clientPeerManager) isTreeNode(peerId string) bool {
+	if n.p != nil && n.p.nodeConf != nil {
+		return slices.Contains(n.p.nodeConf.NodeTypes(peerId), nodeconf.NodeTypeTree)
+	}
+	return slices.Contains(n.getNodeIds(), peerId)
 }
 
 func (n *clientPeerManager) SendMessage(ctx context.Context, peerId string, msg drpc.Message) (err error) {
 	// the context which comes here should not be used. It can be cancelled and thus kill the stream,
 	// because the stream can be opened with this context
 	ctx = logger.CtxWithFields(context.Background(), logger.CtxGetFields(ctx)...)
+	if n.withheldFromNode(msg) && n.isTreeNode(peerId) {
+		return nil
+	}
 	return n.streamPool.Send(ctx, msg, func(ctx context.Context) (peers []peer.Peer, err error) {
 		return n.getExactPeer(ctx, peerId)
 	})
 }
 
 // GetResponsiblePeers serves the node, the LAN peers and, while no node is
-// served, the own device of the round. The device is handed out behind a
+// served that takes the writes of the account, the own device of the round. The device is handed out behind a
 // counter of its head-sync requests (see countedPeer).
 func (n *clientPeerManager) GetResponsiblePeers(ctx context.Context) (peers []peer.Peer, err error) {
 	return n.responsible(ctx, true)
 }
 
 func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peers []peer.Peer, err error) {
+	peers, _, err = n.responsibleSplit(ctx, counted)
+	return peers, err
+}
+
+// responsibleSplit is responsible, and tells which of the peers, if any, is the
+// device of the round served next to a node: read in the same locked step as the list.
+func (n *clientPeerManager) responsibleSplit(ctx context.Context, counted bool) (peers []peer.Peer, beside peer.Peer, err error) {
 	n.Lock()
 	// Serve only live peers. Right after a connection-pool flush (foreground
 	// resume, network switch) the cached list still holds the just-closed
@@ -439,12 +505,22 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 		// broadcasts follow the round, they do not advance it
 		n.advanceDeviceRoundLocked(n.now())
 	}
-	if device := n.deviceOfRoundLocked(n.now()); device != nil {
+	// one look at the node for both: whether a device takes part, and whether it does
+	// so next to a node
+	nodeUp := n.nodeServedLocked()
+	var device peer.Peer
+	if !nodeUp || (n.p != nil && n.p.nodeReadOnly.Load()) {
+		device = n.roundDeviceLocked()
+	}
+	if device != nil {
 		n.deviceServed = true
 		if counted && n.p != nil {
 			// behind a wrapper that counts its head-sync requests and bounds
 			// its unary calls (devices.go)
 			device = &countedPeer{Peer: device, spaceId: n.spaceId, stats: n.p.headSyncStats, callTimeout: n.p.deviceCallTimeout, rec: n.p.rec}
+		}
+		if nodeUp {
+			beside = device
 		}
 		peers = append(peers, device)
 	}
@@ -455,9 +531,9 @@ func (n *clientPeerManager) responsible(ctx context.Context, counted bool) (peer
 		ch := n.availableResponsiblePeers
 		n.Unlock()
 		if err = n.waitResponsiblePeers(ctx, ch); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return n.responsible(ctx, counted)
+		return n.responsibleSplit(ctx, counted)
 	}
 	n.Unlock()
 	log.Debug("get responsible peers", zap.Int("peerCount", len(peers)), zap.String("spaceId", n.spaceId))
@@ -808,7 +884,7 @@ func (n *clientPeerManager) publishLocked() {
 	// the device of the round is picked when the list is read; here its
 	// candidates get their watchers and wake the waiters
 	devices := 0
-	if !n.nodeServedLocked() {
+	if !n.nodeWritableLocked() {
 		for _, p := range n.liveDevicesLocked() {
 			devices++
 			if _, ok := n.watchingPeers[p.Id()]; !ok {
@@ -830,18 +906,73 @@ func (n *clientPeerManager) publishLocked() {
 // background. Single-flight: a still-running kick from a rapid
 // offline/online flap is not stacked.
 func (n *clientPeerManager) kickDiffSyncOnReconnect() {
-	if n.headSync == nil || !n.diffKickRunning.CompareAndSwap(false, true) {
+	var counter *atomic.Int64
+	if n.p != nil {
+		counter = &n.p.stats.reconnectDiffKicks
+	}
+	n.kickDiffSync(counter, false)
+}
+
+// onGrantsChanged is called after every change of the write grants. A space
+// whose sync writes the nodes take again is synced at once: what was withheld
+// goes out now, not at the next periodic round.
+func (n *clientPeerManager) onGrantsChanged() {
+	refused := !n.p.canWrite(authproto.Permission_SyncWrite, n.spaceId)
+	n.kickMu.Lock()
+	granted := n.pushRefused && !refused
+	n.pushRefused = refused
+	n.kickMu.Unlock()
+	if !granted {
 		return
 	}
+	var counter *atomic.Int64
 	if n.p != nil {
-		n.p.stats.reconnectDiffKicks.Inc()
+		counter = &n.p.stats.grantDiffKicks
+	}
+	// a kick that runs began under the refusal and pushes nothing: it runs once more
+	n.kickDiffSync(counter, true)
+}
+
+// kickDiffSync runs one head-sync (diff) round in the background, unless one
+// started here still runs. With again set, a running kick runs once more when
+// its round ends; a kick never queues more than that one round.
+func (n *clientPeerManager) kickDiffSync(counter *atomic.Int64, again bool) {
+	if n.headSync == nil {
+		return
+	}
+	n.kickMu.Lock()
+	if n.diffKickRunning {
+		if again {
+			n.diffKickAgain = true
+		}
+		n.kickMu.Unlock()
+		return
+	}
+	n.diffKickRunning = true
+	n.kickMu.Unlock()
+	if counter != nil {
+		counter.Inc()
 	}
 	go func() {
-		defer n.diffKickRunning.Store(false)
-		ctx, cancel := context.WithTimeout(n.ctx, time.Minute)
-		defer cancel()
-		if err := n.headSync.DiffSync(ctx); err != nil && n.ctx.Err() == nil {
-			log.Info("diff sync on reconnect", zap.String("spaceId", n.spaceId), zap.Error(err))
+		for {
+			ctx, cancel := context.WithTimeout(n.ctx, time.Minute)
+			err := n.headSync.DiffSync(ctx)
+			cancel()
+			if err != nil && n.ctx.Err() == nil {
+				log.Info("diff sync kick", zap.String("spaceId", n.spaceId), zap.Error(err))
+			}
+			// one locked step: a grant that arrives now either finds the kick
+			// running and is taken here, or finds it over and starts a new one
+			n.kickMu.Lock()
+			if n.diffKickAgain && n.ctx.Err() == nil {
+				n.diffKickAgain = false
+				n.kickMu.Unlock()
+				continue
+			}
+			n.diffKickAgain = false
+			n.diffKickRunning = false
+			n.kickMu.Unlock()
+			return
 		}
 	}()
 }

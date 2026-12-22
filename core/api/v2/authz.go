@@ -17,6 +17,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/api/util"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
+	"github.com/anyproto/anytype-heart/core/domain"
 )
 
 // SpaceParam is the ONE route-param name under which a /v2 route may
@@ -234,46 +235,86 @@ func neededPerms(verb RouteVerb) string {
 // unusually. techSpaceId arrives at construction (RouteDeps) so the
 // tech-space exclusion under allSpaces runs here, before anything admits
 // the tech space as an ordinary id.
-func ensureSpaceGrant(techSpaceId string) gin.HandlerFunc {
+//
+// Last, for a route that addresses a space: writeGrantRequired says whether
+// the space takes no changes on this device until the account has a write
+// grant (a member's space the coordinator refuses the account's writes to).
+// For that space EVERY key is read-only for the length of the request,
+// scoped, unscoped and legacy alike: a write-classified route is refused
+// with 403 grant_required (the key's own read-only refusal, where it
+// applies, comes first, being true whatever the space does), and a read
+// route goes on with the downgrade on its context, where the service's
+// write backstop reads it. Nothing is persisted, and while nothing is
+// refused the function answers false for every space. A request that is let
+// in is let in as a whole: its context says so to the handlers of the
+// middleware it goes on to call (domain.CtxWithEntryDecided).
+func ensureSpaceGrant(techSpaceId string, writeGrantRequired func(spaceId string) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		grant := util.ApiGrantFromCtx(c.Request.Context())
-		if grant == nil {
-			c.Next()
-			return
-		}
-
 		authz, classified := v2RouteAuthz[routeKey(c.Request.Method, c.FullPath())]
 		spaceId := c.Param(SpaceParam)
-		if spaceId == "" {
-			if !classified || authz.Global == "" || (authz.Global == GlobalScopedDenied && !grant.AllSpaces) {
-				c.Header(util.WwwAuthenticateHeader, util.BearerChallengeInsufficientScope(""))
-				respondV2Error(c, v2model.SpaceNotGranted(globalRouteRefusal(c, classified, authz, grant)))
-				return
-			}
-		} else if refusal := util.SpaceGrantRefusal(grant, spaceId, techSpaceId); refusal != "" {
-			needed := neededPerms(effectiveVerb(authz, classified))
-			c.Header(util.WwwAuthenticateHeader,
-				util.BearerChallengeInsufficientScope(util.SpaceScope(spaceId, needed)))
-			respondV2Error(c, v2model.SpaceNotGranted(refusal))
+		if grant != nil && !admitGrant(c, grant, routeClass{authz: authz, classified: classified}, techSpaceId) {
 			return
 		}
-
-		if effectiveVerb(authz, classified) == RouteVerbWrite && !grant.CanWrite() {
-			// A global write route (allowed through the branch above) has no
-			// space to name: the challenge takes its empty-scope form rather
-			// than rendering a malformed "space::readwrite".
-			scope := ""
-			if spaceId != "" {
-				scope = util.SpaceScope(spaceId, util.GrantPermsReadWrite)
+		if spaceId != "" {
+			ctx := c.Request.Context()
+			switch {
+			case writeGrantRequired == nil || !writeGrantRequired(spaceId):
+				ctx = domain.CtxWithEntryDecided(ctx, spaceId)
+			case effectiveVerb(authz, classified) == RouteVerbWrite:
+				c.Header(util.WwwAuthenticateHeader,
+					util.BearerChallengeInsufficientScope(util.SpaceScope(spaceId, util.GrantPermsReadWrite)))
+				respondV2Error(c, v2model.WriteGrantRequired(spaceId))
+				return
+			default:
+				ctx = util.CtxWithWriteGrantRequired(ctx, spaceId)
 			}
-			c.Header(util.WwwAuthenticateHeader, util.BearerChallengeInsufficientScope(scope))
-			respondV2Error(c, v2model.WriteNotGranted(fmt.Sprintf(
-				"%s %s is a write and the key's grant is read-only; granted: %s",
-				c.Request.Method, c.FullPath(), grant.Describe())))
-			return
+			c.Request = c.Request.WithContext(ctx)
 		}
 		c.Next()
 	}
+}
+
+// routeClass is how the registry classifies the route of a request; classified is false
+// for a route the registry does not have.
+type routeClass struct {
+	authz      RouteAuthz
+	classified bool
+}
+
+// admitGrant applies a key's grant to the request; it answers the refusal
+// itself and reports false when the grant does not admit the request.
+func admitGrant(c *gin.Context, grant *util.ApiGrant, route routeClass, techSpaceId string) bool {
+	authz, classified, spaceId := route.authz, route.classified, c.Param(SpaceParam)
+	if spaceId == "" {
+		if !classified || authz.Global == "" || (authz.Global == GlobalScopedDenied && !grant.AllSpaces) {
+			c.Header(util.WwwAuthenticateHeader, util.BearerChallengeInsufficientScope(""))
+			respondV2Error(c, v2model.SpaceNotGranted(globalRouteRefusal(c, classified, authz, grant)))
+			return false
+		}
+	} else if refusal := util.SpaceGrantRefusal(grant, spaceId, techSpaceId); refusal != "" {
+		needed := neededPerms(effectiveVerb(authz, classified))
+		c.Header(util.WwwAuthenticateHeader,
+			util.BearerChallengeInsufficientScope(util.SpaceScope(spaceId, needed)))
+		respondV2Error(c, v2model.SpaceNotGranted(refusal))
+		return false
+	}
+
+	if effectiveVerb(authz, classified) == RouteVerbWrite && !grant.CanWrite() {
+		// A global write route (allowed through the branch above) has no
+		// space to name: the challenge takes its empty-scope form rather
+		// than rendering a malformed "space::readwrite".
+		scope := ""
+		if spaceId != "" {
+			scope = util.SpaceScope(spaceId, util.GrantPermsReadWrite)
+		}
+		c.Header(util.WwwAuthenticateHeader, util.BearerChallengeInsufficientScope(scope))
+		respondV2Error(c, v2model.WriteNotGranted(fmt.Sprintf(
+			"%s %s is a write and the key's grant is read-only; granted: %s",
+			c.Request.Method, c.FullPath(), grant.Describe())))
+		return false
+	}
+	return true
 }
 
 // effectiveVerb treats an unclassified route as a write: for a read-only

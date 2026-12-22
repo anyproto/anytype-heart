@@ -9,7 +9,7 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
-const RelationChecksum = "a2ecf432224312fdf9fa1fc23729fa00d244a8b4145f977de263b6f92c42f940"
+const RelationChecksum = "a59e12b3e56009273661221e81fc4f396f8a4f4e165ecdbbe00e2236b4024134"
 const (
 	RelationKeyTag                                  domain.RelationKey = "tag"
 	RelationKeyCamera                               domain.RelationKey = "camera"
@@ -211,6 +211,7 @@ const (
 	RelationKeyDeletedDate                          domain.RelationKey = "deletedDate"
 	RelationKeyDeletionChangeId                     domain.RelationKey = "deletionChangeId"
 	RelationKeyDeletedSnapshot                      domain.RelationKey = "deletedSnapshot"
+	RelationKeyParticipantWriteGrantRequired        domain.RelationKey = "participantWriteGrantRequired"
 )
 
 var (
@@ -1811,6 +1812,20 @@ var (
 			Key:              "participantStatus",
 			MaxCount:         1,
 			Name:             "Participant status",
+			ReadOnly:         true,
+			ReadOnlyRelation: true,
+			Scope:            model.Relation_type,
+		},
+		RelationKeyParticipantWriteGrantRequired: {
+
+			DataSource:       model.Relation_details,
+			Description:      "Set on the account's own participant of a space while this device makes no changes in the space until the account has a write grant",
+			Format:           model.RelationFormat_checkbox,
+			Hidden:           true,
+			Id:               "_brparticipantWriteGrantRequired",
+			Key:              "participantWriteGrantRequired",
+			MaxCount:         1,
+			Name:             "Participant write grant required",
 			ReadOnly:         true,
 			ReadOnlyRelation: true,
 			Scope:            model.Relation_type,

@@ -52,6 +52,10 @@ type Cache interface {
 	GetObject(ctx context.Context, id string) (sb smartblock.SmartBlock, err error)
 	GetObjectWithTimeout(ctx context.Context, id string) (sb smartblock.SmartBlock, err error)
 	DoLockedIfNotExists(objectID string, proc func() error) error
+	// DoIfLoaded runs apply with the object locked if the object is in the cache, and
+	// never loads it. An object that is being loaded is waited for, for as long as ctx
+	// lasts; found tells whether apply ran.
+	DoIfLoaded(ctx context.Context, objectID string, apply func(sb smartblock.SmartBlock) error) (found bool, err error)
 	FilterNotExists(ids []string) []string
 	Remove(ctx context.Context, objectID string) error
 	TryRemove(objectId string) (bool, error)
@@ -173,6 +177,47 @@ func (c *objectCache) GetObjectWithTimeout(ctx context.Context, id string) (sb s
 
 func (c *objectCache) DoLockedIfNotExists(objectID string, proc func() error) error {
 	return c.cache.DoLockedIfNotExists(objectID, proc)
+}
+
+// DoIfLoaded is DoCtx for an object that is in the cache, without the load: an id the
+// cache does not hold gives found == false and no error. An entry that is being loaded
+// is waited for; if its load fails, or ctx ends first, that is the error.
+//
+// An entry that is being closed is waited for as well, because DoLockedIfNotExists still
+// counts it: after found == false the caller can take the cache lock and find the id
+// gone (a close that begins right after the wait is waited for at the caller's next
+// call). And apply
+// only ever runs on the instance the cache holds at that moment: the instance is looked
+// at again once its lock is taken, since the cache may have closed it, and loaded the
+// object anew, while the lock was waited for. That look also counts as a use of the
+// object, as a Get does.
+func (c *objectCache) DoIfLoaded(ctx context.Context, objectID string, apply func(sb smartblock.SmartBlock) error) (found bool, err error) {
+	peeker, canPeek := c.cache.(ocache.Peeker)
+	for {
+		if canPeek {
+			if err = peeker.WaitClosing(ctx, objectID); err != nil {
+				return false, err
+			}
+		}
+		v, err := c.cache.Pick(ctx, objectID)
+		if err != nil {
+			if !errors.Is(err, ocache.ErrNotExists) {
+				return false, err
+			}
+			return false, nil
+		}
+		sb := v.(smartblock.SmartBlock)
+		sb.Lock()
+		if canPeek {
+			if current, state := peeker.Peek(objectID, true); state != ocache.PeekHit || current != v {
+				sb.Unlock()
+				continue
+			}
+		}
+		err = apply(sb)
+		sb.Unlock()
+		return true, err
+	}
 }
 
 // FilterNotExists returns the subset of ids that are not present in the cache

@@ -44,7 +44,7 @@ func newInstallGuardFixture(t *testing.T) *installGuardFixture {
 	f.spaceService.EXPECT().Get(mock.Anything, addr.AnytypeMarketplaceWorkspace).Return(f.market, nil).Maybe()
 	f.spaceService.EXPECT().Get(mock.Anything, apiKeySpaceId).Return(f.spc, nil).Maybe()
 	f.spc.EXPECT().Id().Return(apiKeySpaceId).Maybe()
-	f.spc.EXPECT().IsReadOnly().Return(false).Maybe()
+	f.spc.EXPECT().IsReadOnlyByAcl().Return(false).Maybe()
 	f.spc.EXPECT().DeriveObjectID(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, key domain.UniqueKey) (string, error) { return key.Marshal(), nil }).Maybe()
 	f.spc.EXPECT().GetRelationIdByKey(mock.Anything, mock.Anything).RunAndReturn(

@@ -20,11 +20,17 @@ func (s *fileSync) runLimitedUploader(ctx context.Context) {
 			if !ok {
 				return
 			}
+			// the room is of no use while the file node takes no writes of the account
+			if !s.filesWritable() {
+				continue
+			}
 			freeSpace := update.freeSpace()
 			for {
 				nextFreeSpace, err := s.getLimitedFile(ctx, update.spaceId, freeSpace)
 				if err != nil {
+					// a refused file ends the pass of its space like any failed one
 					if !errors.Is(err, context.Canceled) &&
+						!errors.Is(err, errFileWritesRefused) &&
 						!errors.Is(err, filequeue.ErrNoRows) &&
 						!errors.Is(err, filequeue.ErrClosed) {
 						log.Error("get next limited file", zap.Error(err))
@@ -69,6 +75,10 @@ func (s *fileSync) getLimitedFile(ctx context.Context, spaceId string, freeSpace
 	}
 
 	releaseErr := s.queue.ReleaseAndUpdate(item.ObjectId, next)
+	if releaseErr != nil && errors.Is(err, errFileWritesRefused) {
+		// the caller takes a refused file for no failure: the failed store is one
+		log.Error("store a limited file whose upload is refused", zap.String("objectId", item.ObjectId), zap.Error(releaseErr))
+	}
 
 	return freeSpace, errors.Join(releaseErr, err)
 }

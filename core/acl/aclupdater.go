@@ -17,6 +17,10 @@ import (
 	"github.com/anyproto/anytype-heart/core/subscription/crossspacesub"
 )
 
+// errWaitsForGrant is the result of a job that was not run for a missing write grant. It
+// is retried like any failure.
+var errWaitsForGrant = errors.New("waits for a write grant")
+
 type participantGetter interface {
 	Run(ctx context.Context) error
 	Close() error
@@ -44,22 +48,41 @@ type aclUpdater struct {
 	scheduler         *retryscheduler.RetryScheduler[Message]
 	participantGetter participantGetter
 	spaceSub          *spaceSubscription
+	// canWrite tells whether the nodes take the writes of the account to the space; nil
+	// means always
+	canWrite func(spaceId string) bool
 }
 
-func newAclUpdater(
-	id string,
-	ownIdentity string,
-	crossSpaceSubService crossspacesub.Service,
-	subscriptionService subscription.Service,
-	techSpaceId string,
-	remover participantRemover,
-	defaultTimeout time.Duration,
-	maxTimeout time.Duration,
-	requestTimeout time.Duration,
-) (*aclUpdater, error) {
+// aclUpdaterDeps is what the updater is built from.
+type aclUpdaterDeps struct {
+	id          string
+	ownIdentity string
+	techSpaceId string
+
+	crossSpaceSubService crossspacesub.Service
+	subscriptionService  subscription.Service
+	remover              participantRemover
+	// canWrite tells whether the nodes take the writes of the account to the space; nil
+	// means always
+	canWrite func(spaceId string) bool
+
+	defaultTimeout time.Duration
+	maxTimeout     time.Duration
+	requestTimeout time.Duration
+}
+
+func newAclUpdater(deps aclUpdaterDeps) (*aclUpdater, error) {
+	updater := &aclUpdater{canWrite: deps.canWrite}
+	ownIdentity, techSpaceId, remover := deps.ownIdentity, deps.techSpaceId, deps.remover
 	scheduler := retryscheduler.NewRetryScheduler[Message](
 		func(ctx context.Context, msg Message) error {
-			ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+			// While the nodes take no writes of the account to the space, the record of
+			// the job would be refused: the job is not run and comes back at the pace
+			// of a failed one, so it goes through by itself once a grant is there.
+			if !updater.writable(msg.SpaceId) {
+				return errWaitsForGrant
+			}
+			ctx, cancel := context.WithTimeout(ctx, deps.requestTimeout)
 			defer cancel()
 			switch msg.MsgType {
 			case MsgTypeRemoveOther:
@@ -87,8 +110,8 @@ func newAclUpdater(
 			}
 		},
 		retryscheduler.Config{
-			DefaultTimeout: defaultTimeout,
-			MaxTimeout:     maxTimeout,
+			DefaultTimeout: deps.defaultTimeout,
+			MaxTimeout:     deps.maxTimeout,
 		},
 	)
 	pubKey, err := crypto.DecodeAccountAddress(ownIdentity)
@@ -96,9 +119,9 @@ func newAclUpdater(
 		return nil, err
 	}
 	participantGetter := newParticipantGetter(
-		id,
+		deps.id,
 		ownIdentity,
-		crossSpaceSubService,
+		deps.crossSpaceSubService,
 		func(identity crypto.PubKey, spaceId string) error {
 			id := domain.NewParticipantId(spaceId, identity.Account())
 			scheduler.Remove(id)
@@ -115,7 +138,7 @@ func newAclUpdater(
 	)
 
 	deleteSpaceSub := newSpaceSubscription(
-		subscriptionService,
+		deps.subscriptionService,
 		ownIdentity,
 		techSpaceId,
 		func(sub *spaceViewObjectSubscription) {
@@ -152,11 +175,14 @@ func newAclUpdater(
 			scheduler.Remove(id)
 		})
 
-	return &aclUpdater{
-		scheduler:         scheduler,
-		participantGetter: participantGetter,
-		spaceSub:          deleteSpaceSub,
-	}, nil
+	updater.scheduler = scheduler
+	updater.participantGetter = participantGetter
+	updater.spaceSub = deleteSpaceSub
+	return updater, nil
+}
+
+func (aw *aclUpdater) writable(spaceId string) bool {
+	return aw.canWrite == nil || aw.canWrite(spaceId)
 }
 
 func (aw *aclUpdater) Run(ctx context.Context) error {

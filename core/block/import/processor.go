@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/google/uuid"
 	"github.com/samber/lo"
@@ -72,10 +73,51 @@ func (p *importProcessor) Execute(ctx context.Context) *ImportResponse {
 
 	p.response.ProcessId = p.request.Progress.Id()
 
+	if err := p.writeGate(ctx); err != nil {
+		p.response.Err = fmt.Errorf("%w: %w", ErrImportNotStarted, err)
+		return p.response
+	}
+
 	if p.request.Type == model.Import_External {
 		return p.handleExternalImport(ctx)
 	}
 	return p.handleBuiltinConverterImport(ctx)
+}
+
+// writeGate refuses an import into a space this device makes no changes in, before a
+// snapshot is converted. The space is looked up only while the coordinator refuses the
+// account's writes to it: otherwise no space can be locked, and an import never waited
+// for its space before it began. The lookup ends with the import's cancellation. While
+// refused, an import into a space that cannot be got does not begin.
+func (p *importProcessor) writeGate(ctx context.Context) error {
+	if !p.deps.grants.Refused(authproto.Permission_SyncWrite, p.request.SpaceId) {
+		return nil
+	}
+	lookupCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	canceled := p.request.Progress.Canceled()
+	go func() {
+		select {
+		case <-canceled:
+			stop()
+		case <-lookupCtx.Done():
+		}
+	}()
+	spc, err := p.deps.spaceService.Get(lookupCtx, p.request.SpaceId)
+	select {
+	case <-canceled:
+		return common.ErrCancel
+	default:
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		// refused, and the space is not at hand to say whether it is locked: the import
+		// does not begin (it would create its objects in the space once it is there)
+		return fmt.Errorf("get space: %w", err)
+	}
+	return spc.WriteGate()
 }
 
 func (p *importProcessor) setupProgressBar() error {
@@ -510,6 +552,11 @@ func (p *importProcessor) buildNotification() *model.Notification {
 }
 
 func (p *importProcessor) sendFileEvents() {
+	if errors.Is(p.response.Err, ErrImportNotStarted) {
+		// the import made no file event: the queue holds those of other imports, which
+		// are not this one's to clear
+		return
+	}
 	if p.response.Err == nil {
 		p.deps.fileSync.SendImportEvents()
 	}
@@ -562,6 +609,9 @@ func (p *importProcessor) ExecuteWebImport(ctx context.Context) (string, *domain
 	}
 
 	defer p.request.Progress.Finish(nil)
+	if err := p.writeGate(ctx); err != nil {
+		return "", nil, err
+	}
 	p.request.Progress.SetProgressMessage("Parse url")
 
 	w := p.deps.converters[web.Name]

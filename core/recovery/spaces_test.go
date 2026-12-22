@@ -392,6 +392,69 @@ func TestTracker_ViewGate(t *testing.T) {
 		assert.Equal(t, int32(1), fin.SpacesTotal, "the deleted space is not counted")
 	})
 
+	t.Run("a gated round does not confirm the view set", func(t *testing.T) {
+		// given: the node refuses the writes of the account, so it cannot hold
+		// a space view that another device made since
+		fx := newFixture(t, pb.EventAccountRecovery_ColdRecovery)
+		fx.ready(t)
+		loadedSpace(fx, "s1", "v1")
+
+		// when
+		fx.OnGatedHeadSync(techSpaceId, "node1", []string{"v1"})
+
+		// then: the run ends, and says that the set is not confirmed
+		fin := fx.finished(t)
+		require.NotNil(t, fin)
+		assert.False(t, fin.ViewsConfirmed)
+	})
+
+	t.Run("a gated round still waits for the views it lists", func(t *testing.T) {
+		// given
+		fx := newFixture(t, pb.EventAccountRecovery_ColdRecovery)
+		fx.ready(t)
+		fx.OnGatedHeadSync(techSpaceId, "node1", []string{"v1", "v2"})
+
+		// when
+		loadedSpace(fx, "s1", "v1")
+		require.Nil(t, fx.finished(t), "v2 still missing")
+		loadedSpace(fx, "s2", "v2")
+
+		// then
+		fin := fx.finished(t)
+		require.NotNil(t, fin)
+		assert.False(t, fin.ViewsConfirmed)
+	})
+
+	t.Run("a normal round after a gated one confirms the view set", func(t *testing.T) {
+		// given: the gated round leaves a view unresolved
+		fx := newFixture(t, pb.EventAccountRecovery_ColdRecovery)
+		fx.ready(t)
+		loadedSpace(fx, "s1", "v1")
+		fx.OnGatedHeadSync(techSpaceId, "node1", []string{"v1", "v2"})
+		require.Nil(t, fx.finished(t))
+
+		// when: the node takes writes again
+		fx.OnHeadSync(techSpaceId, "node1", []string{"v1"}, true)
+
+		// then
+		fin := fx.finished(t)
+		require.NotNil(t, fin)
+		assert.True(t, fin.ViewsConfirmed)
+	})
+
+	t.Run("gated rounds for regular spaces are ignored", func(t *testing.T) {
+		// given
+		fx := newFixture(t, pb.EventAccountRecovery_WarmStart)
+		fx.ready(t)
+		loadedSpace(fx, "s1", "v1")
+
+		// when
+		fx.OnGatedHeadSync("s1", "node1", []string{})
+
+		// then
+		assert.Nil(t, fx.finished(t))
+	})
+
 	t.Run("non-responsible diffs are ignored, except in local-only mode", func(t *testing.T) {
 		// given
 		fx := newFixture(t, pb.EventAccountRecovery_WarmStart)

@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/space/spacecore/peerstore"
 )
 
@@ -312,7 +313,12 @@ func TestStore_AddAsync(t *testing.T) {
 	require.NoError(t, fx.AddToFile(ctx, "", "", bs))
 }
 
-func newFixture(t *testing.T) *fixture {
+// withGrants registers the grants fixture, so that the service finds it at its Init.
+func withGrants(grants *syncgrantstest.Fixture) func(fx *fixture) {
+	return func(fx *fixture) { grants.Register(fx.a) }
+}
+
+func newFixture(t *testing.T, opts ...func(fx *fixture)) *fixture {
 	ctrl := gomock.NewController(t)
 	fx := &fixture{
 		a: new(app.App),
@@ -340,6 +346,9 @@ func newFixture(t *testing.T) *fixture {
 	fx.nodeConf.EXPECT().Close(ctx).AnyTimes()
 	fx.nodeConf.EXPECT().FilePeers().Return(filePeers).AnyTimes()
 
+	for _, opt := range opts {
+		opt(fx)
+	}
 	fx.a.Register(fx.s).
 		Register(mock_accountservice.NewAccountServiceWithAccount(fx.ctrl, &accountdata.AccountKeys{})).
 		Register(rpctest.NewTestPool().WithServer(rserv)).
@@ -378,6 +387,16 @@ type testServer struct {
 	spaceInfoHook func(ctx context.Context) error
 	// blockGetHook, if set, runs at the start of BlockGet (outside mu).
 	blockGetHook func(ctx context.Context, req *fileproto.BlockGetRequest) error
+	// writeErr, if set, answers BlockPush, BlockPushMany and BlocksBind; checkErr BlocksCheck.
+	writeErr, checkErr error
+	// deleteErr, if set, answers FilesDelete.
+	deleteErr error
+}
+
+func (t *testServer) answerWith(writeErr, checkErr error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.writeErr, t.checkErr = writeErr, checkErr
 }
 
 func (t *testServer) setSpaceInfoHook(f func(ctx context.Context) error) {
@@ -393,6 +412,11 @@ func (t *testServer) setBlockGetHook(f func(ctx context.Context, req *fileproto.
 }
 
 func (t *testServer) BlockPushMany(ctx2 context.Context, request *fileproto.BlockPushManyRequest) (*fileproto.Ok, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.writeErr != nil {
+		return nil, t.writeErr
+	}
 	return nil, fileprotoerr.ErrForbidden
 }
 
@@ -436,6 +460,9 @@ func (t *testServer) BlockGet(ctx context.Context, req *fileproto.BlockGetReques
 func (t *testServer) BlockPush(ctx context.Context, req *fileproto.BlockPushRequest) (*fileproto.Ok, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.writeErr != nil {
+		return nil, t.writeErr
+	}
 	t.data[string(req.Cid)] = req.Data
 	fcids := t.files[req.FileId]
 	t.files[req.FileId] = append(fcids, req.Cid)
@@ -445,6 +472,9 @@ func (t *testServer) BlockPush(ctx context.Context, req *fileproto.BlockPushRequ
 func (t *testServer) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheckRequest) (resp *fileproto.BlocksCheckResponse, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.checkErr != nil {
+		return nil, t.checkErr
+	}
 	resp = &fileproto.BlocksCheckResponse{}
 	for _, c := range req.Cids {
 		status := fileproto.AvailabilityStatus_NotExists
@@ -462,6 +492,9 @@ func (t *testServer) BlocksCheck(ctx context.Context, req *fileproto.BlocksCheck
 func (t *testServer) BlocksBind(ctx context.Context, req *fileproto.BlocksBindRequest) (*fileproto.Ok, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.writeErr != nil {
+		return nil, t.writeErr
+	}
 	t.files[req.FileId] = append(t.files[req.FileId], req.Cids...)
 	return &fileproto.Ok{}, nil
 }
@@ -469,6 +502,9 @@ func (t *testServer) BlocksBind(ctx context.Context, req *fileproto.BlocksBindRe
 func (t *testServer) FilesDelete(ctx context.Context, req *fileproto.FilesDeleteRequest) (*fileproto.FilesDeleteResponse, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.deleteErr != nil {
+		return nil, t.deleteErr
+	}
 	for _, fileId := range req.FileIds {
 		delete(t.files, fileId)
 	}

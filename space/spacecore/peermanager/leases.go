@@ -214,13 +214,14 @@ func (n *clientPeerManager) leaseAskLoop(tick <-chan time.Time) {
 }
 
 // leaseAskStep sends one round: the ask to the connected devices while no
-// node is served, one withdrawal when a node is served again after an ask.
+// node that takes the writes of the account is served, one withdrawal when
+// such a node is served again after an ask.
 func (n *clientPeerManager) leaseAskStep() {
 	if n.p == nil || n.p.devices == nil {
 		return
 	}
 	n.Lock()
-	nodeUp := n.nodeServedLocked()
+	nodeUp := n.nodeWritableLocked()
 	asked := n.leaseAsked
 	n.leaseAsked = !nodeUp
 	n.Unlock()
@@ -410,7 +411,11 @@ func openStreamWith(handler streamhandler.StreamHandler) func(ctx context.Contex
 // leaseSubscribers lists the devices a head update of this space is pushed
 // to: those with a live ask that are connected over iroh, not reachable over
 // the LAN and not among the peers the broadcast went to already.
-func (n *clientPeerManager) leaseSubscribers() []peer.Peer {
+//
+// direct is the device the message of this push was sent to on its own, if any: exactly
+// that one is left out, whatever the round has become meanwhile. Without one, the
+// device of the round is left out while no node is served: the broadcast went to it.
+func (n *clientPeerManager) leaseSubscribers(direct peer.Peer) []peer.Peer {
 	if n.p == nil || n.p.devices == nil || n.p.leases == nil {
 		return nil
 	}
@@ -423,8 +428,13 @@ func (n *clientPeerManager) leaseSubscribers() []peer.Peer {
 	for _, p := range n.responsiblePeers {
 		served[p.Id()] = struct{}{}
 	}
-	if d := n.deviceOfRoundLocked(n.now()); d != nil {
-		served[d.Id()] = struct{}{}
+	switch {
+	case direct != nil:
+		served[direct.Id()] = struct{}{}
+	case !n.nodeServedLocked():
+		if d := n.deviceOfRoundLocked(n.now()); d != nil {
+			served[d.Id()] = struct{}{}
+		}
 	}
 	n.Unlock()
 	local := n.peerStore.LocalPeerIds(n.spaceId)
@@ -442,8 +452,8 @@ func (n *clientPeerManager) leaseSubscribers() []peer.Peer {
 
 // pushToLeaseholders sends a head update to the own devices that asked for
 // this space's updates, each on its own.
-func (n *clientPeerManager) pushToLeaseholders(msg drpc.Message) {
-	for _, device := range n.leaseSubscribers() {
+func (n *clientPeerManager) pushToLeaseholders(msg drpc.Message, direct peer.Peer) {
+	for _, device := range n.leaseSubscribers(direct) {
 		n.sendToDevice(msg, device, "push to a device that asked")
 	}
 }

@@ -756,6 +756,51 @@ func (_c *MockSpace_TryRemove_Call) RunAndReturn(run func(string) (bool, error))
 	return _c
 }
 
+// WriteGate provides a mock function with no fields
+func (_m *MockSpace) WriteGate() error {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for WriteGate")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func() error); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockSpace_WriteGate_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'WriteGate'
+type MockSpace_WriteGate_Call struct {
+	*mock.Call
+}
+
+// WriteGate is a helper method to define mock.On call
+func (_e *MockSpace_Expecter) WriteGate() *MockSpace_WriteGate_Call {
+	return &MockSpace_WriteGate_Call{Call: _e.mock.On("WriteGate")}
+}
+
+func (_c *MockSpace_WriteGate_Call) Run(run func()) *MockSpace_WriteGate_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockSpace_WriteGate_Call) Return(_a0 error) *MockSpace_WriteGate_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockSpace_WriteGate_Call) RunAndReturn(run func() error) *MockSpace_WriteGate_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockSpace creates a new instance of MockSpace. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockSpace(t interface {

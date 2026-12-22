@@ -1,6 +1,8 @@
 package payments
 
 import (
+	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -290,6 +292,29 @@ func productsV2Equal(a []*model.MembershipV2Product, b []*model.MembershipV2Prod
 		}
 	}
 	return true
+}
+
+// grantProducts counts the owned products of a V2 status by what makes heart ask for a
+// fresh receipt. The key is that part of a product; the id comes last, so nothing
+// in it can be read as another field.
+func grantProducts(data *model.MembershipV2Data) map[string]int {
+	counts := make(map[string]int, len(data.GetProducts()))
+	for _, p := range data.GetProducts() {
+		info := p.GetPurchaseInfo()
+		key := fmt.Sprintf("%d/%d/%d/%d/%t/%s",
+			p.GetProductStatus().GetStatus(), info.GetPeriod(), info.GetDateStarted(), info.GetDateEnds(),
+			info.GetIsAutoRenew(), p.GetProduct().GetId())
+		counts[key]++
+	}
+	return counts
+}
+
+// membershipV2GrantRelevant reports whether two V2 statuses differ in what makes heart ask
+// for a fresh receipt: the ids of the products the account owns, their
+// ProductStatus or their PurchaseInfo, and how many of each there are. The order of the
+// products and the catalog data of an owned product are not compared.
+func membershipV2GrantRelevant(prev, cur *model.MembershipV2Data) bool {
+	return !maps.Equal(grantProducts(prev), grantProducts(cur))
 }
 
 func membershipV2DataEqual(a, b *model.MembershipV2Data) bool {

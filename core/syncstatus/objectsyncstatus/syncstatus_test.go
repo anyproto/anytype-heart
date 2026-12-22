@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/headsync/statestorage/mock_statestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
 	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/core/syncgrants/syncgrantstest"
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
 	"github.com/anyproto/anytype-heart/core/syncstatus/objectsyncstatus/mock_objectsyncstatus"
 	"github.com/anyproto/anytype-heart/tests/testutil"
@@ -71,7 +73,8 @@ func Test_UseCases(t *testing.T) {
 	t.Run("ObjectReceive: responsible", func(t *testing.T) {
 		s := newFixture(t, "spaceId")
 		s.nodeConfService.EXPECT().NodeIds("spaceId").Return([]string{"peerId"})
-		s.syncDetailsUpdater.EXPECT().UpdateDetails("id", domain.ObjectSyncStatusSynced, "spaceId")
+		// Synced, marked as the status of a tree the node has just delivered
+		s.syncDetailsUpdater.EXPECT().ReceivedFromNode("id", "spaceId")
 
 		s.ObjectReceive("peerId", "id", []string{"head1", "head2"})
 	})
@@ -101,6 +104,7 @@ func Test_UseCases(t *testing.T) {
 func TestSyncStatusService_Run(t *testing.T) {
 	t.Run("successful run", func(t *testing.T) {
 		s := newFixture(t, "spaceId")
+		s.syncDetailsUpdater.EXPECT().SpaceStopped("spaceId")
 
 		err := s.Run(context.Background())
 
@@ -166,6 +170,8 @@ type fixture struct {
 	config             *config.Config
 	syncDetailsUpdater *mock_objectsyncstatus.MockUpdater
 	nodeStatus         nodestatus.NodeStatus
+	grants             *syncgrantstest.Fixture
+	heads              *fakeHeadStorage
 }
 
 // newFixture builds the status service in an app. extra are registered in
@@ -176,6 +182,8 @@ func newFixture(t *testing.T, spaceId string, extra ...app.Component) *fixture {
 	storage := mock_spacestorage.NewMockSpaceStorage(ctrl)
 	stateStorage := mock_statestorage.NewMockStateStorage(ctrl)
 	storage.EXPECT().StateStorage().AnyTimes().Return(stateStorage)
+	heads := &fakeHeadStorage{}
+	storage.EXPECT().HeadStorage().AnyTimes().Return(heads)
 	stateStorage.EXPECT().SettingsId().AnyTimes().Return(testSpaceSettingsId)
 
 	spaceState := &spacestate.SpaceState{SpaceId: spaceId}
@@ -190,6 +198,9 @@ func newFixture(t *testing.T, spaceId string, extra ...app.Component) *fixture {
 		Register(nodeStatus).
 		Register(config).
 		Register(spaceState)
+	// every space is writable until a test says otherwise
+	grants := syncgrantstest.New(t)
+	grants.Register(a)
 	for _, component := range extra {
 		a.Register(component)
 	}
@@ -207,6 +218,25 @@ func newFixture(t *testing.T, spaceId string, extra ...app.Component) *fixture {
 		config:             config,
 		syncDetailsUpdater: detailsUpdater,
 		nodeStatus:         nodeStatus,
+		grants:             grants,
+		heads:              heads,
+	}
+}
+
+// fakeHeadStorage keeps the observers of the head storage, so a test can write heads.
+type fakeHeadStorage struct {
+	headstorage.HeadStorage
+	observers []headstorage.Observer
+}
+
+func (f *fakeHeadStorage) AddObserver(observer headstorage.Observer) {
+	f.observers = append(f.observers, observer)
+}
+
+// write tells the observers that the heads of the tree were written.
+func (f *fakeHeadStorage) write(entry headstorage.HeadsEntry) {
+	for _, observer := range f.observers {
+		observer.OnUpdate(entry)
 	}
 }
 

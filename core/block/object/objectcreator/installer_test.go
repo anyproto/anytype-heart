@@ -130,7 +130,7 @@ func TestInstaller_reinstallObject(t *testing.T) {
 		spc.EXPECT().DeriveObjectID(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key domain.UniqueKey) (string, error) {
 			return domain.RelationKey(key.InternalKey()).URL(), nil
 		})
-		spc.EXPECT().IsReadOnly().Return(true)
+		spc.EXPECT().IsReadOnlyByAcl().Return(true)
 
 		// a local stub rather than mock_detailservice: detailservice now
 		// depends on this package (its property RPCs mint relations through

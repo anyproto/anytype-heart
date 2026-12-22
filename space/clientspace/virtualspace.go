@@ -60,6 +60,11 @@ func (vs *VirtualSpace) IsReadOnly() bool {
 	return true
 }
 
+// IsReadOnlyByAcl is true for the same reason.
+func (vs *VirtualSpace) IsReadOnlyByAcl() bool {
+	return true
+}
+
 func (vs *VirtualSpace) GetRelationIdByKey(ctx context.Context, key domain.RelationKey) (id string, err error) {
 	return vs.RelationPrefix + key.String(), nil
 }

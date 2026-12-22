@@ -21,6 +21,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/chats/chatsubscription/mock_chatsubscription"
 	"github.com/anyproto/anytype-heart/core/block/detailservice/mock_detailservice"
 	"github.com/anyproto/anytype-heart/core/block/editor/chatobject/mock_chatobject"
+	"github.com/anyproto/anytype-heart/core/block/editor/smartblock"
 	"github.com/anyproto/anytype-heart/core/block/object/idresolver/mock_idresolver"
 	"github.com/anyproto/anytype-heart/core/block/objectgc"
 	"github.com/anyproto/anytype-heart/core/domain"
@@ -1803,6 +1804,7 @@ func TestService_PinMessages(t *testing.T) {
 		}, nil).Maybe()
 
 		mockChat := mock_chatobject.NewMockStoreObject(t)
+		mockChat.EXPECT().Space().Return(openChatSpace(t))
 		mockChat.EXPECT().Lock().Return()
 		mockChat.EXPECT().Unlock().Return()
 		mockChat.EXPECT().SetMessagesPinned(mock.Anything, []string{"msg1"}, true).Return(nil)
@@ -1830,6 +1832,7 @@ func TestService_PinMessages(t *testing.T) {
 		}, nil).Maybe()
 
 		mockChat := mock_chatobject.NewMockStoreObject(t)
+		mockChat.EXPECT().Space().Return(openChatSpace(t))
 		mockChat.EXPECT().Lock().Return()
 		mockChat.EXPECT().Unlock().Return()
 		mockChat.EXPECT().SetMessagesPinned(mock.Anything, []string{"msg1", "msg2", "msg3"}, true).Return(nil)
@@ -1857,6 +1860,7 @@ func TestService_PinMessages(t *testing.T) {
 		}, nil).Maybe()
 
 		mockChat := mock_chatobject.NewMockStoreObject(t)
+		mockChat.EXPECT().Space().Return(openChatSpace(t))
 		mockChat.EXPECT().Lock().Return()
 		mockChat.EXPECT().Unlock().Return()
 		mockChat.EXPECT().SetMessagesPinned(mock.Anything, []string{"msg1"}, true).Return(fmt.Errorf("message not found"))
@@ -1886,6 +1890,7 @@ func TestService_UnpinMessages(t *testing.T) {
 		}, nil).Maybe()
 
 		mockChat := mock_chatobject.NewMockStoreObject(t)
+		mockChat.EXPECT().Space().Return(openChatSpace(t))
 		mockChat.EXPECT().Lock().Return()
 		mockChat.EXPECT().Unlock().Return()
 		mockChat.EXPECT().SetMessagesPinned(mock.Anything, []string{"msg2"}, false).Return(nil)
@@ -2006,4 +2011,11 @@ func TestService_GetMessagesByIds(t *testing.T) {
 		assert.Equal(t, "msg1", got[0].Id)
 		assert.Equal(t, "msg2", got[1].Id)
 	})
+}
+
+// openChatSpace is the space of a chat that asks for no write grant.
+func openChatSpace(t *testing.T) smartblock.Space {
+	spc := smartblock.NewMockSpace(t)
+	spc.EXPECT().WriteGate().Return(nil)
+	return spc
 }
