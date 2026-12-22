@@ -116,8 +116,8 @@ func TestExpectGrants_EnforcedWithoutGrant(t *testing.T) {
 		// given
 		grants := refusedGrants(t)
 		fx := newFixture(t, withSyncGrants(grants))
-		defer fx.finish(t)
 		fx.ppclient.EXPECT().VerifyAppStoreReceipt(gomock.Any(), gomock.Any()).Return(&psp.VerifyAppStoreReceiptResponse{}, nil)
+		refreshed := expectBackgroundRefresh(fx)
 		grants.Client.EXPECT().ExpectGrants().Times(1)
 
 		// when
@@ -125,6 +125,8 @@ func TestExpectGrants_EnforcedWithoutGrant(t *testing.T) {
 
 		// then
 		require.NoError(t, err)
+		waitForcedRefresh(t, refreshed)
+		fx.finish(t)
 	})
 	t.Run("App Store verify: not on error", func(t *testing.T) {
 		// given: no ExpectGrants is expected
@@ -160,7 +162,7 @@ func TestExpectGrants_EnforcedWithoutGrant(t *testing.T) {
 
 var testEthAddress = common.HexToAddress("0x55DCad916750C19C4Ec69D65Ff0317767B36cE90")
 
-// expectBackgroundRefresh expects the forced refresh that finalize and code redeem start. Its cached
+// expectBackgroundRefresh expects the forced refresh that finalize, App Store verify and code redeem start. Its cached
 // membership is a first fill, so the refresh itself expects no grants.
 func expectBackgroundRefresh(fx *fixture) chan struct{} {
 	fx.cache.EXPECT().CacheGet().Return(&model.Membership{}, []*model.MembershipTierData{{}}, time.Now().Add(time.Hour), nil)
@@ -202,14 +204,16 @@ func TestExpectGrants_DirectCalls(t *testing.T) {
 	t.Run("App Store verify: once on success", func(t *testing.T) {
 		// given
 		fx := newFixture(t)
-		defer fx.finish(t)
 		fx.ppclient.EXPECT().VerifyAppStoreReceipt(gomock.Any(), gomock.Any()).Return(&psp.VerifyAppStoreReceiptResponse{}, nil)
+		refreshed := expectBackgroundRefresh(fx)
 
 		// when
 		_, err := fx.VerifyAppStoreReceipt(ctx, &pb.RpcMembershipVerifyAppStoreReceiptRequest{Receipt: "receipt"})
 
 		// then
 		require.NoError(t, err)
+		waitForcedRefresh(t, refreshed)
+		fx.finish(t)
 		assert.Equal(t, int32(1), fx.grants.expected.Load())
 	})
 	t.Run("App Store verify: not on error", func(t *testing.T) {

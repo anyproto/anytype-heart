@@ -19,6 +19,8 @@ Scope: global
 
 ## Background Tasks
 - refreshController: polls payment node for membership/tiers changes (60s interval, 10s when forced)
+- statusWatch (V2): holds the payment node's status stream open inside the forced-poll
+  windows; its events start status-only fetches (statuswatch.go, hintfetch.go)
 
 ## Documentation
 Cache invalidation: "force refresh" mode triggers aggressive polling for 30 minutes after
@@ -36,6 +38,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -48,6 +51,7 @@ import (
 	proto "github.com/anyproto/any-sync/paymentservice/paymentserviceproto"
 
 	"github.com/anyproto/anytype-heart/core/anytype/config"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/event"
 	"github.com/anyproto/anytype-heart/core/files/filesync"
 	"github.com/anyproto/anytype-heart/core/nameservice"
@@ -185,14 +189,21 @@ type service struct {
 	wallet                 wallet.Wallet
 	getSubscriptionLimiter chan struct{}
 	getStatusV2Limiter     chan struct{}
+	hintGate               hintGate
 	eventSender            event.Sender
 	profileUpdater         globalNamesUpdater
 	ns                     nameservice.Service
 	componentCtx           context.Context
 	componentCtxCancel     context.CancelFunc
 
-	refreshCtrl              *refreshController
-	refreshCtrlV2            *refreshController
+	refreshCtrl   *refreshController
+	refreshCtrlV2 *refreshController
+	// watch and hints exist in V2 mode only, from Run on; StateChange and
+	// the connectivity hook may race Run
+	watch        atomic.Pointer[statusWatch]
+	hints        *hintFetcher
+	connectivity networkConnectivity
+
 	multiplayerLimitsUpdater deletioncontroller.DeletionController
 	fileLimitsUpdater        filesync.FileSync
 	emailCollector           emailcollector.EmailCollector
@@ -204,6 +215,12 @@ type service struct {
 	v2          *v2State
 	stats       paymentsStats
 	statService debugstat.StatService
+}
+
+// networkConnectivity is the part of the device network state that tells of
+// reconnects
+type networkConnectivity interface {
+	RegisterConnectivityHook(hook func(online bool))
 }
 
 func (s *service) Name() (name string) {
@@ -227,6 +244,10 @@ func (s *service) Init(a *app.App) (err error) {
 	s.componentCtx, s.componentCtxCancel = context.WithCancel(context.Background())
 	s.v2 = newV2State()
 	s.grants = syncgrants.FromApp(a)
+	// optional: absent in local-only and test apps
+	if c := a.Component(syncgrants.DeviceNetworkStateCName); c != nil {
+		s.connectivity, _ = c.(networkConnectivity)
+	}
 	if statService, err := app.GetComponent[debugstat.StatService](a); err == nil {
 		s.statService = statService
 	}
@@ -260,6 +281,7 @@ func (s *service) Run(ctx context.Context) (err error) {
 
 		s.refreshCtrlV2 = newRefreshController(s.componentCtx, fetchFnV2, time.Second*time.Duration(refreshIntervalSecs), forceRefreshInterval)
 		s.refreshCtrlV2.spaceForcedPolls = true
+		s.startWatch()
 		s.refreshCtrlV2.Start()
 	}
 	// registered after the controllers are set: ProvideStat reads them
@@ -270,10 +292,40 @@ func (s *service) Run(ctx context.Context) (err error) {
 	return nil
 }
 
+// startWatch starts the status stream watch of the V2 controller's windows
+func (s *service) startWatch() {
+	s.hints = newHintFetcher(s.componentCtx, s)
+	watch := newStatusWatch(s.componentCtx, s.ppclient2.WatchStatus, s.hints.request, s.grants.ExpectGrants)
+	watch.localOnly = func() bool { return s.cfg.GetNetworkMode() == pb.RpcAccount_LocalOnly }
+	s.refreshCtrlV2.onAdmit = watch.Extend
+	s.watch.Store(watch)
+	s.hints.Start()
+	watch.Start()
+	if s.connectivity != nil {
+		s.connectivity.RegisterConnectivityHook(func(online bool) {
+			if online {
+				watch.Kick()
+			}
+		})
+	}
+}
+
+// StateChange reconnects the status stream when the app returns to the
+// foreground: a short suspend may not show as a connectivity change. It
+// never blocks.
+func (s *service) StateChange(state int) {
+	if domain.CompState(state) == domain.CompStateAppWentForeground {
+		s.watch.Load().Kick()
+	}
+}
+
 func (s *service) Close(_ context.Context) (err error) {
 	if s.statService != nil {
 		s.statService.RemoveProvider(s)
 	}
+	// the watch stops before the controllers: its fetches use them
+	s.watch.Load().Stop()
+	s.hints.Stop()
 	// the controllers are stopped but kept: RPCs racing Close may still
 	// admit force intents, which is harmless after Stop
 	if s.refreshCtrl != nil {
@@ -1085,6 +1137,10 @@ func (s *service) VerifyAppStoreReceipt(ctx context.Context, req *pb.RpcMembersh
 		return nil, err
 	}
 	s.grants.ExpectGrants()
+
+	// the node applies the verified receipt after this call returns
+	s.forceRefresh(15 * time.Minute)
+	s.forceRefreshV2(15 * time.Minute)
 
 	return &pb.RpcMembershipVerifyAppStoreReceiptResponse{
 		Error: &pb.RpcMembershipVerifyAppStoreReceiptResponseError{

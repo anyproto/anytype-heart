@@ -19,6 +19,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	mock_ppclient "github.com/anyproto/any-sync/paymentservice/paymentserviceclient/mock"
+	ppclient2 "github.com/anyproto/any-sync/paymentservice/paymentserviceclient2"
 	mock_ppclient2 "github.com/anyproto/any-sync/paymentservice/paymentserviceclient2/mock"
 	psp "github.com/anyproto/any-sync/paymentservice/paymentserviceproto"
 
@@ -91,6 +92,12 @@ type fixtureConfig struct {
 	// syncGrants: the real syncgrants service over a mock receipt client,
 	// in place of the counting stub
 	syncGrants *syncgrantstest.Fixture
+	// watchOpen answers WatchStatus; nil: the payment node has no stream
+	watchOpen func(ctx context.Context) (ppclient2.StatusStream, error)
+	// components are registered too; ppclient2, if set, replaces the mock
+	components []app.Component
+	ppclient2  app.Component
+	localOnly  bool
 }
 
 // withStatService registers a debugstat service
@@ -140,17 +147,39 @@ func withRealCache(dir string) fixtureOption {
 	return func(c *fixtureConfig) { c.realCacheDir = dir }
 }
 
+// withWatchOpen answers the status stream opens in place of "no stream"
+func withWatchOpen(open func(ctx context.Context) (ppclient2.StatusStream, error)) fixtureOption {
+	return func(c *fixtureConfig) { c.watchOpen = open }
+}
+
+// withLocalOnly starts the account in local-only mode
+func withLocalOnly() fixtureOption {
+	return func(c *fixtureConfig) { c.localOnly = true }
+}
+
+// withPPClient2 registers client, with the components it needs, in place of
+// the V2 payment node mock
+func withPPClient2(client app.Component, needs ...app.Component) fixtureOption {
+	return func(c *fixtureConfig) { c.ppclient2, c.components = client, needs }
+}
+
 // eventRecorder records every broadcast event, so tests can assert the exact
 // sequence
 type eventRecorder struct {
 	mu     sync.Mutex
 	events []*pb.EventMessage
+	// onEvent is called for every broadcast, in the sender's goroutine
+	onEvent func()
 }
 
 func (r *eventRecorder) add(e *pb.Event) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.events = append(r.events, e.Messages...)
+	onEvent := r.onEvent
+	r.mu.Unlock()
+	if onEvent != nil {
+		onEvent()
+	}
 }
 
 func (r *eventRecorder) all() []*pb.EventMessage {
@@ -215,6 +244,24 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 	fx.multiplayerLimitsUpdater.EXPECT().UpdateCoordinatorStatus().Run(func() { fx.limitsNotifications.Add(1) }).Maybe()
 	fx.fileLimitsUpdater.EXPECT().RequestNodeUsageUpdate().Maybe()
 
+	if cfg.watchOpen == nil {
+		cfg.watchOpen = func(context.Context) (ppclient2.StatusStream, error) {
+			return nil, ppclient2.ErrStatusWatchUnsupported
+		}
+	}
+	fx.ppclient2.EXPECT().WatchStatus(gomock.Any()).DoAndReturn(cfg.watchOpen).AnyTimes()
+	ppclient2Component := cfg.ppclient2
+	if ppclient2Component == nil {
+		ppclient2Component = testutil.PrepareMock(ctx, fx.a, fx.ppclient2)
+	}
+	networkMode := pb.RpcAccount_DefaultConfig
+	if cfg.localOnly {
+		networkMode = pb.RpcAccount_LocalOnly
+	}
+	for _, c := range cfg.components {
+		fx.a.Register(c)
+	}
+
 	refreshIntervalSecs = 0
 	if cfg.statService != nil {
 		fx.a.Register(cfg.statService)
@@ -222,7 +269,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 	fx.a.Register(fx.service).
 		Register(cacheComponent).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.ppclient)).
-		Register(testutil.PrepareMock(ctx, fx.a, fx.ppclient2)).
+		Register(ppclient2Component).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.wallet)).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.emailCollector)).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.eventSender)).
@@ -230,7 +277,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 		Register(testutil.PrepareMock(ctx, fx.a, fx.multiplayerLimitsUpdater)).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.fileLimitsUpdater)).
 		Register(testutil.PrepareMock(ctx, fx.a, fx.ns)).
-		Register(&config.Config{DisableFileConfig: true, NetworkMode: pb.RpcAccount_DefaultConfig, PeferYamuxTransport: true, EnableMembershipV2: cfg.v2})
+		Register(&config.Config{DisableFileConfig: true, NetworkMode: networkMode, PeferYamuxTransport: true, EnableMembershipV2: cfg.v2})
 	if cfg.syncGrants != nil {
 		cfg.syncGrants.Register(fx.a)
 	} else {
@@ -806,6 +853,8 @@ func TestVerifyAppStoreReceipt(t *testing.T) {
 		fx.ppclient.EXPECT().VerifyAppStoreReceipt(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx interface{}, in interface{}) (*psp.VerifyAppStoreReceiptResponse, error) {
 			return &psp.VerifyAppStoreReceiptResponse{}, nil
 		}).MinTimes(1)
+		// the forced window it opens polls in the background
+		refreshed := expectBackgroundRefresh(fx)
 
 		req := &pb.RpcMembershipVerifyAppStoreReceiptRequest{
 			Receipt: "sjakflkajsfh.kajsflksadjflas.oicpvoxvpovi",
@@ -816,6 +865,8 @@ func TestVerifyAppStoreReceipt(t *testing.T) {
 
 		// then
 		assert.NoError(t, err)
+		waitForcedRefresh(t, refreshed)
+		fx.finish(t)
 		assert.Equal(t, pb.RpcMembershipVerifyAppStoreReceiptResponseErrorCode(0), resp.Error.Code)
 	})
 }
