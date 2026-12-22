@@ -269,6 +269,18 @@ func handleTextBlock(oldIDtoNew map[string]string, block simple.Block, st *state
 	st.Set(simple.New(block.Model()))
 }
 
+// UpdateHomepage remaps the workspace's homepage detail. It is a text relation,
+// so UpdateObjectIDsInRelations skips it; reserved values are left as they are.
+func UpdateHomepage(st *state.State, oldIDtoNew map[string]string) {
+	homepage := st.Details().GetString(bundle.RelationKeyHomepage)
+	if homepage == "" || domain.IsHomepageConstant(homepage) {
+		return
+	}
+	if newId, ok := oldIDtoNew[homepage]; ok && newId != "" {
+		st.SetDetail(bundle.RelationKeyHomepage, domain.String(newId))
+	}
+}
+
 func UpdateObjectIDsInRelations(st *state.State, oldIDtoNew map[string]string, relationKeysToFormat map[domain.RelationKey]int32) {
 	for k, v := range st.Details().Iterate() {
 		format, ok := relationKeysToFormat[k]
