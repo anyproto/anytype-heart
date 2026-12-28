@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
@@ -160,7 +161,7 @@ type clientPeerManager struct {
 	// it saw at its start (see refetchAfterLookup).
 	nodeLookupRunning atomic.Bool
 	nodeLookupDone    chan struct{}
-	rebuildGen        atomic.Uint64
+	rebuildGen        stdatomic.Uint64
 	// lookupReleased, when set (tests only), runs right after a lookup releases
 	// the slot, before refetchAfterLookup
 	lookupReleased func()
@@ -377,7 +378,7 @@ func (n *clientPeerManager) Run(ctx context.Context) (err error) {
 // failures must not slow the retries that follow.
 func (n *clientPeerManager) signalRebuild() {
 	n.consecutiveFetchFailures.Store(0)
-	n.rebuildGen.Inc()
+	n.rebuildGen.Add(1)
 	n.signalFetch()
 }
 
@@ -906,7 +907,7 @@ func (n *clientPeerManager) publishLocked() {
 // background. Single-flight: a still-running kick from a rapid
 // offline/online flap is not stacked.
 func (n *clientPeerManager) kickDiffSyncOnReconnect() {
-	var counter *atomic.Int64
+	var counter *stdatomic.Int64
 	if n.p != nil {
 		counter = &n.p.stats.reconnectDiffKicks
 	}
@@ -925,7 +926,7 @@ func (n *clientPeerManager) onGrantsChanged() {
 	if !granted {
 		return
 	}
-	var counter *atomic.Int64
+	var counter *stdatomic.Int64
 	if n.p != nil {
 		counter = &n.p.stats.grantDiffKicks
 	}
@@ -936,7 +937,7 @@ func (n *clientPeerManager) onGrantsChanged() {
 // kickDiffSync runs one head-sync (diff) round in the background, unless one
 // started here still runs. With again set, a running kick runs once more when
 // its round ends; a kick never queues more than that one round.
-func (n *clientPeerManager) kickDiffSync(counter *atomic.Int64, again bool) {
+func (n *clientPeerManager) kickDiffSync(counter *stdatomic.Int64, again bool) {
 	if n.headSync == nil {
 		return
 	}
@@ -951,7 +952,7 @@ func (n *clientPeerManager) kickDiffSync(counter *atomic.Int64, again bool) {
 	n.diffKickRunning = true
 	n.kickMu.Unlock()
 	if counter != nil {
-		counter.Inc()
+		counter.Add(1)
 	}
 	go func() {
 		for {

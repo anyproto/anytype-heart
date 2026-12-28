@@ -3,9 +3,9 @@ package payments
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -206,7 +206,7 @@ func (rc *refreshController) Force(duration time.Duration) {
 	if in.active && !now.reached(in.deadline) {
 		// pending intents merge by keeping the longest purchase deadline
 		in.deadline = in.deadline.later(deadline)
-		rc.stats.extended[forceOriginPurchase].Inc()
+		rc.stats.extended[forceOriginPurchase].Add(1)
 	} else {
 		in.active = true
 		in.deadline = deadline
@@ -216,7 +216,7 @@ func (rc *refreshController) Force(duration time.Duration) {
 	if !rc.spaceForcedPolls {
 		rc.pokeNow = true
 	}
-	rc.stats.admissions[forceOriginPurchase].Inc()
+	rc.stats.admissions[forceOriginPurchase].Add(1)
 	admitted := in.deadline
 	rc.mu.Unlock()
 	rc.wake()
@@ -236,7 +236,7 @@ func (rc *refreshController) AdmitManual(window time.Duration) bool {
 	now := rc.now()
 	if rc.hasManualAdmission && now.elapsedSince(rc.lastManualAdmission) < manualForceMinGap {
 		rc.mu.Unlock()
-		rc.stats.manualRejected.Inc()
+		rc.stats.manualRejected.Add(1)
 		return false
 	}
 	rc.lastManualAdmission = now
@@ -245,7 +245,7 @@ func (rc *refreshController) AdmitManual(window time.Duration) bool {
 	in := &rc.intents[forceOriginManual]
 	if in.active && !now.reached(in.deadline) {
 		in.deadline = in.deadline.later(now.add(window)).earlier(in.limit)
-		rc.stats.extended[forceOriginManual].Inc()
+		rc.stats.extended[forceOriginManual].Add(1)
 	} else {
 		in.active = true
 		in.limit = now.add(manualForceMaxWindow)
@@ -256,7 +256,7 @@ func (rc *refreshController) AdmitManual(window time.Duration) bool {
 	// the explicit fetch is the first forced attempt: no immediate duplicate
 	rc.lastForcedFetch = now
 	rc.hasLastForcedFetch = true
-	rc.stats.admissions[forceOriginManual].Inc()
+	rc.stats.admissions[forceOriginManual].Add(1)
 	admitted := in.deadline
 	rc.mu.Unlock()
 	rc.wake()
@@ -294,7 +294,7 @@ func (rc *refreshController) stopIntentsLocked(startSeq uint64) {
 		in := &rc.intents[o]
 		if in.active && in.seq <= startSeq {
 			*in = forceIntent{}
-			rc.stats.stoppedOnChange.Inc()
+			rc.stats.stoppedOnChange.Add(1)
 		}
 	}
 }
@@ -351,7 +351,7 @@ func (rc *refreshController) dropExpiredLocked(now clockReading) {
 			wallLeft := zap.Duration("wallLeft", in.deadline.wall.Sub(now.wall))
 			monoLeft := zap.Duration("monoLeft", in.deadline.mono-now.mono)
 			*in = forceIntent{}
-			rc.stats.expired[o].Inc()
+			rc.stats.expired[o].Add(1)
 			if forceOrigin(o) == forceOriginPurchase {
 				log.Warn("membership refresh: forced refresh timed out before change", origin, wallLeft, monoLeft)
 			} else {
@@ -404,7 +404,7 @@ func (rc *refreshController) runFetch() {
 	rc.pokeNow = false
 	rc.mu.Unlock()
 	if force {
-		rc.stats.forcedFetches.Inc()
+		rc.stats.forcedFetches.Add(1)
 	}
 
 	changed, err := rc.fetch(rc.ctx, force)

@@ -552,7 +552,7 @@ func Test_provider_ProvideStat(t *testing.T) {
 
 	p.onConnectivityChange(true)
 	p.onConnectivityChange(false)
-	p.stats.reconnectDiffKicks.Inc()
+	p.stats.reconnectDiffKicks.Add(1)
 	p.stats.closedPeersFiltered.Add(3)
 	p.stats.localPeerSignals.Add(2)
 

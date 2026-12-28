@@ -14,6 +14,7 @@ Scope: part of the payments component
 */
 
 import (
+	stdatomic "sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -28,42 +29,44 @@ import (
 // sum(attempts) = successes + failures + superseded + queueExits + callerGone.
 // answered* count what user calls were told; cacheRead* count cache-only reads
 // (no network attempt).
+// The counters are sync/atomic types: those are 8-byte aligned on 32-bit
+// targets, the 64-bit types of go.uber.org/atomic are not.
 type resourceStats struct {
-	attempts [originCount]atomic.Int64
+	attempts [originCount]stdatomic.Int64
 
-	successes atomic.Int64
+	successes stdatomic.Int64
 	// failures: accepted failed outcomes, including ones answered as STALE
-	failures          atomic.Int64
-	transientFailures atomic.Int64
+	failures          stdatomic.Int64
+	transientFailures stdatomic.Int64
 	// network calls that hit the budget or a deadline
-	timeouts atomic.Int64
+	timeouts stdatomic.Int64
 	// outcomes dropped: an older success after a newer success, or a failure
 	// older than the newest accepted outcome
-	superseded atomic.Int64
+	superseded stdatomic.Int64
 	// attempts that left the limiter queue on the budget (or the caller's
 	// own deadline) without reaching the network
-	queueExits atomic.Int64
+	queueExits stdatomic.Int64
 	// attempts ended by the caller's own cancellation
-	callerGone atomic.Int64
+	callerGone stdatomic.Int64
 
-	answeredFresh atomic.Int64
-	answeredStale atomic.Int64
-	answeredNone  atomic.Int64
-	answeredError atomic.Int64
+	answeredFresh stdatomic.Int64
+	answeredStale stdatomic.Int64
+	answeredNone  stdatomic.Int64
+	answeredError stdatomic.Int64
 
-	cacheReadFresh atomic.Int64
-	cacheReadStale atomic.Int64
-	cacheReadNone  atomic.Int64
+	cacheReadFresh stdatomic.Int64
+	cacheReadStale stdatomic.Int64
+	cacheReadNone  stdatomic.Int64
 
-	eventsPublished atomic.Int64
+	eventsPublished stdatomic.Int64
 	// events published for a success without a data difference, after an
 	// error or a STALE answer
-	recoveryEvents atomic.Int64
+	recoveryEvents stdatomic.Int64
 
-	inFlight    atomic.Int64
-	lastQueueMs atomic.Int64
-	lastTotalMs atomic.Int64
-	maxTotalMs  atomic.Int64
+	inFlight    stdatomic.Int64
+	lastQueueMs stdatomic.Int64
+	lastTotalMs stdatomic.Int64
+	maxTotalMs  stdatomic.Int64
 	lastOutcome atomic.String
 	lastError   atomic.String
 }
@@ -82,9 +85,9 @@ func (r *resourceStats) observe(queued, total time.Duration) {
 
 // failed records an accepted failed outcome
 func (r *resourceStats) failed(err error) {
-	r.failures.Inc()
+	r.failures.Add(1)
 	if IsTransientError(err) {
-		r.transientFailures.Inc()
+		r.transientFailures.Add(1)
 	}
 	r.lastError.Store(truncateErr(err.Error()))
 }
@@ -108,16 +111,16 @@ func truncateErr(msg string) string {
 func (r *resourceStats) answered(freshness model.MembershipV2Freshness, err error) {
 	switch {
 	case err != nil:
-		r.answeredError.Inc()
+		r.answeredError.Add(1)
 		r.lastOutcome.Store("error")
 	case freshness == model.MembershipV2_FRESH:
-		r.answeredFresh.Inc()
+		r.answeredFresh.Add(1)
 		r.lastOutcome.Store("fresh")
 	case freshness == model.MembershipV2_STALE:
-		r.answeredStale.Inc()
+		r.answeredStale.Add(1)
 		r.lastOutcome.Store("stale")
 	default:
-		r.answeredNone.Inc()
+		r.answeredNone.Add(1)
 		r.lastOutcome.Store("none")
 	}
 }
@@ -125,20 +128,20 @@ func (r *resourceStats) answered(freshness model.MembershipV2Freshness, err erro
 func (r *resourceStats) cacheRead(freshness model.MembershipV2Freshness) {
 	switch freshness {
 	case model.MembershipV2_FRESH:
-		r.cacheReadFresh.Inc()
+		r.cacheReadFresh.Add(1)
 	case model.MembershipV2_STALE:
-		r.cacheReadStale.Inc()
+		r.cacheReadStale.Add(1)
 	default:
-		r.cacheReadNone.Inc()
+		r.cacheReadNone.Add(1)
 	}
 }
 
 type paymentsStats struct {
 	resources           [v2ResourceCount]resourceStats
-	persistFailures     atomic.Int64
-	limitsNotifications atomic.Int64
+	persistFailures     stdatomic.Int64
+	limitsNotifications stdatomic.Int64
 	// forced refresh requests from MembershipV2GetStatus.forceRefreshSec
-	manualRequests atomic.Int64
+	manualRequests stdatomic.Int64
 }
 
 func (p *paymentsStats) resource(r v2Resource) *resourceStats {

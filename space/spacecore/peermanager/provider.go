@@ -21,6 +21,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
@@ -34,7 +35,6 @@ import (
 	"github.com/anyproto/any-sync/net/streampool/streamhandler"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/samber/lo"
-	"go.uber.org/atomic"
 
 	"github.com/anyproto/anytype-heart/core/syncgrants"
 	"github.com/anyproto/anytype-heart/net/accountp2p"
@@ -85,7 +85,9 @@ type provider struct {
 	// devices (net/p2pstats); nil in tests that build the provider by hand
 	rec p2pobs.Recorder
 	// managerSeq numbers the managers, so the recorder can tell a Space's
-	// current manager from one that closes late
+	// current manager from one that closes late. A sync/atomic type, like the
+	// stats: those are 8-byte aligned on 32-bit targets, go.uber.org/atomic's
+	// are not, and a misaligned 64-bit atomic panics there.
 	managerSeq atomic.Uint64
 	// leases holds the asks of own devices for head updates (leases.go)
 	leases *deviceLeases
@@ -299,7 +301,7 @@ func (p *provider) Close(context.Context) error {
 // reconnect re-dials immediately (instead of waiting for the periodic tick)
 // and a disconnect flips node status to ConnectionError right away.
 func (p *provider) onConnectivityChange(online bool) {
-	p.stats.connectivityEvents.Inc()
+	p.stats.connectivityEvents.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stats.rebuildSignals.Add(int64(len(p.managers)))
@@ -327,7 +329,7 @@ func (p *provider) onLocalPeerUpdated(_ string, before, after []string, removed 
 	defer p.mu.Unlock()
 	for m := range p.managers {
 		if slices.Contains(joined, m.spaceId) {
-			p.stats.localPeerSignals.Inc()
+			p.stats.localPeerSignals.Add(1)
 			m.signalFetch()
 		}
 	}
@@ -457,7 +459,7 @@ func (p *provider) NewPeerManager(ctx context.Context, spaceId string) (peermana
 		peerStore: p.peerStore,
 		// a pull of the space gets a manager of its own every time
 		deviceRound: p.deviceRoundOf(spaceId),
-		managerId:   p.managerSeq.Inc(),
+		managerId:   p.managerSeq.Add(1),
 	}
 	return pm, nil
 }

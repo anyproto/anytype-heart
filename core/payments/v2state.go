@@ -561,9 +561,9 @@ func (s *service) v2AcceptLocked(rd *v2Round) (allSuccess bool) {
 		case r.seq == 0:
 			rd.verdicts[i] = verdictQueueExit
 			if r.callerGone {
-				rstats.callerGone.Inc()
+				rstats.callerGone.Add(1)
 			} else {
-				rstats.queueExits.Inc()
+				rstats.queueExits.Add(1)
 			}
 		case r.err != nil && r.seq > max(rs.lastSuccessSeq, rs.lastFailureSeq):
 			rs.lastFailureSeq = r.seq
@@ -574,10 +574,10 @@ func (s *service) v2AcceptLocked(rd *v2Round) (allSuccess bool) {
 			rs.lastSuccessSeq = r.seq
 			rs.acceptedSeq = max(rs.acceptedSeq, r.seq)
 			rd.verdicts[i] = verdictSuccess
-			rstats.successes.Inc()
+			rstats.successes.Add(1)
 		default:
 			rd.verdicts[i] = verdictSuperseded
-			rstats.superseded.Inc()
+			rstats.superseded.Add(1)
 		}
 		if rd.verdicts[i] != verdictSuccess {
 			allSuccess = false
@@ -619,7 +619,7 @@ func (s *service) v2PersistLocked(rd *v2Round) {
 	defer cancel()
 	if err := s.cache.CacheV2Commit(ctx, rd.commit); err != nil {
 		rd.persisted = false
-		s.stats.persistFailures.Inc()
+		s.stats.persistFailures.Add(1)
 		log.Warn("membership v2: can not persist fetched data, serving it from memory", zap.Error(err))
 	}
 }
@@ -708,7 +708,7 @@ func (s *service) v2ApplySuccessLocked(rd *v2Round, r v2Result) {
 		}
 		s.publishV2Locked(r.res)
 		if !rd.resDiffers[r.res] {
-			s.stats.resource(r.res).recoveryEvents.Inc()
+			s.stats.resource(r.res).recoveryEvents.Add(1)
 		}
 	}
 }
@@ -771,7 +771,7 @@ func (s *service) v2SelectLocked(callerCtx context.Context, rd *v2Round, i int) 
 // publishV2Locked sends the update event of r with FRESH metadata
 func (s *service) publishV2Locked(r v2Resource) {
 	state := s.v2FetchStateLocked(r, model.MembershipV2_FRESH, nil)
-	s.stats.resource(r).eventsPublished.Inc()
+	s.stats.resource(r).eventsPublished.Add(1)
 	if r == v2Status {
 		s.sendMembershipV2UpdateEvent(s.v2.status, state)
 		return
@@ -812,7 +812,7 @@ func (s *service) fetchV2StatusAttempt(ctx context.Context, origin fetchOrigin) 
 // that waits for or holds the limiter (hintGate).
 func (s *service) fetchV2StatusGated(ctx context.Context, origin fetchOrigin, admit func() error) v2Result {
 	rstats := s.stats.resource(v2Status)
-	rstats.attempts[origin].Inc()
+	rstats.attempts[origin].Add(1)
 	start := time.Now()
 	budgetCtx, cancel := context.WithTimeoutCause(ctx, getStatusV2Budget, errCallBudget)
 	defer cancel()
@@ -844,9 +844,9 @@ func (s *service) fetchV2StatusGated(ctx context.Context, origin fetchOrigin, ad
 		return v2Result{res: v2Status, err: err, callerGone: callerCanceled(ctx)}
 	}
 	seq := s.v2AllocSeq(v2Status)
-	rstats.inFlight.Inc()
+	rstats.inFlight.Add(1)
 	data, err := s.fetchV2Membership(budgetCtx)
-	rstats.inFlight.Dec()
+	rstats.inFlight.Add(-1)
 	<-s.getStatusV2Limiter
 	rstats.observe(queued, time.Since(start))
 	return s.v2AttemptResult(ctx, v2Result{res: v2Status, seq: seq, status: data, err: err})
@@ -866,7 +866,7 @@ func (s *service) v2AttemptResult(callerCtx context.Context, r v2Result) v2Resul
 		return r
 	}
 	if errors.Is(r.err, context.DeadlineExceeded) {
-		s.stats.resource(r.res).timeouts.Inc()
+		s.stats.resource(r.res).timeouts.Add(1)
 	}
 	return r
 }
@@ -874,12 +874,12 @@ func (s *service) v2AttemptResult(callerCtx context.Context, r v2Result) v2Resul
 // fetchV2ProductsAttempt is one bounded GetProducts attempt (no limiter)
 func (s *service) fetchV2ProductsAttempt(ctx context.Context, origin fetchOrigin) v2Result {
 	rstats := s.stats.resource(v2Products)
-	rstats.attempts[origin].Inc()
+	rstats.attempts[origin].Add(1)
 	start := time.Now()
 	seq := s.v2AllocSeq(v2Products)
-	rstats.inFlight.Inc()
+	rstats.inFlight.Add(1)
 	products, err := s.fetchV2Products(ctx)
-	rstats.inFlight.Dec()
+	rstats.inFlight.Add(-1)
 	rstats.observe(0, time.Since(start))
 	return s.v2AttemptResult(ctx, v2Result{res: v2Products, seq: seq, products: products, err: err})
 }
@@ -915,7 +915,7 @@ func (s *service) refreshV2(ctx context.Context, force bool) (changed bool, err 
 // refresh. Both notifications are non-blocking: payments never runs or waits
 // on that work.
 func (s *service) notifyLimits() {
-	s.stats.limitsNotifications.Inc()
+	s.stats.limitsNotifications.Add(1)
 	s.multiplayerLimitsUpdater.UpdateCoordinatorStatus()
 	s.fileLimitsUpdater.RequestNodeUsageUpdate()
 }

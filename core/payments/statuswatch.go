@@ -25,11 +25,11 @@ import (
 	"io"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ppclient2 "github.com/anyproto/any-sync/paymentservice/paymentserviceclient2"
 	proto "github.com/anyproto/any-sync/paymentservice/paymentserviceproto"
-	"go.uber.org/atomic"
 )
 
 var (
@@ -570,7 +570,7 @@ func (w *statusWatch) setState(state watchState, peer string) {
 
 func (w *statusWatch) opened(peer string) {
 	w.setState(watchOpen, peer)
-	w.stats.opens.Inc()
+	w.stats.opens.Add(1)
 	log.Infow("membership watch: open", "peer", peer)
 }
 
@@ -588,10 +588,10 @@ func (w *statusWatch) event(ev *proto.MembershipV2_WatchStatusEvent, peer string
 		w.hint(ev, peer)
 	}
 	if ev.Degraded {
-		w.stats.degradedSeen.Inc()
+		w.stats.degradedSeen.Add(1)
 	}
 	if ev.Kind > 0 && int(ev.Kind) < len(w.stats.events) {
-		w.stats.events[ev.Kind].Inc()
+		w.stats.events[ev.Kind].Add(1)
 	}
 }
 
@@ -675,7 +675,7 @@ func (w *statusWatch) finish(end watchEnd, gen uint64) {
 func (w *statusWatch) failedLocked(now clockReading, end watchEnd) {
 	err := end.err
 	kind, delay := classifyWatchErr(err)
-	w.stats.fails[kind].Inc()
+	w.stats.fails[kind].Add(1)
 	switch {
 	case kind == watchFailUnsupported && end.peer != "" && w.skips < watchMaxNodeSkips:
 		// one node answered that it has no stream, and the client skips it
