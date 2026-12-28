@@ -396,7 +396,11 @@ func (s *store) update(ctx context.Context, tree objecttree.ObjectTree) error {
 	if err = applier.Apply(ctx); err != nil {
 		return errors.Join(tx.Rollback(), err)
 	}
-	err = tx.Commit()
+	if err = tx.Commit(); err != nil {
+		// Commit can fail before it ends the transaction. End it here, not in a defer: the diff
+		// manager hooks below write to the same database and would wait for this writer.
+		err = errors.Join(tx.Rollback(), fmt.Errorf("commit: %w", err))
+	}
 
 	s.updateInDiffManagers(tree)
 	if err == nil {
