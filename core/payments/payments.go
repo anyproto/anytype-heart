@@ -1344,7 +1344,7 @@ func (s *service) V2GetStatus(ctx context.Context, req *pb.RpcMembershipV2GetSta
 		res, _ := s.commitV2(ctx, []v2Result{s.fetchV2StatusAttempt(ctx, originUser)}, true, false)
 		r = res[v2Status]
 		if req.ForceRefreshSec > 0 {
-			s.stats.manualRequests.Inc()
+			s.stats.manualRequests.Add(1)
 			if ctx.Err() == nil && (r.err == nil || isTransientForCaller(ctx, r.err)) {
 				window := time.Duration(req.ForceRefreshSec) * time.Second
 				if s.forceRefreshManualV2(window) {

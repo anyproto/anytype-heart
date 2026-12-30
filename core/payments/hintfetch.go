@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"go.uber.org/atomic"
 )
 
 var (
@@ -120,7 +119,7 @@ func (f *hintFetcher) run() {
 		}
 		if f.s.hintSatisfied(target) {
 			if f.attempts == 0 {
-				f.stats.satisfiedByOther.Inc()
+				f.stats.satisfiedByOther.Add(1)
 				log.Infow("membership watch: fetch not needed", "origin", originHint.String())
 			}
 			return
@@ -236,7 +235,7 @@ func (f *hintFetcher) fetch(target uint64) (attempted bool) {
 		"tookMs", time.Since(start).Milliseconds(),
 		"error", r.err)
 	if r.err != nil {
-		f.stats.failed.Inc()
+		f.stats.failed.Add(1)
 		if s.hintSatisfied(target) {
 			// a fetch that covers the hint was committed meanwhile: this
 			// failure says nothing about the status it brought
@@ -253,7 +252,7 @@ func (f *hintFetcher) fetch(target uint64) (attempted bool) {
 	if r.err != nil {
 		return true
 	}
-	f.stats.ok.Inc()
+	f.stats.ok.Add(1)
 	log.Infow("membership watch: fetch committed", "seq", r.seq, "changed", changed, "published", s.hintPublished(r.seq))
 	return true
 }

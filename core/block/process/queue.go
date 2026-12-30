@@ -70,7 +70,7 @@ type queue struct {
 	msgs                *mb.MB[Task]
 	wg                  *sync.WaitGroup
 	done, cancel        chan struct{}
-	pTotal, pDone       int64
+	pTotal, pDone       atomic.Int64
 	workers             int
 	s                   Service
 	m                   sync.Mutex
@@ -110,7 +110,7 @@ func (p *queue) Add(ts ...Task) (err error) {
 		if err = p.msgs.Add(context.Background(), t); err != nil {
 			return ErrQueueDone
 		}
-		atomic.AddInt64(&p.pTotal, 1)
+		p.pTotal.Add(1)
 	}
 	return nil
 }
@@ -127,7 +127,7 @@ func (p *queue) Wait(ts ...Task) (err error) {
 		if err = p.msgs.Add(context.Background(), taskFunction(t, done)); err != nil {
 			return ErrQueueDone
 		}
-		atomic.AddInt64(&p.pTotal, 1)
+		p.pTotal.Add(1)
 	}
 	for _ = range ts {
 		select {
@@ -193,8 +193,8 @@ func (p *queue) Info() pb.ModelProcess {
 		Id:    p.id,
 		State: p.state,
 		Progress: &pb.ModelProcessProgress{
-			Total:   atomic.LoadInt64(&p.pTotal),
-			Done:    atomic.LoadInt64(&p.pDone),
+			Total:   p.pTotal.Load(),
+			Done:    p.pDone.Load(),
 			Message: p.message,
 		},
 		Message: p.info.Message,
@@ -277,6 +277,6 @@ func (p *queue) worker() {
 			return
 		}
 		msgs[0]()
-		atomic.AddInt64(&p.pDone, 1)
+		p.pDone.Add(1)
 	}
 }
