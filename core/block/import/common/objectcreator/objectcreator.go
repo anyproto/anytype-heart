@@ -124,6 +124,7 @@ func (oc *ObjectCreator) Create(dataObject *DataObject, sn *common.Snapshot) (*d
 
 	oc.updateKeys(st, oldIDtoNew, dataObject.relationKeysToFormat)
 	if sn.Snapshot.SbType == coresb.SmartBlockTypeWorkspace {
+		common.UpdateHomepage(st, oldIDtoNew)
 		oc.setWorkspaceDetails(spaceID, st)
 		return nil, newID, nil
 	}

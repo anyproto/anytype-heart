@@ -520,6 +520,9 @@ func (p *Pb) updateLinksToObjects(snapshots []*common.Snapshot) map[string]strin
 			continue
 		}
 		common.UpdateObjectIDsInRelations(st, oldToNewID, relationKeysToFormat)
+		if snapshot.Snapshot.SbType == smartblock.SmartBlockTypeWorkspace {
+			common.UpdateHomepage(st, oldToNewID)
+		}
 		// TODO Fix
 		// converter.UpdateObjectType(oldToNewID, st.(*state.State))
 		p.updateObjectsIDsInCollection(st, oldToNewID)

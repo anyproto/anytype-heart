@@ -376,8 +376,12 @@ func TestAnyBlockFullExportImport(t *testing.T) {
 			require.Nil(t, errs)
 			require.NotNil(t, result)
 			var fileFound, spaceFound, widgetsFound, propertyFound bool
+			var homepage, notebookSnapshotId string
 			for _, snapshot := range result.Snapshots {
 				data := snapshot.Snapshot.Data
+				if data.Details.GetString(bundle.RelationKeyOldAnytypeID) == "bafyreinotebook" {
+					notebookSnapshotId = snapshot.Id
+				}
 				switch snapshot.Snapshot.SbType {
 				case smartblock.SmartBlockTypeFileObject:
 					fileFound = true
@@ -386,7 +390,7 @@ func TestAnyBlockFullExportImport(t *testing.T) {
 					assert.Equal(t, fixture["files/ridge.png"].Data, got)
 				case smartblock.SmartBlockTypeWorkspace:
 					spaceFound = true
-					assert.NotEmpty(t, data.Details.GetString(bundle.RelationKeyHomepage))
+					homepage = data.Details.GetString(bundle.RelationKeyHomepage)
 					assert.NotEmpty(t, data.Details.GetString(bundle.RelationKeyIconEmoji))
 				case smartblock.SmartBlockTypeWidget:
 					widgetsFound = true
@@ -399,6 +403,10 @@ func TestAnyBlockFullExportImport(t *testing.T) {
 			}
 			assert.True(t, fileFound)
 			assert.True(t, spaceFound)
+			// homepage is a text property, which the object-relation remap
+			// passes by: it must still follow the object it names
+			require.NotEmpty(t, notebookSnapshotId)
+			assert.Equal(t, notebookSnapshotId, homepage, "the home page names the notebook's snapshot, not its bundle id")
 			assert.True(t, widgetsFound)
 			assert.True(t, propertyFound)
 		})

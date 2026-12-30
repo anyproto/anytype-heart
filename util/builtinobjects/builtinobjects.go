@@ -22,11 +22,13 @@ import (
 	"github.com/anyproto/anytype-heart/core/block/cache"
 	"github.com/anyproto/anytype-heart/core/block/detailservice"
 	"github.com/anyproto/anytype-heart/core/block/editor/dataview"
+	"github.com/anyproto/anytype-heart/core/block/editor/smartblock"
 	"github.com/anyproto/anytype-heart/core/block/editor/state"
 	"github.com/anyproto/anytype-heart/core/block/editor/template"
 	"github.com/anyproto/anytype-heart/core/block/editor/widget"
 	importer "github.com/anyproto/anytype-heart/core/block/import"
 	"github.com/anyproto/anytype-heart/core/block/import/common"
+	pbc "github.com/anyproto/anytype-heart/core/block/import/pb"
 	"github.com/anyproto/anytype-heart/core/block/process"
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/domain/objectorigin"
@@ -249,17 +251,22 @@ func (b *builtinObjects) CreateObjectsForExperience(ctx context.Context, spaceId
 	}
 
 	if isNewSpace && importFormat == model.Import_Pb {
-		profile, err := b.getProfile(path)
-		if err != nil {
-			log.Warnf("failed to get profile object: %v", err)
+		if isAnyBlockArchive(path) {
+			// v2 bundles have no profile file; the importer already applied their space settings
+			b.setDefaultHomepage(spaceId)
+		} else {
+			profile, err := b.getProfile(path)
+			if err != nil {
+				log.Warnf("failed to get profile object: %v", err)
+			}
+			// isBundle: true — this branch only runs for isNewSpace, so the
+			// profile's name and icon are this space's own identity, not an
+			// overwrite of one the user already chose (setWorkspaceSettings skips
+			// both under isBundle=false, which is why an experience-installed
+			// space always lost its avatar; see AnyBlock v2 §2c)
+			// TODO: GO-2627 Home page handling should be moved to importer
+			b.setWorkspaceSettings(profile, spaceId, true)
 		}
-		// isBundle: true — this branch only runs for isNewSpace, so the
-		// profile's name and icon are this space's own identity, not an
-		// overwrite of one the user already chose (setWorkspaceSettings skips
-		// both under isBundle=false, which is why an experience-installed
-		// space always lost its avatar; see AnyBlock v2 §2c)
-		// TODO: GO-2627 Home page handling should be moved to importer
-		b.setWorkspaceSettings(profile, spaceId, true)
 		removeFunc()
 	} else if importFormat == model.Import_Markdown {
 		// try to read manifest.json from archive
@@ -457,6 +464,11 @@ func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []b
 		return "", err
 	}
 
+	if isAnyBlockArchive(path) {
+		// see CreateObjectsForExperience
+		return "", nil
+	}
+
 	profile, err := b.getProfile(path)
 	if err != nil {
 		log.Warnf("failed to get profile object: %v", err)
@@ -601,6 +613,47 @@ func (b *builtinObjects) setWorkspaceSettings(profile *pb.Profile, spaceId strin
 		log.Errorf("failed to set space info to workspace: %v", err)
 	}
 	return homepage
+}
+
+// setDefaultHomepage sets the home page to widgets when the import left it empty.
+func (b *builtinObjects) setDefaultHomepage(spaceId string) {
+	spc, err := b.spaceService.Get(context.Background(), spaceId)
+	if err != nil {
+		log.Errorf("failed to get space: %v", err)
+		return
+	}
+	var homepage string
+	if err = cache.Do(b.objectGetter, spc.DerivedIDs().Workspace, func(sb smartblock.SmartBlock) error {
+		homepage = sb.Details().GetString(bundle.RelationKeyHomepage)
+		return nil
+	}); err != nil {
+		log.Errorf("failed to read workspace home page: %v", err)
+		return
+	}
+	if homepage != "" {
+		return
+	}
+	if err = b.detailsService.SetSpaceInfo(context.Background(), spaceId, domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+		bundle.RelationKeyHomepage: domain.String(domain.HomepageWidgets),
+	})); err != nil {
+		log.Errorf("failed to set default home page: %v", err)
+	}
+}
+
+// isAnyBlockArchive reports whether path, a zip or a folder, is an AnyBlock v2
+// bundle, by the importer's own test.
+func isAnyBlockArchive(path string) bool {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		_, found, err := pbc.FindAnyBlockRoot(os.DirFS(path))
+		return err == nil && found
+	}
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer archive.Close()
+	_, found, err := pbc.FindAnyBlockRoot(&archive.Reader)
+	return err == nil && found
 }
 
 func (b *builtinObjects) getProfile(path string) (profile *pb.Profile, err error) {

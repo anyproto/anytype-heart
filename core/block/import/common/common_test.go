@@ -8,6 +8,8 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/block/editor/state"
 	"github.com/anyproto/anytype-heart/core/block/simple"
+	"github.com/anyproto/anytype-heart/core/domain"
+	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/localstore/addr"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 	"github.com/anyproto/anytype-heart/util/pbtypes"
@@ -408,4 +410,33 @@ func TestHandleBookmarkBlock_AnAbsentObjectBecomesAUrlOnlyBookmark(t *testing.T)
 	got := st.Pick("test").Model().GetBookmark()
 	assert.Empty(t, got.TargetObjectId, "cleared, so the syncer rebuilds the object from the URL")
 	assert.Equal(t, "https://anytype.io", got.Url)
+}
+
+func TestUpdateHomepage(t *testing.T) {
+	tests := []struct {
+		name     string
+		homepage string
+		want     string
+	}{
+		{name: "an imported object is renamed", homepage: "old", want: "new"},
+		{name: "a reserved value is kept", homepage: "widgets", want: "widgets"},
+		{name: "an id the import does not rename is kept", homepage: "elsewhere", want: "elsewhere"},
+		{name: "no home page stays none", homepage: "", want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			st := state.NewDoc("workspace", nil).(*state.State)
+			if tc.homepage != "" {
+				st.SetDetail(bundle.RelationKeyHomepage, domain.String(tc.homepage))
+			}
+
+			// when
+			UpdateHomepage(st, map[string]string{"old": "new", "widgets": "renamed"})
+
+			// then
+			assert.Equal(t, tc.want, st.Details().GetString(bundle.RelationKeyHomepage))
+		})
+	}
 }
