@@ -233,7 +233,9 @@ func (b *builtinObjects) CreateObjectsForExperience(ctx context.Context, spaceId
 		importFormat = model.Import_Markdown
 		progress = nil
 	}
-	importErr := b.importArchive(ctx, spaceId, path, title, pb.RpcObjectImportRequestPbParams_EXPERIENCE, importFormat, progress)
+	// markdown (AI) imports keep running as a new space; Pb experiences follow the caller
+	importNewSpace := isNewSpace || importFormat != model.Import_Pb
+	importErr := b.importArchive(ctx, spaceId, path, title, pb.RpcObjectImportRequestPbParams_EXPERIENCE, importFormat, progress, importNewSpace)
 	if notificationProgress, ok := progress.(process.Notificationable); !isAi && ok {
 		notificationProgress.FinishWithNotification(b.provideNotification(spaceId, progress, importErr, title), importErr)
 	}
@@ -453,7 +455,7 @@ func (b *builtinObjects) inject(ctx session.Context, spaceId string, archive []b
 		}
 	}()
 
-	if err = b.importArchive(context.Background(), spaceId, path, "", pb.RpcObjectImportRequestPbParams_SPACE, model.Import_Pb, nil); err != nil {
+	if err = b.importArchive(context.Background(), spaceId, path, "", pb.RpcObjectImportRequestPbParams_SPACE, model.Import_Pb, nil, true); err != nil {
 		return "", err
 	}
 
@@ -484,6 +486,7 @@ func (b *builtinObjects) importArchive(
 	importType pb.RpcObjectImportRequestPbParamsType,
 	importFormat model.ImportType,
 	progress process.Progress,
+	isNewSpace bool,
 ) (err error) {
 	origin := objectorigin.Usecase()
 
@@ -514,7 +517,7 @@ func (b *builtinObjects) importArchive(
 			NoProgress:            progress == nil,
 			IsMigration:           true,
 			Params:                params,
-			IsNewSpace:            true,
+			IsNewSpace:            isNewSpace,
 		},
 		Origin:   origin,
 		Progress: progress,
