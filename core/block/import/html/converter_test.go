@@ -1,16 +1,17 @@
 package html
 
 import (
-	"archive/zip"
 	"context"
 	"errors"
-	"math/rand"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/anytype-heart/core/block/import/common"
 	"github.com/anyproto/anytype-heart/core/block/import/common/source"
@@ -20,12 +21,6 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
-
-type MockTempDirProvider struct{}
-
-func (p *MockTempDirProvider) TempDir() string {
-	return os.TempDir()
-}
 
 func TestHTML_GetSnapshots(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
@@ -102,106 +97,31 @@ func TestHTML_GetSnapshots(t *testing.T) {
 	})
 }
 
-func TestHTML_provideFileName(t *testing.T) {
-	t.Run("web link in file block - return web link", func(t *testing.T) {
-		// given
-		h := &HTML{}
-		currentDir, err := os.Getwd()
-		assert.Nil(t, err)
-		source := source.GetSource(currentDir)
+func TestHTMLSkipsAttachmentsOutsideSelectedDirectory(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "selected")
+	require.NoError(t, os.Mkdir(root, 0700))
+	outside := filepath.Join(parent, "outside.png")
+	require.NoError(t, os.WriteFile(outside, []byte("synthetic file"), 0600))
+	html := fmt.Sprintf(`<p><img src="%s" /></p><p><a href="%s">reference</a></p>`, filepath.ToSlash(outside), filepath.ToSlash(outside))
+	selected := filepath.Join(root, "document.html")
+	importer := &HTML{}
+	blocks, err := importer.getBlocksForSnapshot(io.NopCloser(strings.NewReader(html)), source.NewFile(), selected)
+	require.NoError(t, err)
 
-		// when
-		newFileName, _, err := common.ProvideFileName("http://example.com", source, currentDir, h.tempDirProvider)
-
-		// then
-		assert.Nil(t, err)
-		assert.Equal(t, "http://example.com", newFileName)
-	})
-	t.Run("absolute file name exist on local machine - return not changed file name", func(t *testing.T) {
-		// given
-		h := &HTML{}
-		currentDir, err := os.Getwd()
-		assert.Nil(t, err)
-		source := source.GetSource(currentDir)
-		filePath := filepath.Join("testdata", "test")
-
-		// when
-		absPath, err := filepath.Abs(filePath)
-		assert.Nil(t, err)
-		newFileName, _, err := common.ProvideFileName(absPath, source, currentDir, h.tempDirProvider)
-
-		// then
-		assert.Nil(t, err)
-		assert.Equal(t, absPath, newFileName)
-	})
-	t.Run("given relative file name from imported directory - return absolute path", func(t *testing.T) {
-		// given
-		h := &HTML{}
-		currentDir, err := os.Getwd()
-		assert.Nil(t, err)
-		source := source.GetSource(currentDir)
-		filePath := filepath.Join("testdata", "test")
-
-		// when
-		newFileName, _, err := common.ProvideFileName(filePath, source, currentDir, h.tempDirProvider)
-
-		// then
-		assert.Nil(t, err)
-		absPath, err := filepath.Abs(filePath)
-		assert.Nil(t, err)
-		assert.Equal(t, absPath, newFileName)
-	})
-	t.Run("archive with files is imported - return path to temp directory", func(t *testing.T) {
-		// given
-		h := HTML{}
-		h.tempDirProvider = &MockTempDirProvider{}
-		testFileName, archiveName := prepareArchivedFiles(t)
-		defer os.Remove(archiveName)
-		source := source.GetSource(archiveName)
-		err := source.Initialize(archiveName)
-		assert.Nil(t, err)
-
-		// when
-		newFileName, _, err := common.ProvideFileName(testFileName, source, archiveName, h.tempDirProvider)
-		defer os.Remove(newFileName)
-
-		// then
-		assert.Nil(t, err)
-		absoluteFileName := filepath.Join(os.TempDir(), testFileName)
-		assert.Equal(t, absoluteFileName, newFileName)
-	})
-	t.Run("file doesn't exist - not change original path", func(t *testing.T) {
-		// given
-		h := HTML{}
-		source := source.GetSource("test")
-
-		// when
-		newFileName, _, err := common.ProvideFileName("test", source, "imported path", h.tempDirProvider)
-
-		// then
-		assert.Nil(t, err)
-		assert.Equal(t, "test", newFileName)
-	})
-}
-
-func prepareArchivedFiles(t *testing.T) (string, string) {
-	// create test archive
-	archiveName := filepath.Join(".", strconv.FormatInt(rand.Int63(), 10)+".zip")
-	file, err := os.Create(archiveName)
-	assert.Nil(t, err)
-
-	// write test file to archive
-	writer := zip.NewWriter(file)
-	testFileName := "testfile"
-	_, err = writer.Create(testFileName)
-	assert.Nil(t, err)
-	writer.Close()
-	file.Close()
-
-	// open zip archive for reading
-	reader, err := zip.OpenReader(archiveName)
-	assert.Nil(t, err)
-
-	assert.Len(t, reader.File, 1)
-	return testFileName, archiveName
+	var images, links int
+	for _, block := range blocks {
+		if file := block.GetFile(); file != nil {
+			images++
+			require.Empty(t, file.GetName())
+		}
+		for _, mark := range block.GetText().GetMarks().GetMarks() {
+			if mark.Type == model.BlockContentTextMark_Link {
+				links++
+				require.Equal(t, filepath.ToSlash(outside), mark.Param)
+			}
+		}
+	}
+	require.Equal(t, 1, images)
+	require.Equal(t, 1, links)
 }

@@ -171,9 +171,9 @@ func (h *HTML) getBlocksForSnapshot(rc io.ReadCloser, filesSource source.Source,
 	}
 	for _, block := range blocks {
 		if block.GetFile() != nil {
-			if newFileName, _, err := common.ProvideFileName(block.GetFile().GetName(), filesSource, path, h.tempDirProvider); err == nil {
-				block.GetFile().Name = newFileName
-			} else {
+			newFileName, _, err := common.ProvideFileName(block.GetFile().GetName(), filesSource, path, h.tempDirProvider)
+			block.GetFile().Name = newFileName
+			if err != nil {
 				log.Errorf("failed to update file block with new file name: %v", anyerror.CleanupError(err))
 			}
 		}
@@ -194,9 +194,8 @@ func (h *HTML) updateFilesInLinks(block *model.Block, filesSource source.Source,
 				createFileBlock bool
 			)
 			if newFileName, createFileBlock, err = common.ProvideFileName(mark.Param, filesSource, path, h.tempDirProvider); err == nil {
-				mark.Param = newFileName
 				if createFileBlock {
-					block.Content = anymark.ConvertTextToFile(mark.Param)
+					block.Content = anymark.ConvertTextToFile(newFileName)
 					break
 				}
 				continue

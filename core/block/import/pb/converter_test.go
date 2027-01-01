@@ -15,12 +15,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/anytype-heart/core/block/import/common"
+	"github.com/anyproto/anytype-heart/core/block/import/common/source"
 	"github.com/anyproto/anytype-heart/core/block/import/common/test"
 	"github.com/anyproto/anytype-heart/core/block/process"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pb"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
+	coresb "github.com/anyproto/anytype-heart/pkg/lib/core/smartblock"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
@@ -298,4 +302,40 @@ func (d *zipWriter) Close() (err error) {
 		return
 	}
 	return d.f.Close()
+}
+
+func TestPbNormalizesImportAttachments(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "selected")
+	require.NoError(t, os.Mkdir(root, 0700))
+	attachment := filepath.Join(root, "attachment.txt")
+	outside := filepath.Join(parent, "outside.txt")
+	require.NoError(t, os.WriteFile(attachment, []byte("inside"), 0600))
+	require.NoError(t, os.WriteFile(outside, []byte("outside"), 0600))
+
+	blocks := []*model.Block{
+		{Content: &model.BlockContentOfFile{File: &model.BlockContentFile{Name: attachment}}},
+		{Content: &model.BlockContentOfFile{File: &model.BlockContentFile{Name: outside}}},
+		{Content: &model.BlockContentOfFile{File: &model.BlockContentFile{Name: "metadata.txt", Hash: "file-hash"}}},
+		{Content: &model.BlockContentOfFile{File: &model.BlockContentFile{Name: "metadata.txt", TargetObjectId: "file-object"}}},
+	}
+	details := domain.NewDetails()
+	details.SetString(bundle.RelationKeySource, outside)
+	snapshot := &common.SnapshotModel{
+		SbType: coresb.SmartBlockTypeFileObject,
+		Data:   &common.StateSnapshot{Details: details, Blocks: blocks},
+	}
+	staging := fixtureTempDir(t.TempDir())
+	importer := &Pb{tempDirProvider: staging}
+	_, err := importer.normalizeSnapshot(snapshot, "object", "", root, source.NewDirectory())
+	require.NoError(t, err)
+	require.Empty(t, details.GetString(bundle.RelationKeySource))
+	require.Empty(t, blocks[1].GetFile().GetName())
+	require.Equal(t, "metadata.txt", blocks[2].GetFile().GetName())
+	require.Equal(t, "metadata.txt", blocks[3].GetFile().GetName())
+	provided := blocks[0].GetFile().GetName()
+	require.Equal(t, staging.TempDir(), filepath.Dir(filepath.Dir(provided)))
+	contents, err := os.ReadFile(provided)
+	require.NoError(t, err)
+	require.Equal(t, "inside", string(contents))
 }
