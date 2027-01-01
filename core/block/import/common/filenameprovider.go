@@ -1,7 +1,8 @@
 package common
 
 import (
-	"bufio"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,63 +10,112 @@ import (
 
 	"github.com/anyproto/anytype-heart/core/block/import/common/source"
 	"github.com/anyproto/anytype-heart/pkg/lib/core"
-	"github.com/anyproto/anytype-heart/util/anyerror"
 )
 
-func ProvideFileName(fileName string, filesSource source.Source, path string, tempDirProvider core.TempDirProvider) (string, bool, error) {
-	if strings.HasPrefix(strings.ToLower(fileName), "http://") || strings.HasPrefix(strings.ToLower(fileName), "https://") {
-		return fileName, false, nil
-	}
-	var createFileBlock bool
-	// first try to check if file exist on local machine
-	absolutePath := fileName
-	if !filepath.IsAbs(fileName) {
-		absolutePath = filepath.Join(path, fileName)
-	}
-	if _, err := os.Stat(absolutePath); err == nil {
-		createFileBlock = true
-		return absolutePath, createFileBlock, nil
-	}
-	// second case for archive, when file is inside zip archive
-	if err := filesSource.ProcessFile(fileName, func(fileReader io.ReadCloser) error {
-		tempFile, err := extractFileFromArchiveToTempDirectory(fileName, fileReader, tempDirProvider)
-		if err != nil {
-			return err
+// ProvideFileName returns a URL or the path to a staged attachment. An empty
+// path means the reference could not be resolved to an importable file.
+func ProvideFileName(fileName string, filesSource source.Source, importPath string, tempDirProvider core.TempDirProvider) (string, bool, error) {
+	if scheme, rest, ok := strings.Cut(fileName, "://"); ok {
+		switch scheme = strings.ToLower(scheme); scheme {
+		case "http", "https":
+			return scheme + "://" + rest, false, nil
 		}
-		createFileBlock = true
-		fileName = tempFile
-		return nil
-	}); err != nil {
-		return "", false, err
 	}
-	return fileName, createFileBlock, nil
+	if fileName == "" {
+		return "", false, nil
+	}
+
+	switch filesSource.(type) {
+	case *source.File:
+		return stageLocalAttachment(filepath.Dir(importPath), fileName, tempDirProvider)
+	case *source.Directory:
+		return stageLocalAttachment(importPath, fileName, tempDirProvider)
+	}
+
+	// Archive paths use forward slashes on all platforms. Localize also
+	// rejects absolute paths and dot components before looking up the entry.
+	name, err := archiveAttachmentName(fileName)
+	if err != nil {
+		return "", false, nil
+	}
+	var stagedPath string
+	err = filesSource.ProcessFile(fileName, func(fileReader io.ReadCloser) error {
+		var err error
+		stagedPath, err = stageAttachment(name, fileReader, tempDirProvider)
+		return err
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	return stagedPath, stagedPath != "", err
 }
 
-func extractFileFromArchiveToTempDirectory(fileName string, rc io.ReadCloser, tempDirProvider core.TempDirProvider) (string, error) {
-	tempDir := tempDirProvider.TempDir()
-	directoryWithFile := filepath.Dir(fileName)
-	if directoryWithFile != "" {
-		directoryWithFile = filepath.Join(tempDir, directoryWithFile)
-		if err := os.MkdirAll(directoryWithFile, 0777); err != nil && !os.IsExist(err) {
-			return "", anyerror.CleanupError(err)
+func archiveAttachmentName(fileName string) (string, error) {
+	localName, err := filepath.Localize(fileName)
+	if err != nil || localName == "." || strings.Contains(fileName, `\`) || (len(fileName) >= 2 && fileName[1] == ':') {
+		return "", os.ErrInvalid
+	}
+	return filepath.Base(localName), nil
+}
+
+func stageLocalAttachment(importRoot, fileName string, tempDirProvider core.TempDirProvider) (string, bool, error) {
+	if filepath.IsAbs(fileName) {
+		absoluteRoot, err := filepath.Abs(importRoot)
+		if err != nil {
+			return "", false, err
+		}
+		fileName, err = filepath.Rel(absoluteRoot, fileName)
+		if err != nil {
+			return "", false, nil
 		}
 	}
-	pathToTmpFile := filepath.Join(tempDir, fileName)
-	tmpFile, err := os.Create(pathToTmpFile)
-	if os.IsExist(err) {
-		return pathToTmpFile, nil
+	if !filepath.IsLocal(fileName) {
+		return "", false, nil
 	}
+	root, err := os.OpenRoot(importRoot)
 	if err != nil {
-		return "", anyerror.CleanupError(err)
+		return "", false, err
 	}
-	defer tmpFile.Close()
-	w := bufio.NewWriter(tmpFile)
-	_, err = w.ReadFrom(rc)
+	defer root.Close()
+
+	info, err := root.Stat(fileName)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false, nil
+	}
+	file, err := root.Open(fileName)
 	if err != nil {
-		return "", err
+		return "", false, nil
 	}
-	if err = w.Flush(); err != nil {
-		return "", err
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false, nil
 	}
-	return pathToTmpFile, nil
+
+	// Upload happens after conversion. Keep the bytes from the root-scoped
+	// file handle so the uploader does not reopen a path in the input tree.
+	stagedPath, err := stageAttachment(filepath.Base(fileName), file, tempDirProvider)
+	return stagedPath, stagedPath != "", err
+}
+
+func stageAttachment(name string, reader io.Reader, tempDirProvider core.TempDirProvider) (string, error) {
+	// A private directory keeps same-named attachments from replacing each
+	// other and preserves the original basename for the uploader.
+	stageDir, err := os.MkdirTemp(tempDirProvider.TempDir(), "import-attachment-")
+	if err != nil {
+		return "", fmt.Errorf("create attachment directory: %w", err)
+	}
+	stagedPath := filepath.Join(stageDir, name)
+	file, err := os.OpenFile(stagedPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		_ = os.Remove(stageDir)
+		return "", fmt.Errorf("create staged attachment: %w", err)
+	}
+	_, copyErr := io.Copy(file, reader)
+	if err := errors.Join(copyErr, file.Close()); err != nil {
+		_ = os.Remove(stagedPath)
+		_ = os.Remove(stageDir)
+		return "", fmt.Errorf("stage attachment: %w", err)
+	}
+	return stagedPath, nil
 }

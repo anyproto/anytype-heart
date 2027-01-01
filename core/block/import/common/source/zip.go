@@ -80,7 +80,7 @@ func (z *Zip) Iterate(callback func(fileName string, fileReader io.ReadCloser) b
 }
 
 func (z *Zip) ProcessFile(fileName string, callback func(fileReader io.ReadCloser) error) error {
-	if file, ok := z.fileReaders[fileName]; ok {
+	if file, ok := z.fileReaders[fileName]; ok && file.Mode().IsRegular() {
 		fileReader, err := file.Open()
 		if err != nil {
 			return anyerror.CleanupError(err)

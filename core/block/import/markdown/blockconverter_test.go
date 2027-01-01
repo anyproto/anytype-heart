@@ -16,16 +16,20 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
-type MockTempDir struct{}
+type MockTempDir struct{ path string }
 
 func (m MockTempDir) TempDir() string {
+	if m.path != "" {
+		return m.path
+	}
 	return os.TempDir()
 }
 
 func Test_processFiles(t *testing.T) {
 	t.Run("imported directory include mov and pdf files - md file has file blocks", func(t *testing.T) {
 		// given
-		converter := newMDConverter(&MockTempDir{})
+		staging := t.TempDir()
+		converter := newMDConverter(&MockTempDir{path: staging})
 		pdfFile := filepath.Join("testdata", "test.pdf")
 		_, err := os.Create(pdfFile)
 		assert.Nil(t, err)
@@ -64,8 +68,12 @@ func Test_processFiles(t *testing.T) {
 		})
 
 		assert.Len(t, fileBlocks, 2)
-		assert.Equal(t, pdfFilePath, fileBlocks[0].GetFile().Name)
-		assert.Equal(t, movFilePath, fileBlocks[1].GetFile().Name)
+		assert.Equal(t, "test.pdf", filepath.Base(fileBlocks[0].GetFile().Name))
+		assert.Equal(t, "test.mov", filepath.Base(fileBlocks[1].GetFile().Name))
+		for _, block := range fileBlocks {
+			assert.Equal(t, staging, filepath.Dir(filepath.Dir(block.GetFile().GetName())))
+			assert.FileExists(t, block.GetFile().GetName())
+		}
 	})
 
 	t.Run("imported directory include without mov and pdf files - no file blocks", func(t *testing.T) {

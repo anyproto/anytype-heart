@@ -440,8 +440,22 @@ func (m *mdConverter) processFileBlock(block *model.Block, importedSource source
 		}
 		var err error
 		name := f.Name
-		if _, file := findFile(files, name); file != nil {
-			name, _, err = common.ProvideFileName(file.OriginalPath, importedSource, importPath, m.tempDirProvider)
+		if filePath, file := findFile(files, name); file != nil {
+			if strings.EqualFold(filepath.Ext(filePath), ".csv") {
+				// linkPagesWithRootFile uses the source key to replace this
+				// block with a link to the CSV's imported object.
+				f.Name = filePath
+				return
+			}
+			originalPath := file.OriginalPath
+			if _, localDirectory := importedSource.(*source.Directory); localDirectory {
+				originalPath, err = filepath.Abs(originalPath)
+			}
+			if err == nil {
+				name, _, err = common.ProvideFileName(originalPath, importedSource, importPath, m.tempDirProvider)
+			} else {
+				name = ""
+			}
 			if err != nil {
 				log.Errorf("failed to update file block, %v", err)
 			}

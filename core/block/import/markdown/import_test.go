@@ -344,7 +344,7 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 	})
 	t.Run("import file with links", func(t *testing.T) {
 		// given
-		tempDirProvider := &MockTempDir{}
+		tempDirProvider := &MockTempDir{path: t.TempDir()}
 		converter := newMDConverter(tempDirProvider)
 		schemaImporter := NewSchemaImporter()
 		converter.SetSchemaImporter(schemaImporter)
@@ -374,10 +374,17 @@ func TestMarkdown_GetSnapshots(t *testing.T) {
 		var found bool
 		expectedPath := filepath.Join("testdata", "links.md")
 		rootId := fileNameToObjectId[expectedPath]
-		want := buildExpectedTree(fileNameToObjectId, tempDirProvider, rootId)
+		want := buildExpectedTree(fileNameToObjectId, rootId)
 		for _, snapshot := range sn.Snapshots {
 			if snapshot.FileName == expectedPath {
 				found = true
+				for _, block := range snapshot.Snapshot.Data.Blocks {
+					if file := block.GetFile(); file != nil {
+						require.Equal(t, tempDirProvider.TempDir(), filepath.Dir(filepath.Dir(file.GetName())))
+						require.FileExists(t, file.GetName())
+						file.Name = filepath.Base(file.GetName())
+					}
+				}
 				blockbuilder.AssertTreesEqual(t, want.Build(), snapshot.Snapshot.Data.Blocks)
 			}
 		}
@@ -620,11 +627,10 @@ func buildTreeWithNonUtfLinks(fileNameToObjectId map[string]string, rootId strin
 	return want
 }
 
-func buildExpectedTree(fileNameToObjectId map[string]string, provider *MockTempDir, rootId string) *blockbuilder.Block {
+func buildExpectedTree(fileNameToObjectId map[string]string, rootId string) *blockbuilder.Block {
 	fileMdPath := filepath.Join("testdata", "file.md")
 	testMdPath := filepath.Join("testdata", "test.md")
 	testCsvPath := filepath.Join("testdata", "test.csv")
-	testTxtPath := filepath.Join("testdata", "test.txt")
 	url := "http://example.com/%zz"
 	want := blockbuilder.Root(
 		blockbuilder.ID(rootId),
@@ -643,7 +649,7 @@ func buildExpectedTree(fileNameToObjectId map[string]string, provider *MockTempD
 					Param: fileNameToObjectId[testMdPath],
 				},
 			}})),
-			blockbuilder.File("", blockbuilder.FileName(filepath.Join(provider.TempDir(), testTxtPath)), blockbuilder.FileType(model.BlockContentFile_File)),
+			blockbuilder.File("", blockbuilder.FileName("test.txt"), blockbuilder.FileType(model.BlockContentFile_File)),
 			blockbuilder.Text("Test link to csv test4", blockbuilder.TextMarks(model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
 				{
 					Range: &model.Range{From: 17, To: 22},
@@ -684,7 +690,7 @@ func buildExpectedTree(fileNameToObjectId map[string]string, provider *MockTempD
 				{
 					Range: &model.Range{From: 31, To: 36},
 					Type:  model.BlockContentTextMark_Link,
-					Param: testTxtPath,
+					Param: filepath.Join("testdata", "test.txt"),
 				},
 				{
 					Range: &model.Range{From: 31, To: 36},
@@ -735,7 +741,7 @@ func buildExpectedTree(fileNameToObjectId map[string]string, provider *MockTempD
 					Type:  model.BlockContentTextMark_Bold,
 				},
 			}})),
-			blockbuilder.File("", blockbuilder.FileName(filepath.Join(provider.TempDir(), testTxtPath)), blockbuilder.FileType(model.BlockContentFile_File)),
+			blockbuilder.File("", blockbuilder.FileName("test.txt"), blockbuilder.FileType(model.BlockContentFile_File)),
 			blockbuilder.Text("test4", blockbuilder.TextMarks(model.BlockContentTextMarks{Marks: []*model.BlockContentTextMark{
 				{
 					Range: &model.Range{From: 0, To: 5},

@@ -390,17 +390,21 @@ func (p *Pb) normalizeSnapshot(
 	if snapshot.SbType == coresb.SmartBlockTypePage {
 		p.cleanupEmptyBlock(snapshot)
 	}
-	if snapshot.SbType == coresb.SmartBlockTypeFile {
-		err := p.normalizeFilePath(snapshot, pbFiles, path)
-		if err != nil {
-			return "", fmt.Errorf("failed to update file path in file snapshot %w", err)
+	if snapshot.SbType == coresb.SmartBlockTypeFile || snapshot.SbType == coresb.SmartBlockTypeFileObject {
+		if err := p.normalizeFilePath(snapshot, pbFiles, path); err != nil {
+			return "", fmt.Errorf("failed to update file path in file snapshot: %w", err)
 		}
 	}
-	if snapshot.SbType == coresb.SmartBlockTypeFileObject {
-		err := p.normalizeFilePath(snapshot, pbFiles, path)
-		if err != nil {
-			return "", fmt.Errorf("failed to update file path in file snapshot %w", err)
+	for _, block := range snapshot.Data.Blocks {
+		file := block.GetFile()
+		if file.GetName() == "" || file.GetTargetObjectId() != "" || file.GetHash() != "" || file.GetState() == model.BlockContentFile_Error {
+			continue
 		}
+		fileName, _, err := common.ProvideFileName(file.GetName(), pbFiles, path, p.tempDirProvider)
+		if err != nil {
+			return "", fmt.Errorf("failed to update file block path: %w", err)
+		}
+		file.Name = fileName
 	}
 	return id, nil
 }
